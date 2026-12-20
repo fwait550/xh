@@ -4,7 +4,7 @@ pub(crate) mod feed;
 pub(crate) mod roster;
 mod tree;
 use crate::protocol::{
-    Change, Choice, Event, MAX_TURNS, Route, Snapshot, Status, Summary, Turn, Workspace,
+    Change, Choice, Event, MAX_TURNS, NewSession, Route, Snapshot, Status, Summary, Turn, Workspace,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -19,6 +19,12 @@ const SCHEMA: &str = "
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=FULL;
 PRAGMA foreign_keys=ON;
+PRAGMA temp_store=MEMORY;
+-- Interactive sessions exist only on this service's connection until admission.
+CREATE TEMP TABLE drafts (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
+    endpoint TEXT, model TEXT, workspace TEXT, directory TEXT, choice TEXT
+);
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
     activity INTEGER NOT NULL UNIQUE
@@ -117,6 +123,43 @@ impl Store {
         .await?
     }
 
+    pub async fn start(&self, init: NewSession) -> Result<()> {
+        self.run(move |db| {
+            ensure!(stage(db, &init)?, "session ID already in use");
+            Ok(())
+        })
+        .await
+    }
+
+    /// Only the last viewer may release an unsubmitted chat. Saved rows are untouched.
+    pub async fn discard_draft(&self, session: String) -> Result<bool> {
+        self.run(move |db| Ok(db.execute("DELETE FROM temp.drafts WHERE id=?", [session])? == 1))
+            .await
+    }
+
+    /// A caller that explicitly asks for a detached ID can reuse it after restart.
+    pub async fn reserve(&self, init: NewSession) -> Result<()> {
+        self.run(move |db| {
+            let tx = db.transaction()?;
+            let id = &init.session;
+            if !stage(&tx, &init)? {
+                ensure!(
+                    header(&tx, id)?.0 == init.title
+                        && read_route(&tx, id)? == init.route
+                        && read_workspace(&tx, id)? == init.workspace
+                        && read_directory(&tx, id)? == init.directory,
+                    "session already exists with different settings"
+                );
+                return Ok(());
+            }
+            save_draft(&tx, id)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(test)]
     pub async fn create(
         &self,
         id: &str,
@@ -125,46 +168,13 @@ impl Store {
         workspace: Option<Workspace>,
         directory: Option<PathBuf>,
     ) -> Result<()> {
-        let route = route.cloned();
-        let (id, title) = (id.to_owned(), title.to_owned());
-        self.run(move |db| {
-            let tx = db.transaction()?;
-            let created = tx.execute(
-                "INSERT INTO sessions(id,title,activity)
-                 VALUES (?1,?2,(SELECT coalesce(max(activity),0)+1 FROM sessions))
-                 ON CONFLICT(id) DO NOTHING",
-                params![id, title],
-            )?;
-            if created == 0 {
-                ensure!(
-                    header(&tx, &id)?.0 == title
-                        && read_route(&tx, &id)? == route
-                        && read_workspace(&tx, &id)? == workspace
-                        && read_directory(&tx, &id)? == directory,
-                    "session already exists with different settings"
-                );
-                return Ok(());
-            }
-            if let Some(dir) = directory {
-                tx.execute(
-                    "INSERT INTO session_directories(session,directory) VALUES (?1,?2)",
-                    params![id, dir.to_str().context("invalid directory")?],
-                )?;
-            }
-            if let Some(route) = route {
-                tx.execute(
-                    "INSERT INTO session_models(session,endpoint,model) VALUES (?1,?2,?3)",
-                    params![id, route.endpoint, route.model],
-                )?;
-                if let Some(ws) = workspace {
-                    tx.execute(
-                        "INSERT INTO session_workspaces(session,workspace) VALUES (?1,?2)",
-                        params![id, serde_json::to_string(&ws)?],
-                    )?;
-                }
-            }
-            tx.commit()?;
-            Ok(())
+        self.reserve(NewSession {
+            session: id.into(),
+            title: title.into(),
+            route: route.cloned(),
+            workspace,
+            directory,
+            choice: None,
         })
         .await
     }
@@ -327,7 +337,7 @@ fn snapshot(db: &Connection, id: String) -> Result<Snapshot> {
     let turns = page(db, &id, None)?;
     let saved: Option<String> = db
         .query_row(
-            "SELECT choice FROM session_choices WHERE session=?",
+            "SELECT choice FROM session_choices WHERE session=?1 UNION ALL SELECT choice FROM temp.drafts WHERE id=?1 AND choice IS NOT NULL",
             [&id],
             |r| r.get(0),
         )
@@ -346,7 +356,7 @@ fn snapshot(db: &Connection, id: String) -> Result<Snapshot> {
 fn read_directory(db: &Connection, session: &str) -> Result<Option<PathBuf>> {
     let dir: Option<String> = db
         .query_row(
-            "SELECT directory FROM session_directories WHERE session=?",
+            "SELECT directory FROM session_directories WHERE session=?1 UNION ALL SELECT directory FROM temp.drafts WHERE id=?1 AND directory IS NOT NULL",
             [session],
             |row| row.get(0),
         )
@@ -357,7 +367,7 @@ fn read_directory(db: &Connection, session: &str) -> Result<Option<PathBuf>> {
 fn read_workspace(db: &Connection, session: &str) -> Result<Option<Workspace>> {
     let row: Option<String> = db
         .query_row(
-            "SELECT workspace FROM session_workspaces WHERE session=?",
+            "SELECT workspace FROM session_workspaces WHERE session=?1 UNION ALL SELECT workspace FROM temp.drafts WHERE id=?1 AND workspace IS NOT NULL",
             [session],
             |r| r.get(0),
         )
@@ -370,7 +380,7 @@ fn read_workspace(db: &Connection, session: &str) -> Result<Option<Workspace>> {
 fn read_route(db: &Connection, session: &str) -> Result<Option<Route>> {
     Ok(db
         .query_row(
-            "SELECT endpoint,model FROM session_models WHERE session=?",
+            "SELECT endpoint,model FROM session_models WHERE session=?1 UNION ALL SELECT endpoint,model FROM temp.drafts WHERE id=?1 AND endpoint IS NOT NULL",
             [session],
             |row| {
                 Ok(Route {
@@ -384,7 +394,7 @@ fn read_route(db: &Connection, session: &str) -> Result<Option<Route>> {
 
 fn header(db: &Connection, session: &str) -> Result<(String, u64)> {
     db.query_row(
-        "SELECT title,seq FROM sessions WHERE id=?",
+        "SELECT title,seq FROM sessions WHERE id=?1 UNION ALL SELECT title,seq FROM temp.drafts WHERE id=?1",
         [session],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
@@ -451,8 +461,77 @@ fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
     Ok(turn)
 }
 
+// Temp rows and saved sessions share the same namespace. A repeated reservation
+// may refer to a saved ID, but never take over a connected draft.
+fn stage(db: &Connection, init: &NewSession) -> Result<bool> {
+    let inserted = db.execute(
+        "INSERT INTO temp.drafts(id,title,endpoint,model,workspace,directory,choice)
+         SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+        params![
+            init.session,
+            init.title,
+            init.route.as_ref().map(|r| &r.endpoint),
+            init.route.as_ref().map(|r| &r.model),
+            init.workspace
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+            init.directory
+                .as_ref()
+                .map(|p| p.to_str().context("invalid directory"))
+                .transpose()?,
+            init.choice
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?
+        ],
+    )?;
+    Ok(inserted == 1)
+}
+
+// Copy only the latest choice, not a history of local setup. A subscriber
+// missing any pre-message events falls back to the normal full snapshot.
+fn save_draft(db: &rusqlite::Transaction<'_>, session: &str) -> Result<()> {
+    let inserted = db.execute(
+        "INSERT INTO sessions(id,title,seq,activity)
+         SELECT id,title,seq,(SELECT coalesce(max(activity),0)+1 FROM sessions)
+         FROM temp.drafts WHERE id=?",
+        [session],
+    )?;
+    if inserted == 0 {
+        return Ok(());
+    }
+    for sql in [
+        "INSERT INTO session_models(session,endpoint,model)
+         SELECT id,endpoint,model FROM temp.drafts WHERE id=? AND endpoint IS NOT NULL",
+        "INSERT INTO session_workspaces(session,workspace)
+         SELECT id,workspace FROM temp.drafts WHERE id=? AND workspace IS NOT NULL",
+        "INSERT INTO session_directories(session,directory)
+         SELECT id,directory FROM temp.drafts WHERE id=? AND directory IS NOT NULL",
+        "INSERT INTO session_choices(session,choice)
+         SELECT id,choice FROM temp.drafts WHERE id=? AND choice IS NOT NULL",
+    ] {
+        db.execute(sql, [session])?;
+    }
+    db.execute("DELETE FROM temp.drafts WHERE id=?", [session])?;
+    Ok(())
+}
+
 fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Result<()> {
     let seq = event.seq;
+    match &event.change {
+        Change::Selected { choice } => {
+            if db.execute(
+                "UPDATE temp.drafts SET seq=?2,choice=?3 WHERE id=?1 AND seq+1=?2",
+                params![session, seq, serde_json::to_string(choice)?],
+            )? == 1
+            {
+                return Ok(());
+            }
+        }
+        Change::Queued { .. } => save_draft(db, session)?,
+        _ => (),
+    }
     let updated = db.execute(
         "UPDATE sessions SET seq=?2, activity=(SELECT max(activity)+1 FROM sessions)
          WHERE id=?1 AND seq+1=?2",
@@ -514,6 +593,83 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn first_prompt_promotes_only_once_and_failed_writes_preserve_the_draft() -> Result<()> {
+        let db = Store::open(":memory:".into()).await?;
+        let init = NewSession {
+            session: "draft".into(),
+            title: "demo".into(),
+            directory: Some("/example".into()),
+            workspace: None,
+            route: Some(Route {
+                endpoint: "https://example.org".into(),
+                model: "example".into(),
+            }),
+            choice: None,
+        };
+        db.start(init.clone()).await?;
+        assert!(db.reserve(init.clone()).await.is_err());
+        let choice = Choice {
+            model: "example".into(),
+            effort: Some("high".into()),
+        };
+        db.append(
+            "draft",
+            &Event {
+                seq: 1,
+                change: Change::Selected {
+                    choice: choice.clone(),
+                },
+            },
+        )
+        .await?;
+        assert!(db.list(true).await?.is_empty());
+        assert!(db.replay("draft", 0).await?.is_none());
+        let event = Event {
+            seq: 2,
+            change: Change::Queued {
+                id: "first".into(),
+                prompt: "hello".into(),
+            },
+        };
+        db.run(|db|{
+            db.execute_batch("CREATE TRIGGER fail_first BEFORE INSERT ON turns BEGIN SELECT raise(ABORT,'fail'); END;")?;
+            Ok(())
+        }).await?;
+        assert!(db.append("draft", &event).await.is_err());
+        db.run(|db| {
+            for table in [
+                "sessions",
+                "session_choices",
+                "session_models",
+                "session_directories",
+                "turns",
+                "events",
+            ] {
+                assert_eq!(
+                    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, usize>(0))?,
+                    0
+                );
+            }
+            db.execute_batch("DROP TRIGGER fail_first")?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(db.load("draft").await?.choice, Some(choice.clone()));
+        db.append("draft", &event).await?;
+        assert!(!db.discard_draft("draft".into()).await?);
+        assert_eq!(
+            db.binding("draft").await?,
+            (init.route, None, init.directory)
+        );
+        assert_eq!(db.load("draft").await?.turns[0].choice, Some(choice));
+        assert_eq!(db.replay("draft", 1).await?.unwrap().len(), 1);
+        assert!(db.replay("draft", 0).await?.is_none());
+        assert_eq!(db.list(true).await?.len(), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn deleting_a_session_rolls_back_all_rows_on_failure() -> Result<()> {

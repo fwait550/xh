@@ -117,7 +117,7 @@ impl State {
             if width >= 54 {
                 lines.push(Line::new(
                     Tone::Muted,
-                    "Join from another terminal with xh resume.",
+                    "Share with /status and xh attach ID",
                 ));
             }
         }
@@ -144,15 +144,16 @@ impl State {
                     }
                 })
                 .unwrap_or_default();
-            let details = format!(
-                "{scope}  ·  {}  ·  {}",
-                sanitize_inline(&session.title),
-                sanitize_inline(&session.id)
-            );
-            line.push(
-                Tone::Muted,
-                &truncate_line(&details, width.saturating_sub(line.width())),
-            );
+            let id = sanitize_inline(&session.id);
+            let title = sanitize_inline(&session.title);
+            let remaining = width.saturating_sub(line.width());
+            let details = format!("{scope}  ·  {title}  ·  {id}");
+            if details.width() > remaining && remaining >= id.width() + 3 {
+                line.push(Tone::Muted, " · ");
+                line.push(Tone::Muted, &id);
+            } else {
+                line.push(Tone::Muted, &truncate_line(&details, remaining));
+            }
             lines.push(line);
         }
         let running = session.running().is_some();

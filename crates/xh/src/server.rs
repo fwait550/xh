@@ -229,24 +229,24 @@ impl Hub {
                 self.closing.send_replace(true);
                 return Ok(Response::Stop);
             }
-            Request::Create {
-                directory,
-                session,
-                title,
-                route,
-                workspace,
-            } => {
-                self.provider.check(route.as_ref())?;
-                self.store
-                    .create(
-                        &session,
-                        &title,
-                        self.provider.route(),
-                        workspace,
-                        directory,
-                    )
-                    .await?;
-                self.store.list_changes.send_replace(());
+            Request::Start(init) => {
+                self.check_subscriber_capacity()?;
+                self.provider.check(init.route.as_ref())?;
+                if let Some(choice) = &init.choice {
+                    self.provider.validate_choice(choice)?;
+                }
+                let session = init.session.clone();
+                self.store.start(init).await?;
+                let result = self.watch(session.clone(), None, true).await;
+                if result.is_err() {
+                    self.store.discard_draft(session).await?;
+                }
+                return result;
+            }
+            Request::Create(init) => {
+                self.provider.check(init.route.as_ref())?;
+                let session = init.session.clone();
+                self.store.reserve(init).await?;
                 Reply::Created { session }
             }
             Request::List => self.sessions(false).await?,
@@ -321,22 +321,55 @@ impl Hub {
                 interactive,
             } => {
                 self.check_subscriber_capacity()?;
-                let list_changes = self.store.list_changes.clone();
-                let live = self.session(&session).await?;
-                let sub = live.session.subscribe(after, interactive).await?;
-                live.connected.send_modify(|n| *n += 1);
-                list_changes.send_replace(());
-                let viewer = Viewer {
-                    list_changes,
-                    interactive,
-                    id: session,
-                    session: live.session.clone(),
-                    count: live.connected.clone(),
-                    updates: live.connected.subscribe(),
-                };
-                return Ok(Response::Watch(viewer, Box::new(sub)));
+                return self.watch(session, after, interactive).await;
             }
         }))
+    }
+
+    async fn watch(
+        &mut self,
+        session: String,
+        after: Option<u64>,
+        interactive: bool,
+    ) -> Result<Response> {
+        let list_changes = self.store.list_changes.clone();
+        let live = self.session(&session).await?;
+        let sub = live.session.subscribe(after, interactive).await?;
+        live.connected.send_modify(|n| *n += 1);
+        list_changes.send_replace(());
+        let viewer = Viewer {
+            list_changes,
+            interactive,
+            id: session,
+            session: live.session.clone(),
+            count: live.connected.clone(),
+            updates: live.connected.subscribe(),
+        };
+        Ok(Response::Watch(viewer, Box::new(sub)))
+    }
+
+    // Admission and cleanup both hold the registry lock. A simultaneous first
+    // submit either saves the draft before this check, or fails without running.
+    async fn release(&mut self, id: String, sweep: bool) {
+        if !self
+            .live
+            .get(&id)
+            .is_some_and(|s| s.count() == 0 && !s.session.is_busy())
+        {
+            return;
+        }
+        let discarded = match self.store.discard_draft(id.clone()).await {
+            Ok(discarded) => discarded,
+            Err(error) => {
+                eprintln!("cannot discard empty session: {error}");
+                return;
+            }
+        };
+        if (sweep || discarded)
+            && let Some(live) = self.live.remove(&id)
+        {
+            live.session.shutdown().await;
+        }
     }
 
     async fn maintain(&mut self, auto_stop: bool) -> bool {
@@ -360,10 +393,12 @@ impl Hub {
         }
         let idle = self
             .live
-            .extract_if(|_, s| s.count() == 0 && !s.session.is_busy())
+            .iter()
+            .filter(|(_, s)| s.count() == 0 && !s.session.is_busy())
+            .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
-        for (_, live) in idle {
-            live.session.shutdown().await;
+        for id in idle {
+            self.release(id, true).await;
         }
         auto_stop && self.last_active.elapsed() >= IDLE
     }
@@ -529,7 +564,12 @@ async fn serve_one(
         }
         Ok(Response::Stop) => return Ok(Some(io.into_inner())),
         Ok(Response::Single(reply)) => send_reply(io.get_mut(), &reply).await?,
-        Ok(Response::Watch(viewer, sub)) => viewer.stream(&mut io, *sub, closing).await?,
+        Ok(Response::Watch(viewer, sub)) => {
+            let id = viewer.id.clone();
+            let result = viewer.stream(&mut io, *sub, closing).await;
+            hub.lock().await.release(id, false).await;
+            result?;
+        }
         Err(error) => {
             send_reply(
                 io.get_mut(),

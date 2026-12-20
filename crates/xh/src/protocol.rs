@@ -459,6 +459,24 @@ impl Snapshot {
     }
 }
 
+/// An interactive client creates and subscribes in one operation. Scripted
+/// reservations use the same settings but have no initial viewer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NewSession {
+    pub session: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<Workspace>,
+    /// Project identity without granting tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<Choice>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
@@ -485,17 +503,8 @@ pub(crate) enum Request {
     },
     Status,
     Stop,
-    Create {
-        // Directory metadata for a session with tools disabled. Never grants file access.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        directory: Option<PathBuf>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        workspace: Option<Workspace>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        route: Option<Route>,
-        session: String,
-        title: String,
-    },
+    Create(NewSession),
+    Start(NewSession),
     List,
     Browse,
     Delete {
@@ -553,13 +562,19 @@ impl Request {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Status | Self::Stop | Self::List | Self::Browse => Ok(()),
-            Self::Create {
-                directory,
-                session,
-                title,
-                workspace,
-                route,
-            } => {
+            Self::Create(start) | Self::Start(start) => {
+                let NewSession {
+                    directory,
+                    session,
+                    title,
+                    workspace,
+                    route,
+                    choice,
+                } = start;
+                ensure!(
+                    choice.is_none() || (route.is_some() && matches!(self, Self::Start(_))),
+                    "unexpected initial model selection"
+                );
                 if let Some(dir) = directory {
                     ensure!(
                         workspace.is_none() && dir.is_absolute(),

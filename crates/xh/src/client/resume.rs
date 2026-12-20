@@ -1,7 +1,7 @@
 //! Keep the current subscription until the replacement has a snapshot and ready frame.
 use super::{Profile, Reply, Request, Terminal, rpc, subscribe, watch};
 use crate::{
-    protocol::Snapshot,
+    protocol::{NewSession, Snapshot},
     ui::{Pick, Picker},
 };
 use anyhow::{Context, Result, bail};
@@ -18,40 +18,28 @@ impl Attached {
         // Carry the exact workspace identity, including permissions, across /resume.
         // Directory metadata alone never enables tools.
         let workspace = terminal.workspace().cloned();
-        let mut directory = terminal.directory().map(ToOwned::to_owned);
-        if workspace.is_none() && directory.is_none() {
-            // Older services sent the directory only in the session list.
-            let Reply::Sessions { sessions } = rpc(profile, Request::List, true).await? else {
-                bail!("missing session list")
-            };
-            directory = sessions
-                .into_iter()
-                .find(|s| s.id == current.id)
-                .and_then(|s| s.directory)
-                .or_else(|| std::env::current_dir().ok());
-        }
-        let route = crate::provider::expected_route(&profile.dir)?;
-        let id = super::create(
-            profile,
-            crate::protocol::DEFAULT_TITLE.to_owned(),
-            route,
+        let directory = terminal.directory().map(ToOwned::to_owned).or_else(|| {
+            if workspace.is_none() {
+                std::env::current_dir().ok()
+            } else {
+                None
+            }
+        });
+        let session = crate::new_id();
+        let start = NewSession {
+            session: session.clone(),
+            title: crate::protocol::DEFAULT_TITLE.into(),
+            route: crate::provider::expected_route(&profile.dir)?,
             workspace,
             directory,
-        )
-        .await?;
-        let recover = || format!("Session {id} created. Use /resume to open it");
-        if let Some(choice) = current.choice.clone() {
-            super::select_model(profile, &id, choice)
-                .await
-                .with_context(recover)?;
-        }
-        let mut next = Self::open(profile, &id).await.with_context(recover)?;
-        next.created = true;
-        Ok(next)
+            choice: current.choice.clone(),
+        };
+        Self::open(profile, &session, Some(start)).await
     }
 
-    pub async fn open(profile: &Profile, id: &str) -> Result<Self> {
-        let mut rx = watch(profile, id, None, true);
+    pub async fn open(profile: &Profile, id: &str, start: Option<NewSession>) -> Result<Self> {
+        let created = start.is_some();
+        let mut rx = watch(profile, id, None, true, start);
         let Reply::Snapshot { session: state } = rx.recv().await.context("session closed")?? else {
             bail!("missing initial snapshot")
         };
@@ -65,7 +53,7 @@ impl Attached {
                     rx,
                     state,
                     initial,
-                    created: false,
+                    created,
                 });
             }
         }
@@ -121,7 +109,7 @@ pub(super) async fn choose(
             Pick::Cancel => return Ok(Selection::Cancel),
             Pick::Exit => return Ok(Selection::Exit),
             Pick::Open(id) if current == Some(id.as_str()) => return Ok(Selection::Cancel),
-            Pick::Open(id) => match Attached::open(profile, &id).await {
+            Pick::Open(id) => match Attached::open(profile, &id, None).await {
                 Ok(next) => return Ok(Selection::Open(next)),
                 Err(e) => picker.notice = e.to_string(),
             },

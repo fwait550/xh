@@ -12,7 +12,8 @@ mod ui;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
 use protocol::{
-    DEFAULT_TITLE, Reply, Request, Status, ToolMode, Workspace, safe_text, validate_prompt,
+    DEFAULT_TITLE, NewSession, Reply, Request, Status, ToolMode, Workspace, safe_text,
+    validate_prompt,
 };
 use std::{
     io::{self, IsTerminal, Write},
@@ -175,7 +176,7 @@ fn new_id() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
-async fn create(profile: &Profile, title: String, tools: Option<ToolMode>) -> Result<String> {
+fn new_session(profile: &Profile, title: String, tools: Option<ToolMode>) -> Result<NewSession> {
     let (route, default_mode) = provider::session_settings(&profile.dir)?;
     let workspace = Workspace::current(tools.unwrap_or(default_mode))?;
     let directory = if workspace.is_none() {
@@ -185,7 +186,14 @@ async fn create(profile: &Profile, title: String, tools: Option<ToolMode>) -> Re
     } else {
         None
     };
-    client::create(profile, title, route, workspace, directory).await
+    Ok(NewSession {
+        session: new_id(),
+        title,
+        route,
+        workspace,
+        directory,
+        choice: None,
+    })
 }
 
 async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
@@ -266,11 +274,13 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
             ServerCommand::Stop => rpc(&profile, Request::Stop, false).await?,
         },
         Command::New { title, detach } => {
-            let session = create(&profile, title, cli.tools).await?;
+            let start = new_session(&profile, title, cli.tools)?;
             if interactive && !detach {
-                return client::interactive(&profile, Some(session)).await;
+                return client::interactive(&profile, client::Entry::New(start)).await;
             }
-            Reply::Created { session }
+            Reply::Created {
+                session: client::create(&profile, start).await?,
+            }
         }
         Command::Sessions => rpc(&profile, Request::List, true).await?,
         Command::History { session, before } => {
@@ -285,7 +295,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
             return client::attach(&profile, session, None, interactive, json).await;
         }
         Command::Resume { session: None } if interactive => {
-            return client::interactive(&profile, None).await;
+            return client::interactive(&profile, client::Entry::Browse).await;
         }
         Command::Resume { session: None } => rpc(&profile, Request::List, true).await?,
         Command::Ask {
@@ -306,7 +316,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                         .filter(|c| !c.is_control())
                         .take(60)
                         .collect();
-                    create(
+                    let start = new_session(
                         &profile,
                         if title.is_empty() {
                             DEFAULT_TITLE.into()
@@ -314,8 +324,8 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                             title
                         },
                         cli.tools,
-                    )
-                    .await?
+                    )?;
+                    client::create(&profile, start).await?
                 }
             };
             let id = request_id.unwrap_or_else(new_id);
@@ -345,16 +355,23 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
             let id = match turn {
                 Some(id) => id,
                 None => {
-                    let Reply::Sessions { sessions } = rpc(&profile, Request::List, true).await?
+                    let Reply::History { turns, .. } = rpc(
+                        &profile,
+                        Request::History {
+                            session: session.clone(),
+                            before: None,
+                        },
+                        true,
+                    )
+                    .await?
                     else {
-                        bail!("expected sessions")
+                        bail!("expected session history")
                     };
-                    sessions
+                    turns
                         .into_iter()
-                        .find(|s| s.id == session)
-                        .context("session not found")?
-                        .running
+                        .find(|t| t.status == Status::Running)
                         .context("no running turn")?
+                        .id
                 }
             };
             rpc(&profile, Request::Cancel { session, id }, true).await?

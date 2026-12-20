@@ -1,7 +1,7 @@
 mod resume;
 use crate::{
     new_id,
-    protocol::{Change, Choice, Reply, Request, Route, Snapshot, Turn, Workspace, safe_text},
+    protocol::{Change, Choice, NewSession, Reply, Request, Snapshot, Turn, safe_text},
     transport::{self, Connection, Profile, rpc},
     ui::{Action, Terminal},
 };
@@ -16,22 +16,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-pub(crate) async fn create(
-    profile: &Profile,
-    title: String,
-    route: Option<Route>,
-    workspace: Option<Workspace>,
-    directory: Option<std::path::PathBuf>,
-) -> Result<String> {
-    let session = new_id();
-    let request = Request::Create {
-        session: session.clone(),
-        title,
-        route,
-        workspace,
-        directory,
-    };
-    let Reply::Created { session: id } = rpc(profile, request, true).await? else {
+pub(crate) async fn create(profile: &Profile, start: NewSession) -> Result<String> {
+    let session = start.session.clone();
+    let Reply::Created { session: id } = rpc(profile, Request::Create(start), true).await? else {
         bail!("expected session ID")
     };
     ensure!(id == session, "unexpected new session ID");
@@ -95,12 +82,21 @@ async fn follow(
     session: String,
     mut cursor: Option<u64>,
     interactive: bool,
+    mut start: Option<NewSession>,
     tx: &mpsc::Sender<Result<Reply>>,
 ) -> Result<()> {
     let mut attempts = 0;
     let mut details = interactive;
     loop {
-        let mut conn = connect(&profile, &session, cursor, details).await?;
+        // A retry can only reattach. It must never create a replacement chat.
+        let opening = start.is_some();
+        let mut conn = if let Some(init) = start.take() {
+            transport::open(&profile, &Request::Start(init), true)
+                .await?
+                .context("server unavailable")?
+        } else {
+            connect(&profile, &session, cursor, details).await?
+        };
         let mut ready = false;
         loop {
             let result = if ready {
@@ -124,6 +120,11 @@ async fn follow(
             };
             match &frame {
                 Reply::Agents { .. } if interactive => (),
+                Reply::Error { message } if opening && message == "invalid xh message" => {
+                    bail!(
+                        "Older service. Detach other terminals and restart xh to start a new session"
+                    )
+                }
                 // A service from before the upgrade rejects the interactive field.
                 // Retry only this read-only subscription, never a submission.
                 Reply::Error { message }
@@ -167,6 +168,7 @@ fn watch(
     session: &str,
     after: Option<u64>,
     interactive: bool,
+    start: Option<NewSession>,
 ) -> mpsc::Receiver<Result<Reply>> {
     let (tx, rx) = mpsc::channel(32);
     let profile = profile.clone();
@@ -174,7 +176,7 @@ fn watch(
     tokio::spawn(async move {
         tokio::select! {
             _ = tx.closed() => (),
-            result = follow(profile, session, after,interactive, &tx) => if let Err(err) = result {
+            result = follow(profile, session, after,interactive, start, &tx) => if let Err(err) = result {
                 let _ = tx.send(Err(err)).await;
             },
         }
@@ -183,7 +185,7 @@ fn watch(
 }
 
 pub(crate) async fn wait_for_turn(profile: &Profile, session: &str, id: &str) -> Result<Turn> {
-    let mut rx = watch(profile, session, None, false);
+    let mut rx = watch(profile, session, None, false, None);
     while let Some(frame) = rx.recv().await {
         match frame? {
             Reply::Snapshot { session: view } => {
@@ -221,9 +223,9 @@ pub(crate) async fn attach(
     json: bool,
 ) -> Result<()> {
     if terminal {
-        return interactive(profile, Some(session)).await;
+        return interactive(profile, Entry::Open(session)).await;
     }
-    let mut rx = watch(profile, &session, after, false);
+    let mut rx = watch(profile, &session, after, false, None);
     while let Some(frame) = rx.recv().await {
         let reply = frame?;
         let mut out = io::stdout().lock();
@@ -295,22 +297,33 @@ fn subscribe(profile: &Profile, request: Request, launch: bool) -> mpsc::Receive
     rx
 }
 
-pub(crate) async fn interactive(profile: &Profile, session: Option<String>) -> Result<()> {
+pub(crate) enum Entry {
+    New(NewSession),
+    Open(String),
+    Browse,
+}
+
+pub(crate) async fn interactive(profile: &Profile, entry: Entry) -> Result<()> {
     let mut terminal = Terminal::enter(crate::provider::padding(&profile.dir)?)?;
-    let mut attached = if let Some(id) = session {
-        resume::Attached::open(profile, &id).await?
-    } else if let Selection::Open(next) = resume::choose(profile, &mut terminal, None).await? {
-        next
-    } else {
-        return Ok(());
+    let mut attached = match entry {
+        Entry::Open(id) => resume::Attached::open(profile, &id, None).await?,
+        Entry::New(init) => {
+            let id = init.session.clone();
+            resume::Attached::open(profile, &id, Some(init)).await?
+        }
+        Entry::Browse => match resume::choose(profile, &mut terminal, None).await? {
+            Selection::Open(next) => next,
+            _ => return Ok(()),
+        },
     };
     // Keep the request ID with its own session if a submission loses its acknowledgement.
     let mut retries = std::collections::HashMap::new();
     let last = loop {
         let session = attached.state.id.clone();
         let mut pending = retries.remove(&session);
-        let Some(next) = conversation(profile, &mut terminal, attached, &mut pending).await? else {
-            break session;
+        let Some(next) = conversation(profile, &mut terminal, &mut attached, &mut pending).await?
+        else {
+            break (!attached.state.turns.is_empty()).then_some(session);
         };
         if let Some(retry) = pending {
             retries.insert(session.clone(), retry);
@@ -319,29 +332,30 @@ pub(crate) async fn interactive(profile: &Profile, session: Option<String>) -> R
         attached = next;
     };
     drop(terminal);
-    writeln!(
-        io::stdout().lock(),
-        "Detached. Rejoin with xh attach {last}"
-    )?;
+    if let Some(last) = last {
+        writeln!(
+            io::stdout().lock(),
+            "Detached. Rejoin with xh attach {last}"
+        )?;
+    } else {
+        writeln!(io::stdout().lock(), "Detached.")?;
+    }
     Ok(())
 }
 
 async fn conversation(
     profile: &Profile,
     terminal: &mut Terminal,
-    attached: resume::Attached,
+    attached: &mut resume::Attached,
     pending: &mut Option<(String, String)>,
 ) -> Result<Option<resume::Attached>> {
     let resume::Attached {
-        mut state,
-        mut rx,
-        initial,
-        ..
+        state, rx, initial, ..
     } = attached;
     let session = state.id.clone();
     let mut connected = 0;
-    for frame in initial {
-        apply_frame(&mut state, &mut connected, terminal, frame)?;
+    for frame in initial.drain(..) {
+        apply_frame(state, &mut connected, terminal, frame)?;
     }
     let (catalog_tx, mut catalog_rx) = mpsc::channel(1);
     if let Some(ws) = terminal.workspace().cloned() {
@@ -371,12 +385,12 @@ async fn conversation(
                 )
             });
         }
-        terminal.draw(&state, connected, &notice)?;
+        terminal.draw(state, connected, &notice)?;
         let action = tokio::select! {
             count = rx.recv_many(&mut frames, 32) => {
                 if count == 0 { break; }
                 for frame in frames.drain(..) {
-                    apply_frame(&mut state, &mut connected, terminal, frame?)?;
+                    apply_frame(state, &mut connected, terminal, frame?)?;
                 }
                 continue;
             }
@@ -397,7 +411,7 @@ async fn conversation(
         match action {
             Action::Detach => break,
             Action::Redraw => (),
-            Action::New => match resume::Attached::fresh(profile, terminal, &state).await {
+            Action::New => match resume::Attached::fresh(profile, terminal, state).await {
                 Ok(next) => return Ok(Some(next)),
                 Err(error) => notice = format!("{error:#}"),
             },
