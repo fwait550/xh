@@ -10,6 +10,8 @@ pub(crate) enum Kind {
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Detail {
+    #[serde(default)]
+    pub at: crate::protocol::Anchor,
     pub turn: String,
     pub kind: Kind,
     pub text: String,
@@ -25,6 +27,7 @@ impl Details {
         let mut discarded = false;
         self.bytes += detail.text.len();
         if let Some(last) = self.rows.back_mut()
+            && last.at == detail.at
             && last.turn == detail.turn
             && last.kind == detail.kind
             && last.text.len() + detail.text.len() <= 64 * 1024

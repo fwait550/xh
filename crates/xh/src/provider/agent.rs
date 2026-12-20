@@ -63,6 +63,7 @@ impl Progress {
     async fn begin(&self, name: &str) -> Result<ToolStep, String> {
         let mut next = self.next.lock().await;
         let step = ToolStep {
+            at: Default::default(),
             index: *next,
             name: name.into(),
             status: ToolStatus::Running,

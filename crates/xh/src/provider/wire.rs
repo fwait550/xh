@@ -56,6 +56,12 @@ pub(super) struct Completion {
     pub calls: Vec<Call>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Segment {
+    Thinking(String),
+    Text(String),
+}
+
 #[derive(Default)]
 pub(super) struct Answer {
     text: String,
@@ -63,8 +69,7 @@ pub(super) struct Answer {
     calls: Vec<Call>,
     refused: bool,
     done: bool,
-    sent: usize,
-    thinking_sent: usize,
+    output: Vec<Segment>,
     pub remaining: usize,
 }
 
@@ -103,6 +108,7 @@ impl Answer {
                     return Err("Model reasoning exceeded limit");
                 }
                 self.reasoning.push_str(&reasoning);
+                self.push_thinking(&reasoning);
             }
             self.refused |= payload.refusal.as_ref().is_some_and(|r| !r.is_empty());
             for part in [payload.content, payload.refusal].into_iter().flatten() {
@@ -115,6 +121,7 @@ impl Answer {
                     .checked_sub(bytes)
                     .ok_or("Model response exceeded the 64 KiB output limit")?;
                 self.text.push_str(&part);
+                self.push_text(&part);
             }
             let mut seen = HashSet::new();
             for (pos, fragment) in payload
@@ -171,18 +178,31 @@ impl Answer {
         }
         Ok(())
     }
+    fn push_thinking(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(Segment::Thinking(last)) = self.output.last_mut() {
+            last.push_str(text);
+        } else {
+            self.output.push(Segment::Thinking(text.to_owned()));
+        }
+    }
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(Segment::Text(last)) = self.output.last_mut() {
+            last.push_str(text);
+        } else {
+            self.output.push(Segment::Text(text.to_owned()));
+        }
+    }
+    pub fn take_output(&mut self) -> Vec<Segment> {
+        std::mem::take(&mut self.output)
+    }
     pub fn done(&self) -> bool {
         self.done
-    }
-    pub fn take_thinking(&mut self) -> &str {
-        let tail = &self.reasoning[self.thinking_sent..];
-        self.thinking_sent = self.reasoning.len();
-        tail
-    }
-    pub fn take_text(&mut self) -> &str {
-        let tail = &self.text[self.sent..];
-        self.sent = self.text.len();
-        tail
     }
     pub fn finish(self) -> Result<Completion, &'static str> {
         if !self.done {
@@ -250,7 +270,11 @@ mod tests {
                 true,
             )
             .unwrap();
-            assert_eq!(a.take_text(), "");
+            assert!(
+                a.take_output()
+                    .iter()
+                    .all(|s| matches!(s, Segment::Thinking(_)))
+            );
         }
         a.append(
             br#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
@@ -276,5 +300,57 @@ mod tests {
         )
         .unwrap();
         assert!(a.append(b"[DONE]", true).is_err());
+    }
+    #[test]
+    fn interleaved_reasoning_and_text_keep_frame_order() {
+        let mut a = answer();
+        for delta in [
+            json!({"content":"one"}),
+            json!({"reasoning_content":"think "}),
+            json!({"reasoning_content":"more","content":"two"}),
+            json!({"content":"three"}),
+        ] {
+            a.append(
+                json!({"choices":[{"delta":delta}]}).to_string().as_bytes(),
+                true,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            a.take_output(),
+            vec![
+                Segment::Text("one".into()),
+                Segment::Thinking("think more".into()),
+                Segment::Text("twothree".into()),
+            ]
+        );
+        a.append(
+            br#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            true,
+        )
+        .unwrap();
+        let r = a.finish().unwrap();
+        assert_eq!(r.assistant["content"], "onetwothree");
+        assert!(r.assistant.get("reasoning_content").is_none());
+    }
+    #[test]
+    fn json_reasoning_and_content_emit_thinking_first_and_keep_tool_reasoning() {
+        let mut a = answer();
+        a.append(
+            br#"{"choices":[{"message":{"content":"answer","reasoning_content":"reason","tool_calls":[{"id":"a","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            a.take_output(),
+            vec![
+                Segment::Thinking("reason".into()),
+                Segment::Text("answer".into()),
+            ]
+        );
+        let r = a.finish().unwrap();
+        assert_eq!(r.assistant["content"], "answer");
+        assert_eq!(r.assistant["reasoning_content"], "reason");
+        assert_eq!(r.calls.len(), 1);
     }
 }

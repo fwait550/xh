@@ -168,10 +168,19 @@ pub(crate) enum ToolStatus {
     Stopped,
 }
 
-/// Only execution metadata crosses the socket. Arguments, tool output and
-/// private model reasoning stay out of the replay log and transcript.
+/// Byte position within the assistant text and stream revision break ties
+/// between calls and ephemeral details without saving the details themselves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct Anchor {
+    pub offset: usize,
+    pub seq: u64,
+}
+
+/// Raw tool inputs and results are not saved with a step.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ToolStep {
+    #[serde(default)]
+    pub at: Anchor,
     pub index: usize,
     pub name: String,
     pub status: ToolStatus,

@@ -13,6 +13,7 @@ pub(super) enum Tone {
     Accent,
     Violet,
     Muted,
+    Thinking,
     Rule,
     Low,
     Medium,
@@ -88,6 +89,7 @@ impl Palette {
             Accent => ("1;36", "1;38;5;80", "1;38;5;30"),
             Violet => ("1;35", "1;38;5;141", "1;38;5;97"),
             Muted => ("2", "38;5;246", "38;5;242"),
+            Thinking => ("3;2", "3;38;5;246", "3;38;5;242"),
             Rule => ("2", "38;5;240", "38;5;249"),
             Low => ("36", "38;5;73", "38;5;30"),
             Medium => ("34", "38;5;75", "38;5;25"),
@@ -132,14 +134,6 @@ impl Line {
                 Some((end, current)) if *current == tone => *end = self.text.len(),
                 _ => self.runs.push((self.text.len(), tone)),
             }
-        }
-    }
-
-    pub fn append(&mut self, other: &Self) {
-        let mut start = 0;
-        for &(end, tone) in &other.runs {
-            self.push(tone, &other.text[start..end]);
-            start = end;
         }
     }
 

@@ -166,7 +166,7 @@ impl State {
         let has_menu = !menu.is_empty();
         lines.extend(menu);
         if has_footer {
-            lines.push(self.footer(width, running, has_menu));
+            lines.push(self.footer(width, has_menu));
         }
         debug_assert!(lines.len() <= height);
         lines.resize_with(height, Line::default);
@@ -209,7 +209,7 @@ fn top_rule(
 }
 
 impl State {
-    fn footer(&self, width: usize, running: bool, menu: bool) -> Line {
+    fn footer(&self, width: usize, menu: bool) -> Line {
         let label = sanitize_inline(self.model.as_deref().unwrap_or("Simulated"));
         let effort = self.effort.as_deref().unwrap_or_default();
         let level_width = if effort.is_empty() {
@@ -241,49 +241,13 @@ impl State {
                 line.push(Tone::Muted, &place);
             }
         }
-        let room = width.saturating_sub(line.width() + 4);
-        if !running && !menu {
-            let mut hints = Line::new(Tone::Muted, "/ commands");
-            let tools = "   Ctrl+O tools";
-            let thinking = "   Ctrl+T thinking";
-            if hints.width() + thinking.width() + tools.width() <= room {
-                hints.push(
-                    if self.transcript.thinking {
-                        Tone::Violet
-                    } else {
-                        Tone::Muted
-                    },
-                    thinking,
-                );
-            }
-            if hints.width() + tools.width() <= room {
-                hints.push(
-                    if self.transcript.expanded {
-                        Tone::Accent
-                    } else {
-                        Tone::Muted
-                    },
-                    tools,
-                );
-            }
-            if hints.width() <= room {
-                line.fill(Tone::Text, width - 1 - hints.width());
-                line.append(&hints);
-            }
-        } else {
-            let hints = if menu {
-                [
-                    "↑↓ move   Tab complete   Enter select   Esc close",
-                    "↑↓ move   Tab complete   Esc close",
-                    "Tab complete",
-                ]
-            } else {
-                [
-                    "Enter queue   Ctrl+C cancel   Ctrl+D detach",
-                    "Enter queue   Ctrl+C cancel",
-                    "Ctrl+C cancel",
-                ]
-            };
+        if menu {
+            let room = width.saturating_sub(line.width() + 4);
+            let hints = [
+                "↑↓ move   Tab complete   Enter select   Esc close",
+                "↑↓ move   Tab complete   Esc close",
+                "Tab complete",
+            ];
             if let Some(hint) = hints.into_iter().find(|h| h.width() <= room) {
                 line.right(Tone::Muted, hint, width - 1);
             }

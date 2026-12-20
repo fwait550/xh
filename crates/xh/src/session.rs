@@ -298,15 +298,18 @@ impl Actor {
             tokio::select! {
                 (id, output) = Stream::next(&mut active) => {
                     let mut ack = None;
+                    let current=self.state.running().context("output for inactive turn")?;
+                    let at=crate::protocol::Anchor{offset:current.output.len(),seq:self.state.seq};
                     let change = match output {
                         Output::Detail(kind,text)=>{
-                            let detail=Detail{turn:id,kind,text};
+                            let detail=Detail{turn:id,kind,text,at};
                             self.details.push(detail.clone());
                             let _=self.updates.send(detail);
                             continue;
                         }
                         Output::Text(text) => Change::Delta { id: id.clone(), text },
-                        Output::Tool{step,committed}=>{
+                        Output::Tool{mut step,committed}=>{
+                            step.at=current.tools.iter().find(|s|s.index==step.index).map_or(at, |s|s.at);
                             ack=Some(committed);
                             Change::Tool{id:id.clone(),step}
                         }

@@ -423,6 +423,7 @@ mod tests {
         let step = |index, status| Change::Tool {
             id: "a".into(),
             step: ToolStep {
+                at: Default::default(),
                 index,
                 name: "read_file".into(),
                 status,

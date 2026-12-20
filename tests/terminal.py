@@ -103,7 +103,7 @@ def check(home):
         b.wait('› local-draft', absent=('connected',))
         a.send('first-task-streaming\r')
         for view in [a, b]:
-            view.wait('┃ first-task-streaming', 'Running', '● fir')
+            view.wait('┃ first-task-streaming', 'Running', '   fir')
         assert b'local-draft' not in a.seen
         assert '› local-draft' in b.screen.text()
         assert b'\x1b[1;38;5;' in b.seen
@@ -130,7 +130,7 @@ def check(home):
         assert [t['status'] for t in rows] == ['cancelled', 'completed']
         assert rows[1]['output'] == 'second-task'
         c = terminal('attach', sid)
-        c.wait('┃ second-task', '● second-task', absent=('Running', '2 turns'))
+        c.wait('┃ second-task', '   second-task', absent=('Running', '2 turns'))
         # Queue input alongside each resize. Each draft must appear without
         # a later key waking the terminal reader.
         for width in range(65, 49, -1):
@@ -140,7 +140,7 @@ def check(home):
             c.send(f'\x15你好{width}')
             c.wait(f'› 你好{width}')
         c.send('\x15你好\r')
-        c.wait('┃ 你好', '● 你好', absent=('Running', 'Working…'))
+        c.wait('┃ 你好', '   你好', absent=('Running', 'Working…'))
         c.detach()
         assert len(run('history', sid)['turns']) == 3
         run('server', 'stop')
@@ -151,7 +151,7 @@ def check(home):
         d = terminal('resume', sid, binary=binary)
         d.wait(version, 'Type a message', absent=('connected',))
         d.send('interrupted-work\r')
-        d.wait('Running', '● inter')
+        d.wait('Running', '   inter')
         d.send('private-text')
         d.wait('› private-text')
         replacement = Path(home) / 'next'
@@ -163,7 +163,7 @@ def check(home):
         d.send('-kept')
         d.wait('› private-text-kept')
         d.send('\r')
-        d.wait('┃ private-text-kept', '● private-text-kept', absent=('Running',))
+        d.wait('┃ private-text-kept', '   private-text-kept', absent=('Running',))
         assert run('server', 'status')['pid'] != old_pid
         if sys.platform.startswith('linux'):
             assert not Path(f'/proc/{old_pid}').exists(), 'client did not reap old daemon'

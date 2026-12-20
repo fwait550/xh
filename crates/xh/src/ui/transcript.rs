@@ -24,15 +24,19 @@ impl Transcript {
         if reset {
             self.details = Details::default();
         }
-        self.dirty |= reset && (self.thinking || self.expanded);
+        self.dirty |= reset;
         for row in rows {
-            if (row.kind == Kind::Thinking && self.thinking)
+            if (row.kind == Kind::Thinking
+                && (self.thinking
+                    || self.details.rows.back().is_none_or(|d| {
+                        d.at != row.at || d.turn != row.turn || d.kind != row.kind
+                    })))
                 || (row.kind != Kind::Thinking && self.expanded)
             {
                 self.changed.insert(row.turn.clone());
             }
             let discarded = self.details.push(row);
-            self.dirty |= discarded && (self.thinking || self.expanded);
+            self.dirty |= discarded;
         }
     }
     pub(super) fn available(&self, thinking: bool) -> bool {
@@ -137,167 +141,175 @@ impl Transcript {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Row {
+    Prompt,
+    Answer(Markdown),
+    Note(Tone),
+    Status(Tone),
+}
+
 #[derive(Debug)]
 struct Block {
     id: String,
     status: Status,
     bytes: usize,
     tools: Vec<ToolStep>,
-    activity: Vec<Line>,
     text: String,
-    ends: Vec<u32>,
-    prompt_rows: usize,
-    markdown: Vec<Markdown>,
-    label: Option<(Tone, String)>,
+    rows: Vec<(u32, Row)>,
+}
+
+enum Part<'a> {
+    Step(&'a ToolStep),
+    Detail(&'a Detail),
 }
 
 impl Block {
     fn new(turn: &Turn, inner: usize, details: &Details, thinking: bool, expanded: bool) -> Self {
-        let mut activity = Vec::new();
-        let mut sections = std::collections::BTreeMap::<usize, Vec<&Detail>>::new();
-        if thinking || expanded {
-            let mut thought = String::new();
-            for d in details.rows.iter().filter(|d| d.turn == turn.id) {
-                match d.kind {
-                    Kind::Thinking if thinking => thought.push_str(&d.text),
-                    Kind::Call(i) | Kind::Result(i) if expanded => {
-                        sections.entry(i).or_default().push(d)
-                    }
-                    _ => (),
-                }
-            }
-            if !thought.is_empty() {
-                activity.push(Line::new(Tone::Violet, "Thinking"));
-                append_preview(&mut activity, &thought, inner);
-            }
-        }
-        for step in &turn.tools {
-            let tone = match step.status {
-                ToolStatus::Running => Tone::Accent,
-                ToolStatus::Done => Tone::Success,
-                _ => Tone::Warning,
-            };
-            let mut label = Line::new(tone, "╰─ ");
-            label.push(Tone::Muted, &step.to_string());
-            activity.push(label);
-            if let Some(rows) = sections.get(&step.index) {
-                for row in rows {
-                    let tag = match row.kind {
-                        Kind::Call(_) => "Input",
-                        Kind::Result(_) => "Result",
-                        _ => continue,
-                    };
-                    activity.push(Line::new(Tone::Code, format!("  {tag}")));
-                    append_preview(&mut activity, &row.text, inner);
-                }
-            }
-        }
-        let output = turn.output.trim_end_matches('\n');
-        let mut text = String::new();
-        let mut ends = Vec::new();
-        let mut markdown = Vec::new();
-        let mut state = Markdown::default();
-        let mut append = |source: &str, assistant: bool| {
-            for row in wrap_plain(&safe_text(source), inner) {
-                if assistant {
-                    markdown.push(state);
-                    state.advance(&row);
-                }
-                text.push_str(&row);
-                // Even a maximally expanded turn fits in the bounded socket frame.
-                ends.push(text.len() as u32);
-            }
-            ends.len()
-        };
-        let prompt_rows = append(turn.prompt.trim_end_matches('\n'), false);
-        if !output.is_empty() {
-            append(output, true);
-        }
-        let label = match turn.status {
-            Status::Queued => Some((Tone::Muted, " ○ Queued")),
-            Status::Cancelled => Some((Tone::Muted, " × Cancelled")),
-            Status::Interrupted => Some((Tone::Warning, " ! Interrupted")),
-            Status::Running if output.is_empty() => Some((Tone::Muted, " ● Working…")),
-            Status::Running | Status::Completed => None,
-        }
-        .map(|(tone, name)| {
-            let message = match &turn.error {
-                Some(reason) => format!("{name} · {}", sanitize_inline(reason)),
-                None => name.to_owned(),
-            };
-            (tone, message)
-        });
-        Self {
+        let mut block = Self {
             id: turn.id.clone(),
             status: turn.status,
             bytes: turn.output.len(),
             tools: turn.tools.clone(),
-            activity,
-            text,
-            ends,
-            prompt_rows,
-            markdown,
-            label,
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.ends.len() + self.activity.len() + usize::from(self.label.is_some())
-    }
-
-    fn row(&self, i: usize, width: usize) -> Line {
-        let i = if i < self.prompt_rows {
-            i
-        } else if let Some(detail) = self.activity.get(i - self.prompt_rows) {
-            let mut line = Line::new(Tone::Text, if width >= 8 { "   " } else { "" });
-            if line.width() + detail.width() <= width {
-                line.append(detail);
-            } else {
-                line.push(
-                    Tone::Muted,
-                    &truncate_line(&detail.text, width - line.width()),
-                );
-            }
-            return line;
-        } else {
-            i - self.activity.len()
+            text: String::new(),
+            rows: Vec::new(),
         };
-        if i == self.ends.len()
-            && let Some((tone, label)) = &self.label
-        {
-            return Line::new(*tone, truncate_line(label, width));
+        block.wrap(turn.prompt.trim_end_matches('\n'), inner, Row::Prompt);
+        // Tools are durable and previews are volatile. Anchor both against the
+        // same assistant byte stream, even when the two sockets deliver out of order.
+        let mut parts = Vec::new();
+        for step in &turn.tools {
+            parts.push((step.at, 1, Part::Step(step)));
         }
-        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
-        let part = &self.text[start..self.ends[i] as usize];
-        if i < self.prompt_rows {
-            let mut line = Line::new(Tone::Rail, if width >= 8 { " ┃ " } else { "" });
-            line.push(Tone::Prompt, part);
-            line.fill(Tone::Prompt, width);
-            line
-        } else {
-            let prefix = if width < 8 {
-                ""
-            } else if i == self.prompt_rows {
-                " ● "
-            } else {
-                "   "
-            };
-            let mut line = Line::new(Tone::Violet, prefix);
-            let md = self.markdown[i - self.prompt_rows];
-            md.push(&mut line, part, width);
-            line
+        for detail in details.rows.iter().filter(|d| d.turn == turn.id) {
+            if detail.kind == Kind::Thinking || expanded {
+                parts.push((detail.at, 0, Part::Detail(detail)));
+            }
+        }
+        parts.sort_by_key(|(at, rank, _)| (*at, *rank));
+        let mut start = 0;
+        let mut last_thought = None;
+        for (at, _, part) in parts {
+            if at.offset > turn.output.len() || !turn.output.is_char_boundary(at.offset) {
+                continue;
+            }
+            if at.offset > start {
+                block.answer(&turn.output[start..at.offset], inner);
+                start = at.offset;
+            }
+            match part {
+                Part::Step(step) => {
+                    let tone = match step.status {
+                        ToolStatus::Running => Tone::Accent,
+                        ToolStatus::Done => Tone::Success,
+                        _ => Tone::Warning,
+                    };
+                    block.push(&truncate_line(&step.to_string(), inner), Row::Note(tone));
+                }
+                Part::Detail(detail) => match detail.kind {
+                    Kind::Thinking => {
+                        if thinking {
+                            block.wrap(detail.text.trim(), inner, Row::Note(Tone::Thinking));
+                        } else if last_thought != Some(at) {
+                            block.push(
+                                &truncate_line("Thinking…", inner),
+                                Row::Note(Tone::Thinking),
+                            );
+                        }
+                        last_thought = Some(at);
+                    }
+                    Kind::Call(_) | Kind::Result(_) => {
+                        let tag = if matches!(detail.kind, Kind::Call(_)) {
+                            "Input"
+                        } else {
+                            "Result"
+                        };
+                        block.push(&truncate_line(tag, inner), Row::Note(Tone::Code));
+                        block.wrap(
+                            detail.text.trim_end_matches('\n'),
+                            inner,
+                            Row::Note(Tone::Muted),
+                        );
+                    }
+                },
+            }
+        }
+        block.answer(&turn.output[start..], inner);
+        let label = match turn.status {
+            Status::Queued => Some((Tone::Muted, " ○ Queued")),
+            Status::Cancelled => Some((Tone::Muted, " × Cancelled")),
+            Status::Interrupted => Some((Tone::Warning, " ! Interrupted")),
+            Status::Running
+                if turn.output.is_empty()
+                    && block.rows.iter().all(|(_, r)| matches!(r, Row::Prompt)) =>
+            {
+                Some((Tone::Muted, "   Working…"))
+            }
+            _ => None,
+        };
+        if let Some((tone, label)) = label {
+            let msg = turn.error.as_ref().map_or_else(
+                || label.into(),
+                |e| format!("{label} · {}", sanitize_inline(e)),
+            );
+            block.push(&msg, Row::Status(tone));
+        }
+        block
+    }
+    fn push(&mut self, s: &str, role: Row) {
+        self.text.push_str(s);
+        self.rows.push((self.text.len() as u32, role));
+    }
+    fn wrap(&mut self, s: &str, width: usize, role: Row) {
+        for row in wrap_plain(&safe_text(s), width) {
+            self.push(&row, role);
         }
     }
-}
-
-fn append_preview(lines: &mut Vec<Line>, text: &str, width: usize) {
-    let prefix = if width >= 5 { "  │ " } else { "" };
-    for row in wrap_plain(
-        &safe_text(text.trim_end_matches('\n')),
-        width - prefix.chars().count(),
-    ) {
-        let mut line = Line::new(Tone::Rule, prefix);
-        line.push(Tone::Muted, &row);
-        lines.push(line);
+    fn answer(&mut self, s: &str, width: usize) {
+        let s = s.trim_end_matches('\n');
+        if s.is_empty() {
+            return;
+        }
+        let mut md = Markdown::default();
+        for row in wrap_plain(&safe_text(s), width) {
+            self.push(&row, Row::Answer(md));
+            md.advance(&row);
+        }
+    }
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    fn row(&self, i: usize, width: usize) -> Line {
+        let start = if i == 0 {
+            0
+        } else {
+            self.rows[i - 1].0 as usize
+        };
+        let (end, role) = self.rows[i];
+        let text = &self.text[start..end as usize];
+        let mut line = Line::default();
+        match role {
+            Row::Prompt => {
+                if width >= 8 {
+                    line.push(Tone::Rail, " ┃ ");
+                }
+                line.push(Tone::Prompt, text);
+                line.fill(Tone::Prompt, width);
+            }
+            Row::Status(tone) => line.push(tone, &truncate_line(text, width)),
+            Row::Answer(md) => {
+                if width >= 8 {
+                    line.push(Tone::Text, "   ");
+                }
+                md.push(&mut line, text, width);
+            }
+            Row::Note(tone) => {
+                if width >= 8 {
+                    line.push(Tone::Text, "   ");
+                }
+                line.push(tone, text);
+            }
+        }
+        line
     }
 }

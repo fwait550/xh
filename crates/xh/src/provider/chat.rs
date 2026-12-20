@@ -2,7 +2,7 @@
 use super::{
     Output, Remote,
     sse::Decoder,
-    wire::{Answer, Completion},
+    wire::{Answer, Completion, Segment},
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{Value, json};
@@ -102,24 +102,16 @@ impl Remote {
 }
 
 async fn forward(answer: &mut Answer, tx: Option<&mpsc::Sender<Output>>) -> Result<(), String> {
-    if let Some(tx) = tx {
-        let thinking = answer.take_thinking();
-        if !thinking.is_empty() {
-            tx.send(Output::Detail(
-                crate::detail::Kind::Thinking,
-                thinking.to_owned(),
-            ))
-            .await
-            .map_err(|_| "Session closed")?;
-        }
-    }
-    let text = answer.take_text();
-    if let Some(tx) = tx
-        && !text.is_empty()
-    {
-        tx.send(Output::Text(text.to_owned()))
-            .await
-            .map_err(|_| "Session closed")?;
+    let segments = answer.take_output();
+    let Some(tx) = tx else {
+        return Ok(());
+    };
+    for segment in segments {
+        let output = match segment {
+            Segment::Thinking(text) => Output::Detail(crate::detail::Kind::Thinking, text),
+            Segment::Text(text) => Output::Text(text),
+        };
+        tx.send(output).await.map_err(|_| "Session closed")?;
     }
     Ok(())
 }
@@ -133,11 +125,48 @@ mod tests {
         a.remaining = 2;
         a.append(br#"{"choices":[{"delta":{"content":"\n"}}]}"#, true)
             .unwrap();
-        assert_eq!(a.take_text(), "\n");
+        assert_eq!(a.take_output(), [Segment::Text("\n".into())]);
         assert_eq!(a.remaining, 0);
         assert!(
             a.append(br#"{"choices":[{"delta":{"content":"x"}}]}"#, true)
                 .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn forwards_interleaved_thinking_and_text_in_frame_order() {
+        let mut a = Answer::default();
+        a.remaining = 64 * 1024;
+        let mut decoder = Decoder::default();
+        decoder
+            .feed(
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"r1\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"t1\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"t2\",\"reasoning_content\":\"r2\"}}]}\n\n",
+                )
+                .as_bytes(),
+                |data| a.append(data, true),
+            )
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        forward(&mut a, Some(&tx)).await.unwrap();
+        drop(tx);
+        let mut outputs = Vec::new();
+        while let Some(output) = rx.recv().await {
+            outputs.push(match output {
+                Output::Detail(crate::detail::Kind::Thinking, text) => format!("thinking:{text}"),
+                Output::Text(text) => format!("text:{text}"),
+                _ => panic!("unexpected output"),
+            });
+        }
+        assert_eq!(
+            outputs,
+            vec![
+                "thinking:r1".to_owned(),
+                "text:t1".to_owned(),
+                "thinking:r2".to_owned(),
+                "text:t2".to_owned(),
+            ]
         );
     }
 }

@@ -963,16 +963,16 @@ mod tests {
         assert!(joined.contains("Running · 1 queued"));
         assert!(!joined.contains("cancelled 0"));
         assert!(joined.contains("┃ first prompt"));
-        assert!(joined.contains("● first output"));
+        assert!(joined.contains("   first output"));
         assert!(joined.contains("┃ second prompt"));
-        assert!(joined.contains("● working..."));
+        assert!(joined.contains("   working..."));
         assert!(joined.contains("┃ third prompt"));
         assert!(joined.contains("○ Queued"));
         assert!(!joined.contains("[completed]"));
         assert!(joined.contains("notice here"));
         assert!(joined.contains("› abc"));
-        assert!(joined.contains("Enter queue"));
-        assert!(joined.contains("Ctrl+C cancel"));
+        assert!(!joined.contains("Ctrl+T") && !joined.contains("Ctrl+O"));
+        assert!(!joined.contains("/ commands") && !joined.contains("●"));
         let (col, row) = frame.cursor.unwrap();
         assert_eq!(col, 6);
         assert_eq!(frame.lines[row as usize].text, " › abc");
@@ -1056,7 +1056,7 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains('\x1b'));
         assert!(text.contains("┃ 中文") && text.contains("┃ 多行"));
-        assert!(text.contains("● partial\n ! Interrupted"));
+        assert!(text.contains("   partial\n ! Interrupted"));
         assert!(text.contains("┃ next") && text.contains("○ Queued"));
     }
 
