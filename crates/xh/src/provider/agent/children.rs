@@ -32,6 +32,15 @@ struct Report {
     text: String,
 }
 
+fn report(name: String, result: Result<String>) -> Option<Report> {
+    let text = match result {
+        Ok(text) => text,
+        Err(e) if e.is::<Stopped>() => return None,
+        Err(e) => format!("Agent failed: {e}"),
+    };
+    Some(Report { name, text })
+}
+
 pub(super) struct Children {
     roster: Roster,
     remote: Remote,
@@ -172,13 +181,35 @@ impl Children {
         let ticket = self.roster.reserve(name, profile, fallback).await?;
         Ok((ticket, scope))
     }
-    pub async fn direct(&mut self, tools: &Toolbox, name: &str, task: &str) -> Result<String> {
+    /// A direct invocation normally returns the worker's answer verbatim. If
+    /// the user starts a conversation in the meantime, hand the same worker
+    /// to the ordinary report loop without waiting or starting a second one.
+    pub async fn direct(
+        &mut self,
+        tools: &Toolbox,
+        name: &str,
+        task: &str,
+    ) -> Result<Option<String>> {
         let (ticket, scope) = self.prepare(tools, name, None, task).await?;
-        let (_, mail, _) = self.child_mail(name, false);
-        let result = self
-            .remote
-            .run_child(scope, Some(ticket), task, mail, None)
-            .await?;
+        let (attempt, mail, steer) = self.child_mail(name, false);
+        let remote = self.remote.clone();
+        let task = task.to_owned();
+        let mut job = Box::pin(async move {
+            remote
+                .run_child(scope, Some(ticket), &task, mail, Some(steer))
+                .await
+        });
+        let mut updates = self.updates.clone();
+        let result = tokio::select! {
+            biased;
+            answer=&mut job=>answer?,
+            _=updates.wait_for(|ready|*ready)=>{
+                let name=name.to_owned();
+                self.pending.insert(attempt,name.clone());
+                self.tasks.spawn(async move{(attempt,report(name,job.await))});
+                return Ok(None);
+            }
+        };
         let mut notices = Vec::new();
         while let Some(notice) = self.mail.pop(None) {
             if self.valid_notice(&notice) {
@@ -186,7 +217,7 @@ impl Children {
             }
         }
         if notices.is_empty() {
-            return Ok(result);
+            return Ok(Some(result));
         }
         let mut output = String::new();
         for notice in notices {
@@ -194,7 +225,7 @@ impl Children {
             output.push('\n');
         }
         output.push_str(&format!("Report from {name}\n{result}"));
-        Ok(output)
+        Ok(Some(output))
     }
     async fn action(&mut self, tools: &Toolbox, req: Request) -> Result<String> {
         let name = req.agent.as_deref();
@@ -213,12 +244,7 @@ impl Children {
                     let result = remote
                         .run_child(scope, Some(ticket), &task, mail, Some(steer))
                         .await;
-                    let text = match result {
-                        Ok(text) => text,
-                        Err(e) if e.is::<Stopped>() => return (attempt, None),
-                        Err(e) => format!("Agent failed: {e}"),
-                    };
-                    (attempt, Some(Report { name, text }))
+                    (attempt, report(name, result))
                 });
                 Ok(receipt)
             }

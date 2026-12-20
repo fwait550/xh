@@ -276,16 +276,28 @@ impl Remote {
                             .to_string(),
                     )
                     .await?;
-                let result = children.direct(&tools, name, task).await;
-                let failed = result.is_err();
-                let content = progress.finish(step, result, None).await?;
-                if failed {
-                    return Err(content);
+                match children.direct(&tools, name, task).await {
+                    Ok(None) => {
+                        let note = format!(
+                            "Agent {name} is still working. Its report will arrive automatically. Answer the user first."
+                        );
+                        progress.finish(step, Ok(note.clone()), None).await?;
+                        history.push(json!({"role":"assistant","content":note}));
+                    }
+                    result => {
+                        let failed = result.is_err();
+                        let content = progress
+                            .finish(step, result.map(Option::unwrap_or_default), None)
+                            .await?;
+                        if failed {
+                            return Err(content);
+                        }
+                        return tx
+                            .send(Output::Text(content))
+                            .await
+                            .map_err(|_| "Session closed".into());
+                    }
                 }
-                return tx
-                    .send(Output::Text(content))
-                    .await
-                    .map_err(|_| "Session closed".into());
             }
             _ => (),
         }

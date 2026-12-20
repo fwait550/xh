@@ -395,14 +395,7 @@ impl Actor {
             return Ok(());
         }
         let direct = |s: &str| matches!(s.split_whitespace().next(), Some("/agent" | "/skill"));
-        let stream = active.filter(|_| {
-            self.route.is_some()
-                && !direct(&prompt)
-                && self
-                    .state
-                    .running()
-                    .is_some_and(|t| !t.prompt.trim_start().starts_with("/agent "))
-        });
+        let stream = active.filter(|_| self.route.is_some() && !direct(&prompt));
         if let (Some(current), Some(st)) = (self.state.running(), stream.as_ref()) {
             ensure!(
                 current.guidance.len() + st.pending.len() < 64

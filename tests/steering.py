@@ -28,7 +28,7 @@ def draft(term):
     return lines[rules[-1] - 1].strip()
 
 
-def check(h, explicit):
+def check(h, explicit, direct=False):
     configure(h)
     release = threading.Event()
     child_started = threading.Event()
@@ -67,10 +67,10 @@ def check(h, explicit):
     try:
         for view in (a, b):
             view.wait('────')
-        a.send('launch-main\r')
+        a.send('/agent dir-scout-2 scout-task-91\r' if direct else 'launch-main\r')
         assert child_started.wait(5)
         for view in (a, b):
-            view.wait('agent dir-scout-2 · wait · running' if explicit else 'MAIN-WAIT', 'Working', absent=('HELLO', 'FINAL-OK-88'))
+            view.wait('agent dir-scout-2 · message · running' if direct else 'agent dir-scout-2 · wait · running' if explicit else 'MAIN-WAIT', 'Working', absent=('HELLO', 'FINAL-OK-88'))
 
         # Plain Enter during the blocked implicit wait steers the running turn.
         a.send('你好\r')
@@ -161,5 +161,7 @@ if __name__ == '__main__':
     for explicit in (True, False):
         with tempfile.TemporaryDirectory(prefix='xh-steer-') as tmp, Harness(tmp) as harness:
             check(harness, explicit)
+    with tempfile.TemporaryDirectory(prefix='xh-direct-') as tmp, Harness(tmp) as harness:
+        check(harness, False, direct=True)
     with tempfile.TemporaryDirectory(prefix='xh-stream-') as tmp, Harness(tmp) as harness:
         generation(harness)
