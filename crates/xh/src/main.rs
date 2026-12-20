@@ -12,6 +12,7 @@ use std::{
     process::ExitCode,
 };
 use transport::{Profile, rpc};
+use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(
@@ -30,6 +31,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create a session and print its ID.
+    New {
+        #[arg(long, default_value = "New session")]
+        title: String,
+    },
+    /// List sessions, including live connections and queued work.
+    Sessions,
+    /// Read a page of turns, in chronological order.
+    History {
+        session: String,
+        /// Get the page preceding this turn ID.
+        #[arg(long)]
+        before: Option<String>,
+    },
     /// Manage the local session service. It normally starts automatically.
     Server {
         #[command(subcommand)]
@@ -98,6 +113,21 @@ fn run(cli: Cli) -> Result<()> {
     runtime.block_on(execute(cli, profile))
 }
 
+fn new_id() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
+async fn create(profile: &Profile, title: String) -> Result<String> {
+    let request = Request::Create {
+        session: new_id(),
+        title,
+    };
+    let Reply::Created { session } = rpc(profile, request, true).await? else {
+        bail!("expected session ID")
+    };
+    Ok(session)
+}
+
 async fn execute(cli: Cli, profile: Profile) -> Result<()> {
     let json = cli.json;
     let command = cli.command.context("missing command")?;
@@ -113,6 +143,13 @@ async fn execute(cli: Cli, profile: Profile) -> Result<()> {
             ServerCommand::Status => rpc(&profile, Request::Status, false).await?,
             ServerCommand::Stop => rpc(&profile, Request::Stop, false).await?,
         },
+        Command::New { title } => Reply::Created {
+            session: create(&profile, title).await?,
+        },
+        Command::Sessions => rpc(&profile, Request::List, true).await?,
+        Command::History { session, before } => {
+            rpc(&profile, Request::History { session, before }, true).await?
+        }
     };
     print_reply(&reply, json)
 }
@@ -133,6 +170,41 @@ fn print_reply(reply: &Reply, json: bool) -> Result<()> {
                 "running · pid {pid} · {connected} connected · {busy} busy"
             )?,
             Reply::Server { .. } => writeln!(out, "stopped")?,
+            Reply::Created { session } => writeln!(out, "{session}")?,
+            Reply::Sessions { sessions } => {
+                if sessions.is_empty() {
+                    writeln!(out, "No sessions. Run 'xh new' to create one.")?;
+                }
+                for s in sessions {
+                    let state = if s.running.is_some() {
+                        "running"
+                    } else if s.queued > 0 {
+                        "queued"
+                    } else {
+                        "idle"
+                    };
+                    writeln!(
+                        out,
+                        "{}  {state:<7}  {} queued  {} connected  {}",
+                        s.id,
+                        s.queued,
+                        s.connected,
+                        safe_text(&s.title)
+                    )?;
+                }
+            }
+            Reply::History { turns, .. } => {
+                for t in turns {
+                    writeln!(
+                        out,
+                        "{} [{}]\n> {}\n{}",
+                        t.id,
+                        t.status,
+                        safe_text(&t.prompt),
+                        safe_text(&t.output)
+                    )?;
+                }
+            }
             _ => bail!("unexpected response"),
         }
     }

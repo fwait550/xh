@@ -85,6 +85,22 @@ fn invalid_arguments_exit_with_usage_error() {
 }
 
 #[test]
+fn profile_must_be_private_and_an_existing_file_is_never_replaced() {
+    let home = private_xh_home();
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let output = run_xh(&home, &["new"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("private directory"));
+    assert!(fs::read_dir(home.path()).unwrap().next().is_none());
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let slot = home.path().join("xh.sock");
+    fs::write(&slot, "keep me").unwrap();
+    let output = run_xh(&home, &["server", "start", "--foreground"]);
+    assert!(!output.status.success());
+    assert_eq!(fs::read_to_string(slot).unwrap(), "keep me");
+}
+
+#[test]
 fn server_status_json_reports_not_running_without_starting_service() {
     let home = private_xh_home();
     assert_eq!(
