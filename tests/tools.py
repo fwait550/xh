@@ -105,7 +105,13 @@ def delegate(**options):
 
 
 def can_delegate(request):
-    return any('agent' in t['function']['parameters']['properties'] for t in request.get('tools', []))
+    for tool in request.get('tools', []):
+        agent = tool['function']['parameters']['properties'].get('agent')
+        if isinstance(agent, dict):
+            actions = agent.get('properties', {}).get('action', {}).get('enum', [])
+            if 'wait' in actions:
+                return True
+    return False
 
 
 def results(request):

@@ -42,6 +42,7 @@ impl Toolbox {
             definitions = files::definitions(
                 matches!(ws.mode, ToolMode::Write | ToolMode::Full),
                 delegate,
+                false,
                 !catalog.skills.is_empty(),
             );
             if ws.mode == ToolMode::Full {
@@ -68,7 +69,7 @@ impl Toolbox {
         let mut scope = self.workspace.clone().context("tools disabled")?;
         scope.mode = ToolMode::Read;
         scope.verify()?;
-        let definitions = files::definitions(false, false, !self.catalog.skills.is_empty());
+        let definitions = files::definitions(false, false, true, !self.catalog.skills.is_empty());
         Ok(Self {
             workspace: Some(scope),
             delegate: false,

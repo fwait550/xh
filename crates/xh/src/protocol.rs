@@ -173,6 +173,7 @@ pub(crate) struct AgentInfo {
 pub(crate) enum AgentPhase {
     #[default]
     CallingModel,
+    WaitingForReply,
     RunningTool,
     Completed,
     Interrupted,
@@ -190,6 +191,10 @@ pub(crate) struct AgentToolProgress {
 #[serde(default)]
 pub(crate) struct AgentProgress {
     pub phase: AgentPhase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub tools_started: usize,
     pub tools_finished: usize,
     pub tools_failed: usize,

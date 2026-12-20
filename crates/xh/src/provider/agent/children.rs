@@ -1,8 +1,13 @@
 //! One owner for concurrent work. Sending a message returns a receipt. Reports
-//! enter the parent's next model request, including after a provisional answer.
-use super::{Call, Progress, Remote, Toolbox, magpie, tool_message};
+//! and non-progress messages enter the parent's next model request, including
+//! after a provisional answer.
+use super::{
+    Call, Progress, Remote, Toolbox, magpie,
+    mail::{self, ChildMail, Notice, ParentMail, SyncGuard},
+    tool_message,
+};
 use crate::{
-    protocol::{AgentInfo, AgentOp, validate_prompt},
+    protocol::{AgentInfo, AgentOp, validate_id, validate_prompt},
     store::roster::{Roster, Ticket},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -30,11 +35,15 @@ pub(super) struct Children {
     roster: Roster,
     remote: Remote,
     progress: Progress,
-    tasks: JoinSet<(usize, Option<Report>)>,
-    pending: HashMap<usize, String>,
+    mail: ParentMail,
     pub updates: tokio::sync::watch::Receiver<bool>,
     pub answer_first: bool,
+    tasks: JoinSet<(u64, Option<Report>)>,
+    pending: HashMap<u64, String>,
     arrived: VecDeque<Report>,
+    generations: HashMap<String, u64>,
+    next_attempt: u64,
+    next_generation: u64,
 }
 
 impl Children {
@@ -51,12 +60,42 @@ impl Children {
             roster,
             remote,
             progress: progress.clone(),
-            tasks: JoinSet::new(),
+            mail: ParentMail::new(),
             updates,
             answer_first: false,
+            tasks: JoinSet::new(),
             pending: HashMap::new(),
             arrived: VecDeque::new(),
+            generations: HashMap::new(),
+            next_attempt: 0,
+            next_generation: 0,
         }
+    }
+    fn generation(&mut self, name: &str) -> u64 {
+        if let Some(&generation) = self.generations.get(name) {
+            return generation;
+        }
+        self.next_generation += 1;
+        self.generations
+            .insert(name.to_owned(), self.next_generation);
+        self.next_generation
+    }
+    fn invalidate(&mut self, name: &str) {
+        self.next_generation += 1;
+        self.generations
+            .insert(name.to_owned(), self.next_generation);
+    }
+    fn child_mail(&mut self, name: &str, can_wait: bool) -> (u64, ChildMail) {
+        self.next_attempt += 1;
+        let attempt = self.next_attempt;
+        let generation = self.generation(name);
+        (
+            attempt,
+            self.mail.child(name, attempt, generation, can_wait),
+        )
+    }
+    fn valid_notice(&self, notice: &Notice) -> bool {
+        self.generations.get(&notice.from) == Some(&notice.generation)
     }
     async fn prepare(
         &self,
@@ -81,11 +120,31 @@ impl Children {
         let ticket = self.roster.reserve(name, profile, fallback).await?;
         Ok((ticket, scope))
     }
-    pub async fn direct(&self, tools: &Toolbox, name: &str, task: &str) -> Result<String> {
+    pub async fn direct(&mut self, tools: &Toolbox, name: &str, task: &str) -> Result<String> {
         let (ticket, scope) = self.prepare(tools, name, None, task).await?;
-        self.remote.run_child(scope, Some(ticket), task).await
+        let (_, mail) = self.child_mail(name, false);
+        let result = self
+            .remote
+            .run_child(scope, Some(ticket), task, mail)
+            .await?;
+        let mut notices = Vec::new();
+        while let Some(notice) = self.mail.pop(None) {
+            if self.valid_notice(&notice) {
+                notices.push(notice);
+            }
+        }
+        if notices.is_empty() {
+            return Ok(result);
+        }
+        let mut output = String::new();
+        for notice in notices {
+            output.push_str(&mail::parent_text(&notice));
+            output.push('\n');
+        }
+        output.push_str(&format!("Report from {name}\n{result}"));
+        Ok(output)
     }
-    async fn action(&mut self, tools: &Toolbox, req: Request, index: usize) -> Result<String> {
+    async fn action(&mut self, tools: &Toolbox, req: Request) -> Result<String> {
         let name = req.agent.as_deref();
         match req.action.as_deref().context("expected subagent action")? {
             "message" => {
@@ -94,46 +153,55 @@ impl Children {
                 let (ticket, scope) = self
                     .prepare(tools, &name, req.profile.as_deref(), &task)
                     .await?;
+                let (attempt, mail) = self.child_mail(&name, true);
                 let remote = self.remote.clone();
-                self.pending.insert(index, name.clone());
+                self.pending.insert(attempt, name.clone());
                 let receipt = format!("Sent to {name}. Continue working while it runs.");
                 self.tasks.spawn(async move {
-                    let result = remote.run_child(scope, Some(ticket), &task).await;
+                    let result = remote.run_child(scope, Some(ticket), &task, mail).await;
                     let text = match result {
                         Ok(text) => text,
-                        Err(e) if e.is::<Stopped>() => return (index, None),
+                        Err(e) if e.is::<Stopped>() => return (attempt, None),
                         Err(e) => format!("Agent failed: {e}"),
                     };
-                    (index, Some(Report { name, text }))
+                    (attempt, Some(Report { name, text }))
                 });
                 Ok(receipt)
             }
-            "wait" => {
+            "reply" => {
+                let name = name.context("missing agent name")?;
+                validate_id(name)?;
+                let message = req.message.context("missing message")?;
+                self.mail.reply(name, &message)?;
+                Ok(format!("Replied to {name}."))
+            }
+            "wait" => loop {
                 if self.answer_first || *self.updates.borrow() {
                     return Ok(super::ANSWER_FIRST.into());
                 }
-                while !self
-                    .arrived
-                    .iter()
-                    .any(|r| name.is_none_or(|n| r.name == n))
-                    && self.pending.values().any(|n| name.is_none_or(|m| m == n))
-                {
-                    let mut updates = self.updates.clone();
-                    tokio::select! {biased;
-                        _=updates.wait_for(|ready|*ready)=>return Ok(super::ANSWER_FIRST.into()),
-                        result=self.receive(true)=>{result?;}
-                    }
-                }
-                let Some(i) = self
+                self.drain_tasks()?;
+                if let Some(i) = self
                     .arrived
                     .iter()
                     .position(|r| name.is_none_or(|n| r.name == n))
-                else {
+                {
+                    let r = self.arrived.remove(i).unwrap();
+                    return Ok(format!("Report from {}\n{}", r.name, r.text));
+                }
+                if let Some(notice) = self.mail.pop(None) {
+                    if self.valid_notice(&notice) {
+                        return Ok(mail::parent_text(&notice));
+                    }
+                    continue;
+                }
+                if let Some(waiting) = self.mail.waiting(None) {
+                    return Ok(reply_hint(&waiting));
+                }
+                if !self.pending.values().any(|n| name.is_none_or(|m| m == n)) {
                     return Ok("No pending report".into());
-                };
-                let r = self.arrived.remove(i).unwrap();
-                Ok(format!("Report from {}\n{}", r.name, r.text))
-            }
+                }
+                self.wait_event().await?;
+            },
             "status" => {
                 let mut agents = self.roster.control(&AgentOp::Status).await?;
                 if let Some(name) = name {
@@ -151,36 +219,79 @@ impl Children {
                 self.roster.control(&op).await?;
                 self.pending.retain(|_, n| n != name);
                 self.arrived.retain(|r| r.name != name);
+                self.mail.discard(name);
+                self.invalidate(name);
                 Ok(format!("{action} completed for {name}"))
             }
             _ => bail!("unknown subagent action"),
         }
     }
-    async fn receive(&mut self, wait: bool) -> Result<bool> {
-        let done = if wait {
-            self.tasks.join_next().await
-        } else {
-            self.tasks.try_join_next()
-        };
-        let Some(done) = done else { return Ok(false) };
+    fn complete_task(
+        &mut self,
+        done: std::result::Result<(u64, Option<Report>), tokio::task::JoinError>,
+    ) -> Result<()> {
         let (id, report) = done.context("subagent worker failed")?;
         if self.pending.remove(&id).is_some()
             && let Some(r) = report
         {
             self.arrived.push_back(r);
         }
-        Ok(true)
+        Ok(())
     }
-    pub async fn reports(&mut self, idle: bool, history: &mut Vec<Value>) -> Result<bool, String> {
+    fn drain_tasks(&mut self) -> Result<()> {
+        while let Some(done) = self.tasks.try_join_next() {
+            self.complete_task(done)?;
+        }
+        Ok(())
+    }
+    async fn wait_event(&mut self) -> Result<()> {
         let mut updates = self.updates.clone();
-        loop {
-            let wait = idle && !self.pending.is_empty() && self.arrived.is_empty();
-            tokio::select! { biased;
-                _=updates.wait_for(|ready|*ready)=>return Ok(true),
-                result=self.receive(wait)=>if !result.map_err(|e|e.to_string())?{break;},
+        tokio::select! {
+            biased;
+            _=updates.wait_for(|ready|*ready)=>(),
+            done = self.tasks.join_next(),if !self.tasks.is_empty()=> {
+                if let Some(done) = done {
+                    self.complete_task(done)?;
+                }
+            }
+            changed = self.mail.wait_change() => {
+                changed?;
             }
         }
-        let any = !self.arrived.is_empty();
+        Ok(())
+    }
+    pub async fn reports(&mut self, idle: bool, history: &mut Vec<Value>) -> Result<bool, String> {
+        let mut notices = Vec::new();
+        loop {
+            if *self.updates.borrow() {
+                return Ok(true);
+            }
+            self.drain_tasks().map_err(|e| e.to_string())?;
+            while let Some(notice) = self.mail.pop(None) {
+                if self.valid_notice(&notice) {
+                    notices.push(notice);
+                }
+            }
+            if self.arrived.is_empty() && notices.is_empty() {
+                if !idle || self.pending.is_empty() {
+                    break;
+                }
+                if let Some(waiting) = self.mail.waiting(None) {
+                    return Err(reply_hint(&waiting));
+                }
+                self.wait_event().await.map_err(|e| e.to_string())?;
+                continue;
+            }
+            break;
+        }
+        let any = !self.arrived.is_empty() || !notices.is_empty();
+        for notice in notices {
+            // A message is data. It never acquires the user's authority.
+            history.push(json!({
+                "role":"user",
+                "content": mail::parent_text(&notice)
+            }));
+        }
         for r in self.arrived.drain(..) {
             // A report is data. It never acquires the user's authority.
             let text = format!(
@@ -199,7 +310,12 @@ impl Children {
     ) -> Result<(), String> {
         let mut synchronous = JoinSet::new();
         let mut responses = Vec::new();
+        let mut sync_guard: Option<SyncGuard> = None;
         for (position, call) in batch.into_iter().enumerate() {
+            if *self.updates.borrow() {
+                responses.push((position, tool_message(&call.id, super::ANSWER_FIRST.into())));
+                continue;
+            }
             let step = self
                 .progress
                 .begin("read", Some(super::AgentStep::Delegate))
@@ -218,6 +334,16 @@ impl Children {
                     profile,
                     ..
                 }) => {
+                    if sync_guard.is_none() {
+                        match self.mail.begin_sync() {
+                            Ok(guard) => sync_guard = Some(guard),
+                            Err(error) => {
+                                let content = self.progress.finish(step, Err(error), None).await?;
+                                responses.push((position, tool_message(&call.id, content)));
+                                continue;
+                            }
+                        }
+                    }
                     let prepared = if let Some(name) = &agent {
                         self.prepare(tools, name, profile.as_deref(), &task)
                             .await
@@ -225,11 +351,21 @@ impl Children {
                     } else {
                         tools.child().map(|s| (None, s))
                     };
+                    let prepared = match prepared {
+                        Ok((ticket, scope)) => {
+                            let name = agent.as_deref().unwrap_or("default");
+                            let (_, mail) = self.child_mail(name, false);
+                            Ok((ticket, scope, mail))
+                        }
+                        Err(e) => Err(e),
+                    };
                     let remote = self.remote.clone();
                     let progress = self.progress.clone();
                     synchronous.spawn(async move {
                         let result = match prepared {
-                            Ok((ticket, scope)) => remote.run_child(scope, ticket, &task).await,
+                            Ok((ticket, scope, mail)) => {
+                                remote.run_child(scope, ticket, &task, mail).await
+                            }
                             Err(e) => Err(e),
                         };
                         let content = progress.finish(step, result, None).await?;
@@ -237,7 +373,7 @@ impl Children {
                     });
                     continue;
                 }
-                Ok(req) => self.action(tools, req, index).await,
+                Ok(req) => self.action(tools, req).await,
                 Err(_) => Err(anyhow::anyhow!("invalid subagent arguments")),
             };
             let content = self.progress.finish(step, result, None).await?;
@@ -246,10 +382,17 @@ impl Children {
         while let Some(done) = synchronous.join_next().await {
             responses.push(done.map_err(|_| "subagent stopped")??);
         }
+        drop(sync_guard);
         responses.sort_by_key(|(i, _)| *i);
         history.extend(responses.into_iter().map(|(_, v)| v));
         Ok(())
     }
+}
+
+fn reply_hint(name: &str) -> String {
+    format!(
+        "Agent {name} is waiting for a reply. Use agent={{\"action\":\"reply\",\"name\":\"{name}\",\"message\":\"...\"}}."
+    )
 }
 
 #[derive(Debug)]
@@ -267,10 +410,11 @@ impl Remote {
         tools: Toolbox,
         ticket: Option<Ticket>,
         task: &str,
+        mail: ChildMail,
     ) -> Result<String> {
         validate_prompt(task)?;
         let Some(mut ticket) = ticket else {
-            return self.delegate(tools, "default", &[], task, None).await;
+            return self.delegate(tools, "default", &[], task, None, mail).await;
         };
         if let Some(previous) = ticket.previous.take() {
             tokio::select! {biased; _=ticket.stop.changed()=>return Err(Stopped.into()), _=previous=>()}
@@ -280,7 +424,7 @@ impl Remote {
         let result = tokio::select! {
             biased;
             _=ticket.stop.changed()=>return Err(Stopped.into()),
-            answer=self.delegate(tools,&ticket.profile,&history,task,Some(view.clone()))=>answer?,
+            answer=self.delegate(tools,&ticket.profile,&history,task,Some(view.clone()),mail)=>answer?,
         };
         history.push((task.into(), result.clone()));
         ticket.save(history).await?;
@@ -325,6 +469,8 @@ mod tests {
             started_at_ms: Some(1_700_000_000_000),
             progress: Some(AgentProgress {
                 phase: AgentPhase::RunningTool,
+                note: None,
+                kind: None,
                 tools_started: 3,
                 tools_finished: 2,
                 tools_failed: 1,

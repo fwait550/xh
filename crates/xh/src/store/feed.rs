@@ -293,7 +293,6 @@ impl Run {
             }
         });
     }
-    #[cfg(test)]
     pub fn update_progress(&self, update: impl FnOnce(&mut AgentProgress)) -> bool {
         self.visible_update(|_, _, _, p| {
             if let Some(p) = p {

@@ -26,7 +26,7 @@ pub(crate) enum Output {
     Image { mime: &'static str, bytes: Vec<u8> },
 }
 
-pub(super) fn definitions(can_edit: bool, delegate: bool, skills: bool) -> Vec<Value> {
+pub(super) fn definitions(can_edit: bool, delegate: bool, mail: bool, skills: bool) -> Vec<Value> {
     let path = json!({"type":"string","description":"Workspace-relative path"});
     let mut properties = json!({"path":path,"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}});
     let mut description = String::from(
@@ -38,15 +38,27 @@ pub(super) fn definitions(can_edit: bool, delegate: bool, skills: bool) -> Vec<V
     }
     if delegate {
         properties["agent"] = json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
-            "action":{"type":"string","enum":["message","wait","status","stop","close"]},
+            "action":{"type":"string","enum":["message","reply","wait","status","stop","close"]},
             "name":{"type":"string"},"message":{"type":"string"},"profile":{"type":"string"}}});
-        description.push_str(" Or use agent instead of path to delegate a read-only investigation. agent={action:message,name,message} starts or queues work for a named DeepSeek agent and returns immediately. Choose profile at creation. Reports arrive automatically. wait waits for any or a named report. status lists agents. stop cancels work. close forgets a named agent.");
+        description.push_str(" Or use agent instead of path to delegate a read-only investigation. agent={action:message,name,message} starts or queues work for a named DeepSeek agent and returns immediately. Choose profile at creation. Reports arrive automatically. reply answers a named agent that is waiting for a reply. wait waits for any or a named message or report. status shows task, stage, reported progress and tool counts; specify name for one agent. stop cancels work. close forgets a named agent.");
+    }
+    if mail {
+        properties["agent"] = json!({"type":"object","additionalProperties":false,"required":["action","name","kind","message"],"properties":{
+            "action":{"type":"string","enum":["message"]},
+            "name":{"type":"string","enum":["parent"]},
+            "kind":{"type":"string","enum":["progress","finding","blocked","question"]},
+            "message":{"type":"string"}}});
+        description.push_str(" Or use agent instead of path to message the parent agent. progress updates your own view only. finding, blocked or question wakes the main agent; question waits for its reply. Use name parent.");
     }
     let mut tools = vec![function(
         "read",
         &description,
         properties,
-        if delegate || skills { &[] } else { &["path"] },
+        if delegate || mail || skills {
+            &[]
+        } else {
+            &["path"]
+        },
     )];
     if can_edit {
         tools.push(function(
@@ -545,7 +557,7 @@ mod tests {
     #[test]
     fn definitions_expose_edit_not_write() -> Result<()> {
         let names = |can_edit| {
-            definitions(can_edit, false, false)
+            definitions(can_edit, false, false, false)
                 .into_iter()
                 .filter_map(|d| d["function"]["name"].as_str().map(str::to_owned))
                 .collect::<Vec<_>>()

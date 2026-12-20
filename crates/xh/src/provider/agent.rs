@@ -1,6 +1,7 @@
 //! One turn keeps its private tool traffic in memory. The session actor
 //! acknowledges each start on disk before this worker can run its effect.
 mod children;
+mod mail;
 use super::{Output, Remote, chat::Destination, magpie, wire::Call};
 use crate::{
     detail::{Kind, Preview},
@@ -9,6 +10,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -335,9 +337,9 @@ impl Remote {
                     ));
                     continue;
                 }
-                if tools.delegate && is_delegation(&call) {
+                if tools.delegate && is_agent_call(&call) {
                     let mut group = vec![call];
-                    while let Some(next) = calls.next_if(is_delegation) {
+                    while let Some(next) = calls.next_if(is_agent_call) {
                         group.push(next);
                     }
                     children.dispatch(&tools, group, &mut history).await?;
@@ -366,7 +368,7 @@ impl Remote {
     }
 }
 
-fn is_delegation(call: &Call) -> bool {
+fn is_agent_call(call: &Call) -> bool {
     call.name == "read"
         && serde_json::from_str::<Value>(&call.arguments)
             .ok()
@@ -438,6 +440,7 @@ impl Remote {
         previous: &[(String, String)],
         task: &str,
         view: Option<Arc<crate::store::feed::Run>>,
+        mail: mail::ChildMail,
     ) -> anyhow::Result<String> {
         let role = match name {
             "default" => "Investigate the assigned question and report concise evidence.",
@@ -450,7 +453,7 @@ impl Remote {
                 .as_str(),
         };
         let system = format!(
-            "{}\nYou are a read-only subagent. Do not delegate. Return your findings to the main agent.\n{role}",
+            "{}\nYou are a read-only subagent. Do not delegate. Return your findings to the main agent.\nTo message the main agent, use read with an agent message addressed to parent. progress updates only your view; findings, blockers and questions reach the main agent, and a question waits for its reply.\n{role}",
             tools.instructions().unwrap_or_default()
         );
         let mut history = vec![json!({"role":"system","content":system})];
@@ -485,13 +488,70 @@ impl Remote {
             let mut images = vec![];
             for call in response.calls {
                 ensure!(seen.insert(call.id.clone()), "duplicate subagent call");
-                let msg = progress
-                    .execute(&mut tools, call, &mut images)
-                    .await
-                    .map_err(anyhow::Error::msg)?;
+                let msg = if is_agent_call(&call) {
+                    progress
+                        .mail(&mail, call)
+                        .await
+                        .map_err(anyhow::Error::msg)?
+                } else {
+                    progress
+                        .execute(&mut tools, call, &mut images)
+                        .await
+                        .map_err(anyhow::Error::msg)?
+                };
                 history.push(msg);
             }
             attach_images(&mut history, images);
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailRequest {
+    action: String,
+    name: String,
+    kind: mail::Kind,
+    message: String,
+}
+
+impl Progress {
+    async fn mail(&self, mail: &mail::ChildMail, call: Call) -> Result<Value, String> {
+        let step = self.begin(&call.name, None).await?;
+        self.call_detail(step.index, &call.arguments).await?;
+        let result = async {
+            let mut value: Value = serde_json::from_str(&call.arguments)
+                .context("invalid subagent message arguments")?;
+            let request: MailRequest = serde_json::from_value(value["agent"].take())
+                .context("invalid subagent message arguments")?;
+            ensure!(
+                request.action == "message",
+                "subagent can only use action message"
+            );
+            ensure!(
+                request.name == "parent",
+                "messages can only be sent to parent"
+            );
+            if let Sink::Worker(Some(view)) = &self.sink
+                && !request.message.trim().is_empty()
+                && request.message.len() <= mail::MAX_MESSAGE
+            {
+                view.update_progress(|p| {
+                    p.note = crate::store::feed::summarize_task(&request.message);
+                    p.kind = Some(request.kind.label().into());
+                    if request.kind.waits_for_reply() {
+                        p.phase = crate::protocol::AgentPhase::WaitingForReply;
+                    }
+                });
+            }
+            match mail.send(request.kind, &request.message).await? {
+                mail::Sent::Progress => Ok("Progress recorded.".into()),
+                mail::Sent::Notice(kind) => Ok(format!("Sent {} to parent.", kind.label())),
+                mail::Sent::Reply(reply) => Ok(mail::reply_text(&reply)),
+            }
+        }
+        .await;
+        let content = self.finish(step, result, None).await?;
+        Ok(tool_message(&call.id, content))
     }
 }
