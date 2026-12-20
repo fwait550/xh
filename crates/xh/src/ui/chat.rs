@@ -1,7 +1,7 @@
 //! Chat viewport, transient session details and local composer.
 use super::{
-    Frame, Line, MAX_COMPOSER_LINES, MAX_PROMPT_BYTES, Snapshot, State, Status, Tone, layout_draft,
-    sanitize_inline, truncate_line,
+    Frame, Line, MAX_COMPOSER_LINES, MAX_PROMPT_BYTES, SPINNER, Snapshot, State, Status, Tone,
+    layout_draft, sanitize_inline, truncate_line,
 };
 use crate::provider::{AGENT_EFFORT, AGENT_MODEL};
 use unicode_width::UnicodeWidthStr;
@@ -149,16 +149,12 @@ impl State {
         if show_notice {
             lines.push(Line::new(Tone::Warning, truncate_line(&notice, width)));
         }
+        let mut spinner = None;
         if has_rules {
-            lines.push(top_rule(
-                width,
-                border,
-                session.seq,
-                running,
-                queued,
-                self.scroll_back,
-                max_scroll,
-            ));
+            let (rule, column) =
+                top_rule(width, border, running, queued, self.scroll_back, max_scroll);
+            spinner = column.map(|x| ((padding + x) as u16, lines.len() as u16));
+            lines.push(rule);
         }
         let window = draft
             .cursor_line
@@ -199,6 +195,7 @@ impl State {
         }
         Frame {
             lines,
+            spinner,
             cursor: (!self.switcher.is_open()).then_some(cursor),
         }
     }
@@ -207,32 +204,48 @@ impl State {
 fn top_rule(
     width: usize,
     border: Tone,
-    seq: u64,
     running: bool,
     queued: usize,
     scroll: usize,
     max_scroll: usize,
-) -> Line {
-    let mut parts = Vec::new();
-    if running {
-        // Advance with the stream, without an idle animation timer.
-        let dots = ["•··", "·•·", "··•", "·•·"];
-        parts.push(format!("{} Running", dots[seq as usize % dots.len()]));
+) -> (Line, Option<usize>) {
+    if !running && queued == 0 && scroll == 0 {
+        return (Line::new(border, "─".repeat(width)), None);
     }
+    let mut line = Line::default();
+    let mut spinner = None;
+    if running {
+        if width < 14 {
+            let col = 3.min(width - 1);
+            line.push(border, &"─".repeat(col));
+            line.push(Tone::Warning, SPINNER[0]);
+            line.push(border, &"─".repeat(width - col - 1));
+            return (line, Some(col));
+        }
+        line.push(border, "── ");
+        spinner = Some(line.width());
+        line.push(Tone::Warning, SPINNER[0]);
+        line.push(Tone::Warning, " Working");
+    }
+    let mut detail = Vec::new();
     if queued != 0 {
-        parts.push(format!("{queued} queued"));
+        detail.push(format!("{queued} queued"));
     }
     if scroll != 0 {
-        parts.push(format!("↑ {scroll}/{max_scroll}"));
+        detail.push(format!("↑ {scroll}/{max_scroll}"));
     }
-    if parts.is_empty() || width < 10 {
-        return Line::new(border, "─".repeat(width));
+    if !detail.is_empty() && width >= line.width() + 10 {
+        line.push(border, if running { " · " } else { "── " });
+        line.push(
+            Tone::Muted,
+            &truncate_line(&detail.join(" · "), width - line.width() - 2),
+        );
     }
-    let mut line = Line::new(border, "── ");
-    line.push(Tone::Violet, &truncate_line(&parts.join(" · "), width - 5));
-    line.push(Tone::Text, " ");
+    if !line.text.is_empty() {
+        line.push(border, " ");
+    }
     line.push(border, &"─".repeat(width - line.width()));
-    line
+    (line, spinner)
 }
 
 impl State {

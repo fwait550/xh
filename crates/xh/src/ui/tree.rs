@@ -329,6 +329,7 @@ impl Tree {
         }
         Frame {
             lines,
+            spinner: None,
             cursor: None,
         }
     }

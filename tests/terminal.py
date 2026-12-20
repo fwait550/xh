@@ -36,7 +36,8 @@ class Terminal:
             visible = self.screen.text()
             if all(m in visible for m in markers) and not any(m in visible for m in absent):
                 return
-            if not select.select([self.fd], [], [], max(0, deadline-time.monotonic()))[0]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.fd], [], [], remaining)[0]:
                 raise AssertionError(f'expected {markers!r}, absent {absent!r}, screen:\n{visible}')
             chunk = os.read(self.fd, 65536)
             self.screen.feed(chunk)
@@ -103,7 +104,7 @@ def check(home):
         b.wait('  local-draft', absent=('connected',))
         a.send('first-task-streaming\r')
         for view in [a, b]:
-            view.wait('  first-task-streaming\n  fir', 'Running')
+            view.wait('  first-task-streaming\n  fir', 'Working')
         assert b'local-draft' not in a.seen
         assert '  local-draft' in b.screen.text()
         assert b'\x1b[1;38;5;' in b.seen
@@ -111,7 +112,7 @@ def check(home):
         a.wait('  second-task', '○ Queued', '1 queued')
         b.send('\x03')
         for view in [a, b]:
-            view.wait('  first-task-streaming', '× Cancelled', '  second-task', 'Running', absent=('○ Queued',))
+            view.wait('  first-task-streaming', '× Cancelled', '  second-task', 'Working', absent=('○ Queued',))
         b.send('/status\r')
         b.wait('2 connected')
         a.detach()
@@ -130,7 +131,7 @@ def check(home):
         assert [t['status'] for t in rows] == ['cancelled', 'completed']
         assert rows[1]['output'] == 'second-task'
         c = terminal('attach', sid)
-        c.wait('  second-task\n  second-task', absent=('Running', '2 turns'))
+        c.wait('  second-task\n  second-task', absent=('Working', '2 turns'))
         # Queue input alongside each resize. Each draft must appear without
         # a later key waking the terminal reader.
         for width in range(65, 49, -1):
@@ -140,7 +141,7 @@ def check(home):
             c.send(f'\x15你好{width}')
             c.wait(f'  你好{width}')
         c.send('\x15你好\r')
-        c.wait('  你好\n  你好', absent=('Running', 'Working…'))
+        c.wait('  你好\n  你好', absent=('Working', 'Running'))
         c.detach()
         assert len(run('history', sid)['turns']) == 3
         run('server', 'stop')
@@ -151,7 +152,7 @@ def check(home):
         d = terminal('resume', sid, binary=binary)
         d.wait(version, 'Type a message', absent=('connected',))
         d.send('interrupted-work\r')
-        d.wait('Running', '  interrupted-work\n  inter')
+        d.wait('Working', '  interrupted-work\n  inter')
         d.send('private-text')
         d.wait('  private-text')
         replacement = Path(home) / 'next'
@@ -159,11 +160,11 @@ def check(home):
         os.replace(replacement, binary)
         old_pid = run('server', 'status')['pid']
         os.kill(old_pid, signal.SIGKILL)
-        d.wait('  interrupted-work', '! Interrupted', '  private-text', absent=('Running',))
+        d.wait('  interrupted-work', '! Interrupted', '  private-text', absent=('Working',))
         d.send('-kept')
         d.wait('  private-text-kept')
         d.send('\r')
-        d.wait('  private-text-kept\n  private-text-kept', absent=('Running',))
+        d.wait('  private-text-kept\n  private-text-kept', absent=('Working',))
         assert run('server', 'status')['pid'] != old_pid
         if sys.platform.startswith('linux'):
             assert not Path(f'/proc/{old_pid}').exists(), 'client did not reap old daemon'

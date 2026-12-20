@@ -332,12 +332,6 @@ impl Block {
             Status::Queued => Some((Tone::Muted, " ○ Queued")),
             Status::Cancelled => Some((Tone::Muted, " × Cancelled")),
             Status::Interrupted => Some((Tone::Warning, " ! Interrupted")),
-            Status::Running
-                if turn.output.is_empty()
-                    && block.rows.iter().all(|(_, r)| matches!(r, Row::Prompt)) =>
-            {
-                Some((Tone::Muted, "   Working…"))
-            }
             _ => None,
         };
         if let Some((tone, label)) = label {

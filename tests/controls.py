@@ -54,7 +54,7 @@ def check(h):
         h.script = ['second-model']
         b.send('\r')
         for view in a, b:
-            view.wait('second-model', absent=('Running', '1 turn'))
+            view.wait('second-model', absent=('Working', '1 turn'))
         assert h.requests[-1]['model'] == other and h.requests[-1]['reasoning_effort'] == 'low'
         a.detach()
         b.detach()

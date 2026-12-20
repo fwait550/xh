@@ -18,7 +18,7 @@ def check(h):
     try:
         v.wait('Type a message')
         v.send('report\r')
-        v.wait('Table complete', absent=('Running',))
+        v.wait('Table complete', absent=('Working',))
         text = v.screen.text()
         assert '┌' in text and '┬' in text and '┼' in text and '┘' in text, text
         assert 'Build report' in text and '**' not in text

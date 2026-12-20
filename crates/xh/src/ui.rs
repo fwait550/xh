@@ -38,6 +38,7 @@ const NO_CALLS: &str = "Tool details enabled · no calls available yet";
 const MAX_INLINE_CHARS: usize = 256;
 const MAX_COMPOSER_LINES: usize = 5;
 const SCROLL_STEP: usize = 3;
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -661,7 +662,9 @@ fn sanitize_input(raw: &str) -> String {
 struct Screen {
     stdout: io::Stdout,
     events: EventStream,
-    previous: Vec<Line>,
+    previous: Frame,
+    animation: tokio::time::Interval,
+    step: usize,
     palette: Palette,
     terminate: Signal,
     hangup: Signal,
@@ -674,11 +677,15 @@ impl Screen {
         }
         let terminate = signal(SignalKind::terminate())?;
         let hangup = signal(SignalKind::hangup())?;
+        let mut animation = tokio::time::interval(std::time::Duration::from_millis(80));
+        animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
         let mut screen = Self {
             stdout: io::stdout(),
             events: EventStream::new(),
-            previous: Vec::new(),
+            previous: Frame::default(),
+            animation,
+            step: 0,
             palette: Palette::detect(),
             terminate,
             hangup,
@@ -696,27 +703,55 @@ impl Screen {
     }
 
     async fn next_event(&mut self) -> Result<Option<Event>> {
-        let event = tokio::select! {
-            _ = self.terminate.recv() => None,
-            _ = self.hangup.recv() => None,
-            _ = tokio::signal::ctrl_c() => None,
-            event = poll_fn(|cx| std::pin::Pin::new(&mut self.events).poll_next(cx)) => event.transpose().context("read terminal input")?,
+        let event = loop {
+            tokio::select! {
+                _ = self.animation.tick(), if self.previous.spinner.is_some() => self.draw_spinner()?,
+                _ = self.terminate.recv() => break None,
+                _ = self.hangup.recv() => break None,
+                _ = tokio::signal::ctrl_c() => break None,
+                event = poll_fn(|cx| std::pin::Pin::new(&mut self.events).poll_next(cx)) => {
+                    break event.transpose().context("read terminal input")?;
+                }
+            }
         };
         if matches!(event, Some(Event::Resize(..))) {
-            self.previous.clear();
+            self.previous = Frame::default();
         }
         Ok(event)
+    }
+
+    // Silent model calls still animate. Leave the transcript, input and their
+    // cached layout untouched, and restore the editor cursor in the same update.
+    fn draw_spinner(&mut self) -> Result<()> {
+        let Some((col, row)) = self.previous.spinner else {
+            return Ok(());
+        };
+        self.step = (self.step + 1) % SPINNER.len();
+        let mut out = Vec::with_capacity(64);
+        crossterm::queue!(out, BeginSynchronizedUpdate, MoveTo(col, row))?;
+        Line::new(Tone::Warning, SPINNER[self.step]).write(&mut out, self.palette);
+        if let Some((x, y)) = self.previous.cursor {
+            crossterm::queue!(out, MoveTo(x, y))?;
+        }
+        crossterm::queue!(out, EndSynchronizedUpdate)?;
+        self.stdout.write_all(&out)?;
+        self.stdout.flush()?;
+        Ok(())
     }
 
     fn draw(&mut self, frame: Frame) -> Result<()> {
         let mut out: Vec<u8> = Vec::new();
         crossterm::queue!(out, BeginSynchronizedUpdate)?;
         for (row, line) in frame.lines.iter().enumerate() {
-            if self.previous.get(row) == Some(line) {
+            if self.previous.lines.get(row) == Some(line) {
                 continue;
             }
             crossterm::queue!(out, MoveTo(0, row as u16), Clear(ClearType::UntilNewLine))?;
             line.write(&mut out, self.palette);
+            if frame.spinner.is_some_and(|(_, y)| row == usize::from(y)) {
+                self.step = 0;
+                self.animation.reset();
+            }
         }
         match frame.cursor {
             Some((col, row)) => crossterm::queue!(out, MoveTo(col, row), Show)?,
@@ -725,7 +760,7 @@ impl Screen {
         crossterm::queue!(out, EndSynchronizedUpdate)?;
         self.stdout.write_all(&out).context("write frame")?;
         self.stdout.flush().context("flush frame")?;
-        self.previous = frame.lines;
+        self.previous = frame;
         Ok(())
     }
 }
@@ -752,8 +787,10 @@ fn terminal_size() -> (usize, usize) {
     }
 }
 
+#[derive(Default)]
 struct Frame {
     lines: Vec<Line>,
+    spinner: Option<(u16, u16)>,
     cursor: Option<(u16, u16)>,
 }
 
@@ -820,6 +857,13 @@ mod tests {
 
     fn assert_frame_safe(frame: &Frame, width: usize, height: usize) {
         assert_eq!(frame.lines.len(), height);
+        if let Some((col, row)) = frame.spinner {
+            let line = &frame.lines[usize::from(row)];
+            assert_eq!(
+                line.text.chars().nth(usize::from(col)),
+                SPINNER[0].chars().next()
+            );
+        }
         for line in &frame.lines {
             assert!(line.width() <= width, "line {line:?} exceeds width {width}");
             assert!(!line.text.chars().any(|c| c.is_control()), "line {line:?}");
@@ -1179,7 +1223,7 @@ mod tests {
         assert!(joined.contains("Simulated"));
         assert!(!joined.contains("demo"));
         assert!(!joined.contains("3 turns"));
-        assert!(joined.contains("Running · 1 queued"));
+        assert!(joined.contains("Working · 1 queued"));
         assert!(!joined.contains("cancelled 0"));
         assert!(joined.contains("  first prompt"));
         assert!(joined.contains("  first output"));

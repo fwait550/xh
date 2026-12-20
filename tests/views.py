@@ -71,9 +71,9 @@ def check(h):
         a.send('\x1b[B\r')
         a.wait('  worker-draft', 'worker-history')
         release.set()
-        a.wait('worker-complete', absent=('Running',))
+        a.wait('worker-complete', absent=('Working',))
         a.send('\r')
-        a.wait('received follow-up', absent=('Running',))
+        a.wait('received follow-up', absent=('Working',))
         a.detach()
         b.detach()
     finally:

@@ -86,7 +86,7 @@ def check(h):
     p = terminal(h.env, 'resume', cwd=h.root)
     try:
         a.wait('alpha-reply')
-        b.wait('hold-task', 'Running')
+        b.wait('hold-task', 'Working')
         p.wait('Resume session', 'Current folder')
         wait_for(p, lambda s: '1 connected' in line(s, 'Alpha idle') and 'Idle' in line(s, 'Alpha idle')
                           and '1 connected' in line(s, 'Beta running') and 'Running' in line(s, 'Beta running')
