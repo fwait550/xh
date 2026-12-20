@@ -108,6 +108,11 @@ impl State {
             self.scroll_back =
                 max_scroll.saturating_sub(self.max_scroll.saturating_sub(self.scroll_back));
         }
+        // Keep the start of a clicked section visible when following the tail
+        // would land the reader in the middle of its newly expanded contents.
+        if let Some(first) = transcript.clicked_start.take() {
+            self.scroll_back = self.scroll_back.max(max_scroll.saturating_sub(first));
+        }
         self.max_scroll = max_scroll;
         self.page = step.max(1);
         let page = if self.scroll_back > 0 { step } else { page };

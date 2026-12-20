@@ -23,6 +23,7 @@ pub(super) struct Transcript {
     overrides: BTreeMap<String, BTreeSet<Anchor>>,
     tool_overrides: BTreeMap<String, BTreeSet<usize>>,
     viewport: Viewport,
+    pub(super) clicked_start: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -208,6 +209,18 @@ impl Transcript {
                     }
                     _ => return false,
                 }
+                // The clicked block may grow taller than the viewport. Its first
+                // row stays at the same transcript offset across this reflow.
+                let preceding = block.rows[..offset]
+                    .iter()
+                    .rev()
+                    .take_while(|(_, prior)| match (*role, *prior) {
+                        (Row::Thinking(a), Row::Thinking(b)) => a == b,
+                        (Row::Tool { index: a, .. }, Row::Tool { index: b, .. }) => a == b,
+                        _ => false,
+                    })
+                    .count();
+                self.clicked_start = Some(start + row - leading - preceding);
                 self.changed.insert(block.id.clone());
                 return true;
             }

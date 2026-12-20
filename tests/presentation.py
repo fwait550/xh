@@ -106,7 +106,32 @@ def other_tools(h):
     print('PASS: skill, ordinary text, image, create/update and bounded shell previews')
 
 
+def long_preview(h):
+    (h.root / 'long').write_text('\n'.join(f'file-line-{i:03}' for i in range(150)))
+    h.script = [[('read', {'path': 'long'})], 'final-reply']
+    sid = h.run('new', '--tools', 'read')['session']
+    h.run('ask', '--session', sid, 'inspect')
+    view = Terminal(h.env, 'attach', sid)
+    try:
+        view.wait('read long', 'final-reply')
+        view.send('draft')
+        view.wait('draft')
+        click(view, 'read long')
+        view.wait('file-line-')
+        text = view.screen.text()
+        assert 'file-line-000' in text and 'read long' in text and 'Jump to latest' in text, text
+        view.send('\x1b[1;5F')
+        view.wait('file-line-149', 'final-reply', 'draft', absent=('Jump to latest',))
+        click(view, 'file-line-149')
+        view.wait('read long', 'final-reply', 'draft', absent=('file-line-', 'Jump to latest'))
+        view.detach()
+    finally:
+        view.close()
+    print('PASS: opening a long tool shows the beginning, jump to end and click its last row to close')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-present-') as tmp, Harness(tmp) as harness:
         check(harness)
         other_tools(harness)
+        long_preview(harness)
