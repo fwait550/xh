@@ -1,0 +1,170 @@
+"""Run two xh clients in independent Unix PTYs, with an isolated profile.
+
+Build first, then run `python3 tests/terminal.py [path/to/xh]`.
+"""
+import json
+import os
+import pty
+import select
+import signal
+import shutil
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from pathlib import Path
+
+BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/xh').resolve(strict=True)
+
+
+class Terminal:
+    def __init__(self, env, *args, binary=BINARY):
+        self.fd, self.slave = pty.openpty()
+        self.original = termios.tcgetattr(self.slave)
+        termios.tcsetwinsize(self.slave, (25, 120))
+        self.process = subprocess.Popen([binary, *args], env=env, stdin=self.slave,
+                                        stdout=self.slave, stderr=self.slave, start_new_session=True)
+        self.buffer = b''
+        self.seen = b''
+
+    def wait(self, marker):
+        wanted = marker.encode()
+        deadline = time.monotonic() + 6
+        while wanted not in self.buffer:
+            if not select.select([self.fd], [], [], max(0, deadline-time.monotonic()))[0]:
+                raise AssertionError(f'missing {marker!r}, recent output {self.seen[-1000:]!r}')
+            chunk = os.read(self.fd, 65536)
+            self.buffer += chunk
+            self.seen += chunk
+        self.buffer = self.buffer.split(wanted, 1)[1]
+
+    def send(self, text):
+        os.write(self.fd, text.encode())
+
+    def detach(self):
+        self.send('\x04')
+        self.wait('Detached.')
+        assert self.process.wait(timeout=3) == 0
+        self.check_restored()
+
+    def check_restored(self):
+        assert termios.tcgetattr(self.slave) == self.original
+        assert b'\x1b[?1049l' in self.seen
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait(timeout=3)
+        os.close(self.fd)
+        os.close(self.slave)
+
+
+def check(home):
+    env = dict(HOME=home, XH_HOME=str(Path(home) / 'profile'), TERM='xterm-256color', LANG='C.UTF-8')
+    clients = []
+
+    def terminal(*args, binary=BINARY):
+        clients.append(Terminal(env, *args, binary=binary))
+        return clients[-1]
+
+    def run(*args):
+        result = subprocess.run([BINARY, *args, '--json'], env=env, capture_output=True,
+                                check=True, timeout=6)
+        return json.loads(result.stdout)
+
+    try:
+        a = terminal('new', '--title', 'shared-demo')
+        a.wait('conn 1')
+        session, = run('sessions')['sessions']
+        sid = session['id']
+        b = terminal('resume')
+        b.wait('shared-demo')
+        b.send('\r')
+        b.wait('conn 2')
+        a.wait('conn 2')
+        b.send('local-draft')
+        b.wait('> local-draft')
+        a.send('first-task-streaming\r')
+        for view in [a, b]:
+            view.wait('[running] you: first-task-streaming')
+            view.wait('xh: fir')
+        assert b'local-draft' not in a.seen
+        assert b'> local-draft' in b.seen
+        b.send('\x15second-task\r')
+        a.wait('[queued] you: second-task')
+        b.send('\x03')
+        for view in [a, b]:
+            view.wait('[cancelled] you: first-task-streaming')
+            view.wait('[running] you: second-task')
+        a.detach()
+        b.wait('conn 1')
+        b.detach()
+        # With no watchers, the accepted turn still has to complete exactly once.
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            status = run('server', 'status')
+            if status['connected'] == 0 and status['busy'] == 0:
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError('service did not finish unattended work')
+        rows = run('history', sid)['turns']
+        assert [t['status'] for t in rows] == ['cancelled', 'completed']
+        assert rows[1]['output'] == 'second-task'
+        c = terminal('attach', sid)
+        c.wait('[completed] you: second-task')
+        c.wait('xh: second-task')
+        termios.tcsetwinsize(c.slave, (12, 50))
+        c.process.send_signal(signal.SIGWINCH)
+        c.send('你好\r')
+        c.wait('[completed] you: 你好')
+        c.detach()
+        assert len(run('history', sid)['turns']) == 3
+        run('server', 'stop')
+        # Start a service owned by this terminal, then lose it mid-turn.
+        # Replace a private copy while it runs, as a rebuild or upgrade can do.
+        binary = Path(home) / 'xh'
+        shutil.copy2(BINARY, binary)
+        d = terminal('resume', sid, binary=binary)
+        d.wait('conn 1')
+        d.send('interrupted-work\r')
+        d.wait('xh: inter')
+        d.send('private-text')
+        d.wait('> private-text')
+        replacement = Path(home) / 'next'
+        shutil.copy2(BINARY, replacement)
+        os.replace(replacement, binary)
+        old_pid = run('server', 'status')['pid']
+        os.kill(old_pid, signal.SIGKILL)
+        d.wait('[interrupted] you: interrupted-work')
+        d.send('-kept')
+        d.wait('> private-text-kept')
+        d.send('\r')
+        d.wait('[completed] you: private-text-kept')
+        assert run('server', 'status')['pid'] != old_pid
+        if sys.platform.startswith('linux'):
+            assert not Path(f'/proc/{old_pid}').exists(), 'client did not reap old daemon'
+        d.detach()
+        picker = terminal('resume')
+        picker.wait('Up/Down select')
+        picker.process.send_signal(signal.SIGTERM)
+        picker.wait('\x1b[?1049l')
+        assert picker.process.wait(timeout=3) == 0
+        picker.check_restored()
+        print('PASS: live stream, independent drafts, remote cancel, detach, replay, resize, Unicode and recovery')
+    finally:
+        for view in clients:
+            view.close()
+        status = run('server', 'status')
+        if status['running']:
+            if status['busy']:
+                # Only the service in this freshly created test profile is ours.
+                os.kill(status['pid'], signal.SIGTERM)
+            else:
+                run('server', 'stop')
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(prefix='xh-pty-') as home:
+        check(home)
