@@ -489,6 +489,7 @@ mod tests {
 
     fn turn(id: &str, prompt: &str, output: &str, status: Status) -> Turn {
         Turn {
+            choice: None,
             id: id.to_string(),
             prompt: prompt.to_string(),
             output: output.to_string(),
@@ -500,6 +501,7 @@ mod tests {
 
     fn snapshot(turns: Vec<Turn>) -> Snapshot {
         Snapshot {
+            choice: None,
             id: "sess-1".to_string(),
             title: "demo".to_string(),
             seq: 7,
@@ -744,6 +746,7 @@ mod tests {
     #[test]
     fn version_scrolls_away_and_status_is_local_and_temporary() {
         let snap = Snapshot {
+            choice: None,
             id: "0123456789abcdef0123456789abcdef".into(),
             title: "Review the parser".into(),
             seq: 0,
@@ -836,6 +839,7 @@ mod tests {
     #[test]
     fn frame_shows_chat_running_queue_notice_and_cursor() {
         let snap = Snapshot {
+            choice: None,
             id: "sess-42".to_string(),
             title: "demo".to_string(),
             seq: 9,
@@ -876,6 +880,7 @@ mod tests {
     #[test]
     fn simulated_mode_is_independent_of_title() {
         let sim = Snapshot {
+            choice: None,
             id: "sim-1".to_string(),
             title: "模拟模式".to_string(),
             seq: 0,
@@ -888,6 +893,7 @@ mod tests {
         assert!(!joined.contains("模拟模式"));
 
         let live = Snapshot {
+            choice: None,
             id: "abc".to_string(),
             title: "real".to_string(),
             seq: 0,
@@ -901,6 +907,7 @@ mod tests {
     fn ansi_control_characters_never_reach_frame_lines() {
         let evil = "\x1b[2J\x1b[31mRED\x07\r\nline2\tend";
         let snap = Snapshot {
+            choice: None,
             id: "id\x1b[31m".to_string(),
             title: "title\x1b[2J".to_string(),
             seq: 1,
@@ -983,6 +990,7 @@ mod tests {
     #[test]
     fn narrow_unicode_sizes_never_overflow_or_panic() {
         let snap = Snapshot {
+            choice: None,
             id: "s".to_string(),
             title: "标题".to_string(),
             seq: 1,

@@ -1,6 +1,7 @@
 //! Read only the named connection from fx. Its active model, project overrides,
 //! permissions and other provider settings do not control an xh session.
 use super::Config;
+use crate::protocol::Model;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -24,7 +25,7 @@ enum Source {
 }
 
 impl Reference {
-    pub(super) fn load(self) -> Result<Config> {
+    pub(super) fn load(self) -> Result<(Config, Vec<Model>)> {
         let Source::Fx = self.source;
         ensure!(
             self.model.as_deref().is_none_or(|name| name == MODEL),
@@ -72,11 +73,47 @@ impl Reference {
             matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")),
             "expected a local fx Magpie gateway"
         );
-        Ok(Config {
-            base_url: base.into(),
-            model: MODEL.into(),
-            api_key_env: None,
-            reasoning_effort: Some(EFFORT.into()),
-        })
+        let mut models = Vec::new();
+        for (id, meta) in provider["model_metadata"]
+            .as_object()
+            .context("missing model catalog")?
+        {
+            if id.is_empty()
+                || id.len() > 256
+                || id.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                continue;
+            }
+            let mut efforts = Vec::new();
+            for name in [
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
+            ] {
+                if meta["reasoning_efforts"][name]["reasoning_effort"] == name {
+                    efforts.push(name.to_owned());
+                }
+            }
+            models.push(Model {
+                id: id.clone(),
+                efforts,
+            });
+        }
+        models.sort_by_key(|m| m.id != MODEL);
+        Ok((
+            Config {
+                base_url: base.into(),
+                model: MODEL.into(),
+                api_key_env: None,
+                reasoning_effort: Some(EFFORT.into()),
+            },
+            models,
+        ))
     }
 }

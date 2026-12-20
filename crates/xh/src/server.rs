@@ -210,6 +210,19 @@ impl Hub {
                     .context("unknown turn")?;
                 Reply::Turn { session, turn }
             }
+            Request::Select {
+                session,
+                route,
+                choice,
+            } => {
+                self.provider.check(Some(&route))?;
+                self.session(&session)
+                    .await?
+                    .session
+                    .select(choice.clone())
+                    .await?;
+                Reply::Selected { choice }
+            }
             Request::Submit {
                 session,
                 id,
@@ -308,6 +321,8 @@ impl Viewer {
                 io.get_mut(),
                 &Reply::Ready {
                     model: self.session.model.clone(),
+                    models: self.session.models.clone(),
+                    effort: self.session.effort.clone(),
                     workspace: self.session.workspace.clone(),
                     session: self.id.clone(),
                     seq: sub.seq,

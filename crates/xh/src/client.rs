@@ -186,6 +186,12 @@ pub(crate) async fn attach(
                     }
                 }
                 Reply::Event { event, .. } => match event.change {
+                    Change::Selected { choice } => writeln!(
+                        out,
+                        "[model {} · {}]",
+                        safe_text(&choice.model),
+                        safe_text(choice.effort.as_deref().unwrap_or("default"))
+                    )?,
                     Change::Queued { prompt, .. } => writeln!(out, "\n> {}", safe_text(&prompt))?,
                     Change::Started { id } => writeln!(out, "[{id} running]")?,
                     Change::Tool { step, .. } => writeln!(out, "[{step}]")?,

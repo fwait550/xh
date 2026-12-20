@@ -6,7 +6,7 @@ mod magpie;
 pub(crate) mod sse;
 mod wire;
 
-use crate::protocol::{Route, ToolMode, ToolStep, Turn, Workspace};
+use crate::protocol::{Choice, Model, Route, ToolMode, ToolStep, Turn, Workspace};
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Url, header::HeaderValue};
 use serde::Deserialize;
@@ -110,10 +110,16 @@ fn settings(dir: &Path) -> Result<Option<Settings>> {
 }
 
 impl Source {
-    fn config(self) -> Result<Config> {
+    fn config(self) -> Result<(Config, Vec<Model>)> {
         match self {
             Self::Fx(reference) => reference.load(),
-            Self::Direct(config) => Ok(config),
+            Self::Direct(config) => {
+                let model = Model {
+                    id: config.model.clone(),
+                    efforts: config.reasoning_effort.iter().cloned().collect(),
+                };
+                Ok((config, vec![model]))
+            }
         }
     }
 }
@@ -122,7 +128,7 @@ pub(crate) fn session_settings(dir: &Path) -> Result<(Option<Route>, ToolMode)> 
     let Some(settings) = settings(dir)? else {
         return Ok((None, ToolMode::Off));
     };
-    Ok((Some(settings.provider.config()?.route()?), settings.tools))
+    Ok((Some(settings.provider.config()?.0.route()?), settings.tools))
 }
 
 pub(crate) fn mcp_servers(dir: &Path) -> Result<crate::tools::mcp::Servers> {
@@ -142,13 +148,14 @@ const CHILD_KEY: &str = "XH_SERVER_CREDENTIAL";
 struct Connection {
     route: Route,
     effort: Option<String>,
+    models: Vec<Model>,
 }
 
 fn resolve(dir: &Path) -> Result<Option<(Connection, Option<String>)>> {
     let Some(settings) = settings(dir)? else {
         return Ok(None);
     };
-    let settings = settings.provider.config()?;
+    let (settings, models) = settings.provider.config()?;
     let route = settings.route()?;
     let key = settings
         .api_key_env
@@ -168,6 +175,7 @@ fn resolve(dir: &Path) -> Result<Option<(Connection, Option<String>)>> {
         Connection {
             route,
             effort: settings.reasoning_effort,
+            models,
         },
         key,
     )))
@@ -190,6 +198,7 @@ struct Remote {
     route: Route,
     auth: Option<HeaderValue>,
     effort: Option<String>,
+    models: Vec<Model>,
 }
 
 #[derive(Clone, Default)]
@@ -206,7 +215,15 @@ impl Provider {
         } else {
             resolve(dir)?
         };
-        let Some((Connection { route, effort }, key)) = config else {
+        let Some((
+            Connection {
+                route,
+                effort,
+                models,
+            },
+            key,
+        )) = config
+        else {
             return Ok(Self::default());
         };
         let auth = key
@@ -230,12 +247,35 @@ impl Provider {
             client,
             route,
             auth,
+            models,
             effort,
         }))))
     }
 
     pub fn route(&self) -> Option<&Route> {
         self.0.as_ref().map(|p| &p.route)
+    }
+
+    pub fn models(&self) -> &[Model] {
+        self.0.as_ref().map_or(&[], |r| r.models.as_slice())
+    }
+    pub fn effort(&self) -> Option<&str> {
+        self.0.as_ref()?.effort.as_deref()
+    }
+    pub fn validate_choice(&self, choice: &Choice) -> Result<()> {
+        let model = self
+            .models()
+            .iter()
+            .find(|m| m.id == choice.model)
+            .context("Model unavailable in this profile")?;
+        ensure!(
+            match &choice.effort {
+                Some(level) => model.efforts.contains(level),
+                None => model.efforts.is_empty(),
+            },
+            "Unsupported thinking level for this model"
+        );
+        Ok(())
     }
 
     pub fn check(&self, expected: Option<&Route>) -> Result<()> {
@@ -268,8 +308,27 @@ impl Provider {
             })
         } else if let Some(remote) = self.0.clone() {
             let input = agent::messages(previous, current);
+            let selected = current
+                .choice
+                .as_ref()
+                .map(|choice| {
+                    self.validate_choice(choice)?;
+                    let mut selected = (*remote).clone();
+                    selected.route.model.clone_from(&choice.model);
+                    selected.effort.clone_from(&choice.effort);
+                    Ok::<_, anyhow::Error>(Arc::new(selected))
+                })
+                .transpose();
             tokio::spawn(async move {
-                let result = remote.complete(input, workspace, &tx).await;
+                let result = match selected {
+                    Ok(choice) => {
+                        choice
+                            .unwrap_or(remote)
+                            .complete(input, workspace, &tx)
+                            .await
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
                 let _ = tx.send(Output::Finished(result)).await;
             })
         } else {

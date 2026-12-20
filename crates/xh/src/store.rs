@@ -1,7 +1,7 @@
 //! The turn projection and replay log advance in the same SQLite transaction.
 //! Only the service holding the profile lock may open this store.
 use crate::protocol::{
-    Change, Event, MAX_TURNS, Route, Snapshot, Status, Summary, Turn, Workspace,
+    Change, Choice, Event, MAX_TURNS, Route, Snapshot, Status, Summary, Turn, Workspace,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS session_models (
     session TEXT PRIMARY KEY REFERENCES sessions(id),
     endpoint TEXT NOT NULL, model TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS session_choices (
+    session TEXT PRIMARY KEY REFERENCES sessions(id), choice TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS session_workspaces (
     session TEXT PRIMARY KEY REFERENCES sessions(id), workspace TEXT NOT NULL
 );
@@ -30,7 +33,7 @@ CREATE TABLE IF NOT EXISTS turns (
     session TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL,
     ordinal INTEGER NOT NULL, prompt TEXT NOT NULL, output TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK(status IN ('queued','running','completed','cancelled','interrupted')),
-    error TEXT, tools TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(session,id), UNIQUE(session,ordinal)
+    error TEXT, choice TEXT, tools TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(session,id), UNIQUE(session,ordinal)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_running ON turns(session) WHERE status='running';
 CREATE INDEX IF NOT EXISTS queue ON turns(session,ordinal) WHERE status='queued';
@@ -47,7 +50,11 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(path).context("cannot open session database")?;
             conn.execute_batch(SCHEMA)?;
-            for (name, definition) in [("error", "TEXT"), ("tools", "TEXT NOT NULL DEFAULT '[]'")] {
+            for (name, definition) in [
+                ("error", "TEXT"),
+                ("choice", "TEXT"),
+                ("tools", "TEXT NOT NULL DEFAULT '[]'"),
+            ] {
                 if !conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name=?1)",
                     [name],
@@ -167,7 +174,17 @@ impl Store {
         self.run(move |db| {
             let (title, seq) = header(db, &id)?;
             let turns = page(db, &id, None)?;
+            let saved: Option<String> = db
+                .query_row(
+                    "SELECT choice FROM session_choices WHERE session=?",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?;
             Ok(Snapshot {
+                choice: saved
+                    .map(|s| serde_json::from_str::<Choice>(&s))
+                    .transpose()?,
                 id,
                 title,
                 seq,
@@ -182,7 +199,7 @@ impl Store {
         self.run(move |db| {
             Ok(db
                 .query_row(
-                    "SELECT id,prompt,output,status,error,tools FROM turns WHERE session=?1 AND id=?2",
+                    "SELECT id,prompt,output,status,error,tools,choice FROM turns WHERE session=?1 AND id=?2",
                     params![session, id],
                     read_turn,
                 )
@@ -289,7 +306,7 @@ fn page(db: &Connection, session: &str, before: Option<&str>) -> Result<Vec<Turn
             .optional()?
             .context("unknown history cursor")?,
     };
-    let mut stmt = db.prepare("SELECT id,prompt,output,status,error,tools FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
+    let mut stmt = db.prepare("SELECT id,prompt,output,status,error,tools,choice FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
     let mut turns: Vec<_> = stmt
         .query_map(params![session, end, MAX_TURNS], read_turn)?
         .collect::<rusqlite::Result<_>>()?;
@@ -307,6 +324,17 @@ fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
     let mut turn = Turn {
+        choice: r
+            .get::<_, Option<String>>(6)?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
         id: r.get(0)?,
         prompt: r.get(1)?,
         output: r.get(2)?,
@@ -329,8 +357,9 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
     )?;
     ensure!(updated == 1, "invalid event sequence");
     let count = match &event.change {
+        Change::Selected {choice}=>db.execute("INSERT INTO session_choices(session,choice) VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET choice=excluded.choice", params![session,serde_json::to_string(choice)?])?,
         Change::Queued { id, prompt } => db.execute(
-            "INSERT INTO turns(session,id,ordinal,prompt,status) VALUES (?1,?2,?3,?4,'queued')",
+            "INSERT INTO turns(session,id,ordinal,prompt,status,choice) VALUES (?1,?2,?3,?4,'queued',(SELECT choice FROM session_choices WHERE session=?1))",
             params![session, id, seq, prompt],
         )?,
         Change::Started { id } => db.execute(

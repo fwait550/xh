@@ -1,7 +1,8 @@
 //! One mailbox orders every change to a session. No network writer runs here.
 use crate::{
     protocol::{
-        Change, Event, MAX_TURNS, Route, Snapshot, Status, Turn, Workspace, validate_prompt,
+        Change, Choice, Event, MAX_TURNS, Model, Route, Snapshot, Status, Turn, Workspace,
+        validate_prompt,
     },
     provider::{Output, Provider, Stream},
     store::Store,
@@ -25,6 +26,7 @@ pub(crate) struct Subscription {
 
 type Answer<T> = oneshot::Sender<Result<T>>;
 enum Command {
+    Select(Choice, Answer<()>),
     Submit(String, String, Answer<Turn>),
     Cancel(String, Answer<Turn>),
     Watch(Option<u64>, Answer<Subscription>),
@@ -34,6 +36,8 @@ enum Command {
 #[derive(Clone)]
 pub(crate) struct Session {
     pub model: Option<String>,
+    pub models: Vec<Model>,
+    pub effort: Option<String>,
     pub workspace: Option<Workspace>,
     tx: mpsc::Sender<Command>,
     busy: Arc<AtomicBool>,
@@ -44,6 +48,14 @@ impl Session {
         let (route, workspace) = store.binding(&id).await?;
         let model = route.as_ref().map(|r| r.model.clone());
         let state = store.load(&id).await?;
+        let (models, effort) = if route.is_some() && provider.route() == route.as_ref() {
+            (
+                provider.models().to_vec(),
+                provider.effort().map(str::to_owned),
+            )
+        } else {
+            (vec![], None)
+        };
         let (tx, rx) = mpsc::channel(32);
         let busy = Arc::new(AtomicBool::new(has_work(&state)));
         let mut actor = Actor {
@@ -71,6 +83,8 @@ impl Session {
             tx,
             busy,
             model,
+            effort,
+            models,
             workspace,
         })
     }
@@ -83,6 +97,10 @@ impl Session {
             .map_err(|_| anyhow::anyhow!("session offline"))?;
         rx.await
             .context("session stopped before acknowledging the request")?
+    }
+
+    pub async fn select(&self, choice: Choice) -> Result<()> {
+        self.call(|reply| Command::Select(choice, reply)).await
     }
 
     pub async fn submit(&self, id: String, prompt: String) -> Result<Turn> {
@@ -140,6 +158,15 @@ impl Actor {
         self.busy.store(has_work(&self.state), Ordering::Release);
         // No receivers is normal when the last terminal has left.
         let _ = self.events.send(event);
+        Ok(())
+    }
+
+    async fn select(&mut self, choice: Choice) -> Result<()> {
+        self.provider.check(self.route.as_ref())?;
+        self.provider.validate_choice(&choice)?;
+        if self.state.choice.as_ref() != Some(&choice) {
+            self.publish(Change::Selected { choice }).await?;
+        }
         Ok(())
     }
 
@@ -274,6 +301,7 @@ impl Actor {
                     }
                 }
                 command = rx.recv() => match command {
+                    Some(Command::Select(choice,reply))=>{let _=reply.send(self.select(choice).await);}
                     Some(Command::Submit(id, prompt, reply)) => { let _ = reply.send(self.submit(id, prompt).await); }
                     Some(Command::Cancel(id, reply)) => {
                         let result = self.cancel(id).await;
@@ -337,6 +365,7 @@ mod tests {
                 assert_eq!(event.seq, last_seq + 1);
                 last_seq = event.seq;
                 match event.change {
+                    Change::Selected { .. } => unreachable!(),
                     Change::Queued { .. } => {}
                     Change::Tool { .. } => panic!("the simulator should never use tools"),
                     Change::Started { id } => assert_eq!(id, "a"),

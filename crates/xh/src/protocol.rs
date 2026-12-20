@@ -11,6 +11,21 @@ pub(crate) struct Route {
     pub model: String,
 }
 
+/// Only an explicit session choice overrides the profile's bound default.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Choice {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Model {
+    pub id: String,
+    pub efforts: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ToolMode {
@@ -187,6 +202,8 @@ impl fmt::Display for ToolStep {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Turn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<Choice>,
     pub id: String,
     pub prompt: String,
     pub output: String,
@@ -231,6 +248,8 @@ pub(crate) struct Summary {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<Choice>,
     pub id: String,
     pub title: String,
     pub seq: u64,
@@ -247,6 +266,9 @@ pub(crate) struct Event {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Change {
+    Selected {
+        choice: Choice,
+    },
     Queued {
         id: String,
         prompt: String,
@@ -289,6 +311,7 @@ impl Snapshot {
             self.seq
         );
         match &event.change {
+            Change::Selected { choice } => self.choice = Some(choice.clone()),
             Change::Queued { id, prompt } => {
                 ensure!(!self.turns.iter().any(|t| &t.id == id), "duplicate turn");
                 if self.turns.len() == MAX_TURNS {
@@ -296,6 +319,7 @@ impl Snapshot {
                     self.turns.remove(0);
                 }
                 self.turns.push(Turn {
+                    choice: self.choice.clone(),
                     id: id.clone(),
                     prompt: prompt.clone(),
                     output: String::new(),
@@ -345,6 +369,11 @@ impl Snapshot {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
+    Select {
+        session: String,
+        route: Route,
+        choice: Choice,
+    },
     Status,
     Stop,
     Create {
@@ -429,7 +458,7 @@ impl Request {
                 }
                 validate_id(session)
             }
-            Self::Watch { session, .. } => validate_id(session),
+            Self::Watch { session, .. } | Self::Select { session, .. } => validate_id(session),
             Self::Get { session, id }
             | Self::Cancel { session, id }
             | Self::Submit { session, id, .. } => {
@@ -446,6 +475,9 @@ impl Request {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    Selected {
+        choice: Choice,
+    },
     Server {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
@@ -476,6 +508,10 @@ pub(crate) enum Reply {
         event: Event,
     },
     Ready {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<Model>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<Workspace>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -524,6 +560,7 @@ mod tests {
     #[test]
     fn invalid_transitions_leave_snapshot_unchanged() {
         let mut model = Snapshot {
+            choice: None,
             id: "s".into(),
             title: "test".into(),
             seq: 0,
