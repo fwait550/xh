@@ -43,7 +43,7 @@ def check(h):
         v.wait('last reply', 'Type a message', absent=('different reply', 'Session tree'))
         assert len(h.requests) == 5
         v.send('/tree\rbeta question\r')
-        v.wait('› beta question', 'first reply', absent=('last reply', 'Session tree'))
+        v.wait('  beta question', 'first reply', absent=('last reply', 'Session tree'))
         v.send('\x15/tree\rread\r')
         v.wait('read · done', 'Type a message', absent=('Session tree', 'last reply'))
         v.detach()

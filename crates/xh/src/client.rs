@@ -259,7 +259,7 @@ fn subscribe(profile: &Profile, request: Request, launch: bool) -> mpsc::Receive
 }
 
 pub(crate) async fn interactive(profile: &Profile, session: Option<String>) -> Result<()> {
-    let mut terminal = Terminal::enter()?;
+    let mut terminal = Terminal::enter(crate::provider::padding(&profile.dir)?)?;
     let mut attached = if let Some(id) = session {
         resume::Attached::open(profile, &id).await?
     } else if let Selection::Open(next) = resume::choose(profile, &mut terminal, None).await? {

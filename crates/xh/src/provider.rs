@@ -17,7 +17,8 @@ use tokio::{process::Command, sync::mpsc};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    provider: Source,
+    provider: Option<Source>,
+    padding: Option<u16>,
     #[serde(default)]
     tools: ToolMode,
     #[serde(default)]
@@ -104,10 +105,24 @@ fn settings(dir: &Path) -> Result<Option<Settings>> {
         Err(e) => return Err(e).context("cannot read xh settings.json"),
     };
     // Do not include a malformed field's contents in startup diagnostics.
-    let settings = serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!(
+    let settings:Settings = serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!(
         "invalid settings.json, expected provider.source = fx or provider.base_url and provider.model"
     ))?;
+    ensure!(
+        settings.provider.is_some()
+            || (settings.padding.is_some()
+                && settings.tools == ToolMode::Off
+                && settings.mcp_servers.is_empty()),
+        "invalid settings.json, expected a provider"
+    );
     Ok(Some(settings))
+}
+
+pub(crate) const DEFAULT_PADDING: usize = 2;
+pub(crate) fn padding(dir: &Path) -> Result<usize> {
+    Ok(settings(dir)?
+        .and_then(|s| s.padding)
+        .map_or(DEFAULT_PADDING, usize::from))
 }
 
 impl Source {
@@ -129,7 +144,11 @@ pub(crate) fn session_settings(dir: &Path) -> Result<(Option<Route>, ToolMode)> 
     let Some(settings) = settings(dir)? else {
         return Ok((None, ToolMode::Off));
     };
-    Ok((Some(settings.provider.config()?.0.route()?), settings.tools))
+    let route = settings
+        .provider
+        .map(|provider| provider.config()?.0.route())
+        .transpose()?;
+    Ok((route, settings.tools))
 }
 
 pub(crate) fn mcp_servers(dir: &Path) -> Result<crate::tools::mcp::Servers> {
@@ -156,7 +175,10 @@ fn resolve(dir: &Path) -> Result<Option<(Connection, Option<String>)>> {
     let Some(settings) = settings(dir)? else {
         return Ok(None);
     };
-    let (settings, models) = settings.provider.config()?;
+    let Some(provider) = settings.provider else {
+        return Ok(None);
+    };
+    let (settings, models) = provider.config()?;
     let route = settings.route()?;
     let key = settings
         .api_key_env

@@ -3,7 +3,7 @@
 use super::markdown::Markdown;
 use super::{Line, Tone, sanitize_inline, truncate_line, wrap_plain};
 use crate::detail::{Detail, Details, Kind};
-use crate::protocol::{Snapshot, Status, ToolStatus, ToolStep, Turn, safe_text};
+use crate::protocol::{Anchor, Snapshot, Status, ToolStatus, ToolStep, Turn, safe_text};
 
 #[derive(Debug, Default)]
 pub(super) struct Transcript {
@@ -17,6 +17,8 @@ pub(super) struct Transcript {
     pub(super) expanded: bool,
     dirty: bool,
     changed: std::collections::HashSet<String>,
+    overrides: std::collections::BTreeMap<String, std::collections::BTreeSet<Anchor>>,
+    viewport: (usize, usize, usize),
 }
 
 impl Transcript {
@@ -28,6 +30,10 @@ impl Transcript {
         for row in rows {
             if (row.kind == Kind::Thinking
                 && (self.thinking
+                    || self
+                        .overrides
+                        .get(&row.turn)
+                        .is_some_and(|a| a.contains(&row.at))
                     || self.details.rows.back().is_none_or(|d| {
                         d.at != row.at || d.turn != row.turn || d.kind != row.kind
                     })))
@@ -75,6 +81,9 @@ impl Transcript {
     }
     pub(super) fn toggle(&mut self, thinking: bool) -> bool {
         self.dirty = true;
+        if thinking {
+            self.overrides.clear();
+        }
         let visible = if thinking {
             &mut self.thinking
         } else {
@@ -86,6 +95,9 @@ impl Transcript {
     pub(super) fn layout(&mut self, session: &Snapshot, width: usize) -> usize {
         if self.width != width || self.session != session.id {
             self.width = width;
+            if self.session != session.id {
+                self.overrides.clear();
+            }
             self.session.clone_from(&session.id);
             self.turns.clear();
         } else if !self.dirty && self.changed.is_empty() && self.seq == session.seq {
@@ -100,10 +112,12 @@ impl Transcript {
             self.turns.drain(..dropped);
         }
         self.turns.truncate(session.turns.len());
-        let inner = if width >= 8 { width - 3 } else { width };
+        let inner = width;
+        self.overrides
+            .retain(|id, _| session.turns.iter().any(|turn| &turn.id == id));
         self.height = 2; // The version and one blank line scroll with the turns.
         for (index, turn) in session.turns.iter().enumerate() {
-            if let Some(cached) = self.turns.get_mut(index) {
+            if let Some(cached) = self.turns.get(index) {
                 if dirty
                     || self.changed.contains(&turn.id)
                     || cached.id != turn.id
@@ -111,16 +125,10 @@ impl Transcript {
                     || cached.bytes != turn.output.len()
                     || cached.tools != turn.tools
                 {
-                    *cached = Block::new(turn, inner, &self.details, self.thinking, self.expanded);
+                    self.turns[index] = Block::new(turn, inner, self);
                 }
             } else {
-                self.turns.push(Block::new(
-                    turn,
-                    inner,
-                    &self.details,
-                    self.thinking,
-                    self.expanded,
-                ));
+                self.turns.push(Block::new(turn, inner, self));
             }
             self.height += self.turns[index].len() + usize::from(index > 0);
         }
@@ -128,12 +136,40 @@ impl Transcript {
         self.height
     }
 
+    pub(super) fn set_viewport(&mut self, start: usize, height: usize, padding: usize) {
+        self.viewport = (start, height, padding);
+    }
+    pub(super) fn click(&mut self, column: usize, row: usize) -> bool {
+        let (start, height, padding) = self.viewport;
+        if row >= height || column < padding || column >= padding + self.width {
+            return false;
+        }
+        let Some(mut offset) = (start + row).checked_sub(2) else {
+            return false;
+        };
+        for block in &self.turns {
+            if let Some((_, Row::Thinking(at))) = block.rows.get(offset) {
+                let overrides = self.overrides.entry(block.id.clone()).or_default();
+                if !overrides.insert(*at) {
+                    overrides.remove(at);
+                }
+                self.changed.insert(block.id.clone());
+                return true;
+            }
+            let Some(rest) = offset.checked_sub(block.len() + 1) else {
+                return false;
+            };
+            offset = rest;
+        }
+        false
+    }
+
     pub(super) fn visible(&self, mut skip: usize, height: usize) -> Vec<Line> {
         let mut lines = Vec::with_capacity(height.min(self.height));
         if skip == 0 && height > 0 {
             lines.push(Line::new(
                 Tone::Muted,
-                truncate_line(concat!("  v", env!("CARGO_PKG_VERSION")), self.width),
+                truncate_line(concat!("v", env!("CARGO_PKG_VERSION")), self.width),
             ));
         }
         if skip < 2 && lines.len() < height {
@@ -173,7 +209,8 @@ impl Transcript {
 enum Row {
     Prompt,
     Answer(Markdown),
-    Note(Tone),
+    Thinking(Anchor),
+    Space,
     Tool(Tone),
     Status(Tone),
 }
@@ -194,7 +231,9 @@ enum Part<'a> {
 }
 
 impl Block {
-    fn new(turn: &Turn, inner: usize, details: &Details, thinking: bool, expanded: bool) -> Self {
+    fn new(turn: &Turn, inner: usize, view: &Transcript) -> Self {
+        let details = &view.details;
+        let expanded = view.expanded;
         let mut block = Self {
             id: turn.id.clone(),
             status: turn.status,
@@ -241,18 +280,30 @@ impl Block {
                         ToolStatus::Done => Tone::Tool,
                         _ => Tone::Warning,
                     };
+                    block.spacer();
                     block.push(&truncate_line(&step.to_string(), inner), Row::Tool(tone));
                 }
                 Part::Detail(detail) => match detail.kind {
                     Kind::Thinking => {
-                        if thinking {
-                            block.wrap(detail.text.trim(), inner, Row::Note(Tone::Thinking));
-                        } else if last_thought != Some(at) {
-                            block.push(
-                                &truncate_line("Thinking…", inner),
-                                Row::Note(Tone::Thinking),
-                            );
+                        if detail.text.trim().is_empty() {
+                            continue;
                         }
+                        let open = view.thinking
+                            ^ view
+                                .overrides
+                                .get(&turn.id)
+                                .is_some_and(|a| a.contains(&at));
+                        if last_thought != Some(at) {
+                            block.spacer();
+                        } else if matches!(block.rows.last(), Some((_, Row::Space))) {
+                            block.rows.pop();
+                        }
+                        if open {
+                            block.wrap(detail.text.trim(), inner, Row::Thinking(at));
+                        } else if last_thought != Some(at) {
+                            block.push(&truncate_line("Thinking…", inner), Row::Thinking(at));
+                        }
+                        block.spacer();
                         last_thought = Some(at);
                     }
                     Kind::Call(_) | Kind::Result(_) => {
@@ -297,6 +348,11 @@ impl Block {
         }
         block
     }
+    fn spacer(&mut self) {
+        if !matches!(self.rows.last(), Some((_, Row::Space))) {
+            self.push("", Row::Space);
+        }
+    }
     fn push(&mut self, s: &str, role: Row) {
         self.text.push_str(s);
         self.rows.push((self.text.len() as u32, role));
@@ -310,6 +366,9 @@ impl Block {
         let s = s.trim_end_matches('\n');
         if s.is_empty() {
             return;
+        }
+        if matches!(self.rows.last(), Some((_, Row::Tool(_)))) {
+            self.spacer();
         }
         let mut md = Markdown::default();
         for row in wrap_plain(&safe_text(s), width) {
@@ -331,32 +390,17 @@ impl Block {
         let mut line = Line::default();
         match role {
             Row::Prompt => {
-                if width >= 8 {
-                    line.push(Tone::Rail, " ┃ ");
-                }
                 line.push(Tone::Prompt, text);
                 line.fill(Tone::Prompt, width);
             }
             Row::Status(tone) => line.push(tone, &truncate_line(text, width)),
-            Row::Answer(md) => {
-                if width >= 8 {
-                    line.push(Tone::Text, "   ");
-                }
-                md.push(&mut line, text, width);
-            }
+            Row::Answer(md) => md.push(&mut line, text, width),
             Row::Tool(tone) => {
-                if width >= 8 {
-                    line.push(Tone::ToolResult, "   ");
-                }
                 line.push(tone, text);
                 line.fill(Tone::ToolResult, width);
             }
-            Row::Note(tone) => {
-                if width >= 8 {
-                    line.push(Tone::Text, "   ");
-                }
-                line.push(tone, text);
-            }
+            Row::Thinking(_) => line.push(Tone::Thinking, text),
+            Row::Space => (),
         }
         line
     }

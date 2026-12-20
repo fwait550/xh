@@ -7,7 +7,6 @@ pub(super) enum Tone {
     Text,
     Bold,
     Prompt,
-    Rail,
     Selected,
     SelectedText,
     Accent,
@@ -86,7 +85,6 @@ impl Palette {
             Text => return "",
             Bold => ("1", "1", "1"),
             Prompt => ("1", "1;38;5;255;48;5;235", "1;38;5;235;48;5;254"),
-            Rail => ("1;36", "1;38;5;80;48;5;235", "1;38;5;30;48;5;254"),
             Selected => ("1;36", "1;38;5;80;48;5;236", "1;38;5;30;48;5;254"),
             SelectedText => ("1", "1;38;5;255;48;5;236", "1;38;5;235;48;5;254"),
             Accent => ("1;36", "1;38;5;80", "1;38;5;30"),
@@ -147,6 +145,16 @@ impl Line {
         self.text.width()
     }
 
+    pub fn inset(&mut self, columns: usize) {
+        if columns == 0 || self.text.is_empty() {
+            return;
+        }
+        self.text.insert_str(0, &" ".repeat(columns));
+        for (end, _) in &mut self.runs {
+            *end += columns;
+        }
+        self.runs.insert(0, (columns, Tone::Text));
+    }
     pub fn fill(&mut self, tone: Tone, width: usize) {
         self.push(tone, &" ".repeat(width.saturating_sub(self.width())));
     }

@@ -18,20 +18,20 @@ def check(h):
         a.send('/')
         a.wait('/status', '/help', 'Tab complete')
         a.send('sta\t')
-        a.wait('› /status', absent=('Tab complete',))
+        a.wait('  /status', absent=('Tab complete',))
         a.send('\r')
         a.wait('2 connected')
         a.send('\x1b')
         a.wait(absent=('connected',))
         a.send('alpha')
         b.send('beta')
-        a.wait('› alpha')
-        b.wait('› beta')
+        a.wait('  alpha')
+        b.wait('  beta')
         for expected, old in [(other, MODEL), (MODEL, other)]:
             a.send('\x10')
             for view in a, b:
                 view.wait(expected, 'low', absent=(old, 'Tab complete'))
-            assert '› alpha' in a.screen.text() and '› beta' in b.screen.text()
+            assert '  alpha' in a.screen.text() and '  beta' in b.screen.text()
         colors = set()
         for level in ['high', 'persistent', 'low']:
             a.seen = b''
@@ -48,7 +48,7 @@ def check(h):
         a.send('\x1b[B\r')
         for view in a, b:
             view.wait(other, absent=(MODEL, 'Tab complete'))
-        assert '› beta' in b.screen.text() and not h.requests
+        assert '  beta' in b.screen.text() and not h.requests
         assert not h.run('history', sid)['turns']
         tools.MODEL = other
         h.script = ['second-model']

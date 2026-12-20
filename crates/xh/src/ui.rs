@@ -60,11 +60,14 @@ pub(crate) struct Terminal {
 }
 
 impl Terminal {
-    pub(crate) fn enter() -> Result<Self> {
+    pub(crate) fn enter(padding: usize) -> Result<Self> {
         let screen = Screen::enter()?;
         Ok(Self {
             screen,
-            state: State::default(),
+            state: State {
+                padding,
+                ..State::default()
+            },
             tree: None,
             saved: Default::default(),
         })
@@ -110,6 +113,7 @@ impl Terminal {
         // Only local drafts and viewport offsets survive a switch. All model,
         // catalog, tool, and agent state comes from the destination subscription.
         let mut state = std::mem::take(&mut self.state);
+        self.state.padding = state.padding;
         state.drafts.insert(
             state.focus,
             (state.editor, state.scroll_back, state.max_scroll),
@@ -242,6 +246,7 @@ type Drafts = std::collections::HashMap<Option<String>, (Editor, usize, usize)>;
 
 #[derive(Debug)]
 struct State {
+    padding: usize,
     editor: Editor,
     last_escape: Option<std::time::Instant>,
     switcher: agents::Agents,
@@ -264,6 +269,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            padding: crate::provider::DEFAULT_PADDING,
             editor: Editor::default(),
             last_escape: None,
             switcher: agents::Agents::default(),
@@ -324,6 +330,17 @@ impl State {
         match event {
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                    if !self.switcher.is_open() =>
+                {
+                    let view = if self.focus.is_some() {
+                        &mut self.child_view
+                    } else {
+                        &mut self.transcript
+                    };
+                    view.click(usize::from(mouse.column), usize::from(mouse.row))
+                        .then_some(Action::Redraw)
+                }
                 MouseEventKind::ScrollUp => self.scroll_up(SCROLL_STEP),
                 MouseEventKind::ScrollDown => self.scroll_down(SCROLL_STEP),
                 _ => None,
@@ -1059,7 +1076,7 @@ mod tests {
         state.handle_event(key(KeyCode::Enter));
         state.handle_event(key(KeyCode::Char('a')));
         let draft = state.frame(&snap, 1, "", 80, 24).text();
-        assert!(draft.contains("› a") && !draft.contains("connected"));
+        assert!(draft.contains("  a") && !draft.contains("connected"));
         let history = snapshot(
             (0..10)
                 .map(|i| turn(&i.to_string(), "question", "answer", Status::Completed))
@@ -1131,20 +1148,20 @@ mod tests {
         assert!(!joined.contains("3 turns"));
         assert!(joined.contains("Running · 1 queued"));
         assert!(!joined.contains("cancelled 0"));
-        assert!(joined.contains("┃ first prompt"));
-        assert!(joined.contains("   first output"));
-        assert!(joined.contains("┃ second prompt"));
-        assert!(joined.contains("   working..."));
-        assert!(joined.contains("┃ third prompt"));
+        assert!(joined.contains("  first prompt"));
+        assert!(joined.contains("  first output"));
+        assert!(joined.contains("  second prompt"));
+        assert!(joined.contains("  working..."));
+        assert!(joined.contains("  third prompt"));
         assert!(joined.contains("○ Queued"));
         assert!(!joined.contains("[completed]"));
         assert!(joined.contains("notice here"));
-        assert!(joined.contains("› abc"));
+        assert!(joined.contains("  abc"));
         assert!(!joined.contains("Ctrl+T") && !joined.contains("Ctrl+O"));
         assert!(!joined.contains("/ commands") && !joined.contains("●"));
         let (col, row) = frame.cursor.unwrap();
-        assert_eq!(col, 6);
-        assert_eq!(frame.lines[row as usize].text, " › abc");
+        assert_eq!(col, 5);
+        assert_eq!(frame.lines[row as usize].text, "  abc");
     }
 
     #[test]
@@ -1200,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_and_reply_have_distinct_markers_even_without_color() {
+    fn prompt_and_reply_keep_text_without_decorations_or_color() {
         let snap = snapshot(vec![
             turn("a", "中文\n多行", "partial", Status::Interrupted),
             turn("b", "next", "", Status::Queued),
@@ -1224,9 +1241,9 @@ mod tests {
         }
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains('\x1b'));
-        assert!(text.contains("┃ 中文") && text.contains("┃ 多行"));
-        assert!(text.contains("   partial\n ! Interrupted"));
-        assert!(text.contains("┃ next") && text.contains("○ Queued"));
+        assert!(text.contains("中文") && text.contains("多行"));
+        assert!(text.contains("partial\n ! Interrupted"));
+        assert!(text.contains("next") && text.contains("○ Queued"));
     }
 
     #[test]
@@ -1252,7 +1269,7 @@ mod tests {
         for i in 0..80 {
             assert!(pages.contains(&format!("row-{i:02}")), "missing row {i}");
         }
-        assert!(frame.text().contains("┃ question"));
+        assert!(frame.text().contains("  question"));
         state.scroll_down(usize::MAX);
         assert!(state.frame(&snap, 2, "", 80, 14).text().contains("row-79"));
     }
@@ -1392,16 +1409,16 @@ mod tests {
         let frame = state.frame(&snap, 0, "", 20, 20);
         assert_frame_safe(&frame, 20, 20);
         let (col, row) = frame.cursor.unwrap();
-        assert_eq!(col, 16);
-        assert!(frame.lines[row as usize].text.ends_with(&"a".repeat(13)));
-        assert!(frame.text().contains(" ↑ "));
+        assert_eq!(col, 10);
+        assert!(frame.lines[row as usize].text.ends_with(&"a".repeat(8)));
+        assert!(!frame.text().contains('›'));
 
         state.editor.restore("ab\ncd".to_string());
         let frame = state.frame(&snap, 0, "", 20, 10);
         assert_frame_safe(&frame, 20, 10);
         let (col, row) = frame.cursor.unwrap();
-        assert_eq!(col, 5);
-        assert_eq!(frame.lines[row as usize].text, "   cd");
+        assert_eq!(col, 4);
+        assert_eq!(frame.lines[row as usize].text, "  cd");
     }
 
     #[test]

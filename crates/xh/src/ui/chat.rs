@@ -16,6 +16,8 @@ impl State {
         height: usize,
     ) -> Frame {
         let (width, height) = (width.max(1), height.max(1));
+        let padding = self.padding.min(width.saturating_sub(12) / 2);
+        let width = width - 2 * padding;
         let empty = Snapshot {
             id: String::new(),
             title: String::new(),
@@ -43,9 +45,7 @@ impl State {
         let show_notice = !notice.is_empty() && height >= 2;
         let show_status = self.show_status && height > 1 + usize::from(show_notice);
         let available = height - usize::from(show_notice) - usize::from(show_status);
-        let prefix = if width >= 8 { " › " } else { "" };
-        let indent = prefix.width();
-        let draft = layout_draft(&editor.text, editor.cursor, width - indent);
+        let draft = layout_draft(&editor.text, editor.cursor, width);
         let has_rules = available >= 6;
         let has_footer = available >= 3;
         let space = available - usize::from(has_footer) - 2 * usize::from(has_rules);
@@ -86,8 +86,9 @@ impl State {
         self.page = page.max(1);
         let start = max_scroll - self.scroll_back;
         let mut lines = transcript.visible(start, page);
+        transcript.set_viewport(start, page, padding);
         if self.focus.is_none() && session.turns.is_empty() && page >= 5 && width >= 44 {
-            let mut intro = Line::new(Tone::Accent, "  /");
+            let mut intro = Line::new(Tone::Accent, "/");
             intro.push(Tone::Muted, " commands    ");
             intro.push(Tone::Code, "Ctrl+P");
             intro.push(Tone::Muted, " model");
@@ -99,7 +100,7 @@ impl State {
             if width >= 54 {
                 lines.push(Line::new(
                     Tone::Muted,
-                    "  Join from another terminal with xh resume.",
+                    "Join from another terminal with xh resume.",
                 ));
             }
         }
@@ -110,7 +111,7 @@ impl State {
             } else {
                 format!("{connected} connected")
             };
-            let mut line = Line::new(Tone::Accent, truncate_line(&format!("  {presence}"), width));
+            let mut line = Line::new(Tone::Accent, truncate_line(&presence, width));
             let scope = self
                 .workspace
                 .as_ref()
@@ -140,10 +141,7 @@ impl State {
             .filter(|t| t.status == Status::Queued)
             .count();
         if show_notice {
-            lines.push(Line::new(
-                Tone::Warning,
-                truncate_line(&format!("  {notice}"), width),
-            ));
+            lines.push(Line::new(Tone::Warning, truncate_line(&notice, width)));
         }
         if has_rules {
             lines.push(top_rule(
@@ -161,18 +159,11 @@ impl State {
             .saturating_sub(composer_h - 1)
             .min(draft.lines.len() - composer_h);
         let cursor = (
-            (indent + draft.cursor_col).min(width - 1) as u16,
+            (padding + draft.cursor_col.min(width - 1)) as u16,
             (lines.len() + draft.cursor_line - window) as u16,
         );
-        for (i, text) in draft.lines.iter().skip(window).take(composer_h).enumerate() {
-            let marker = match i {
-                _ if indent == 0 => "",
-                0 if window > 0 => " ↑ ",
-                0 => prefix,
-                _ if i + 1 == composer_h && window + composer_h < draft.lines.len() => " ↓ ",
-                _ => "   ",
-            };
-            let mut line = Line::new(Tone::Accent, marker);
+        for text in draft.lines.iter().skip(window).take(composer_h) {
+            let mut line = Line::default();
             if editor.text.is_empty() && width >= 22 {
                 line.push(
                     Tone::Muted,
@@ -197,6 +188,9 @@ impl State {
         }
         debug_assert!(lines.len() <= height);
         lines.resize_with(height, Line::default);
+        for line in &mut lines {
+            line.inset(padding);
+        }
         Frame {
             lines,
             cursor: (!self.switcher.is_open()).then_some(cursor),
@@ -260,10 +254,7 @@ impl State {
         } else {
             width
         };
-        let mut line = Line::new(
-            Tone::Muted,
-            truncate_line(&format!("  {label}"), name_width),
-        );
+        let mut line = Line::new(Tone::Muted, truncate_line(&label, name_width));
         if level_width != 0 && line.width() + level_width <= width {
             line.push(Tone::Muted, " · ");
             line.push(Tone::level(self.display_effort()), effort);

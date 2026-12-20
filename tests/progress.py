@@ -63,7 +63,7 @@ def check(h):
         a.send('\x03')
         for view in a, b:
             view.wait('shell · stopped', 'Cancelled', absent=('shell · running',))
-        assert '› local-draft' in a.screen.text() and 'local-draft' not in b.screen.text()
+        assert '  local-draft' in a.screen.text() and 'local-draft' not in b.screen.text()
         while True:
             try:
                 os.kill(pid, 0)
