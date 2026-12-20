@@ -6,6 +6,7 @@ use unicode_width::UnicodeWidthStr;
 pub(super) enum Tone {
     Text,
     Bold,
+    Prompt,
     Accent,
     Violet,
     Muted,
@@ -53,6 +54,7 @@ impl Palette {
         let (basic, dark, light) = match tone {
             Text => return "",
             Bold => ("1", "1", "1"),
+            Prompt => ("1", "1;38;5;255;48;5;236", "1;38;5;235;48;5;254"),
             Accent => ("1;36", "1;38;5;80", "1;38;5;30"),
             Violet => ("1;35", "1;38;5;141", "1;38;5;97"),
             Muted => ("2", "38;5;246", "38;5;242"),
@@ -87,12 +89,19 @@ impl Line {
     pub fn push(&mut self, tone: Tone, part: &str) {
         if !part.is_empty() {
             self.text.push_str(part);
-            self.runs.push((self.text.len(), tone));
+            match self.runs.last_mut() {
+                Some((end, current)) if *current == tone => *end = self.text.len(),
+                _ => self.runs.push((self.text.len(), tone)),
+            }
         }
     }
 
     pub fn width(&self) -> usize {
         self.text.width()
+    }
+
+    pub fn fill(&mut self, tone: Tone, width: usize) {
+        self.push(tone, &" ".repeat(width.saturating_sub(self.width())));
     }
 
     pub fn right(&mut self, tone: Tone, text: &str, width: usize) {

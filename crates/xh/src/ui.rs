@@ -17,7 +17,7 @@ use crossterm::terminal::{
     self, BeginSynchronizedUpdate, Clear, ClearType, DisableLineWrap, EnableLineWrap,
     EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::protocol::{MAX_PROMPT_BYTES, Snapshot, Status, Summary, safe_text};
 
@@ -27,7 +27,6 @@ const MAX_PROMPT_LINES: usize = 3;
 const MAX_OUTPUT_LINES: usize = 12;
 const MAX_INLINE_CHARS: usize = 256;
 const MAX_COMPOSER_LINES: usize = 5;
-const MIN_PREFIX_CONTENT: usize = 8;
 const SCROLL_STEP: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,35 +423,56 @@ struct Frame {
     cursor: Option<(u16, u16)>,
 }
 
-fn transcript_lines(snapshot: &Snapshot, width: usize) -> Vec<String> {
+fn transcript_lines(snapshot: &Snapshot, width: usize) -> Vec<Line> {
     let mut lines = Vec::new();
+    let gutter = if width >= 8 { 3 } else { 0 };
+    let inner = width - gutter;
     for turn in &snapshot.turns {
-        let prompt_raw = take_head_chars(&turn.prompt, MAX_PROMPT_CHARS);
-        let prompt = safe_text(&prompt_raw);
-        let prompt = prompt.trim_end_matches('\n');
-        let prefix = format!("[{}] you: ", turn.status);
-        let mut prompt_lines = wrap_with_prefix(prompt, &prefix, "  ", width);
-        if prompt_lines.len() > MAX_PROMPT_LINES {
-            prompt_lines = cap_head(prompt_lines, MAX_PROMPT_LINES, width);
+        if !lines.is_empty() {
+            lines.push(Line::default());
         }
-        lines.extend(prompt_lines);
-
-        let (out_raw, clipped) = take_tail_chars(&turn.output, MAX_OUTPUT_CHARS);
-        let out = safe_text(&out_raw);
-        let out = out.trim_end_matches('\n');
-        if !out.is_empty() {
-            let mut output_lines = wrap_with_prefix(out, "  xh: ", "      ", width);
-            if output_lines.len() > MAX_OUTPUT_LINES {
-                output_lines = cap_tail(output_lines, MAX_OUTPUT_LINES, width);
+        let prompt = safe_text(&take_head_chars(&turn.prompt, MAX_PROMPT_CHARS));
+        let mut rows = wrap_plain(prompt.trim_end_matches('\n'), inner);
+        if rows.len() > MAX_PROMPT_LINES {
+            rows.truncate(MAX_PROMPT_LINES);
+            let last = rows.last_mut().unwrap();
+            *last = append_ellipsis(last, inner);
+        }
+        for text in rows {
+            let mut row = Line::new(Tone::Accent, if gutter == 0 { "" } else { " ┃ " });
+            row.push(Tone::Prompt, &text);
+            row.fill(Tone::Prompt, width);
+            lines.push(row);
+        }
+        let (output, clipped) = take_tail_chars(&turn.output, MAX_OUTPUT_CHARS);
+        let text = safe_text(output.trim_end_matches('\n'));
+        if !text.is_empty() {
+            let mut rows = wrap_plain(&text, inner);
+            if clipped || rows.len() > MAX_OUTPUT_LINES {
+                let keep = MAX_OUTPUT_LINES - 1;
+                rows.drain(..rows.len().saturating_sub(keep));
+                rows.insert(0, truncate_line("… earlier output", inner));
             }
-            if clipped {
-                let limit = MAX_OUTPUT_LINES.saturating_sub(1);
-                if output_lines.len() > limit {
-                    output_lines = cap_tail(output_lines, limit, width);
-                }
-                output_lines.insert(0, truncate_line("  ...", width));
+            for (i, text) in rows.into_iter().enumerate() {
+                let prefix = match (gutter, i) {
+                    (0, _) => "",
+                    (_, 0) => " ● ",
+                    _ => "   ",
+                };
+                let mut row = Line::new(Tone::Violet, prefix);
+                row.push(Tone::Text, &text);
+                lines.push(row);
             }
-            lines.extend(output_lines);
+        }
+        let label = match turn.status {
+            Status::Queued => Some((Tone::Muted, " ○ Queued")),
+            Status::Cancelled => Some((Tone::Muted, " × Cancelled")),
+            Status::Interrupted => Some((Tone::Warning, " ! Interrupted")),
+            Status::Running if text.is_empty() => Some((Tone::Muted, " ● Working…")),
+            Status::Running | Status::Completed => None,
+        };
+        if let Some((tone, label)) = label {
+            lines.push(Line::new(tone, truncate_line(label, width)));
         }
     }
     lines
@@ -516,66 +536,6 @@ fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     if out.is_empty() {
         out.push(String::new());
     }
-    out
-}
-
-fn wrap_with_prefix(
-    text: &str,
-    first_prefix: &str,
-    cont_prefix: &str,
-    width: usize,
-) -> Vec<String> {
-    let width = width.max(1);
-    let first_width = UnicodeWidthStr::width(first_prefix);
-    let use_prefix = first_width + MIN_PREFIX_CONTENT <= width;
-    let (first, cont, content_width) = if use_prefix {
-        let cont = if UnicodeWidthStr::width(cont_prefix) < width {
-            cont_prefix
-        } else {
-            ""
-        };
-        (first_prefix, cont, width - first_width)
-    } else {
-        ("", "", width)
-    };
-    wrap_plain(text, content_width.max(1))
-        .into_iter()
-        .enumerate()
-        .map(|(i, line)| {
-            let prefix = if i == 0 { first } else { cont };
-            truncate_line(&format!("{prefix}{line}"), width)
-        })
-        .collect()
-}
-
-fn cap_head(mut lines: Vec<String>, max_lines: usize, width: usize) -> Vec<String> {
-    if lines.len() <= max_lines {
-        return lines;
-    }
-    lines.truncate(max_lines);
-    if let Some(last) = lines.last_mut() {
-        *last = append_ellipsis(last, width);
-    }
-    lines
-}
-
-fn cap_tail(lines: Vec<String>, max_lines: usize, width: usize) -> Vec<String> {
-    if lines.len() <= max_lines {
-        return lines;
-    }
-    if max_lines == 0 {
-        return Vec::new();
-    }
-    if max_lines == 1 {
-        return vec![append_ellipsis(
-            lines.last().map(String::as_str).unwrap_or(""),
-            width,
-        )];
-    }
-    let mut out = Vec::with_capacity(max_lines);
-    out.push(truncate_line("…", width));
-    let keep = max_lines - 1;
-    out.extend(lines[lines.len() - keep..].iter().cloned());
     out
 }
 
@@ -1192,11 +1152,13 @@ mod tests {
         assert!(joined.contains("3 turns"));
         assert!(joined.contains("Running · 1 queued"));
         assert!(!joined.contains("cancelled 0"));
-        assert!(joined.contains("[completed] you: first prompt"));
-        assert!(joined.contains("  xh: first output"));
-        assert!(joined.contains("[running] you: second prompt"));
-        assert!(joined.contains("  xh: working..."));
-        assert!(joined.contains("[queued] you: third prompt"));
+        assert!(joined.contains("┃ first prompt"));
+        assert!(joined.contains("● first output"));
+        assert!(joined.contains("┃ second prompt"));
+        assert!(joined.contains("● working..."));
+        assert!(joined.contains("┃ third prompt"));
+        assert!(joined.contains("○ Queued"));
+        assert!(!joined.contains("[completed]"));
         assert!(joined.contains("notice here"));
         assert!(joined.contains("› abc"));
         assert!(joined.contains("Enter queue"));
@@ -1256,13 +1218,33 @@ mod tests {
     }
 
     #[test]
+    fn prompt_and_reply_have_distinct_markers_even_without_color() {
+        let snap = snapshot(vec![
+            turn("a", "中文\n多行", "partial", Status::Interrupted),
+            turn("b", "next", "", Status::Queued),
+        ]);
+        let mut bytes = Vec::new();
+        let lines = transcript_lines(&snap, 32);
+        for row in &lines {
+            row.write(&mut bytes, Palette::Plain);
+            bytes.push(b'\n');
+            assert!(row.width() <= 32);
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains('\x1b'));
+        assert!(text.contains("┃ 中文") && text.contains("┃ 多行"));
+        assert!(text.contains("● partial\n ! Interrupted"));
+        assert!(text.contains("┃ next") && text.contains("○ Queued"));
+    }
+
+    #[test]
     fn long_output_is_truncated_with_ellipsis() {
         let long_output = "x".repeat(MAX_OUTPUT_CHARS + 500);
         let snap = snapshot(vec![turn("t", "p", &long_output, Status::Completed)]);
         let mut state = State::default();
         let frame = state.frame(&snap, 0, "", 20, 20);
         assert_frame_safe(&frame, 20, 20);
-        assert!(frame.text().contains("..."));
+        assert!(frame.text().contains("… earlier output"));
     }
 
     #[test]
@@ -1307,13 +1289,13 @@ mod tests {
         let bottom_text = bottom.text();
         assert!(bottom_text.contains("prompt 4"));
         assert!(!bottom_text.contains("prompt 0"));
-        assert_eq!(state.max_scroll, 5);
+        assert_eq!(state.max_scroll, 9);
 
         state.scroll_back = state.max_scroll;
         let top = state.frame(&snap, 0, "", 50, 10);
         let top_text = top.text();
         assert!(top_text.contains("prompt 0"));
-        assert!(top_text.contains("↑ 5/5"));
+        assert!(top_text.contains("↑ 9/9"));
 
         let mut newer = snap.clone();
         newer

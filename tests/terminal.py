@@ -5,7 +5,6 @@ Build first, then run `python3 tests/terminal.py [path/to/xh]`.
 import json
 import os
 import pty
-import re
 import select
 import signal
 import shutil
@@ -15,6 +14,8 @@ import tempfile
 import termios
 import time
 from pathlib import Path
+
+from screen import Screen
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/xh').resolve(strict=True)
 
@@ -26,19 +27,20 @@ class Terminal:
         termios.tcsetwinsize(self.slave, (25, 120))
         self.process = subprocess.Popen([binary, *args], env=env, stdin=self.slave,
                                         stdout=self.slave, stderr=self.slave, start_new_session=True)
-        self.buffer = b''
+        self.screen = Screen(25, 120)
         self.seen = b''
 
-    def wait(self, marker):
-        wanted = marker.encode()
+    def wait(self, *markers, absent=()):
         deadline = time.monotonic() + 6
-        while wanted not in self.buffer:
+        while True:
+            visible = self.screen.text()
+            if all(m in visible for m in markers) and not any(m in visible for m in absent):
+                return
             if not select.select([self.fd], [], [], max(0, deadline-time.monotonic()))[0]:
-                raise AssertionError(f'missing {marker!r}, recent output {self.seen[-1000:]!r}')
+                raise AssertionError(f'expected {markers!r}, absent {absent!r}, screen:\n{visible}')
             chunk = os.read(self.fd, 65536)
-            self.buffer = re.sub(rb"\x1b\[[0-9;]*m", b"", self.buffer + chunk)
+            self.screen.feed(chunk)
             self.seen += chunk
-        self.buffer = self.buffer.split(wanted, 1)[1]
 
     def send(self, text):
         os.write(self.fd, text.encode())
@@ -88,16 +90,15 @@ def check(home):
         b.wait('› local-draft')
         a.send('first-task-streaming\r')
         for view in [a, b]:
-            view.wait('[running] you: first-task-streaming')
-            view.wait('xh: fir')
+            view.wait('┃ first-task-streaming', 'Running', '● fir')
         assert b'local-draft' not in a.seen
-        assert b'local-draft' in b.seen
+        assert '› local-draft' in b.screen.text()
+        assert b'\x1b[1;38;5;' in b.seen
         b.send('\x15second-task\r')
-        a.wait('[queued] you: second-task')
+        a.wait('┃ second-task', '○ Queued', '1 queued')
         b.send('\x03')
         for view in [a, b]:
-            view.wait('[cancelled] you: first-task-streaming')
-            view.wait('[running] you: second-task')
+            view.wait('┃ first-task-streaming', '× Cancelled', '┃ second-task', 'Running', absent=('○ Queued',))
         a.detach()
         b.wait('1 connected')
         b.detach()
@@ -114,17 +115,17 @@ def check(home):
         assert [t['status'] for t in rows] == ['cancelled', 'completed']
         assert rows[1]['output'] == 'second-task'
         c = terminal('attach', sid)
-        c.wait('[completed] you: second-task')
-        c.wait('xh: second-task')
+        c.wait('┃ second-task', '● second-task', '2 turns', absent=('Running',))
         # Queue input alongside each resize. Each draft must appear without
         # a later key waking the terminal reader.
         for width in range(65, 49, -1):
+            c.screen.resize(12, width)
             termios.tcsetwinsize(c.slave, (12, width))
             c.process.send_signal(signal.SIGWINCH)
             c.send(f'\x15你好{width}')
             c.wait(f'› 你好{width}')
         c.send('\x15你好\r')
-        c.wait('[completed] you: 你好')
+        c.wait('┃ 你好', '● 你好', absent=('Running', 'Working…'))
         c.detach()
         assert len(run('history', sid)['turns']) == 3
         run('server', 'stop')
@@ -135,7 +136,7 @@ def check(home):
         d = terminal('resume', sid, binary=binary)
         d.wait('1 connected')
         d.send('interrupted-work\r')
-        d.wait('xh: inter')
+        d.wait('Running', '● inter')
         d.send('private-text')
         d.wait('› private-text')
         replacement = Path(home) / 'next'
@@ -143,11 +144,11 @@ def check(home):
         os.replace(replacement, binary)
         old_pid = run('server', 'status')['pid']
         os.kill(old_pid, signal.SIGKILL)
-        d.wait('[interrupted] you: interrupted-work')
+        d.wait('┃ interrupted-work', '! Interrupted', '› private-text', absent=('Running',))
         d.send('-kept')
         d.wait('› private-text-kept')
         d.send('\r')
-        d.wait('[completed] you: private-text-kept')
+        d.wait('┃ private-text-kept', '● private-text-kept', absent=('Running',))
         assert run('server', 'status')['pid'] != old_pid
         if sys.platform.startswith('linux'):
             assert not Path(f'/proc/{old_pid}').exists(), 'client did not reap old daemon'
@@ -155,7 +156,7 @@ def check(home):
         picker = terminal('resume')
         picker.wait('Up/Down select')
         picker.process.send_signal(signal.SIGTERM)
-        picker.wait('\x1b[?1049l')
+        picker.wait(absent=('Up/Down select',))
         assert picker.process.wait(timeout=3) == 0
         picker.check_restored()
         print('PASS: live stream, independent drafts, remote cancel, detach, replay, resize, Unicode and recovery')

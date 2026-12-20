@@ -69,12 +69,7 @@ impl State {
             lines.push(Line::new(Tone::Muted, tip));
         } else {
             let start = max_scroll - self.scroll_back;
-            lines.extend(
-                body.into_iter()
-                    .skip(start)
-                    .take(page)
-                    .map(|text| Line::new(Tone::Text, text)),
-            );
+            lines.extend(body.into_iter().skip(start).take(page));
         }
         if gap {
             lines.push(Line::default());
