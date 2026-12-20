@@ -119,14 +119,14 @@ def results(request):
 def check(h):
     file = h.root / 'notes.txt'
     command = 'printf "ran\\n" >> count; printf "shell-result"'
-    h.script = [[('write', {'path': file.name, 'content': 'first 内容'})],
-                [('write', {'path': file.name, 'content': 'second 内容'})],
+    h.script = [[('edit', {'path': file.name, 'content': 'first 内容'})],
+                [('edit', {'path': file.name, 'content': 'second 内容'})],
                 [('read', {'path': file.name}), ('read', {'path': '.'})],
                 [('shell', {'command': command})], 'complete']
     reply = h.run('ask', '--tools', 'full', 'test')
     assert reply['turn']['output'] == 'complete' and file.read_text() == 'second 内容'
     assert len(h.requests) == 5
-    assert names(h.requests[0]) == {'read', 'write', 'shell'}
+    assert names(h.requests[0]) == {'read', 'edit', 'shell'}
     messages = h.requests[-1]['messages']
     assert all(m['reasoning_content'] == PRIVATE for m in messages if m['role'] == 'assistant')
     contents = results(h.requests[-1])
@@ -141,7 +141,7 @@ def check(h):
     for db in h.profile.glob('sessions.sqlite3*'):
         assert PRIVATE.encode() not in db.read_bytes() and b'shell-result' not in db.read_bytes()
 
-    h.script = [[('shell', {'command': 'touch forbidden'}), ('write', {'path': 'bad', 'content': 'bad'})], 'denied']
+    h.script = [[('shell', {'command': 'touch forbidden'}), ('edit', {'path': 'bad', 'content': 'bad'})], 'denied']
     read = h.run('ask', '--tools', 'read', 'read only')
     assert all(s['status'] == 'failed' for s in read['turn']['tools'])
     assert names(h.requests[-1]) == {'read'}

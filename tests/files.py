@@ -1,16 +1,18 @@
-"""Exercise read/write/shell tools against a scripted loopback model.
+"""Exercise read/edit/shell tools against a scripted loopback model.
 
 Run: python3 -B tests/files.py target/debug/xh
 """
 import base64
 import json
+import sqlite3
 import struct
 import tempfile
 import zlib
 
+from terminal import Terminal
 from tools import Harness, names, results
 
-OLD_TOOLS = {'read_file', 'write_file', 'edit_file', 'list_files', 'grep_files'}
+OLD_TOOLS = {'read_file', 'write_file', 'edit_file', 'list_files', 'grep_files', 'write'}
 
 
 def png_bytes():
@@ -83,10 +85,10 @@ def check(h):
     start = len(h.requests)
     command = 'printf "ran\\n" > from-shell.txt; printf "shell-result"'
     h.script = [
-        [('write', {'path': 'created.txt', 'content': 'fresh 内容'})],
-        [('write', {'path': 'created.txt', 'content': 'replaced 内容'})],
+        [('edit', {'path': 'created.txt', 'content': 'fresh 内容'})],
+        [('edit', {'path': 'created.txt', 'content': 'replaced 内容'})],
         [('read', {'path': 'created.txt'})],
-        [('write', {'path': 'shots/inside.txt', 'content': 'inside'})],
+        [('edit', {'path': 'shots/inside.txt', 'content': 'inside'})],
         [('read', {'path': 'shots'})],
         [('read', {'path': 'pixel.png'})],
         [('shell', {'command': command})],
@@ -96,7 +98,8 @@ def check(h):
          ('edit_file', {'path': 'notes.txt', 'old_string': 'alpha', 'new_string': 'changed'}),
          ('list_files', {'path': '.'}),
          ('grep_files', {'pattern': 'alpha'}),
-         ('write', {'path': '.env', 'content': 'LEAK=1'}),
+         ('write', {'path': 'old-name.txt', 'content': 'no'}),
+         ('edit', {'path': '.env', 'content': 'LEAK=1'}),
          ('read', {'path': '.env'})],
         'complete',
     ]
@@ -111,18 +114,19 @@ def check(h):
     assert notes.read_text(encoding='utf-8') == 'alpha\nbeta\n'
     assert secret.read_text(encoding='utf-8') == 'SECRET_TOKEN=hidden\n'
     assert not (h.root / 'legacy.txt').exists()
+    assert not (h.root / 'old-name.txt').exists()
 
     advertised = names(reqs[0])
-    assert {'read', 'write', 'shell'} == advertised
+    assert {'read', 'edit', 'shell'} == advertised
     assert not advertised & OLD_TOOLS
 
     tool_names = [step['name'] for step in reply['turn']['tools']]
     assert tool_names == [
-        'write', 'write', 'read', 'write', 'read', 'read', 'shell', 'read',
-        'read_file', 'write_file', 'edit_file', 'list_files', 'grep_files', 'write', 'read',
+        'edit', 'edit', 'read', 'edit', 'read', 'read', 'shell', 'read',
+        'read_file', 'write_file', 'edit_file', 'list_files', 'grep_files', 'write', 'edit', 'read',
     ], tool_names
     statuses = [step['status'] for step in reply['turn']['tools']]
-    assert statuses == ['done'] * 8 + ['failed'] * 7, statuses
+    assert statuses == ['done'] * 8 + ['failed'] * 8, statuses
 
     created = results(reqs[3])[-1]
     assert isinstance(created, str) and 'replaced 内容' in created and 'fresh' not in created
@@ -136,8 +140,9 @@ def check(h):
     assert png_b64 not in pixel_text and 'data:image/png' not in pixel_text
     assert 'shell-result' in results(reqs[7])[-1]
     assert 'ran' in results(reqs[8])[-1]
-    denied = results(reqs[9])[-7:]
+    denied = results(reqs[9])[-8:]
     assert all(isinstance(c, str) and c.startswith('Tool error') for c in denied), denied
+    assert 'not enabled' in denied[5], denied
 
     assert png_b64 not in json.dumps(reply)
     assert png_b64 not in json.dumps(h.run('history', session))
@@ -151,7 +156,7 @@ def check(h):
 
     start = len(h.requests)
     h.script = [
-        [('write', {'path': 'denied.txt', 'content': 'no'}),
+        [('edit', {'path': 'denied.txt', 'content': 'no'}),
          ('shell', {'command': 'touch denied-shell'})],
         [('read', {'path': 'notes.txt'})],
         'read-only',
@@ -167,7 +172,8 @@ def check(h):
 
     start = len(h.requests)
     h.script = [
-        [('write', {'path': 'shots/write-mode.txt', 'content': 'wm'}),
+        [('edit', {'path': 'shots/write-mode.txt', 'content': 'wm'}),
+         ('write', {'path': 'shots/old-write.txt', 'content': 'no'}),
          ('read', {'path': 'shots'}),
          ('shell', {'command': 'touch denied-write-shell'})],
         'write-mode',
@@ -176,11 +182,19 @@ def check(h):
     reqs = h.requests[start:]
     assert len(reqs) == 2
     advertised = names(reqs[0])
-    assert {'read', 'write'} <= advertised and 'shell' not in advertised and not advertised & OLD_TOOLS
-    assert [step['status'] for step in reply['turn']['tools']] == ['done', 'done', 'failed']
+    assert advertised == {'read', 'edit'}
+    assert 'shell' not in advertised and not advertised & OLD_TOOLS
+    assert [step['name'] for step in reply['turn']['tools']] == ['edit', 'write', 'read', 'shell']
+    assert [step['status'] for step in reply['turn']['tools']] == ['done', 'failed', 'done', 'failed']
     assert (shots / 'write-mode.txt').read_text(encoding='utf-8') == 'wm'
-    assert 'write-mode.txt' in results(reqs[1])[1]
+    assert 'write-mode.txt' in results(reqs[1])[2]
+    assert not (shots / 'old-write.txt').exists()
     assert not (h.root / 'denied-write-shell').exists()
+    with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
+        row = db.execute(
+            'SELECT workspace FROM session_workspaces WHERE session=?', (reply['session'],)
+        ).fetchone()
+    assert row and json.loads(row[0])['mode'] == 'write', row
 
     start = len(h.requests)
     h.script = [[('read', {'path': 'pixel.png'})], 'saw-image']
@@ -199,9 +213,74 @@ def check(h):
     assert png_b64 not in json.dumps(h.run('history', image_session))
 
     assert_no_image_persisted(h, png_b64, raw_png)
-    print('PASS: read/write/shell tools, single-level directory, PNG image_url, privacy and permissions')
+    print('PASS: read/edit/shell tools, single-level directory, PNG image_url, privacy and permissions')
+
+
+def settings_write(h):
+    h.config['tools'] = 'write'
+    h.save()
+    start = len(h.requests)
+    try:
+        h.script = [[('write', {'path': 'old-settings.txt', 'content': 'no'}),
+                     ('edit', {'path': 'settings.txt', 'content': 'from settings'})], 'settings-ok']
+        reply = h.run('ask', 'settings write')
+        reqs = h.requests[start:]
+        assert len(reqs) == 2
+        assert names(reqs[0]) == {'read', 'edit'}
+        assert [s['name'] for s in reply['turn']['tools']] == ['write', 'edit']
+        assert [s['status'] for s in reply['turn']['tools']] == ['failed', 'done']
+        assert not (h.root / 'old-settings.txt').exists()
+        assert (h.root / 'settings.txt').read_text() == 'from settings'
+        with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
+            row = db.execute(
+                'SELECT workspace FROM session_workspaces WHERE session=?', (reply['session'],)
+            ).fetchone()
+        assert row and json.loads(row[0])['mode'] == 'write', row
+    finally:
+        h.config.pop('tools', None)
+        h.save()
+    print('PASS: settings.tools=write keeps the write permission name and enables edit')
+
+
+def historical_write(h):
+    h.script = [[('edit', {'path': 'history.txt', 'content': 'old content'})], 'history-done']
+    reply = h.run('ask', '--tools', 'write', 'historical')
+    sid = reply['session']
+    assert reply['turn']['tools'][0]['name'] == 'edit'
+    h.run('server', 'stop')
+    with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
+        row = db.execute(
+            'SELECT tools FROM turns WHERE session=? AND id=?', (sid, reply['turn']['id'])
+        ).fetchone()
+        steps = json.loads(row[0])
+        steps[0]['name'] = 'write'
+        db.execute(
+            'UPDATE turns SET tools=? WHERE session=? AND id=?',
+            (json.dumps(steps), sid, reply['turn']['id']),
+        )
+    assert h.run('history', sid)['turns'][0]['tools'][0]['name'] == 'write'
+    view = Terminal(h.env, 'attach', sid)
+    try:
+        view.wait('history-done', 'write', absent=('edit',))
+        view.detach()
+    finally:
+        view.close()
+    start = len(h.requests)
+    h.script = [[('write', {'path': 'history-old.txt', 'content': 'no'}),
+                 ('edit', {'path': 'history-new.txt', 'content': 'new'})], 'continued']
+    turn = h.run('ask', '--session', sid, 'continue')['turn']
+    reqs = h.requests[start:]
+    assert [s['name'] for s in turn['tools']] == ['write', 'edit']
+    assert [s['status'] for s in turn['tools']] == ['failed', 'done']
+    assert not (h.root / 'history-old.txt').exists()
+    assert (h.root / 'history-new.txt').read_text() == 'new'
+    tool_results = results(reqs[-1])[-2:]
+    assert tool_results[0].startswith('Tool error') and 'not enabled' in tool_results[0]
+    print('PASS: old sessions keep historical write name while new calls require edit')
 
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-files-') as tmp, Harness(tmp) as harness:
         check(harness)
+        settings_write(harness)
+        historical_write(harness)

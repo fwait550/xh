@@ -38,7 +38,7 @@ impl ToolDetails<'_> {
                 "skill",
                 args["skill"].as_str().unwrap_or_default().to_owned(),
             ),
-            "read" | "write" => {
+            "read" | "edit" | "write" => {
                 let path = match meta {
                     Some(Preview::Write { path, .. }) => path.as_str(),
                     _ => args["path"].as_str().unwrap_or_default(),
@@ -192,6 +192,7 @@ mod tests {
                 r#"{"query":"private"}"#,
                 "mcp docs/query",
             ),
+            ("edit", r#"{"path":"log","content":"private"}"#, "edit log"),
             ("write", r#"{"content":"private""#, "write"),
             ("shell", r#"{"command":"ls\u001b\n."}"#, "shell ls ."),
         ] {
@@ -212,6 +213,39 @@ mod tests {
                     assert!(!title.contains("private") && !title.chars().any(char::is_control));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn edit_and_historical_write_keep_names_and_preview_paths() {
+        let detail = Detail {
+            at: crate::protocol::Anchor::default(),
+            turn: "t".into(),
+            kind: crate::detail::Kind::Result(0),
+            preview: Some(Preview::Write {
+                path: "log".into(),
+                created: true,
+                lines: 2,
+                bytes: 9,
+            }),
+            text: "Wrote 9 bytes".into(),
+        };
+        for (tool, expected) in [("edit", "edit log"), ("write", "write log")] {
+            let card = ToolDetails {
+                input: Some(r#"{"path":"log","content":"private"}"#),
+                result: Some(&detail),
+            };
+            assert_eq!(card.heading(tool, ToolStatus::Done, 60).0, expected);
+            assert_eq!(
+                card.summary(tool, ToolStatus::Done),
+                ["Created · 2 lines · 9 bytes"]
+            );
+            assert!(
+                !card
+                    .heading(tool, ToolStatus::Done, 60)
+                    .0
+                    .contains("private")
+            );
         }
     }
 }

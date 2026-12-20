@@ -84,8 +84,8 @@ def other_tools(h):
     (h.root / 'icon.png').write_bytes(b'\x89PNG\r\n\x1a\nabc')
     h.script = [[('read', {'skill': 'demo'}), ('read', {'path': 'looks-like-list'}),
                  ('read', {'path': 'icon.png'}),
-                 ('write', {'path': 'log', 'content': 'hide-this\nsecond'}),
-                 ('write', {'path': 'log', 'content': 'replacement'}),
+                 ('edit', {'path': 'log', 'content': 'hide-this\nsecond'}),
+                 ('edit', {'path': 'log', 'content': 'replacement'}),
                  ('shell', {'command': 'seq 101 112'}),
                  ('shell', {'command': 'printf oops >&2; exit 7'})], 'all-finished']
     sid = h.run('new', '--tools', 'full')['session']
@@ -93,7 +93,7 @@ def other_tools(h):
     view = Terminal(h.env, 'attach', sid, size=(66, 96))
     try:
         view.wait('all-finished', 'skill demo', 'demo description', 'read looks-like-list',
-                  'read icon.png', 'image/png', 'write log', 'Created · 2 lines', 'Updated · 1 line',
+                  'read icon.png', 'image/png', 'edit log', 'Created · 2 lines', 'Updated · 1 line',
                   'shell seq 101 112', 'exit code: 7', 'failed',
                   absent=('file-looking.txt', 'hide-this', 'replacement', 'private-skill-body', '· done'))
         lines = [s.strip() for s in view.screen.text().splitlines()]

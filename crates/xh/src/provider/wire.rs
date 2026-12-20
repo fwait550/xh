@@ -316,7 +316,7 @@ mod tests {
     fn reject_truncated_and_malformed_calls_before_execution() {
         for (i, arguments) in [(usize::MAX, "{}"), (1, "{}"), (0, "[]"), (0, "{")] {
             let mut a = answer();
-            let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":i,"id":"a","function":{"name":"write","arguments":arguments}}]},"finish_reason":"tool_calls"}]});
+            let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":i,"id":"a","function":{"name":"edit","arguments":arguments}}]},"finish_reason":"tool_calls"}]});
             assert!(a.append(chunk.to_string().as_bytes(), true).is_err() || a.finish().is_err());
         }
         let mut a = answer();

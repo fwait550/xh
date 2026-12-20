@@ -817,6 +817,35 @@ mod tests {
         assert_eq!(safe_text("a\x1b[2J\r\u{9b}\n中"), "a�[2J��\n中");
     }
     #[test]
+    fn write_permission_name_stays_write() {
+        assert_eq!(ToolMode::Write.label(), "write");
+        assert_eq!(
+            serde_json::to_string(&ToolMode::Write).unwrap(),
+            "\"write\""
+        );
+        let mode: ToolMode = serde_json::from_str("\"write\"").unwrap();
+        assert_eq!(mode, ToolMode::Write);
+        let workspace = Workspace {
+            root: PathBuf::from("/tmp/project"),
+            mode: ToolMode::Write,
+            device: 1,
+            inode: 2,
+        };
+        let json = serde_json::to_value(&workspace).unwrap();
+        assert_eq!(json["mode"], "write");
+        let restored: Workspace = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.mode, ToolMode::Write);
+    }
+
+    #[test]
+    fn stored_write_tool_steps_keep_their_historical_name() {
+        let step: ToolStep =
+            serde_json::from_str(r#"{"index":0,"name":"write","status":"done"}"#).unwrap();
+        assert_eq!(step.name, "write");
+        assert_eq!(serde_json::to_value(&step).unwrap()["name"], "write");
+    }
+
+    #[test]
     fn model_context_window_is_optional_on_the_wire() {
         let plain: Model = serde_json::from_str(r#"{"id":"m","efforts":[]}"#).unwrap();
         assert_eq!(plain.context_window, None);

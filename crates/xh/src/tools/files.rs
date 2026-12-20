@@ -26,7 +26,7 @@ pub(crate) enum Output {
     Image { mime: &'static str, bytes: Vec<u8> },
 }
 
-pub(super) fn definitions(write: bool, delegate: bool, skills: bool) -> Vec<Value> {
+pub(super) fn definitions(can_edit: bool, delegate: bool, skills: bool) -> Vec<Value> {
     let path = json!({"type":"string","description":"Workspace-relative path"});
     let mut properties = json!({"path":path,"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}});
     let mut description = String::from(
@@ -48,9 +48,9 @@ pub(super) fn definitions(write: bool, delegate: bool, skills: bool) -> Vec<Valu
         properties,
         if delegate || skills { &[] } else { &["path"] },
     )];
-    if write {
+    if can_edit {
         tools.push(function(
-            "write",
+            "edit",
             "Create or replace a UTF-8 file, creating missing parent directories.",
             json!({"path":path,"content":{"type":"string"}}),
             &["path", "content"],
@@ -72,7 +72,7 @@ enum Request {
         start_line: Option<usize>,
         end_line: Option<usize>,
     },
-    Write {
+    Edit {
         path: String,
         content: String,
     },
@@ -229,7 +229,7 @@ fn read(file: &File, directory: bool, start: usize, end: usize) -> Result<Output
     Ok(Output::Text(page(text.lines(), start, end)?))
 }
 
-fn write(
+fn write_file(
     parent: &File,
     name: &str,
     content: &str,
@@ -295,14 +295,14 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output>
     let request: Request = serde_json::from_value(json!({"name":name,"args":args}))
         .context("invalid file tool arguments")?;
     let path = match &request {
-        Request::Read { path, .. } | Request::Write { path, .. } => path.as_str(),
+        Request::Read { path, .. } | Request::Edit { path, .. } => path.as_str(),
     };
     let mut parts = components(path)?;
     let leaf = parts.pop();
-    let write_mode = matches!(request, Request::Write { .. });
+    let edit_mode = matches!(request, Request::Edit { .. });
     let mut dir = ws.open_root()?;
     for part in &parts {
-        if write_mode {
+        if edit_mode {
             match fs::mkdirat(&dir, *part, Mode::from_raw_mode(0o755)) {
                 Ok(()) | Err(rustix::io::Errno::EXIST) => (),
                 Err(e) => return Err(e.into()),
@@ -312,7 +312,7 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output>
     }
 
     match &request {
-        Request::Write { content, .. } => {
+        Request::Edit { content, .. } => {
             let leaf = leaf.context("file path required")?;
             let _lock = EditLock::acquire(&dir)?;
             let previous = match fs::statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
@@ -324,7 +324,7 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output>
                 ensure!(meta.is_file(), "expected an existing regular file");
             }
             let created = previous.is_none();
-            let result = write(&dir, leaf, content, previous)?;
+            let result = write_file(&dir, leaf, content, previous)?;
             Ok(Output::Annotated(
                 result,
                 Preview::Write {
@@ -424,7 +424,7 @@ mod tests {
         assert_eq!(
             run(
                 &ws,
-                "write",
+                "edit",
                 json!({"path":"dir/note","content":"first\n第二行\nlast"})
             )?,
             Output::Annotated(
@@ -453,7 +453,7 @@ mod tests {
             .is_err()
         );
         let many: String = (1..=201).map(|i| format!("line{i}\n")).collect();
-        run(&ws, "write", json!({"path":"many","content":many}))?;
+        run(&ws, "edit", json!({"path":"many","content":many}))?;
         let page = text(run(&ws, "read", json!({"path":"many"}))?);
         assert!(page.contains("200\tline200"));
         assert!(!page.contains("line201"));
@@ -480,7 +480,7 @@ mod tests {
             "1\tdir/\n2\tmany\n"
         );
 
-        for name in ["list_files", "grep_files", "edit_file"] {
+        for name in ["write", "list_files", "grep_files", "edit_file"] {
             assert!(run(&ws, name, json!({})).is_err());
         }
         assert!(run(&ws, "read", json!({"path":"dir","extra":1})).is_err());
@@ -500,7 +500,7 @@ mod tests {
             "note_link",
         ] {
             assert!(run(&ws, "read", json!({"path":path})).is_err());
-            assert!(run(&ws, "write", json!({"path":path,"content":"bad"})).is_err());
+            assert!(run(&ws, "edit", json!({"path":path,"content":"bad"})).is_err());
         }
         assert_eq!(
             text(run(&ws, "read", json!({"path":"."}))?),
@@ -543,11 +543,25 @@ mod tests {
     }
 
     #[test]
-    fn write_is_atomic_preserves_mode_and_rejects_concurrent_changes() -> Result<()> {
+    fn definitions_expose_edit_not_write() -> Result<()> {
+        let names = |can_edit| {
+            definitions(can_edit, false, false)
+                .into_iter()
+                .filter_map(|d| d["function"]["name"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(false), ["read"]);
+        assert_eq!(names(true), ["read", "edit"]);
+        assert!(!names(true).iter().any(|name| name == "write"));
+        Ok(())
+    }
+
+    #[test]
+    fn edit_is_atomic_preserves_mode_and_rejects_concurrent_changes() -> Result<()> {
         let (_tmp, ws) = setup(ToolMode::Write)?;
         let root = &ws.root;
         assert_eq!(
-            run(&ws, "write", json!({"path":"dir/note","content":"first"}))?,
+            run(&ws, "edit", json!({"path":"dir/note","content":"first"}))?,
             Output::Annotated(
                 "Wrote 5 bytes".into(),
                 Preview::Write {
@@ -565,7 +579,7 @@ mod tests {
             std::fs::Permissions::from_mode(0o640),
         )?;
         assert!(matches!(
-            run(&ws, "write", json!({"path":"dir/note","content":"second"}))?,
+            run(&ws, "edit", json!({"path":"dir/note","content":"second"}))?,
             Output::Annotated(
                 _,
                 Preview::Write {
@@ -587,31 +601,41 @@ mod tests {
         assert!(
             run(
                 &ws,
-                "write",
+                "edit",
                 json!({"path":"dir/note","content":"x".repeat(MAX_FILE as usize + 1)})
             )
             .is_err()
         );
-        assert!(run(&ws, "write", json!({"path":"dir/note","content":"a\u{0}b"})).is_err());
+        assert!(run(&ws, "edit", json!({"path":"dir/note","content":"a\u{0}b"})).is_err());
         assert_eq!(std::fs::read_to_string(root.join("dir/note"))?, "second");
-        assert!(run(&ws, "write", json!({"path":".","content":"x"})).is_err());
-        assert!(run(&ws, "write", json!({"path":"dir","content":"x"})).is_err());
+        assert!(run(&ws, "edit", json!({"path":".","content":"x"})).is_err());
+        assert!(run(&ws, "edit", json!({"path":"dir","content":"x"})).is_err());
 
         let dir = ws.open_root()?;
         let parent = open(&dir, "dir", true)?;
         let before = std::fs::metadata(root.join("dir/note"))?;
         std::fs::write(root.join("dir/note"), "changed elsewhere")?;
-        assert!(write(&parent, "note", "lost", Some(before)).is_err());
+        assert!(write_file(&parent, "note", "lost", Some(before)).is_err());
         assert_eq!(
             std::fs::read_to_string(root.join("dir/note"))?,
             "changed elsewhere"
         );
-        assert!(write(&parent, "note", "clobber", None).is_err());
+        assert!(write_file(&parent, "note", "clobber", None).is_err());
         assert_eq!(
             std::fs::read_to_string(root.join("dir/note"))?,
             "changed elsewhere"
         );
         assert!(no_temp(&root.join("dir"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn old_write_name_is_rejected_without_touching_files() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Write)?;
+        let error = run(&ws, "write", json!({"path":"old.txt","content":"no"}))
+            .expect_err("old write name must fail");
+        assert!(error.to_string().contains("invalid file tool arguments"));
+        assert!(!ws.root.join("old.txt").exists());
         Ok(())
     }
 }
