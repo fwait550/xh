@@ -11,7 +11,6 @@ use tokio::sync::{Mutex, oneshot, watch};
 
 pub(crate) const MAX_OPEN: usize = 256;
 const MAX_WAITING: usize = 64;
-const HISTORY_BYTES: usize = 128 * 1024;
 
 struct Member {
     feed: Feed,
@@ -240,20 +239,8 @@ impl Ticket {
     pub fn start(&self, previous: &[(String, String)], task: &str) -> Run {
         self.feed.start(&self.key, previous, task)
     }
-    pub async fn save(self, mut history: Vec<(String, String)>) -> Result<()> {
-        let mut remaining = HISTORY_BYTES;
-        let keep = history
-            .iter()
-            .rev()
-            .take_while(|(a, b)| {
-                let Some(left) = remaining.checked_sub(a.len() + b.len()) else {
-                    return false;
-                };
-                remaining = left;
-                true
-            })
-            .count();
-        history.drain(..history.len() - keep);
+    /// Save every completed exchange. Only the viewer paginates these pairs.
+    pub async fn save(self, history: Vec<(String, String)>) -> Result<()> {
         let key = self.key.clone();
         let stop = self.stop;
         self.store
@@ -276,6 +263,34 @@ impl Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn worker_history_survives_the_old_byte_limit_and_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state");
+        let expected: Vec<_> = (0..8)
+            .map(|n| (format!("task {n}"), "x".repeat(24 * 1024)))
+            .collect();
+        {
+            let db = Store::open(path.clone()).await?;
+            db.create("s", "example", None, None, None).await?;
+            let roster = Roster::load(&db, "s").await?;
+            roster
+                .reserve("worker", None, "default")
+                .await?
+                .save(expected.clone())
+                .await?;
+        }
+        let db = Store::open(path).await?;
+        let roster = Roster::load(&db, "s").await?;
+        let saved = roster
+            .reserve("worker", None, "default")
+            .await?
+            .history()
+            .await?;
+        assert_eq!(saved.len(), expected.len());
+        assert!(saved == expected);
+        Ok(())
+    }
     #[tokio::test]
     async fn limits_count_open_names_and_current_backlog_only() -> Result<()> {
         let dir = tempfile::tempdir()?;
