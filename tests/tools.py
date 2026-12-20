@@ -33,7 +33,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b'data: ' + json.dumps(event, ensure_ascii=False).encode() + b'\n\n')
 
         try:
-            response = app.script.pop(0)
+            response = app.script(body) if callable(app.script) else app.script.pop(0)
             if isinstance(response, str):
                 emit({'content': response}, 'stop')
             else:

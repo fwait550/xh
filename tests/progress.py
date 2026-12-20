@@ -11,28 +11,32 @@ from tools import Harness, names, results
 
 def parallel(h):
     barrier = threading.Barrier(2)
-    returned = threading.Event()
+    sid = h.run('new', '--tools', 'read')['session']
 
-    class Batch:
-        def pop(self, index):
-            body = h.requests[-1]
-            text = body['messages'][-1]['content']
-            if text == 'parent':
-                return [('subagent', {'task': 'first'}), ('subagent', {'task': 'second'})]
-            if text in ('first', 'second'):
-                assert body['reasoning_effort'] == 'persistent'
-                assert 'subagent' not in names(body)
-                barrier.wait(timeout=5)
-                if text == 'first':
-                    assert returned.wait(5)
-                else:
-                    returned.set()
-                return text + '-reply'
-            assert results(body) == ['first-reply', 'second-reply']
-            return 'parallel-ok'
+    def respond(body):
+        text = body['messages'][-1]['content']
+        if text == 'parent':
+            return [('subagent', {'task': 'first'}), ('subagent', {'task': 'second'})]
+        if text in ('first', 'second'):
+            assert body['reasoning_effort'] == 'persistent'
+            assert 'subagent' not in names(body)
+            barrier.wait(timeout=5)
+            if text == 'first':
+                # Require the second reply to commit before sending the first.
+                end = time.monotonic() + 5
+                while True:
+                    steps = h.run('history', sid)['turns'][0]['tools']
+                    assert steps[0]['status'] == 'running'
+                    if steps[1]['status'] == 'done':
+                        break
+                    assert time.monotonic() < end, 'second child did not finish'
+                    time.sleep(0.01)
+            return text + '-reply'
+        assert results(body) == ['first-reply', 'second-reply']
+        return 'parallel-ok'
 
-    h.script = Batch()
-    pair = h.run('ask', '--tools', 'read', 'parent')['turn']
+    h.script = respond
+    pair = h.run('ask', '--session', sid, 'parent')['turn']
     assert pair['output'] == 'parallel-ok' and len(h.requests) == 4
     assert len(pair['tools']) == 2 and all(t['status'] == 'done' for t in pair['tools'])
 
