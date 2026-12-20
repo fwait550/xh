@@ -5,6 +5,7 @@ Build first, then run `python3 tests/terminal.py [path/to/xh]`.
 import json
 import os
 import pty
+import re
 import select
 import signal
 import shutil
@@ -35,7 +36,7 @@ class Terminal:
             if not select.select([self.fd], [], [], max(0, deadline-time.monotonic()))[0]:
                 raise AssertionError(f'missing {marker!r}, recent output {self.seen[-1000:]!r}')
             chunk = os.read(self.fd, 65536)
-            self.buffer += chunk
+            self.buffer = re.sub(rb"\x1b\[[0-9;]*m", b"", self.buffer + chunk)
             self.seen += chunk
         self.buffer = self.buffer.split(wanted, 1)[1]
 
@@ -75,22 +76,22 @@ def check(home):
 
     try:
         a = terminal('new', '--title', 'shared-demo')
-        a.wait('conn 1')
+        a.wait('1 connected')
         session, = run('sessions')['sessions']
         sid = session['id']
         b = terminal('resume')
         b.wait('shared-demo')
         b.send('\r')
-        b.wait('conn 2')
-        a.wait('conn 2')
+        b.wait('2 connected')
+        a.wait('2 connected')
         b.send('local-draft')
-        b.wait('> local-draft')
+        b.wait('› local-draft')
         a.send('first-task-streaming\r')
         for view in [a, b]:
             view.wait('[running] you: first-task-streaming')
             view.wait('xh: fir')
         assert b'local-draft' not in a.seen
-        assert b'> local-draft' in b.seen
+        assert b'local-draft' in b.seen
         b.send('\x15second-task\r')
         a.wait('[queued] you: second-task')
         b.send('\x03')
@@ -98,7 +99,7 @@ def check(home):
             view.wait('[cancelled] you: first-task-streaming')
             view.wait('[running] you: second-task')
         a.detach()
-        b.wait('conn 1')
+        b.wait('1 connected')
         b.detach()
         # With no watchers, the accepted turn still has to complete exactly once.
         deadline = time.monotonic() + 6
@@ -121,7 +122,7 @@ def check(home):
             termios.tcsetwinsize(c.slave, (12, width))
             c.process.send_signal(signal.SIGWINCH)
             c.send(f'\x15你好{width}')
-            c.wait(f'> 你好{width}')
+            c.wait(f'› 你好{width}')
         c.send('\x15你好\r')
         c.wait('[completed] you: 你好')
         c.detach()
@@ -132,11 +133,11 @@ def check(home):
         binary = Path(home) / 'xh'
         shutil.copy2(BINARY, binary)
         d = terminal('resume', sid, binary=binary)
-        d.wait('conn 1')
+        d.wait('1 connected')
         d.send('interrupted-work\r')
         d.wait('xh: inter')
         d.send('private-text')
-        d.wait('> private-text')
+        d.wait('› private-text')
         replacement = Path(home) / 'next'
         shutil.copy2(BINARY, replacement)
         os.replace(replacement, binary)
@@ -144,7 +145,7 @@ def check(home):
         os.kill(old_pid, signal.SIGKILL)
         d.wait('[interrupted] you: interrupted-work')
         d.send('-kept')
-        d.wait('> private-text-kept')
+        d.wait('› private-text-kept')
         d.send('\r')
         d.wait('[completed] you: private-text-kept')
         assert run('server', 'status')['pid'] != old_pid

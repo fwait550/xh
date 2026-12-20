@@ -1,4 +1,8 @@
+mod chat;
+mod line;
+
 use futures_core::Stream;
+use line::{Line, Palette, Tone};
 use std::future::poll_fn;
 use std::io::{self, IsTerminal, Write};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -180,129 +184,6 @@ impl State {
             Some(Action::Redraw)
         }
     }
-
-    fn frame(
-        &mut self,
-        snapshot: &Snapshot,
-        connected: usize,
-        notice: &str,
-        width: usize,
-        height: usize,
-    ) -> Frame {
-        let editor = &self.editor;
-        let width = width.max(1);
-        let height = height.max(1);
-
-        let header_h = usize::from(height >= 2);
-        let footer_h = usize::from(height >= 4);
-        let status_h = usize::from(height >= 5);
-        let notice_h = usize::from(height >= 6);
-        let fixed = header_h + footer_h + status_h + notice_h;
-        let remaining = height - fixed;
-
-        let composer_prefix = if width >= 4 { "> " } else { "" };
-        let composer_cont = if width >= 4 { "  " } else { "" };
-        let prefix_width = UnicodeWidthStr::width(composer_prefix);
-        let content_width = width.saturating_sub(prefix_width).max(1);
-        let draft = layout_draft(&editor.text, editor.cursor, content_width);
-        let desired_composer = draft.lines.len().clamp(1, MAX_COMPOSER_LINES);
-        let composer_h = desired_composer
-            .min(remaining.saturating_sub(1).max(1))
-            .min(remaining);
-        let body_h = remaining - composer_h;
-
-        let transcript = transcript_lines(snapshot, width);
-        let total = transcript.len();
-        let max_scroll = if body_h == 0 {
-            0
-        } else {
-            total.saturating_sub(body_h)
-        };
-        // A reader browsing older rows stays anchored at the top of their
-        // viewport. A reader at the bottom continues to follow new output.
-        let scroll_back = if self.scroll_back == 0 {
-            0
-        } else {
-            max_scroll.saturating_sub(self.max_scroll.saturating_sub(self.scroll_back))
-        };
-
-        let mut rows: Vec<String> = Vec::with_capacity(height);
-
-        if header_h > 0 {
-            rows.push(header_line(snapshot, connected, width));
-        }
-
-        if body_h > 0 {
-            let visible = total.min(body_h);
-            let start = total.saturating_sub(visible + scroll_back);
-            for _ in 0..(body_h - visible) {
-                rows.push(String::new());
-            }
-            for line in transcript.iter().skip(start).take(visible) {
-                rows.push(truncate_line(line, width));
-            }
-        }
-
-        if status_h > 0 {
-            rows.push(status_line(snapshot, width, scroll_back, max_scroll));
-        }
-
-        if notice_h > 0 {
-            let text = if editor.limit_hit {
-                format!(
-                    "Input clipped at {MAX_PROMPT_BYTES} bytes. Edit before sending or Ctrl+U to clear."
-                )
-            } else {
-                sanitize_inline(notice)
-            };
-            rows.push(truncate_line(&text, width));
-        }
-
-        let window_start = if draft.lines.len() <= composer_h {
-            0
-        } else {
-            draft
-                .cursor_line
-                .saturating_sub(composer_h.saturating_sub(1))
-                .min(draft.lines.len() - composer_h)
-        };
-        let composer_row = rows.len();
-        let mut cursor = None;
-        for i in 0..composer_h {
-            let index = window_start + i;
-            let prefix = if i == 0 {
-                composer_prefix
-            } else {
-                composer_cont
-            };
-            let line = draft.lines.get(index).map(String::as_str).unwrap_or("");
-            rows.push(truncate_line(&format!("{prefix}{line}"), width));
-            if index == draft.cursor_line {
-                let col = (UnicodeWidthStr::width(prefix) + draft.cursor_col).min(width - 1);
-                cursor = Some((col as u16, (composer_row + i) as u16));
-            }
-        }
-        if cursor.is_none() && composer_h > 0 {
-            cursor = Some((0, (composer_row + composer_h - 1) as u16));
-        }
-
-        if footer_h > 0 {
-            rows.push(footer_line(width));
-        }
-
-        while rows.len() < height {
-            rows.push(String::new());
-        }
-        rows.truncate(height);
-
-        self.scroll_back = scroll_back;
-        self.max_scroll = max_scroll;
-        self.page = body_h.max(1);
-        Frame {
-            lines: rows,
-            cursor,
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -447,7 +328,8 @@ fn sanitize_input(raw: &str) -> String {
 struct Screen {
     stdout: io::Stdout,
     events: EventStream,
-    previous: Vec<String>,
+    previous: Vec<Line>,
+    palette: Palette,
     terminate: Signal,
     hangup: Signal,
 }
@@ -464,6 +346,7 @@ impl Screen {
             stdout: io::stdout(),
             events: EventStream::new(),
             previous: Vec::new(),
+            palette: Palette::detect(),
             terminate,
             hangup,
         };
@@ -500,7 +383,7 @@ impl Screen {
                 continue;
             }
             crossterm::queue!(out, MoveTo(0, row as u16), Clear(ClearType::UntilNewLine))?;
-            out.extend_from_slice(line.as_bytes());
+            line.write(&mut out, self.palette);
         }
         match frame.cursor {
             Some((col, row)) => crossterm::queue!(out, MoveTo(col, row), Show)?,
@@ -537,52 +420,8 @@ fn terminal_size() -> (usize, usize) {
 }
 
 struct Frame {
-    lines: Vec<String>,
+    lines: Vec<Line>,
     cursor: Option<(u16, u16)>,
-}
-
-fn header_line(snapshot: &Snapshot, connected: usize, width: usize) -> String {
-    truncate_line(
-        &format!(
-            "xh | mode simulated | conn {connected} | session {} | seq {} | title {}",
-            sanitize_inline(&snapshot.id),
-            snapshot.seq,
-            sanitize_inline(&snapshot.title),
-        ),
-        width,
-    )
-}
-
-fn status_line(snapshot: &Snapshot, width: usize, scroll_back: usize, max_scroll: usize) -> String {
-    let mut queued = 0usize;
-    let mut running = 0usize;
-    let mut completed = 0usize;
-    let mut cancelled = 0usize;
-    let mut interrupted = 0usize;
-    for turn in &snapshot.turns {
-        match turn.status {
-            Status::Queued => queued += 1,
-            Status::Running => running += 1,
-            Status::Completed => completed += 1,
-            Status::Cancelled => cancelled += 1,
-            Status::Interrupted => interrupted += 1,
-        }
-    }
-    let mut line = format!(
-        "tasks {} | queued {queued} running {running} completed {completed} cancelled {cancelled} interrupted {interrupted}",
-        snapshot.turns.len()
-    );
-    if scroll_back > 0 {
-        line = format!("scroll {scroll_back}/{max_scroll} | {line}");
-    }
-    truncate_line(&line, width)
-}
-
-fn footer_line(width: usize) -> String {
-    truncate_line(
-        "Enter send | Ctrl+C cancel | Ctrl+D detach | PgUp/PgDn scroll | /cancel /detach",
-        width,
-    )
 }
 
 fn transcript_lines(snapshot: &Snapshot, width: usize) -> Vec<String> {
@@ -994,7 +833,7 @@ fn render_pick(sessions: &[Summary], selected: usize, width: usize, height: usiz
     }
     rows.truncate(height);
     Frame {
-        lines: rows,
+        lines: rows.into_iter().map(|s| Line::new(Tone::Text, s)).collect(),
         cursor: None,
     }
 }
@@ -1050,14 +889,21 @@ mod tests {
         }
     }
 
+    impl Frame {
+        fn text(&self) -> String {
+            self.lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
+
     fn assert_frame_safe(frame: &Frame, width: usize, height: usize) {
         assert_eq!(frame.lines.len(), height);
         for line in &frame.lines {
-            assert!(
-                UnicodeWidthStr::width(line.as_str()) <= width,
-                "line {line:?} exceeds width {width}"
-            );
-            assert!(!line.chars().any(|c| c.is_control()), "line {line:?}");
+            assert!(line.width() <= width, "line {line:?} exceeds width {width}");
+            assert!(!line.text.chars().any(|c| c.is_control()), "line {line:?}");
         }
         if let Some((col, row)) = frame.cursor {
             assert!((col as usize) < width);
@@ -1277,7 +1123,53 @@ mod tests {
     }
 
     #[test]
-    fn frame_shows_conversation_status_counts_and_cursor() {
+    fn empty_session_gives_the_title_priority_over_diagnostics() {
+        let snap = Snapshot {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            title: "Review the parser".into(),
+            seq: 0,
+            turns: vec![],
+        };
+        let mut state = State::default();
+        let frame = state.frame(&snap, 2, "", 80, 24);
+        assert_frame_safe(&frame, 80, 24);
+        let text = frame.text();
+        assert!(text.contains("Review the parser"));
+        assert!(text.contains("2 connected"));
+        assert!(text.contains("Simulated"));
+        assert!(text.contains("Type a message"));
+        assert!(!text.contains(&snap.id));
+        assert!(!text.contains("seq 0") && !text.contains("queued 0"));
+        assert!(
+            frame.cursor.unwrap().1 < 12,
+            "keep the first prompt near the title"
+        );
+    }
+
+    #[test]
+    fn composer_survives_short_windows_and_long_titles() {
+        let mut state = State::default();
+        let mut snap = snapshot(vec![turn("a", "prompt", "response", Status::Running)]);
+        snap.title = "会话".repeat(40);
+        state.editor.restore("多行输入\nsecond line".into());
+        for height in 1..=18 {
+            for width in [1, 3, 7, 8, 14, 20, 32, 47, 48, 60, 80, 120] {
+                for notice in ["", "Unable to send"] {
+                    let frame = state.frame(&snap, 12, notice, width, height);
+                    assert_frame_safe(&frame, width, height);
+                    assert!(frame.cursor.is_some());
+                    if width >= 32 && height >= 6 {
+                        assert!(frame.text().contains("12 connected"));
+                        assert!(frame.text().contains("second line"));
+                        assert!(frame.text().contains(notice));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frame_shows_chat_running_queue_notice_and_cursor() {
         let snap = Snapshot {
             id: "sess-42".to_string(),
             title: "demo".to_string(),
@@ -1290,29 +1182,28 @@ mod tests {
         };
         let mut state = State::default();
         state.editor.restore("abc".to_string());
-        let frame = state.frame(&snap, 3, "notice here", 80, 12);
-        assert_frame_safe(&frame, 80, 12);
-        let joined = frame.lines.join("\n");
-        assert!(joined.contains("session sess-42"));
-        assert!(joined.contains("conn 3"));
-        assert!(joined.contains("mode simulated"));
-        assert!(joined.contains("title demo"));
-        assert!(joined.contains("seq 9"));
-        assert!(joined.contains("tasks 3"));
-        assert!(joined.contains("queued 1"));
-        assert!(joined.contains("running 1"));
-        assert!(joined.contains("completed 1"));
-        assert!(joined.contains("cancelled 0"));
-        assert!(joined.contains("interrupted 0"));
+        let frame = state.frame(&snap, 3, "notice here", 80, 16);
+        assert_frame_safe(&frame, 80, 16);
+        let joined = frame.text();
+        assert!(joined.contains("sess-42"));
+        assert!(joined.contains("3 connected"));
+        assert!(joined.contains("Simulated"));
+        assert!(joined.contains("demo"));
+        assert!(joined.contains("3 turns"));
+        assert!(joined.contains("Running · 1 queued"));
+        assert!(!joined.contains("cancelled 0"));
         assert!(joined.contains("[completed] you: first prompt"));
         assert!(joined.contains("  xh: first output"));
         assert!(joined.contains("[running] you: second prompt"));
         assert!(joined.contains("  xh: working..."));
         assert!(joined.contains("[queued] you: third prompt"));
         assert!(joined.contains("notice here"));
-        assert!(joined.contains("> abc"));
-        assert!(joined.contains("Enter send"));
-        assert_eq!(frame.cursor, Some((5, 10)));
+        assert!(joined.contains("› abc"));
+        assert!(joined.contains("Enter queue"));
+        assert!(joined.contains("Ctrl+C cancel"));
+        let (col, row) = frame.cursor.unwrap();
+        assert_eq!(col, 6);
+        assert_eq!(frame.lines[row as usize].text, " › abc");
     }
 
     #[test]
@@ -1325,9 +1216,9 @@ mod tests {
         };
         let mut state = State::default();
         let frame = state.frame(&sim, 0, "", 80, 6);
-        let joined = frame.lines.join("\n");
-        assert!(joined.contains("mode simulated"));
-        assert!(joined.contains("session sim-1"));
+        let joined = frame.text();
+        assert!(joined.contains("Simulated"));
+        assert!(joined.contains("模拟模式"));
 
         let live = Snapshot {
             id: "abc".to_string(),
@@ -1336,7 +1227,7 @@ mod tests {
             turns: Vec::new(),
         };
         let frame = state.frame(&live, 0, "", 80, 6);
-        assert!(frame.lines.join("\n").contains("mode simulated"));
+        assert!(frame.text().contains("Simulated"));
     }
 
     #[test]
@@ -1357,7 +1248,7 @@ mod tests {
         state.editor.restore("draft\x1b[2J".to_string());
         let frame = state.frame(&snap, 1, &format!("notice {evil}"), 40, 12);
         assert_frame_safe(&frame, 40, 12);
-        let joined = frame.lines.join("\n");
+        let joined = frame.text();
         assert!(joined.contains("RED"));
         assert!(!joined.contains('\x1b'));
         assert!(!joined.contains('\x07'));
@@ -1371,7 +1262,7 @@ mod tests {
         let mut state = State::default();
         let frame = state.frame(&snap, 0, "", 20, 20);
         assert_frame_safe(&frame, 20, 20);
-        assert!(frame.lines.join("\n").contains("..."));
+        assert!(frame.text().contains("..."));
     }
 
     #[test]
@@ -1413,16 +1304,16 @@ mod tests {
         let snap = snapshot(turns);
         let mut state = State::default();
         let bottom = state.frame(&snap, 0, "", 50, 10);
-        let bottom_text = bottom.lines.join("\n");
+        let bottom_text = bottom.text();
         assert!(bottom_text.contains("prompt 4"));
         assert!(!bottom_text.contains("prompt 0"));
         assert_eq!(state.max_scroll, 5);
 
         state.scroll_back = state.max_scroll;
         let top = state.frame(&snap, 0, "", 50, 10);
-        let top_text = top.lines.join("\n");
+        let top_text = top.text();
         assert!(top_text.contains("prompt 0"));
-        assert!(top_text.contains("scroll 5/5"));
+        assert!(top_text.contains("↑ 5/5"));
 
         let mut newer = snap.clone();
         newer
@@ -1432,7 +1323,7 @@ mod tests {
         assert_eq!(top.lines[1..6], unchanged.lines[1..6]);
         let mut other = State::default();
         let bottom = other.frame(&newer, 2, "", 50, 10);
-        assert!(bottom.lines.join("\n").contains("new reply"));
+        assert!(bottom.text().contains("new reply"));
     }
 
     #[test]
@@ -1442,12 +1333,17 @@ mod tests {
         state.editor.restore("a".repeat(200));
         let frame = state.frame(&snap, 0, "", 20, 20);
         assert_frame_safe(&frame, 20, 20);
-        assert_eq!(frame.cursor, Some((4, 18)));
+        let (col, row) = frame.cursor.unwrap();
+        assert_eq!(col, 16);
+        assert!(frame.lines[row as usize].text.ends_with(&"a".repeat(13)));
+        assert!(frame.text().contains(" ↑ "));
 
         state.editor.restore("ab\ncd".to_string());
         let frame = state.frame(&snap, 0, "", 20, 10);
         assert_frame_safe(&frame, 20, 10);
-        assert_eq!(frame.cursor, Some((4, 8)));
+        let (col, row) = frame.cursor.unwrap();
+        assert_eq!(col, 5);
+        assert_eq!(frame.lines[row as usize].text, "   cd");
     }
 
     #[test]
@@ -1527,7 +1423,7 @@ mod tests {
         let frame = render_pick(&sessions, 1, 80, 8);
         assert_frame_safe(&frame, 80, 8);
         assert!(frame.cursor.is_none());
-        let joined = frame.lines.join("\n");
+        let joined = frame.text();
         assert!(joined.contains("xh sessions (2)"));
         assert!(joined.contains("first"));
         assert!(joined.contains("second[31m"));
@@ -1545,6 +1441,6 @@ mod tests {
         }
         let empty = render_pick(&[], 0, 20, 5);
         assert_frame_safe(&empty, 20, 5);
-        assert!(empty.lines.join("\n").contains("(no sessions)"));
+        assert!(empty.text().contains("(no sessions)"));
     }
 }

@@ -249,7 +249,8 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
                         id: turn.id.clone(),
                     };
                     notice = match rpc(profile, req, true).await {
-                        Ok(Reply::Turn { turn, .. }) => format!("Turn {} {}", turn.id, turn.status),
+                        // The shared transcript already shows the result to every client.
+                        Ok(Reply::Turn { .. }) => String::new(),
                         Ok(_) => "Unexpected reply".into(),
                         Err(error) => format!("{error:#}"),
                     };
