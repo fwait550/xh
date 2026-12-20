@@ -14,6 +14,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod edit_diff;
+
 const MAX_FILE: u64 = 1024 * 1024;
 const MAX_TEXT: usize = 48 * 1024;
 const MAX_ENTRIES: usize = 4000;
@@ -266,6 +268,20 @@ fn read(file: &File, directory: bool, start: usize, end: usize) -> Result<Output
     Ok(Output::Text(page(text.lines(), start, end)?))
 }
 
+fn preview_text(file: &File) -> Option<String> {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE {
+        return None;
+    }
+    let mut data = Vec::new();
+    let mut reader = file.take(MAX_FILE + 1);
+    reader.read_to_end(&mut data).ok()?;
+    if data.len() as u64 > MAX_FILE || data.contains(&0) {
+        return None;
+    }
+    String::from_utf8(data).ok()
+}
+
 fn write_file(
     parent: &File,
     name: &str,
@@ -352,16 +368,21 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output>
         Request::Edit { content, .. } => {
             let leaf = leaf.context("file path required")?;
             let _lock = EditLock::acquire(&dir)?;
-            let previous = match fs::statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            let previous_file = match fs::statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
                 Err(rustix::io::Errno::NOENT) => None,
                 Err(e) => return Err(e.into()),
-                Ok(_) => Some(open(&dir, leaf, false)?.metadata()?),
+                Ok(_) => Some(open(&dir, leaf, false)?),
             };
+            let previous = previous_file.as_ref().map(File::metadata).transpose()?;
             if let Some(meta) = &previous {
                 ensure!(meta.is_file(), "expected an existing regular file");
             }
             let created = previous.is_none();
+            // Best-effort preview only: an unreadable, binary, or oversized old
+            // file never blocks the edit and simply leaves diff metadata absent.
+            let before = previous_file.as_ref().and_then(preview_text);
             let result = write_file(&dir, leaf, content, previous)?;
+            let diff = edit_diff::build(created, before.as_deref(), content);
             Ok(Output::Annotated(
                 result,
                 Preview::Write {
@@ -369,6 +390,7 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output>
                     created,
                     lines: content.lines().count(),
                     bytes: content.len(),
+                    diff,
                 },
             ))
         }
@@ -470,7 +492,8 @@ mod tests {
                     path: "dir/note".into(),
                     created: true,
                     lines: 3,
-                    bytes: 20
+                    bytes: 20,
+                    diff: Some(edit_diff::build(true, None, "first\n第二行\nlast").unwrap()),
                 }
             )
         );
@@ -622,7 +645,8 @@ mod tests {
                     path: "dir/note".into(),
                     created: true,
                     lines: 1,
-                    bytes: 5
+                    bytes: 5,
+                    diff: Some(edit_diff::build(true, None, "first").unwrap()),
                 }
             )
         );
@@ -680,6 +704,157 @@ mod tests {
             "changed elsewhere"
         );
         assert!(no_temp(&root.join("dir"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn edit_preview_uses_real_before_and_after_content() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Write)?;
+        let created = run(
+            &ws,
+            "edit",
+            json!({"path":"diff.txt","content":"line1\nline2\nline3\nline4\nline5\n"}),
+        )?;
+        let Output::Annotated(
+            text,
+            Preview::Write {
+                created: is_new,
+                lines,
+                bytes,
+                diff,
+                ..
+            },
+        ) = created
+        else {
+            panic!("expected write preview");
+        };
+        assert_eq!(text, "Wrote 30 bytes");
+        assert!(is_new);
+        assert_eq!((lines, bytes), (5, 30));
+        let diff = diff.expect("created diff");
+        assert_eq!((diff.added, diff.removed, diff.truncated), (5, 0, false));
+        assert_eq!((diff.hunks[0].old_start, diff.hunks[0].new_start), (0, 1));
+        assert_eq!(diff.hunks[0].lines.len(), 5);
+        assert!(diff.hunks[0].lines.iter().all(|line| {
+            line.kind == crate::detail::EditLineKind::Added
+                && line.old_line.is_none()
+                && line.new_line.is_some()
+        }));
+
+        let updated = run(
+            &ws,
+            "edit",
+            json!({"path":"diff.txt","content":"line1\nTWO\nline3\nline4\nFIVE\n"}),
+        )?;
+        let Output::Annotated(
+            text,
+            Preview::Write {
+                created: is_new,
+                lines,
+                bytes,
+                diff,
+                ..
+            },
+        ) = updated
+        else {
+            panic!("expected write preview");
+        };
+        assert_eq!(text, "Wrote 27 bytes");
+        assert!(!is_new);
+        assert_eq!((lines, bytes), (5, 27));
+        let diff = diff.expect("updated diff");
+        assert_eq!((diff.added, diff.removed, diff.truncated), (2, 2, false));
+        assert!(!diff.hunks.is_empty());
+        let removed: Vec<_> = diff
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .filter(|line| line.kind == crate::detail::EditLineKind::Removed)
+            .map(|line| (line.old_line, line.text.as_str()))
+            .collect();
+        let added: Vec<_> = diff
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .filter(|line| line.kind == crate::detail::EditLineKind::Added)
+            .map(|line| (line.new_line, line.text.as_str()))
+            .collect();
+        assert_eq!(removed, [(Some(2), "line2"), (Some(5), "line5")]);
+        assert_eq!(added, [(Some(2), "TWO"), (Some(5), "FIVE")]);
+        assert!(!text.contains("TWO") && !text.contains("line2"));
+        assert_eq!(
+            std::fs::read_to_string(ws.root.join("diff.txt"))?,
+            "line1\nTWO\nline3\nline4\nFIVE\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn edit_diff_degrades_for_binary_oversized_and_large_inputs() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Write)?;
+        std::fs::write(ws.root.join("binary"), [0u8, 1, 2])?;
+        let binary = run(&ws, "edit", json!({"path":"binary","content":"text\n"}))?;
+        let Output::Annotated(
+            _,
+            Preview::Write {
+                created: false,
+                diff: None,
+                ..
+            },
+        ) = binary
+        else {
+            panic!("expected degraded binary diff");
+        };
+        assert_eq!(std::fs::read_to_string(ws.root.join("binary"))?, "text\n");
+
+        let large = vec![b'x'; MAX_FILE as usize + 1];
+        std::fs::write(ws.root.join("large"), large)?;
+        let oversized = run(&ws, "edit", json!({"path":"large","content":"small"}))?;
+        let Output::Annotated(
+            _,
+            Preview::Write {
+                created: false,
+                diff: None,
+                ..
+            },
+        ) = oversized
+        else {
+            panic!("expected degraded oversized diff");
+        };
+        assert_eq!(std::fs::read_to_string(ws.root.join("large"))?, "small");
+
+        let many: String = (0..20_001).map(|i| format!("l{i}\n")).collect();
+        std::fs::write(ws.root.join("many"), many)?;
+        let huge = run(&ws, "edit", json!({"path":"many","content":"tiny"}))?;
+        let Output::Annotated(
+            _,
+            Preview::Write {
+                created: false,
+                diff: None,
+                ..
+            },
+        ) = huge
+        else {
+            panic!("expected degraded large diff");
+        };
+        assert_eq!(std::fs::read_to_string(ws.root.join("many"))?, "tiny");
+
+        let capped: String = (1..=200).map(|i| format!("line{i}\n")).collect();
+        let created = run(&ws, "edit", json!({"path":"capped","content":capped}))?;
+        let Output::Annotated(
+            _,
+            Preview::Write {
+                created: true,
+                diff: Some(diff),
+                ..
+            },
+        ) = created
+        else {
+            panic!("expected capped created diff");
+        };
+        assert_eq!(diff.added, 200);
+        assert!(diff.truncated);
+        assert_eq!(diff.hunks[0].lines.len(), 120);
         Ok(())
     }
 

@@ -288,6 +288,7 @@ mod tests {
                 created: true,
                 lines: 2,
                 bytes: 9,
+                diff: None,
             }),
             text: "Wrote 9 bytes".into(),
         };
