@@ -115,9 +115,14 @@ def check(home):
         c = terminal('attach', sid)
         c.wait('[completed] you: second-task')
         c.wait('xh: second-task')
-        termios.tcsetwinsize(c.slave, (12, 50))
-        c.process.send_signal(signal.SIGWINCH)
-        c.send('你好\r')
+        # Queue input alongside each resize. Each draft must appear without
+        # a later key waking the terminal reader.
+        for width in range(65, 49, -1):
+            termios.tcsetwinsize(c.slave, (12, width))
+            c.process.send_signal(signal.SIGWINCH)
+            c.send(f'\x15你好{width}')
+            c.wait(f'> 你好{width}')
+        c.send('\x15你好\r')
         c.wait('[completed] you: 你好')
         c.detach()
         assert len(run('history', sid)['turns']) == 3
