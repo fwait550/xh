@@ -22,7 +22,7 @@ const MAX_REQUEST: usize = 64 * 1024;
 const MAX_REPLY: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
-pub struct Profile {
+pub(crate) struct Profile {
     pub dir: PathBuf,
 }
 
@@ -70,7 +70,7 @@ impl Profile {
     }
 }
 
-pub fn verify_peer(stream: &UnixStream) -> Result<()> {
+pub(crate) fn verify_peer(stream: &UnixStream) -> Result<()> {
     ensure!(
         stream.peer_cred()?.uid() == rustix::process::geteuid().as_raw(),
         "different user on xh socket"
@@ -179,7 +179,7 @@ async fn send_frame(
         .context("cannot write to xh socket")
 }
 
-pub async fn read_request(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Request> {
+pub(crate) async fn read_request(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Request> {
     let request: Request = timeout(RPC_TIMEOUT, read_frame(reader, MAX_REQUEST))
         .await
         .context("xh request timed out")??;
@@ -187,13 +187,16 @@ pub async fn read_request(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Re
     Ok(request)
 }
 
-pub async fn send_reply(stream: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> Result<()> {
+pub(crate) async fn send_reply(
+    stream: &mut (impl AsyncWrite + Unpin),
+    reply: &Reply,
+) -> Result<()> {
     send_frame(stream, reply, MAX_REPLY).await
 }
 
-pub type Connection = BufReader<UnixStream>;
+pub(crate) type Connection = BufReader<UnixStream>;
 
-pub async fn open(
+pub(crate) async fn open(
     profile: &Profile,
     request: &Request,
     launch: bool,
@@ -209,11 +212,11 @@ pub async fn open(
     Ok(Some(BufReader::new(stream)))
 }
 
-pub async fn read_reply(conn: &mut Connection) -> Result<Reply> {
+pub(crate) async fn read_reply(conn: &mut Connection) -> Result<Reply> {
     read_frame(conn, MAX_REPLY).await
 }
 
-pub async fn rpc(profile: &Profile, request: Request, launch: bool) -> Result<Reply> {
+pub(crate) async fn rpc(profile: &Profile, request: Request, launch: bool) -> Result<Reply> {
     let Some(mut conn) = open(profile, &request, launch).await? else {
         return Ok(Reply::stopped());
     };
@@ -229,6 +232,19 @@ pub async fn rpc(profile: &Profile, request: Request, launch: bool) -> Result<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_closed_service_socket_is_never_a_successful_output_pipe() {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        let error = send_frame(&mut writer, &Request::List, MAX_REQUEST)
+            .await
+            .unwrap_err();
+        assert!(!crate::closed_stdout(&error));
+        assert!(crate::closed_stdout(
+            &io::Error::from(io::ErrorKind::BrokenPipe).into()
+        ));
+    }
 
     #[tokio::test]
     async fn frame_boundaries_and_partial_delivery() {

@@ -3,13 +3,13 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const MAX_PROMPT_BYTES: usize = 8192;
+pub(crate) const MAX_PROMPT_BYTES: usize = 8192;
 // Large enough to always include the running turn and the entire queue.
-pub const MAX_TURNS: usize = 64;
+pub(crate) const MAX_TURNS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Status {
+pub(crate) enum Status {
     Queued,
     Running,
     Completed,
@@ -36,7 +36,7 @@ impl fmt::Display for Status {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Turn {
+pub(crate) struct Turn {
     pub id: String,
     pub prompt: String,
     pub output: String,
@@ -44,7 +44,7 @@ pub struct Turn {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Summary {
+pub(crate) struct Summary {
     pub id: String,
     pub title: String,
     pub seq: u64,
@@ -54,7 +54,7 @@ pub struct Summary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Snapshot {
+pub(crate) struct Snapshot {
     pub id: String,
     pub title: String,
     pub seq: u64,
@@ -62,7 +62,7 @@ pub struct Snapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Event {
+pub(crate) struct Event {
     pub seq: u64,
     #[serde(flatten)]
     pub change: Change,
@@ -70,7 +70,7 @@ pub struct Event {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Change {
+pub(crate) enum Change {
     Queued { id: String, prompt: String },
     Started { id: String },
     Delta { id: String, text: String },
@@ -142,7 +142,7 @@ impl Snapshot {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Request {
+pub(crate) enum Request {
     Status,
     Stop,
     Create {
@@ -173,7 +173,7 @@ pub enum Request {
     },
 }
 
-pub fn validate_id(id: &str) -> Result<()> {
+pub(crate) fn validate_id(id: &str) -> Result<()> {
     ensure!(
         (1..=64).contains(&id.len())
             && id
@@ -184,7 +184,7 @@ pub fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn validate_prompt(prompt: &str) -> Result<()> {
+pub(crate) fn validate_prompt(prompt: &str) -> Result<()> {
     ensure!(!prompt.trim().is_empty(), "prompt cannot be empty");
     ensure!(
         prompt.len() <= MAX_PROMPT_BYTES,
@@ -228,7 +228,7 @@ impl Request {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum Reply {
+pub(crate) enum Reply {
     Server {
         running: bool,
         pid: Option<u32>,
@@ -283,7 +283,7 @@ impl Reply {
 }
 
 /// Preserve data on the wire. Never write user or model escape sequences to a terminal.
-pub fn safe_text(text: &str) -> String {
+pub(crate) fn safe_text(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '\n' | '\t' => c,

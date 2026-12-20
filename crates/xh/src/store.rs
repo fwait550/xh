@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS events (
 );";
 
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<Connection>>);
+pub(crate) struct Store(Arc<Mutex<Connection>>);
 
 impl Store {
     pub async fn open(path: PathBuf) -> Result<Self> {

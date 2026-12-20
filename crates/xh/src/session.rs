@@ -18,7 +18,7 @@ const LIVE_BUFFER: usize = 64;
 const STREAM_CHUNKS: usize = 12;
 const STREAM_TOTAL: Duration = Duration::from_millis(1200);
 
-pub struct Subscription {
+pub(crate) struct Subscription {
     pub snapshot: Option<Snapshot>,
     pub replay: Vec<Event>,
     pub seq: u64,
@@ -34,7 +34,7 @@ enum Command {
 }
 
 #[derive(Clone)]
-pub struct Session {
+pub(crate) struct Session {
     tx: mpsc::Sender<Command>,
     busy: Arc<AtomicBool>,
 }
