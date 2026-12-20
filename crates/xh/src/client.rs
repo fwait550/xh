@@ -400,9 +400,6 @@ fn apply_frame(
         } => {
             *connected = count;
             terminal.set_session(model, effort, models, workspace, views);
-            if let Some(choice) = &state.choice {
-                terminal.select(choice);
-            }
         }
         Reply::Presence {
             connected: count, ..

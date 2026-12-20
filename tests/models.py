@@ -2,6 +2,7 @@
 import json
 import socket
 import tempfile
+import threading
 from tools import Harness, MODEL
 
 
@@ -51,12 +52,34 @@ def check(h):
     h.run('server', 'start')
     state = request(h, op='watch', session=sid, after=None)['session']
     assert state['choice'] == {'model': 'group/example-2', 'effort': 'low'}
+    ready = request(h, op='watch', session=sid, after=state['seq'])
+    assert ready['type'] == 'ready' and ready['model'] == 'group/example-2' and ready['effort'] == 'low', ready
     assert change(MODEL, 'low')['type'] == 'selected'
     h.script = ['low', 'default']
     h.run('ask', '--session', sid, 'low')
     h.run('ask', '--session', other, 'default')
     assert [r['reasoning_effort'] for r in h.requests] == ['high', 'low', 'persistent']
-    print('PASS: per-session model and effort validation, restart, isolation')
+    started, release = threading.Event(), threading.Event()
+
+    def hold(body):
+        if body['messages'][-1]['content'] == 'active':
+            started.set()
+            assert release.wait(5)
+        return 'ok'
+
+    h.script = hold
+    h.run('ask', '--session', sid, '--detach', 'active')
+    try:
+        assert started.wait(5)
+        assert change(MODEL, 'high')['type'] == 'selected'
+        queued = h.run('ask', '--session', sid, '--detach', 'queued')['turn']
+        assert change(MODEL, 'persistent')['type'] == 'selected'
+    finally:
+        release.set()
+    h.run('ask', '--session', sid, '--request-id', queued['id'], 'queued')
+    h.run('ask', '--session', sid, 'next')
+    assert [r['reasoning_effort'] for r in h.requests[-3:]] == ['low', 'high', 'persistent']
+    print('PASS: per-session model and effort validation, restart, replay, queue and isolation')
 
 
 if __name__ == '__main__':

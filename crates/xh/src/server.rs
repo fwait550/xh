@@ -355,9 +355,15 @@ impl Viewer {
                 io.get_mut(),
                 &Reply::Ready {
                     views: true,
-                    model: self.session.model.clone(),
+                    model: sub
+                        .choice
+                        .as_ref()
+                        .map(|c| c.model.clone())
+                        .or_else(|| self.session.model.clone()),
                     models: self.session.models.clone(),
-                    effort: self.session.effort.clone(),
+                    effort: sub
+                        .choice
+                        .map_or_else(|| self.session.effort.clone(), |c| c.effort),
                     workspace: self.session.workspace.clone(),
                     session: self.id.clone(),
                     seq: sub.seq,

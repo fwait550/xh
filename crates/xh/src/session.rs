@@ -19,6 +19,7 @@ const MAX_QUEUED: usize = 32;
 const LIVE_BUFFER: usize = 64;
 
 pub(crate) struct Subscription {
+    pub choice: Option<Choice>,
     pub snapshot: Option<Snapshot>,
     pub replay: Vec<Event>,
     pub seq: u64,
@@ -245,6 +246,7 @@ impl Actor {
             None => None,
         };
         Ok(Subscription {
+            choice: self.state.choice.clone(),
             snapshot: replay.is_none().then(|| self.state.clone()),
             replay: replay.unwrap_or_default(),
             seq: self.state.seq,
