@@ -4,7 +4,7 @@ mod server;
 mod session;
 mod store;
 mod transport;
-pub mod ui;
+mod ui;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -21,7 +21,7 @@ use uuid::Uuid;
     name = "xh",
     version,
     about = "X Harness — shared terminal sessions with a simulated agent",
-    after_help = "Run xh new to create a session. The simulator echoes text locally.\nSet XH_HOME to an absolute private directory to isolate another profile."
+    after_help = "Run xh in a terminal to begin a new session. The simulator echoes text locally.\nSet XH_HOME to an absolute private directory to isolate another profile."
 )]
 struct Cli {
     /// Print JSON. Watch commands emit one JSON object per line.
@@ -33,10 +33,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create a session and print its ID.
+    /// Create a session. A terminal attaches unless --json or --detach is used.
     New {
         #[arg(long, default_value = "New session")]
         title: String,
+        #[arg(long)]
+        detach: bool,
     },
     /// Choose a saved session, or attach to a specific ID.
     Resume { session: Option<String> },
@@ -129,7 +131,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     let interactive = !cli.json && io::stdin().is_terminal() && io::stdout().is_terminal();
-    if cli.command.is_none() {
+    if cli.command.is_none() && !interactive {
         Cli::command().print_help()?;
         return Ok(());
     }
@@ -161,7 +163,10 @@ async fn create(profile: &Profile, title: String) -> Result<String> {
 
 async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
     let json = cli.json;
-    let command = cli.command.context("missing command")?;
+    let command = cli.command.unwrap_or_else(|| Command::New {
+        title: "New session".into(),
+        detach: false,
+    });
     let reply = match command {
         Command::Serve => return server::serve(profile, true).await,
         Command::Server { action } => match action {
@@ -174,20 +179,24 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
             ServerCommand::Status => rpc(&profile, Request::Status, false).await?,
             ServerCommand::Stop => rpc(&profile, Request::Stop, false).await?,
         },
-        Command::New { title } => Reply::Created {
-            session: create(&profile, title).await?,
-        },
+        Command::New { title, detach } => {
+            let session = create(&profile, title).await?;
+            if interactive && !detach {
+                return client::interactive(&profile, session).await;
+            }
+            Reply::Created { session }
+        }
         Command::Sessions => rpc(&profile, Request::List, true).await?,
         Command::History { session, before } => {
             rpc(&profile, Request::History { session, before }, true).await?
         }
         Command::Attach { session, after } => {
-            return client::attach(&profile, session, after, json).await;
+            return client::attach(&profile, session, after, interactive, json).await;
         }
         Command::Resume {
             session: Some(session),
         } => {
-            return client::attach(&profile, session, None, json).await;
+            return client::attach(&profile, session, None, interactive, json).await;
         }
         Command::Resume { session: None } => {
             let list = rpc(&profile, Request::List, true).await?;
@@ -197,7 +206,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                     "no saved sessions yet. Run 'xh new' to start one"
                 );
                 if let Some(id) = ui::pick(sessions).await? {
-                    client::attach(&profile, id, None, json).await?;
+                    client::interactive(&profile, id).await?;
                 }
                 return Ok(());
             }

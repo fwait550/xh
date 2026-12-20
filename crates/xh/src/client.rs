@@ -1,6 +1,8 @@
 use crate::{
-    protocol::{Change, Reply, Request, Turn, safe_text},
+    new_id,
+    protocol::{Change, Reply, Request, Snapshot, Turn, safe_text},
     transport::{self, Connection, Profile, rpc},
+    ui::{Action, Terminal},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -153,8 +155,12 @@ pub(crate) async fn attach(
     profile: &Profile,
     session: String,
     after: Option<u64>,
+    terminal: bool,
     json: bool,
 ) -> Result<()> {
+    if terminal {
+        return interactive(profile, session).await;
+    }
     let mut rx = watch(profile, &session, after);
     while let Some(frame) = rx.recv().await {
         let reply = frame?;
@@ -188,6 +194,90 @@ pub(crate) async fn attach(
             }
         }
         out.flush()?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()> {
+    let mut rx = watch(profile, &session, None);
+    let Some(frame) = rx.recv().await else {
+        bail!("session closed")
+    };
+    let Reply::Snapshot { session: mut state } = frame? else {
+        bail!("missing initial snapshot")
+    };
+    let mut terminal = Terminal::enter()?;
+    let mut connected = 0;
+    let mut notice = String::new();
+    // A failed acknowledgement keeps the request ID with the draft. Enter
+    // on the same text is idempotent even if the service already accepted it.
+    let mut pending: Option<(String, String)> = None;
+    let mut frames = Vec::new();
+    loop {
+        terminal.draw(&state, connected, &notice)?;
+        let action = tokio::select! {
+            count = rx.recv_many(&mut frames, 32) => {
+                if count == 0 { break; }
+                for frame in frames.drain(..) {
+                    apply_frame(&mut state, &mut connected, frame?)?;
+                }
+                continue;
+            }
+            action = terminal.next_action() => action?,
+        };
+        match action {
+            Action::Detach => break,
+            Action::Redraw => (),
+            Action::Submit(prompt) => {
+                let id = pending
+                    .take()
+                    .filter(|(_, previous)| previous == &prompt)
+                    .map_or_else(new_id, |(id, _)| id);
+                match submit(profile, &session, &id, prompt.clone()).await {
+                    Ok(_) => notice.clear(),
+                    Err(error) => {
+                        terminal.restore_draft(prompt.clone());
+                        pending = Some((id, prompt));
+                        notice = format!("{error:#}");
+                    }
+                }
+            }
+            Action::Cancel => {
+                if let Some(turn) = state.running() {
+                    let req = Request::Cancel {
+                        session: session.clone(),
+                        id: turn.id.clone(),
+                    };
+                    notice = match rpc(profile, req, true).await {
+                        Ok(Reply::Turn { turn, .. }) => format!("Turn {} {}", turn.id, turn.status),
+                        Ok(_) => "Unexpected reply".into(),
+                        Err(error) => format!("{error:#}"),
+                    };
+                } else {
+                    notice = "No running turn".into();
+                }
+            }
+        }
+    }
+    drop(terminal);
+    writeln!(
+        io::stdout().lock(),
+        "Detached. Rejoin with xh attach {session}"
+    )?;
+    Ok(())
+}
+
+fn apply_frame(state: &mut Snapshot, connected: &mut usize, frame: Reply) -> Result<()> {
+    match frame {
+        Reply::Snapshot { session } => *state = session,
+        Reply::Event { event, .. } => state.apply(&event)?,
+        Reply::Ready {
+            connected: count, ..
+        }
+        | Reply::Presence {
+            connected: count, ..
+        } => *connected = count,
+        _ => bail!("unexpected live event"),
     }
     Ok(())
 }
