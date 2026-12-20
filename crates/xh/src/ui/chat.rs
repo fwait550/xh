@@ -221,7 +221,7 @@ impl State {
         }
         let mut spinner = None;
         if has_rules {
-            let (rule, column) = top_rule(width, border, running, queued);
+            let (rule, column) = top_rule(width, border, running, queued, &self.compaction);
             spinner = column.map(|x| ((padding + x) as u16, lines.len() as u16));
             lines.push(rule);
         }
@@ -263,7 +263,16 @@ impl State {
     }
 }
 
-fn top_rule(width: usize, border: Tone, running: bool, queued: usize) -> (Line, Option<usize>) {
+fn top_rule(
+    width: usize,
+    border: Tone,
+    running: bool,
+    queued: usize,
+    compaction: &crate::protocol::CompactionState,
+) -> (Line, Option<usize>) {
+    if let Some(rule) = super::compaction::top_rule(width, border, compaction) {
+        return rule;
+    }
     if !running && queued == 0 {
         return (Line::new(border, "─".repeat(width)), None);
     }

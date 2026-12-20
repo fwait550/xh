@@ -1,5 +1,6 @@
 mod agents;
 mod chat;
+mod compaction;
 mod line;
 mod markdown;
 mod menu;
@@ -55,6 +56,7 @@ pub(crate) enum Action {
     Navigate(u64, String),
     Select(crate::protocol::Choice),
     Agents(crate::protocol::AgentOp),
+    Compact,
     Cancel,
     Detach,
     Redraw,
@@ -95,8 +97,9 @@ impl Terminal {
 
     pub(crate) async fn next_action(&mut self) -> Result<Action> {
         loop {
-            let ticking = self.state.switcher.is_open()
-                && self.state.roster.iter().any(|agent| agent.running);
+            let ticking = self.state.compaction.is_active()
+                || self.state.switcher.is_open()
+                    && self.state.roster.iter().any(|agent| agent.running);
             let next = tokio::select! {
                 result=self.screen.next_event()=>result?,
                 _=tokio::time::sleep(std::time::Duration::from_secs(1)), if ticking=>return Ok(Action::Redraw),
@@ -172,6 +175,12 @@ impl Terminal {
         self.state.model = Some(choice.model.clone());
         self.state.effort.clone_from(&choice.effort);
         self.state.menu.reset();
+    }
+    pub(crate) fn compaction(&mut self, state: crate::protocol::CompactionState) {
+        self.state.compaction = state;
+    }
+    pub(crate) fn is_compacting(&self) -> bool {
+        self.state.compaction.is_active()
     }
     pub(crate) fn open_tree(
         &mut self,
@@ -298,6 +307,7 @@ struct State {
     directory: Option<std::path::PathBuf>,
     model: Option<String>,
     workspace: Option<crate::protocol::Workspace>,
+    compaction: crate::protocol::CompactionState,
     scroll_back: usize,
     max_scroll: usize,
     jump_hit: Option<(usize, std::ops::Range<usize>)>,
@@ -332,6 +342,7 @@ impl State {
             directory: None,
             model: None,
             workspace: None,
+            compaction: crate::protocol::CompactionState::idle(),
             scroll_back: 0,
             max_scroll: 0,
             jump_hit: None,
@@ -548,6 +559,9 @@ impl State {
     }
 
     fn cancel_action(&self) -> Action {
+        if self.compaction.is_active() {
+            return Action::Cancel;
+        }
         self.focus.as_ref().map_or(Action::Cancel, |name| {
             Action::Agents(crate::protocol::AgentOp::Stop(name.clone()))
         })
@@ -1178,6 +1192,50 @@ mod tests {
             );
             assert_eq!(state.editor.text, "/new extra");
         }
+    }
+
+    #[test]
+    fn compact_command_is_local_and_ctrl_c_cancels_compaction() {
+        let mut state = State::default();
+        state.editor.restore("/compact".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Compact)
+        );
+        assert!(state.editor.text.is_empty());
+        state.editor.restore("/compact extra".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "/compact extra");
+
+        // Compaction is session-global, so Ctrl+C cancels it even while the
+        // composer is viewing an agent.
+        state.focus = Some("checker".into());
+        state.compaction = crate::protocol::CompactionState {
+            started_at_ms: None,
+            phase: crate::protocol::CompactionPhase::Summarizing,
+            percent: 35,
+            automatic: false,
+            message: Some("1/4 parts".into()),
+        };
+        assert!(state.compaction.is_active());
+        assert_eq!(state.handle_event(ctrl('c')), Some(Action::Cancel));
+        let snap = snapshot(vec![turn("a", "question", "answer", Status::Completed)]);
+        let frame = state.frame(&snap, 1, "", 100, 24);
+        assert_frame_safe(&frame, 100, 24);
+        assert!(frame.text().contains("Compacting · Summarizing 35%"));
+        assert!(frame.text().contains("Ctrl+C to cancel"));
+
+        // A focused agent's own stop action is unchanged once compaction ends.
+        state.compaction = crate::protocol::CompactionState::idle();
+        assert_eq!(
+            state.handle_event(ctrl('c')),
+            Some(Action::Agents(crate::protocol::AgentOp::Stop(
+                "checker".into()
+            )))
+        );
     }
 
     #[test]

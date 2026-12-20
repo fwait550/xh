@@ -560,7 +560,7 @@ fn model_label(model: Option<&str>, effort: Option<&str>) -> String {
     label
 }
 
-fn elapsed_label(started_at_ms: u64, now_ms: u64) -> String {
+pub(super) fn elapsed_label(started_at_ms: u64, now_ms: u64) -> String {
     let seconds = now_ms.saturating_sub(started_at_ms) / 1000;
     if seconds < 60 {
         format!("{seconds}s")

@@ -152,7 +152,9 @@ async fn follow(
                     ready = true;
                     attempts = 0;
                 }
-                Reply::Presence { session: id, .. } | Reply::Details { session: id, .. }
+                Reply::Presence { session: id, .. }
+                | Reply::Details { session: id, .. }
+                | Reply::Compaction { session: id, .. }
                     if id == &session => {}
                 _ => bail!("unexpected session response"),
             }
@@ -273,6 +275,16 @@ pub(crate) async fn attach(
                 },
                 Reply::Ready { connected, .. } | Reply::Presence { connected, .. } => {
                     writeln!(out, "[{connected} connected]")?
+                }
+                Reply::Compaction { state, .. }
+                    if state.phase != crate::protocol::CompactionPhase::Idle =>
+                {
+                    writeln!(
+                        out,
+                        "[compaction {} {}%]",
+                        state.phase.label().to_lowercase(),
+                        state.percent
+                    )?
                 }
                 _ => (),
             }
@@ -575,8 +587,43 @@ async fn conversation(
                     }
                 }
             }
+            Action::Compact => {
+                match rpc(
+                    profile,
+                    Request::Compact {
+                        session: session.clone(),
+                    },
+                    true,
+                )
+                .await
+                {
+                    Ok(Reply::Compaction { state, .. }) => {
+                        terminal.compaction(state);
+                        notice.clear();
+                    }
+                    Ok(_) => notice = "Unexpected compaction response".into(),
+                    Err(error) => notice = error.to_string(),
+                }
+            }
             Action::Cancel => {
-                if let Some(turn) = state.running() {
+                if terminal.is_compacting() {
+                    match rpc(
+                        profile,
+                        Request::CancelCompaction {
+                            session: session.clone(),
+                        },
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(Reply::Compaction { state, .. }) => {
+                            terminal.compaction(state);
+                            notice.clear();
+                        }
+                        Ok(_) => notice = "Unexpected compaction cancellation response".into(),
+                        Err(error) => notice = error.to_string(),
+                    }
+                } else if let Some(turn) = state.running() {
                     let req = Request::Cancel {
                         session: session.clone(),
                         id: turn.id.clone(),
@@ -619,15 +666,18 @@ fn apply_frame(
             effort,
             workspace,
             directory,
+            compaction,
             views,
             ..
         } => {
             *connected = count;
+            terminal.compaction(compaction);
             terminal.set_session(model, effort, models, workspace, directory, views);
         }
         Reply::Presence {
             connected: count, ..
         } => *connected = count,
+        Reply::Compaction { state, .. } => terminal.compaction(state),
         _ => bail!("unexpected live event"),
     }
     Ok(())

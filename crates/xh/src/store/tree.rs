@@ -183,6 +183,33 @@ pub(super) fn page(
     Ok(Some(turns))
 }
 
+/// Return the active path, including partial turns at branch points.
+pub(super) fn branch(db: &Connection, session: &str) -> Result<Vec<(String, Turn)>> {
+    let Some(mut cursor) = head(db, session)? else {
+        let mut stmt=db.prepare_cached("SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance FROM turns WHERE session=? ORDER BY ordinal")?;
+        return Ok(stmt
+            .query_map([session], |row| {
+                let turn = read_turn(row)?;
+                Ok((format!("{}:a", turn.id), turn))
+            })?
+            .collect::<rusqlite::Result<_>>()?);
+    };
+    let mut stmt = db.prepare_cached(AT_NODE)?;
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    while !cursor.is_empty() {
+        ensure!(seen.insert(cursor.clone()), "branch cursor cycle");
+        let (id, suffix) = cursor.split_once(':').context("invalid branch cursor")?;
+        let (mut turn, parent): (Turn, String) =
+            stmt.query_row([session, id], |r| Ok((read_turn(r)?, r.get(9)?)))?;
+        project(&mut turn, suffix)?;
+        rows.push((cursor, turn));
+        cursor = parent;
+    }
+    rows.reverse();
+    Ok(rows)
+}
+
 const AT_NODE: &str =
     "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,guidance,p.node
     FROM turns t JOIN parents p ON p.session=t.session AND p.id=t.id

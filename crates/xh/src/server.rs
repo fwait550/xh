@@ -341,6 +341,19 @@ impl Hub {
                 let turn = self.session(&session).await?.session.cancel(id).await?;
                 Reply::Turn { session, turn }
             }
+            Request::Compact { session } => {
+                let state = self.session(&session).await?.session.compact().await?;
+                Reply::Compaction { session, state }
+            }
+            Request::CancelCompaction { session } => {
+                let state = self
+                    .session(&session)
+                    .await?
+                    .session
+                    .cancel_compaction()
+                    .await?;
+                Reply::Compaction { session, state }
+            }
             Request::Watch {
                 session,
                 after,
@@ -485,6 +498,7 @@ impl Viewer {
                 &Reply::Ready {
                     views: true,
                     steering: true,
+                    compaction: sub.compaction.clone(),
                     model: sub
                         .choice
                         .as_ref()
@@ -516,6 +530,11 @@ impl Viewer {
                     _=roster.changed(), if self.interactive=>Reply::Agents{agents:self.session.roster.control(&crate::protocol::AgentOp::Status).await?},
                     update=sub.updates.recv(), if self.interactive=>match update{
                         Ok(detail)=>Reply::Details{session:self.id.clone(),reset:false,rows:vec![detail]},
+                        Err(broadcast::error::RecvError::Lagged(_))=>break,
+                        Err(broadcast::error::RecvError::Closed)=>bail!("session stopped"),
+                    },
+                    update=sub.compaction_updates.recv()=>match update{
+                        Ok(state)=>Reply::Compaction{session:self.id.clone(),state},
                         Err(broadcast::error::RecvError::Lagged(_))=>break,
                         Err(broadcast::error::RecvError::Closed)=>bail!("session stopped"),
                     },

@@ -1,4 +1,5 @@
 mod client;
+mod compaction;
 mod detail;
 mod protocol;
 mod provider;

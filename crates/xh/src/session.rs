@@ -1,14 +1,15 @@
 //! One mailbox orders every change to a session. No network writer runs here.
 use crate::{
+    compaction::{self, Plan, SummaryRecord},
     detail::{Detail, Details},
     protocol::{
-        Change, Choice, Event, MAX_TURNS, Model, Route, Snapshot, Status, Turn, Workspace,
-        validate_prompt,
+        Change, Choice, CompactionPhase, CompactionState, Event, MAX_TURNS, Model, Route, Snapshot,
+        Status, Turn, Workspace, validate_prompt,
     },
-    provider::{Output, Provider, Stream},
+    provider::{CompactOutput, CompactStream, Output, Provider, Stream},
     store::{Store, roster::Roster},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -27,6 +28,8 @@ pub(crate) struct Subscription {
     pub events: broadcast::Receiver<Event>,
     pub details: Vec<Detail>,
     pub updates: broadcast::Receiver<Detail>,
+    pub compaction: CompactionState,
+    pub compaction_updates: broadcast::Receiver<CompactionState>,
 }
 
 type Answer<T> = oneshot::Sender<Result<T>>;
@@ -37,6 +40,8 @@ enum Command {
     Steer(String, String, Answer<()>),
     Withdraw(String, String, Answer<()>),
     Cancel(String, Answer<Turn>),
+    Compact(Answer<CompactionState>),
+    CancelCompaction(Answer<CompactionState>),
     Watch(Option<u64>, bool, Answer<Subscription>),
     Shutdown(oneshot::Sender<()>),
 }
@@ -69,6 +74,7 @@ impl Session {
         let (tx, rx) = mpsc::channel(32);
         let busy = Arc::new(AtomicBool::new(has_work(&state)));
         let roster = Roster::load(&store, &id).await?;
+        let (compaction_tx, _) = broadcast::channel(LIVE_BUFFER);
         let mut actor = Actor {
             reset: watch::channel(()).0,
             roster: roster.clone(),
@@ -80,6 +86,12 @@ impl Session {
             busy: busy.clone(),
             events: broadcast::channel(LIVE_BUFFER).0,
             updates: broadcast::channel(LIVE_BUFFER).0,
+            compaction: CompactionState::idle(),
+            compaction_tx,
+            job: None,
+            next_job: 1,
+            auto_last_attempt: None,
+            auto_last_turn: None,
             details: Details::default(),
         };
         // The registry grants a single owner. Any running turn predates this
@@ -140,6 +152,14 @@ impl Session {
         self.call(|reply| Command::Cancel(id, reply)).await
     }
 
+    pub async fn compact(&self) -> Result<CompactionState> {
+        self.call(Command::Compact).await
+    }
+
+    pub async fn cancel_compaction(&self) -> Result<CompactionState> {
+        self.call(Command::CancelCompaction).await
+    }
+
     pub async fn subscribe(&self, after: Option<u64>, interactive: bool) -> Result<Subscription> {
         self.call(|reply| Command::Watch(after, interactive, reply))
             .await
@@ -175,6 +195,29 @@ struct Actor {
     events: broadcast::Sender<Event>,
     details: Details,
     updates: broadcast::Sender<Detail>,
+    compaction: CompactionState,
+    compaction_tx: broadcast::Sender<CompactionState>,
+    job: Option<CompactionJob>,
+    next_job: u64,
+    auto_last_attempt: Option<usize>,
+    auto_last_turn: Option<String>,
+}
+
+struct CompactionJob {
+    id: u64,
+    stream: CompactStream,
+    cutoff: String,
+    covered_turns: usize,
+    model: String,
+    automatic: bool,
+}
+
+async fn next_compaction(job: &mut Option<CompactionJob>) -> (u64, CompactOutput) {
+    let Some(job) = job else {
+        return std::future::pending().await;
+    };
+    let id = job.id;
+    (id, job.stream.recv().await)
 }
 
 fn has_work(state: &Snapshot) -> bool {
@@ -182,6 +225,33 @@ fn has_work(state: &Snapshot) -> bool {
 }
 
 impl Actor {
+    fn refresh_busy(&self) {
+        self.busy.store(
+            has_work(&self.state) || self.job.is_some(),
+            Ordering::Release,
+        );
+    }
+
+    fn set_compaction(&mut self, mut state: CompactionState) {
+        if state.phase == CompactionPhase::Preparing {
+            state.started_at_ms = crate::store::feed::now_ms();
+        } else if state.is_active() {
+            state.started_at_ms = self.compaction.started_at_ms;
+        }
+        self.compaction = state.clone();
+        // Progress is ephemeral. No receiver is normal when no terminal is open.
+        let _ = self.compaction_tx.send(state);
+    }
+
+    fn active_model(&self) -> &str {
+        self.state
+            .choice
+            .as_ref()
+            .map(|choice| choice.model.as_str())
+            .or_else(|| self.route.as_ref().map(|route| route.model.as_str()))
+            .unwrap_or_default()
+    }
+
     async fn publish(&mut self, change: Change) -> Result<()> {
         let event = Event {
             seq: self.state.seq.checked_add(1).context("sequence overflow")?,
@@ -189,7 +259,7 @@ impl Actor {
         };
         self.store.append(&self.state.id, &event).await?;
         self.state.apply(&event)?;
-        self.busy.store(has_work(&self.state), Ordering::Release);
+        self.refresh_busy();
         // The picker follows lifecycle changes without refreshing for each token.
         if !matches!(
             event.change,
@@ -204,7 +274,7 @@ impl Actor {
 
     async fn navigate(&mut self, seq: u64, target: String) -> Result<Option<String>> {
         ensure!(
-            !has_work(&self.state),
+            !has_work(&self.state) && self.job.is_none(),
             "wait for running and queued tasks before switching branches"
         );
         let (state, draft) = self
@@ -212,6 +282,10 @@ impl Actor {
             .navigate(self.state.id.clone(), seq, target)
             .await?;
         self.state = state;
+        self.auto_last_attempt = None;
+        if self.compaction.phase != CompactionPhase::Idle {
+            self.set_compaction(CompactionState::idle());
+        }
         self.reset.send_replace(());
         self.store.list_changes.send_replace(());
         Ok(draft)
@@ -389,6 +463,253 @@ impl Actor {
         Ok(turn)
     }
 
+    async fn start_compaction(&mut self, automatic: bool) -> Result<bool> {
+        ensure!(self.job.is_none(), "Compaction already running");
+        ensure!(
+            self.provider.route() == self.route.as_ref(),
+            "session belongs to another provider, restore its settings or use 'xh new'"
+        );
+        ensure!(
+            self.provider.route().is_some(),
+            "No model configured for compaction"
+        );
+        if let Some(choice) = &self.state.choice {
+            self.provider.validate_choice(choice)?;
+        }
+        if automatic {
+            // Queued turns wait behind an automatic compaction; only a running
+            // turn prevents evaluating usage after the previous completion.
+            if self.state.running().is_some() {
+                return Ok(false);
+            }
+        } else if has_work(&self.state) {
+            bail!("wait for running and queued tasks before compacting");
+        }
+        let context = self.store.branch_context(&self.state.id).await?;
+        let completed = context.completed_count();
+        if automatic {
+            if let Some(last) = self.auto_last_attempt
+                && completed.saturating_sub(last) < compaction::AUTO_MIN_NEW_TURNS
+            {
+                return Ok(false);
+            }
+            if let Some(summary) = &context.summary {
+                let model = self.active_model();
+                let window = self
+                    .provider
+                    .models()
+                    .iter()
+                    .find(|m| m.id == model)
+                    .and_then(|m| m.context_window);
+                let usage = self
+                    .state
+                    .turns
+                    .iter()
+                    .rev()
+                    .find(|t| t.status == Status::Completed)
+                    .and_then(|t| t.context_tokens);
+                if !compaction::should_auto_compact(usage, window)
+                    && !compaction::history_full(
+                        &context.turns[summary.chain_index + 1..],
+                        Some(&summary.record.summary),
+                    )
+                {
+                    return Ok(false);
+                }
+                let new_turns = completed
+                    .saturating_sub(summary.covered_turns)
+                    .saturating_sub(compaction::KEEP_RECENT_TURNS);
+                if new_turns < compaction::AUTO_MIN_NEW_TURNS {
+                    return Ok(false);
+                }
+            }
+        }
+        let plan = match compaction::plan(&context) {
+            Plan::Ready(plan) => plan,
+            Plan::NothingToCompact => {
+                if automatic {
+                    return Ok(false);
+                }
+                bail!("Not enough conversation to compact");
+            }
+            Plan::AlreadyCompacted => {
+                if automatic {
+                    return Ok(false);
+                }
+                bail!("Conversation is already compacted");
+            }
+        };
+        let model = self.active_model().to_owned();
+        let stream = self.provider.start_compaction(
+            self.route.as_ref(),
+            self.state.choice.as_ref(),
+            plan.previous_summary,
+            plan.chunks,
+        );
+        let id = self.next_job;
+        self.next_job = self.next_job.wrapping_add(1).max(1);
+        self.job = Some(CompactionJob {
+            id,
+            stream,
+            cutoff: plan.cutoff,
+            covered_turns: plan.covered_turns,
+            model,
+            automatic,
+        });
+        if automatic {
+            self.auto_last_attempt = Some(completed);
+        }
+        self.set_compaction(CompactionState {
+            started_at_ms: None,
+            phase: CompactionPhase::Preparing,
+            percent: compaction::PROGRESS_PREPARING,
+            automatic,
+            message: None,
+        });
+        self.refresh_busy();
+        Ok(true)
+    }
+
+    async fn handle_compaction_output(&mut self, id: u64, output: CompactOutput) -> Result<()> {
+        if self.job.as_ref().is_none_or(|job| job.id != id) {
+            return Ok(());
+        }
+        match output {
+            CompactOutput::Started { total } => {
+                let automatic = self.job.as_ref().is_some_and(|job| job.automatic);
+                self.set_compaction(CompactionState {
+                    started_at_ms: None,
+                    phase: CompactionPhase::Summarizing,
+                    percent: compaction::summarizing_percent(0, total),
+                    automatic,
+                    message: Some(format!("{total} parts")),
+                });
+            }
+            CompactOutput::Chunk { completed, total } => {
+                let automatic = self.job.as_ref().is_some_and(|job| job.automatic);
+                self.set_compaction(CompactionState {
+                    started_at_ms: None,
+                    phase: CompactionPhase::Summarizing,
+                    percent: compaction::summarizing_percent(completed, total),
+                    automatic,
+                    message: Some(format!("{completed}/{total} parts")),
+                });
+            }
+            CompactOutput::Finished(result) => {
+                let Some(job) = self.job.take() else {
+                    return Ok(());
+                };
+                match result {
+                    Ok(summary) => {
+                        self.set_compaction(CompactionState {
+                            started_at_ms: None,
+                            phase: CompactionPhase::Saving,
+                            percent: compaction::PROGRESS_SAVING,
+                            automatic: job.automatic,
+                            message: None,
+                        });
+                        let record = SummaryRecord {
+                            cutoff: job.cutoff,
+                            summary,
+                            model: job.model,
+                            covered_turns: job.covered_turns,
+                        };
+                        match self.store.save_summary(&self.state.id, record).await {
+                            Ok(()) => self.set_compaction(CompactionState {
+                                started_at_ms: None,
+                                phase: CompactionPhase::Completed,
+                                percent: compaction::PROGRESS_COMPLETE,
+                                automatic: job.automatic,
+                                message: None,
+                            }),
+                            Err(error) => self.set_compaction(CompactionState {
+                                started_at_ms: None,
+                                phase: CompactionPhase::Failed,
+                                percent: compaction::PROGRESS_SAVING,
+                                automatic: job.automatic,
+                                message: Some(error.to_string()),
+                            }),
+                        }
+                    }
+                    Err(error) => {
+                        self.set_compaction(CompactionState {
+                            started_at_ms: None,
+                            phase: CompactionPhase::Failed,
+                            percent: self.compaction.percent,
+                            automatic: job.automatic,
+                            message: Some(error),
+                        });
+                    }
+                }
+                self.refresh_busy();
+            }
+        }
+        Ok(())
+    }
+
+    async fn cancel_compaction(&mut self) -> Result<CompactionState> {
+        let Some(job) = self.job.take() else {
+            bail!("No compaction is running");
+        };
+        let automatic = job.automatic;
+        let percent = self.compaction.percent;
+        job.stream.stop().await;
+        self.set_compaction(CompactionState {
+            started_at_ms: None,
+            phase: CompactionPhase::Cancelled,
+            percent,
+            automatic,
+            message: None,
+        });
+        self.refresh_busy();
+        Ok(self.compaction.clone())
+    }
+
+    async fn maybe_auto_compact(&mut self, turn_id: &str) {
+        if self.job.is_some() || self.auto_last_turn.as_deref() == Some(turn_id) {
+            return;
+        }
+        if self.provider.route().is_none() || self.provider.route() != self.route.as_ref() {
+            return;
+        }
+        let model = self.active_model().to_owned();
+        let window = self
+            .provider
+            .models()
+            .iter()
+            .find(|model_meta| model_meta.id == model)
+            .and_then(|model_meta| model_meta.context_window);
+        if !self.provider.auto_compact() {
+            return;
+        }
+        let Some(turn) = self.state.turns.iter().find(|t| t.id == turn_id) else {
+            return;
+        };
+        let used_model = turn.choice.as_ref().map_or_else(
+            || self.route.as_ref().map(|r| r.model.as_str()),
+            |c| Some(c.model.as_str()),
+        );
+        if used_model != Some(model.as_str()) {
+            return;
+        }
+        if !compaction::should_auto_compact(turn.context_tokens, window)
+            && !compaction::history_full(&self.state.turns, None)
+        {
+            return;
+        }
+        self.auto_last_turn = Some(turn_id.to_owned());
+        if let Err(error) = self.start_compaction(true).await {
+            // Preparation failures leave history and any old summary untouched.
+            let message = format!("{error:#}");
+            if !message.contains("already") && !message.contains("another provider") {
+                eprintln!(
+                    "session {}: cannot start automatic compaction: {message}",
+                    self.state.id
+                );
+            }
+        }
+    }
+
     async fn watch(&self, after: Option<u64>, interactive: bool) -> Result<Subscription> {
         // The mailbox cannot commit a new event between reading the cursor
         // and registering this receiver.
@@ -409,6 +730,8 @@ impl Actor {
                 vec![]
             },
             updates: self.updates.subscribe(),
+            compaction: self.compaction.clone(),
+            compaction_updates: self.compaction_tx.subscribe(),
         })
     }
 
@@ -426,31 +749,54 @@ impl Actor {
         let mut stop = None;
         loop {
             if active.is_none()
+                && self.job.is_none()
                 && let Some(index) = self
                     .state
                     .turns
                     .iter()
                     .position(|t| t.status == Status::Queued)
             {
+                if self.compaction.phase != CompactionPhase::Idle {
+                    self.set_compaction(CompactionState::idle());
+                }
                 self.publish(Change::Started {
                     id: self.state.turns[index].id.clone(),
                 })
                 .await?;
-                // Only send a request after its start is durable. A replacement
-                // actor interrupts running work instead of reissuing the POST.
+                // Only reuse a summary after the start is durable. Its exact
+                // cutoff node was validated against the full branch.
                 let (previous, pending) = self.state.turns.split_at(index);
+                let compacted = if self.store.has_summaries(&self.state.id).await? {
+                    Some(self.store.branch_context(&self.state.id).await?)
+                } else {
+                    None
+                };
+                let (previous, summary) = compacted
+                    .as_ref()
+                    .and_then(|context| {
+                        let applicable = context.summary.as_ref()?;
+                        Some((
+                            &context.turns[applicable.chain_index + 1..],
+                            Some(applicable.record.summary.as_str()),
+                        ))
+                    })
+                    .unwrap_or((previous, None));
                 active = Some(self.provider.start(
                     self.route.as_ref(),
                     self.workspace.clone(),
                     self.roster.clone(),
-                    previous,
+                    crate::provider::History {
+                        previous,
+                        summary,
+                        details: &self.details,
+                    },
                     &pending[0],
-                    &self.details,
                 ));
             }
             tokio::select! {
                 (id, output) = Stream::next(&mut active) => {
                     let mut ack = None;
+                    let mut auto_after = None;
                     let current=self.state.running().context("output for inactive turn")?;
                     let at=crate::protocol::Anchor{offset:current.output.len(),seq:self.state.seq};
                     let change = match output {
@@ -478,6 +824,7 @@ impl Actor {
                             active = None;
                             let error = result.err();
                             let status = if error.is_some() { Status::Interrupted } else { Status::Completed };
+                            if status == Status::Completed { auto_after = Some(id.clone()); }
                             Change::Finished { id: id.clone(), status, error }
                         }
                     };
@@ -490,7 +837,12 @@ impl Actor {
                         Stream::stop(&mut active).await;
                     } else if let Some(ack) = ack {
                         let _ = ack.send(());
+                    } else if let Some(turn_id) = auto_after {
+                        self.maybe_auto_compact(&turn_id).await;
                     }
+                }
+                (id, output) = next_compaction(&mut self.job) => {
+                    self.handle_compaction_output(id, output).await?;
                 }
                 command = rx.recv() => match command {
                     Some(Command::Navigate(seq,target,reply))=>{let _=reply.send(self.navigate(seq,target).await);}
@@ -508,11 +860,35 @@ impl Actor {
                         if self.state.running().is_none() { Stream::stop(&mut active).await; }
                         let _ = reply.send(result);
                     }
+                    Some(Command::Compact(reply)) => {
+                        let result = self
+                            .start_compaction(false)
+                            .await
+                            .map(|_| self.compaction.clone());
+                        let _ = reply.send(result);
+                    }
+                    Some(Command::CancelCompaction(reply)) => {
+                        let result = self.cancel_compaction().await;
+                        let _ = reply.send(result);
+                    }
                     Some(Command::Watch(after,interactive,reply)) => { let _ = reply.send(self.watch(after,interactive).await); }
                     Some(Command::Shutdown(reply)) => { stop = Some(reply); break; }
                     None => break,
                 }
             }
+        }
+        if let Some(job) = self.job.take() {
+            let percent = self.compaction.percent;
+            let automatic = job.automatic;
+            job.stream.stop().await;
+            self.set_compaction(CompactionState {
+                started_at_ms: None,
+                phase: CompactionPhase::Cancelled,
+                percent,
+                automatic,
+                message: None,
+            });
+            self.refresh_busy();
         }
         Stream::stop(&mut active).await;
         drop(rx);

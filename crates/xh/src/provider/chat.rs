@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 pub(super) enum Destination<'a> {
     Parent(&'a mpsc::Sender<Output>),
     Child(Option<&'a crate::store::feed::Run>),
+    Silent,
 }
 
 const MAX_JSON: usize = 1024 * 1024;
@@ -146,6 +147,7 @@ async fn forward(answer: &mut Answer, tx: Destination<'_>) -> Result<(), String>
                 }
             }
         }
+        // Child and silent destinations never expose streamed text to viewers.
         return Ok(());
     };
     for segment in segments {

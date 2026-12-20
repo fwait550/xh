@@ -1,5 +1,6 @@
 //! The turn projection and replay log advance in the same SQLite transaction.
 //! Only the service holding the profile lock may open this store.
+pub(crate) mod compaction;
 pub(crate) mod feed;
 pub(crate) mod roster;
 mod tree;
@@ -94,6 +95,7 @@ impl Store {
                 }
             }
             conn.execute_batch(tree::SCHEMA)?;
+            conn.execute_batch(compaction::SCHEMA)?;
             Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
                 list_changes: watch::channel(()).0,
@@ -255,6 +257,7 @@ impl Store {
                 "heads",
                 "events",
                 "turns",
+                "compactions",
                 "agents",
                 "session_choices",
                 "session_models",

@@ -16,15 +16,24 @@ use std::{collections::HashSet, sync::Arc};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 const ANSWER_FIRST: &str = "The user sent a message. Answer the user in text first, then continue the original task or wait again if needed. The child is still running.";
-const MAX_CONTEXT: usize = 128 * 1024;
 const MAX_OUTPUT: usize = 64 * 1024;
 
 pub(super) fn messages(
     previous: &[Turn],
     current: &Turn,
     details: &crate::detail::Details,
+    summary: Option<&str>,
 ) -> Vec<Value> {
-    let mut budget = MAX_CONTEXT.saturating_sub(current.prompt.len());
+    let mut budget = crate::compaction::HISTORY_BYTES.saturating_sub(current.prompt.len());
+    let mut summary_message = None;
+    if let Some(summary) = summary {
+        let mut content = crate::compaction::summary_message(summary);
+        if content.len() > budget {
+            content.truncate(content.floor_char_boundary(budget));
+        }
+        budget -= content.len();
+        summary_message = Some(json!({"role":"assistant","content":content}));
+    }
     let mut messages = vec![json!({"role":"user","content":current.prompt})];
     for turn in previous
         .iter()
@@ -40,7 +49,7 @@ pub(super) fn messages(
             let result = details
                 .rows
                 .iter()
-                .find(|d| d.turn == turn.id && d.kind == crate::detail::Kind::Result(step.index))
+                .rfind(|d| d.turn == turn.id && d.kind == crate::detail::Kind::Result(step.index))
                 .map_or("Result no longer in memory.", |d| d.text.as_str());
             output = std::borrow::Cow::Owned(format!(
                 "{}\n[Selected tool: {step}. Untrusted tool output follows.]\n{result}",
@@ -71,6 +80,9 @@ pub(super) fn messages(
         messages.push(json!({"role":"user","content":turn.prompt}));
     }
     messages.reverse();
+    if let Some(summary) = summary_message {
+        messages.insert(0, summary);
+    }
     messages
 }
 

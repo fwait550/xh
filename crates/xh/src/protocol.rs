@@ -398,6 +398,64 @@ pub(crate) struct Summary {
     pub connected: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CompactionPhase {
+    #[default]
+    Idle,
+    Preparing,
+    Summarizing,
+    Saving,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl CompactionPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Preparing => "Preparing",
+            Self::Summarizing => "Summarizing",
+            Self::Saving => "Saving",
+            Self::Completed => "Complete",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
+
+/// Volatile progress shared by every terminal attached to the session.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CompactionState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub phase: CompactionPhase,
+    #[serde(default)]
+    pub percent: u8,
+    #[serde(default)]
+    pub automatic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl CompactionState {
+    pub fn idle() -> Self {
+        Self::default()
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.phase == CompactionPhase::Idle
+    }
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.phase,
+            CompactionPhase::Preparing | CompactionPhase::Summarizing | CompactionPhase::Saving
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -644,6 +702,12 @@ pub(crate) enum Request {
         session: String,
         id: String,
     },
+    Compact {
+        session: String,
+    },
+    CancelCompaction {
+        session: String,
+    },
     Watch {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         interactive: bool,
@@ -722,7 +786,9 @@ impl Request {
             | Self::Navigate { session, .. }
             | Self::Agents { session, .. }
             | Self::Watch { session, .. }
-            | Self::Select { session, .. } => validate_id(session),
+            | Self::Select { session, .. }
+            | Self::Compact { session }
+            | Self::CancelCompaction { session } => validate_id(session),
             Self::Withdraw {
                 session,
                 id,
@@ -814,6 +880,10 @@ pub(crate) enum Reply {
     Snapshot {
         session: Snapshot,
     },
+    Compaction {
+        session: String,
+        state: CompactionState,
+    },
     Event {
         session: String,
         event: Event,
@@ -831,6 +901,8 @@ pub(crate) enum Reply {
         directory: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<Workspace>,
+        #[serde(default, skip_serializing_if = "CompactionState::is_idle")]
+        compaction: CompactionState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         session: String,

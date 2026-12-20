@@ -2,7 +2,9 @@
 //! HTTP client. The persisted route and socket messages contain no credentials.
 mod agent;
 mod chat;
+mod compact;
 mod magpie;
+pub(crate) use compact::{CompactOutput, CompactStream};
 pub(crate) use magpie::{EFFORT as AGENT_EFFORT, MODEL as AGENT_MODEL};
 pub(crate) mod sse;
 mod wire;
@@ -19,6 +21,7 @@ use tokio::{process::Command, sync::mpsc};
 struct Settings {
     provider: Option<Source>,
     padding: Option<u16>,
+    auto_compact: Option<bool>,
     thinking_display: Option<ThinkingDisplay>,
     theme: Option<crate::theme::Theme>,
     #[serde(default)]
@@ -196,6 +199,7 @@ const CHILD_KEY: &str = "XH_SERVER_CREDENTIAL";
 
 #[derive(serde::Serialize, Deserialize)]
 struct Connection {
+    auto_compact: bool,
     route: Route,
     effort: Option<String>,
     models: Vec<Model>,
@@ -208,6 +212,7 @@ fn resolve(dir: &Path) -> Result<Option<(Connection, Option<String>)>> {
     let Some(provider) = settings.provider else {
         return Ok(None);
     };
+    let auto_compact = settings.auto_compact.unwrap_or(true);
     let (settings, models) = provider.config()?;
     let route = settings.route()?;
     let key = settings
@@ -226,6 +231,7 @@ fn resolve(dir: &Path) -> Result<Option<(Connection, Option<String>)>> {
         .transpose()?;
     Ok(Some((
         Connection {
+            auto_compact,
             route,
             effort: settings.reasoning_effort,
             models,
@@ -246,6 +252,7 @@ pub(crate) fn configure_child(dir: &Path, cmd: &mut Command) -> Result<()> {
 
 #[derive(Clone)]
 struct Remote {
+    auto_compact: bool,
     profile: std::path::PathBuf,
     client: Client,
     route: Route,
@@ -256,6 +263,12 @@ struct Remote {
 
 #[derive(Clone, Default)]
 pub(crate) struct Provider(Option<Arc<Remote>>);
+
+pub(crate) struct History<'a> {
+    pub previous: &'a [Turn],
+    pub summary: Option<&'a str>,
+    pub details: &'a crate::detail::Details,
+}
 
 impl Provider {
     pub fn load(dir: &Path, detached: bool) -> Result<Self> {
@@ -270,6 +283,7 @@ impl Provider {
         };
         let Some((
             Connection {
+                auto_compact,
                 route,
                 effort,
                 models,
@@ -296,6 +310,7 @@ impl Provider {
             .build()
             .context("failed to initialize model client")?;
         Ok(Self(Some(Arc::new(Remote {
+            auto_compact,
             profile: dir.to_owned(),
             client,
             route,
@@ -307,6 +322,10 @@ impl Provider {
 
     pub fn route(&self) -> Option<&Route> {
         self.0.as_ref().map(|p| &p.route)
+    }
+
+    pub fn auto_compact(&self) -> bool {
+        self.0.as_ref().is_some_and(|r| r.auto_compact)
     }
 
     pub fn models(&self) -> &[Model] {
@@ -346,9 +365,8 @@ impl Provider {
         saved: Option<&Route>,
         workspace: Option<Workspace>,
         roster: crate::store::roster::Roster,
-        previous: &[Turn],
+        history: History<'_>,
         current: &Turn,
-        details: &crate::detail::Details,
     ) -> Stream {
         let id = current.id.clone();
         let (tx, rx) = mpsc::channel(8);
@@ -363,7 +381,8 @@ impl Provider {
                     .await;
             })
         } else if let Some(remote) = self.0.clone() {
-            let input = agent::messages(previous, current, details);
+            let input =
+                agent::messages(history.previous, current, history.details, history.summary);
             let selected = current
                 .choice
                 .as_ref()
