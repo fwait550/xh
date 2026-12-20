@@ -11,8 +11,9 @@ mod tree;
 
 pub(crate) use picker::{Pick, Picker};
 
+use crate::theme::{Palette, Tone};
 use futures_core::Stream;
-use line::{Line, Palette, Tone};
+use line::Line;
 use std::future::poll_fn;
 use std::io::{self, IsTerminal, Write};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -65,7 +66,7 @@ pub(crate) struct Terminal {
 
 impl Terminal {
     pub(crate) fn enter(display: DisplaySettings) -> Result<Self> {
-        let screen = Screen::enter()?;
+        let screen = Screen::enter(Palette::detect(&display.theme))?;
         Ok(Self {
             screen,
             state: State::new(display.padding, display.thinking_display),
@@ -688,7 +689,7 @@ struct Screen {
 }
 
 impl Screen {
-    fn enter() -> Result<Self> {
+    fn enter(palette: Palette) -> Result<Self> {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             anyhow::bail!("xh requires an interactive terminal");
         }
@@ -703,7 +704,7 @@ impl Screen {
             previous: Frame::default(),
             animation,
             step: 0,
-            palette: Palette::detect(),
+            palette,
             terminate,
             hangup,
         };
@@ -746,7 +747,7 @@ impl Screen {
         self.step = (self.step + 1) % SPINNER.len();
         let mut out = Vec::with_capacity(64);
         crossterm::queue!(out, BeginSynchronizedUpdate, MoveTo(col, row))?;
-        Line::new(Tone::Warning, SPINNER[self.step]).write(&mut out, self.palette);
+        Line::new(Tone::Working, SPINNER[self.step]).write(&mut out, &self.palette);
         if let Some((x, y)) = self.previous.cursor {
             crossterm::queue!(out, MoveTo(x, y))?;
         }
@@ -764,7 +765,7 @@ impl Screen {
                 continue;
             }
             crossterm::queue!(out, MoveTo(0, row as u16), Clear(ClearType::UntilNewLine))?;
-            line.write(&mut out, self.palette);
+            line.write(&mut out, &self.palette);
             if frame.spinner.is_some_and(|(_, y)| row == usize::from(y)) {
                 self.step = 0;
                 self.animation.reset();
@@ -1335,8 +1336,21 @@ mod tests {
             assert!(frame.lines[input - 2].text.is_empty());
             for index in [input - 7, input - 6, input - 5] {
                 let mut bytes = Vec::new();
-                frame.lines[index].write(&mut bytes, Palette::Dark);
-                assert!(String::from_utf8(bytes).unwrap().contains("[48;5;239m"));
+                frame.lines[index].write(
+                    &mut bytes,
+                    &Palette::choose(
+                        &Default::default(),
+                        "xterm-256color",
+                        "truecolor",
+                        "",
+                        false,
+                    ),
+                );
+                assert!(
+                    String::from_utf8(bytes)
+                        .unwrap()
+                        .contains("[48;2;71;83;99m")
+                );
             }
         }
     }
@@ -1360,7 +1374,7 @@ mod tests {
             }
         }
         for row in &lines {
-            row.write(&mut bytes, Palette::Plain);
+            row.write(&mut bytes, &Palette::default());
             bytes.push(b'\n');
             assert!(row.width() <= 32);
         }

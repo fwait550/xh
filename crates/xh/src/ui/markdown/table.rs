@@ -367,7 +367,7 @@ mod tests {
             ]
         );
         assert_eq!(tone_at(&out[1], "Name"), Some(Tone::Bold));
-        assert_eq!(tone_at(&out[3], "a|b"), Some(Tone::Violet));
+        assert_eq!(tone_at(&out[3], "a|b"), Some(Tone::InlineCode));
     }
 
     #[test]
@@ -425,13 +425,13 @@ mod tests {
         );
         let escaped = out.iter().find(|line| line.text.contains("a | b")).unwrap();
         assert_eq!(tone_at(escaped, "a | b"), Some(Tone::Text));
-        assert_eq!(tone_at(escaped, "x|y"), Some(Tone::Violet));
+        assert_eq!(tone_at(escaped, "x|y"), Some(Tone::InlineCode));
         let bold = out.iter().find(|line| line.text.contains("bold")).unwrap();
         assert_eq!(tone_at(bold, "bold"), Some(Tone::Bold));
-        assert_eq!(tone_at(bold, "c|`d"), Some(Tone::Violet));
+        assert_eq!(tone_at(bold, "c|`d"), Some(Tone::InlineCode));
         let literal = out.iter().find(|line| line.text.contains("*lit*")).unwrap();
         assert_eq!(tone_at(literal, "*lit*"), Some(Tone::Text));
-        assert_eq!(tone_at(literal, "a  b"), Some(Tone::Violet));
+        assert_eq!(tone_at(literal, "a  b"), Some(Tone::InlineCode));
     }
 
     #[test]
@@ -455,7 +455,7 @@ mod tests {
             ]
         );
         assert_eq!(tone_at(&out[1], "Name"), Some(Tone::Bold));
-        assert_eq!(tone_at(&out[3], "usql"), Some(Tone::Violet));
+        assert_eq!(tone_at(&out[3], "usql"), Some(Tone::InlineCode));
         assert_eq!(tone_at(&out[3], "bold"), Some(Tone::Bold));
         assert_eq!(tone_at(&out[3], "x"), Some(Tone::Text));
         assert!(
@@ -478,7 +478,7 @@ mod tests {
         let lines = ["| A | B |", "| - | - |", "| `abcdefghij` | 中文 |"];
         let (_, out) = Markdown::table(&lines, 14).unwrap();
         assert_safe(&out, 14);
-        assert_eq!(tone_text(&out, Tone::Violet), "abcdefghij");
+        assert_eq!(tone_text(&out, Tone::InlineCode), "abcdefghij");
         let all: String = out.iter().map(|line| line.text.as_str()).collect();
         assert!(all.contains("中文"));
         assert!(!all.contains('`'));
@@ -501,8 +501,8 @@ mod tests {
         let lines = ["| 文件和内容 |", "| --- |", "| `note.txt` | `tree-86` |"];
         let (_, out) = Markdown::table(&lines, 64).unwrap();
         assert_safe(&out, 64);
-        assert_eq!(tone_at(&out[3], "note.txt"), Some(Tone::Violet));
-        assert_eq!(tone_at(&out[3], "tree-86"), Some(Tone::Violet));
+        assert_eq!(tone_at(&out[3], "note.txt"), Some(Tone::InlineCode));
+        assert_eq!(tone_at(&out[3], "tree-86"), Some(Tone::InlineCode));
         assert_eq!(out[1].text.matches('│').count(), 3);
         assert!(Markdown::table(&lines, 4).is_none());
     }

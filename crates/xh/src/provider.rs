@@ -20,6 +20,7 @@ struct Settings {
     provider: Option<Source>,
     padding: Option<u16>,
     thinking_display: Option<ThinkingDisplay>,
+    theme: Option<crate::theme::Theme>,
     #[serde(default)]
     tools: ToolMode,
     #[serde(default)]
@@ -107,12 +108,14 @@ fn settings(dir: &Path) -> Result<Option<Settings>> {
         Err(e) => return Err(e).context("cannot read xh settings.json"),
     };
     // Do not include a malformed field's contents in startup diagnostics.
-    let settings:Settings = serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!(
-        "invalid settings.json, expected provider.source = fx or provider.base_url and provider.model"
+    let settings: Settings = serde_json::from_slice(&data).map_err(|e| anyhow::anyhow!(
+        "invalid settings.json at line {}, column {}. Check provider, tools and display settings. Theme colors use #RRGGBB.",e.line(),e.column()
     ))?;
     ensure!(
         settings.provider.is_some()
-            || ((settings.padding.is_some() || settings.thinking_display.is_some())
+            || ((settings.padding.is_some()
+                || settings.thinking_display.is_some()
+                || settings.theme.is_some())
                 && settings.tools == ToolMode::Off
                 && settings.mcp_servers.is_empty()),
         "invalid settings.json, expected a provider"
@@ -133,6 +136,7 @@ pub(crate) enum ThinkingDisplay {
 pub(crate) struct DisplaySettings {
     pub padding: usize,
     pub thinking_display: ThinkingDisplay,
+    pub theme: crate::theme::Theme,
 }
 
 pub(crate) fn display_settings(dir: &Path) -> Result<DisplaySettings> {
@@ -143,8 +147,10 @@ pub(crate) fn display_settings(dir: &Path) -> Result<DisplaySettings> {
             .and_then(|s| s.padding)
             .map_or(DEFAULT_PADDING, usize::from),
         thinking_display: settings
+            .as_ref()
             .and_then(|s| s.thinking_display)
             .unwrap_or_default(),
+        theme: settings.and_then(|s| s.theme).unwrap_or_default(),
     })
 }
 

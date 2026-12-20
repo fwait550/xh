@@ -38,11 +38,12 @@ def check(h):
             b.send('\x1b[Z')
             for view in a, b:
                 view.wait(' · ' + level)
-            # Both rules and the level label get exactly the same SGR sequence.
-            code = re.findall(rb'\x1b\[([0-9;]+)m' + level.encode(), a.seen)[-1]
-            assert a.seen.count(b'\x1b[' + code + b'm' + '─'.encode()) == 2
-            colors.add(code)
-        assert len(colors) == 3
+            # Both rules change together. The corresponding footer label is subdued.
+            label = re.findall(rb'\x1b\[([0-9;]+)m' + level.encode(), a.seen)[-1]
+            rules = re.findall(rb'\x1b\[([0-9;]+)m' + '────'.encode(), a.seen)
+            assert len(rules) == 2 and rules[0] == rules[1] != label, (rules, label)
+            colors.add((rules[0], label))
+        assert len({rule for rule, _ in colors}) == len({label for _, label in colors}) == 3
         a.send('\x15/model\r')
         a.wait(MODEL, other, 'current')
         a.send('\x1b[B\r')

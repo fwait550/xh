@@ -115,7 +115,7 @@ fn inline_depth(line: &mut Line, text: &str, base: Tone, depth: usize) {
                 let n = run_len(bytes, i, b'`');
                 if let Some(end) = find_backticks(bytes, i + n, n) {
                     line.push(base, &text[start..i]);
-                    line.push(Tone::Violet, &text[i + n..end]);
+                    line.push(Tone::InlineCode, &text[i + n..end]);
                     i = end + n;
                     start = i;
                 } else {
@@ -220,7 +220,7 @@ fn emphasis_end(bytes: &[u8], mut i: usize, mark: u8, len: usize) -> Option<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::line::Palette;
+    use crate::theme::Palette;
     use unicode_width::UnicodeWidthStr;
 
     fn inline_line(raw: &str) -> Line {
@@ -280,7 +280,7 @@ mod tests {
             for row in &rows {
                 assert!(row.width() <= raw.width());
                 let mut out = vec![];
-                row.write(&mut out, Palette::Plain);
+                row.write(&mut out, &Palette::default());
                 assert_eq!(out, row.text.as_bytes());
             }
         }
@@ -290,7 +290,7 @@ mod tests {
     fn inline_nests_code_and_emphasis() {
         let line = inline_line("**`usql`**");
         assert_eq!(line.text, "usql");
-        assert!(tones(&line).contains(&(Tone::Violet, "usql".into())));
+        assert!(tones(&line).contains(&(Tone::InlineCode, "usql".into())));
 
         let line = inline_line("**bold *italic***");
         assert_eq!(line.text, "bold italic");
@@ -307,7 +307,7 @@ mod tests {
         let line = inline_line("`**literal**` and ~~old~~");
         assert_eq!(line.text, "**literal** and old");
         let parts = tones(&line);
-        assert!(parts.contains(&(Tone::Violet, "**literal**".into())));
+        assert!(parts.contains(&(Tone::InlineCode, "**literal**".into())));
         assert!(parts.contains(&(Tone::Strike, "old".into())));
 
         let line = inline_line("目录\\**file");
@@ -323,7 +323,7 @@ mod tests {
             assert!(row.width() <= 8, "row exceeds width: {:?}", row.text);
             assert!(!row.text.chars().any(char::is_control));
         }
-        assert_eq!(tone_text(&rows, Tone::Violet), "abcdefghijklmnopqrst");
+        assert_eq!(tone_text(&rows, Tone::InlineCode), "abcdefghijklmnopqrst");
         assert_eq!(tone_text(&rows, Tone::Bold), "粗体");
         let all: String = rows.iter().map(|row| row.text.as_str()).collect();
         assert!(all.contains("start") && all.contains("end") && all.contains("中文"));

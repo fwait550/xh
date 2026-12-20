@@ -50,8 +50,9 @@ def check(h):
         a.send('\x1b[B')
         a.wait('worker-history', 'inspect', 'read notes.txt', absent=('main-only', 'main-draft'))
         update = a.seen[before:]
-        code = re.findall(rb'\x1b\[([0-9;]+)mpersistent', update)[-1]
-        assert update.count(b'\x1b[' + code + b'm' + '─'.encode()) >= 2
+        label = re.findall(rb'\x1b\[([0-9;]+)mpersistent', update)[-1]
+        rules = re.findall(rb'\x1b\[([0-9;]+)m' + '─'.encode(), update)
+        assert len(rules) >= 2 and len(set(rules)) == 1 and label != rules[0], (rules, label)
         a.send('\x1b')
         a.wait('main-draft', 'main-only', absent=('worker-history',))
         a.send('\x18\x1b[B\rworker-draft')

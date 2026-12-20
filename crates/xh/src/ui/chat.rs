@@ -4,6 +4,7 @@ use super::{
     layout_draft, sanitize_inline, truncate_line,
 };
 use crate::provider::{AGENT_EFFORT, AGENT_MODEL};
+use crate::theme::Level;
 use unicode_width::UnicodeWidthStr;
 
 pub(super) const JUMP_HINT: &str = " ↓ Jump to latest message · Ctrl+End ";
@@ -78,7 +79,10 @@ impl State {
             self.menu_lines(width, max_menu)
         };
         let body = space - composer_h - menu.len();
-        let border = Tone::level(self.display_effort());
+        let border = self
+            .display_effort()
+            .and_then(Level::from_name)
+            .map_or(Tone::Rule, Tone::Border);
         let transcript = if self.focus.is_some() {
             &mut self.child_view
         } else {
@@ -112,7 +116,7 @@ impl State {
         if self.just_created && self.focus.is_none() && page >= 3 {
             lines.resize_with((page - 2).max(2), Line::default);
             lines.push(Line::new(
-                Tone::High,
+                Tone::Accent,
                 truncate_line("✓ New session started", width),
             ));
         } else if self.focus.is_none() && session.turns.is_empty() && page >= 5 && width >= 44 {
@@ -145,7 +149,7 @@ impl State {
             .find(|label| label.width() <= width)
             .unwrap_or("↓");
             let offset = (width - label.width()) / 2;
-            let mut line = Line::new(Tone::Selected, label);
+            let mut line = Line::new(Tone::Jump, label);
             line.inset(offset);
             let start = padding + offset;
             self.jump_hit = Some((body - 1, start..start + label.width()));
@@ -248,14 +252,14 @@ fn top_rule(width: usize, border: Tone, running: bool, queued: usize) -> (Line, 
         if width < 14 {
             let col = 3.min(width - 1);
             line.push(border, &"─".repeat(col));
-            line.push(Tone::Warning, SPINNER[0]);
+            line.push(Tone::Working, SPINNER[0]);
             line.push(border, &"─".repeat(width - col - 1));
             return (line, Some(col));
         }
         line.push(border, "── ");
         spinner = Some(line.width());
-        line.push(Tone::Warning, SPINNER[0]);
-        line.push(Tone::Warning, " Working");
+        line.push(Tone::Working, SPINNER[0]);
+        line.push(Tone::Working, " Working");
     }
     if queued != 0 && width >= line.width() + 10 {
         line.push(border, if running { " · " } else { "── " });
@@ -358,7 +362,10 @@ impl State {
         }
         if level_width != 0 {
             line.push(Tone::Footer, " · ");
-            line.push(Tone::level(self.display_effort()), effort);
+            line.push(
+                Level::from_name(effort).map_or(Tone::Footer, Tone::Label),
+                effort,
+            );
         }
         if menu {
             let room = width.saturating_sub(line.width() + 4);

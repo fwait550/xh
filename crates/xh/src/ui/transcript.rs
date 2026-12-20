@@ -397,7 +397,7 @@ impl Block {
         let label = match turn.status {
             Status::Queued => Some((Tone::Muted, " ○ Queued")),
             Status::Cancelled => Some((Tone::Muted, " × Cancelled")),
-            Status::Interrupted => Some((Tone::Warning, " ! Interrupted")),
+            Status::Interrupted => Some((Tone::Error, " ! Interrupted")),
             _ => None,
         };
         if let Some((tone, label)) = label {

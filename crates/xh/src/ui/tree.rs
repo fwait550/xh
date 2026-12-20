@@ -302,7 +302,7 @@ impl Tree {
             }
             let (label, color) = match entry.node.kind.as_str() {
                 "user" => ("user: ", Tone::Accent),
-                "tool" => ("[tool] ", Tone::Violet),
+                "tool" => ("[tool] ", Tone::Accent),
                 _ => ("assistant: ", Tone::Success),
             };
             push(&mut line, width, tone(color), label);

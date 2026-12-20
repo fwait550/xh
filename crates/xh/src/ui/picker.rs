@@ -243,7 +243,7 @@ impl Picker {
             lines.push(header);
         }
         if height >= 4 {
-            let mut line = Line::new(Tone::Violet, truncate_line("  / ", width));
+            let mut line = Line::new(Tone::Accent, truncate_line("  / ", width));
             let (tone, text) = if self.query.text.is_empty() {
                 (Tone::Muted, "Search sessions…")
             } else {
