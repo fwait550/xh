@@ -242,6 +242,11 @@ mod tests {
     #[tokio::test]
     async fn a_closed_service_socket_is_never_a_successful_output_pipe() {
         let (mut writer, reader) = UnixStream::pair().unwrap();
+        // A parallel spawn may briefly inherit a duplicate before exec.
+        // Shut down the socket itself so a duplicate cannot keep it writable.
+        let reader = reader.into_std().unwrap();
+        let _duplicate = reader.try_clone().unwrap();
+        reader.shutdown(std::net::Shutdown::Both).unwrap();
         drop(reader);
         let error = send_frame(&mut writer, &Request::List, MAX_REQUEST)
             .await
