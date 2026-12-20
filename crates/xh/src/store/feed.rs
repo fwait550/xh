@@ -193,7 +193,8 @@ impl Run {
     }
     pub fn text(&self, s: &str) {
         let now = now_ms();
-        self.update(|turn, _, _, progress| {
+        self.update(|turn, _, details, progress| {
+            details.close_activity(&turn.id, false, now);
             turn.output.push_str(s);
             if let Some(progress) = progress {
                 progress.output_bytes = turn.output.len();
@@ -213,13 +214,18 @@ impl Run {
                 offset: at.offset,
                 seq: turn.tools.len() as u64 * 4 + phase,
             };
-            details.push(Detail {
-                turn: turn.id.clone(),
-                at,
-                kind,
-                preview,
-                text: text.into(),
-            });
+            details.record(
+                Detail {
+                    turn: turn.id.clone(),
+                    at,
+                    kind,
+                    preview,
+                    text: text.into(),
+                    started_ms: None,
+                    elapsed_ms: None,
+                },
+                now,
+            );
             if let Some(progress) = progress {
                 progress.last_activity_ms = now;
             }
@@ -227,8 +233,9 @@ impl Run {
     }
     pub fn tool(&self, step: &ToolStep) {
         let now = now_ms();
-        self.visible_update(|turn, at, _, progress| {
+        self.visible_update(|turn, at, details, progress| {
             if step.status == ToolStatus::Running {
+                details.close_activity(&turn.id, false, now);
                 let mut local = step.clone();
                 local.at = Anchor {
                     offset: at.offset,
@@ -276,7 +283,8 @@ impl Run {
     }
     pub fn finish(&self, status: Status) {
         let now = now_ms();
-        self.visible_update(|turn, _, _, progress| {
+        self.visible_update(|turn, _, details, progress| {
+            details.close_activity(&turn.id, true, now);
             turn.status = status;
             turn.close_tools();
             if let Some(progress) = progress {

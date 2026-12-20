@@ -291,6 +291,8 @@ mod tests {
                 diff: None,
             }),
             text: "Wrote 9 bytes".into(),
+            started_ms: None,
+            elapsed_ms: None,
         };
         for (tool, expected) in [("edit", "edit log"), ("write", "write log")] {
             let card = ToolDetails {

@@ -54,6 +54,7 @@ impl Transcript {
             // fields, including a late result on an otherwise unchanged turn,
             // can affect the collapsed preview as well as the expanded one.
             let visible = row.kind != Kind::Thinking
+                || row.elapsed_ms.is_some()
                 || self.thinking
                 || self.overrides.contains_key(&row.turn)
                 || (!self.hide_label
@@ -805,6 +806,8 @@ mod tests {
             kind: Kind::Call(index),
             preview: None,
             text: format!(r#"{{"path":"{path}"}}"#),
+            started_ms: None,
+            elapsed_ms: None,
         }
     }
 
@@ -880,6 +883,8 @@ mod tests {
                     kind: Kind::Thinking,
                     preview: None,
                     text: "pause".into(),
+                    started_ms: None,
+                    elapsed_ms: None,
                 }])
                 .collect(),
         );
@@ -935,6 +940,8 @@ mod tests {
                     preview: None,
                     text: r#"{"path":"目录/很长的中文文件名.txt","start_line":2,"end_line":8}"#
                         .into(),
+                    started_ms: None,
+                    elapsed_ms: None,
                 },
                 Detail {
                     at: Anchor::default(),
@@ -942,6 +949,8 @@ mod tests {
                     kind: Kind::Result(0),
                     preview: None,
                     text: "第二行：中文内容很长很长\n第三行".into(),
+                    started_ms: None,
+                    elapsed_ms: None,
                 },
                 Detail {
                     at: Anchor::default(),
@@ -949,6 +958,8 @@ mod tests {
                     kind: Kind::Call(1),
                     preview: None,
                     text: r#"{"command":"printf 你好世界"}"#.into(),
+                    started_ms: None,
+                    elapsed_ms: None,
                 },
                 Detail {
                     at: Anchor::default(),
@@ -956,6 +967,8 @@ mod tests {
                     kind: Kind::Result(1),
                     preview: None,
                     text: "exit code: 1\nstdout:\n\nstderr:\n错误信息".into(),
+                    started_ms: None,
+                    elapsed_ms: None,
                 },
             ],
         );

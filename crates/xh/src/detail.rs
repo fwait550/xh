@@ -109,6 +109,10 @@ pub(crate) struct Detail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<Preview>,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 impl Detail {
@@ -131,6 +135,7 @@ impl Detail {
 pub(crate) struct Details {
     pub rows: VecDeque<Detail>,
     bytes: usize,
+    thinking_open: bool,
 }
 impl Details {
     pub fn visible(&self, turns: &[crate::protocol::Turn]) -> Vec<Detail> {
@@ -156,7 +161,102 @@ impl Details {
             .collect()
     }
 
+    // Only producers stamp events. A late viewer receives the same timings
+    // as the first one, without adding volatile details to the session log.
+    pub fn record(&mut self, mut detail: Detail, now: Option<u64>) -> Detail {
+        self.thinking_open |= detail.kind == Kind::Thinking;
+        detail.started_ms = match detail.kind {
+            Kind::Thinking => self
+                .rows
+                .back()
+                .filter(|prev| {
+                    prev.kind == Kind::Thinking
+                        && prev.turn == detail.turn
+                        && prev.at == detail.at
+                        && prev.elapsed_ms.is_none()
+                })
+                .and_then(|prev| prev.started_ms)
+                .or(now),
+            Kind::Call(_) => now,
+            Kind::Result(index) => self
+                .rows
+                .iter()
+                .rev()
+                .find(|row| row.turn == detail.turn && row.kind == Kind::Call(index))
+                .and_then(|row| row.started_ms),
+        };
+        if matches!(detail.kind, Kind::Result(_)) {
+            detail.elapsed_ms = now
+                .zip(detail.started_ms)
+                .map(|(end, start)| end.saturating_sub(start));
+        }
+        self.push(detail.clone());
+        detail
+    }
+
+    // A timestamp-only delta completes the last thought, or a tool that was
+    // stopped without a result. Never broadcast the same text a second time.
+    pub fn close_activity(&mut self, turn: &str, finished: bool, now: Option<u64>) -> Vec<Detail> {
+        if !finished && !self.thinking_open {
+            return Vec::new();
+        }
+        let Some(now) = now else { return vec![] };
+        let mut updates = Vec::new();
+        let mut done = std::collections::BTreeSet::new();
+        for row in self.rows.iter_mut().rev() {
+            if row.turn != turn {
+                continue;
+            }
+            match row.kind {
+                Kind::Result(index)
+                    if finished
+                        && row.elapsed_ms.is_some()
+                        && !matches!(row.preview, Some(Preview::Background)) =>
+                {
+                    done.insert(index);
+                    continue;
+                }
+                Kind::Call(index) if finished && !done.contains(&index) => (),
+                Kind::Thinking => self.thinking_open = false,
+                _ => continue,
+            }
+            let Some(start) = row.started_ms else {
+                continue;
+            };
+            if row.elapsed_ms.is_none() {
+                row.elapsed_ms = Some(now.saturating_sub(start));
+                updates.push(Detail {
+                    text: String::new(),
+                    preview: None,
+                    kind: row.kind.clone(),
+                    turn: turn.to_owned(),
+                    at: row.at,
+                    started_ms: row.started_ms,
+                    elapsed_ms: row.elapsed_ms,
+                });
+            }
+            if !finished {
+                break;
+            }
+        }
+        updates
+    }
+
     pub fn push(&mut self, detail: Detail) -> bool {
+        if detail.text.is_empty()
+            && detail.elapsed_ms.is_some()
+            && !matches!(detail.kind, Kind::Result(_))
+        {
+            if let Some(prev) = self.rows.iter_mut().rev().find(|r| {
+                r.turn == detail.turn
+                    && r.kind == detail.kind
+                    && r.at == detail.at
+                    && r.started_ms == detail.started_ms
+            }) {
+                prev.elapsed_ms = detail.elapsed_ms;
+            }
+            return false;
+        }
         let mut discarded = false;
         self.bytes += detail.bytes();
         if let Some(last) = self.rows.back_mut()
@@ -167,6 +267,7 @@ impl Details {
             && last.text.len() + detail.text.len() <= 64 * 1024
         {
             last.text.push_str(&detail.text);
+            last.elapsed_ms = detail.elapsed_ms;
         } else {
             self.rows.push_back(detail);
         }
@@ -237,6 +338,8 @@ mod tests {
                 at: crate::protocol::Anchor::default(),
                 turn: "t".into(),
                 kind: Kind::Result(index),
+                started_ms: None,
+                elapsed_ms: None,
                 preview: Some(Preview::Write {
                     path: "a.txt".into(),
                     created: false,
@@ -256,5 +359,48 @@ mod tests {
                 assert!(details.bytes <= 512 * 1024);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    fn row(kind: Kind) -> Detail {
+        Detail {
+            turn: "t".into(),
+            at: Default::default(),
+            kind,
+            text: "part".into(),
+            preview: None,
+            started_ms: None,
+            elapsed_ms: None,
+        }
+    }
+    #[test]
+    fn timing_survives_a_late_viewer_without_replaying_text() {
+        let mut host = Details::default();
+        let mut view = Details::default();
+        for ms in [100, 300] {
+            view.push(host.record(row(Kind::Thinking), Some(ms)));
+        }
+        for notice in host.close_activity("t", false, Some(900)) {
+            assert!(notice.text.is_empty());
+            view.push(notice);
+        }
+        assert_eq!(view.rows[0].text, "partpart");
+        assert_eq!(view.rows[0].elapsed_ms, Some(800));
+        host.record(row(Kind::Call(0)), Some(1000));
+        host.record(row(Kind::Call(1)), Some(1200));
+        let result = host.record(row(Kind::Result(1)), Some(1350));
+        assert_eq!(result.elapsed_ms, Some(150));
+        let finished = host.close_activity("t", true, Some(1500));
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].kind, Kind::Call(0));
+        assert_eq!(finished[0].elapsed_ms, Some(500));
+        assert!(host.close_activity("t", true, Some(1600)).is_empty());
+        let late: Vec<Detail> =
+            serde_json::from_slice(&serde_json::to_vec(&host.rows).unwrap()).unwrap();
+        assert_eq!(late[0].elapsed_ms, Some(800));
+        assert_eq!(late[1].elapsed_ms, Some(500));
     }
 }

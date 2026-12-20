@@ -281,6 +281,22 @@ impl Actor {
             .append_images(&self.state.id, &event, images)
             .await?;
         self.state.apply(&event)?;
+        let boundary = match &event.change {
+            Change::Delta { id, .. } | Change::Guided { id, .. } => Some((id, false)),
+            Change::Tool { id, step } if step.status == crate::protocol::ToolStatus::Running => {
+                Some((id, false))
+            }
+            Change::Finished { id, .. } => Some((id, true)),
+            _ => None,
+        };
+        if let Some((id, finished)) = boundary {
+            for detail in self
+                .details
+                .close_activity(id, finished, crate::store::feed::now_ms())
+            {
+                let _ = self.updates.send(detail);
+            }
+        }
         self.refresh_busy();
         // The picker follows lifecycle changes without refreshing for each token.
         if !matches!(
@@ -871,8 +887,7 @@ impl Actor {
                             let _=reply.send(result);continue;
                         }
                         Output::Detail(kind,text,preview)=>{
-                            let detail=Detail{turn:id,kind,text,at,preview};
-                            self.details.push(detail.clone());
+                            let detail=self.details.record(Detail{turn:id,kind,text,at,preview,started_ms:None,elapsed_ms:None},crate::store::feed::now_ms());
                             let _=self.updates.send(detail);
                             continue;
                         }
