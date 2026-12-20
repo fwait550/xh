@@ -51,7 +51,8 @@ fn nodes(turn: &Turn, parent: &str) -> Vec<Node> {
             push(&format!("s{}", step.index), "assistant", part);
             from = step.at.offset;
         }
-        push(&format!("t{}", step.index), "tool", &step.to_string());
+        let kind = if step.is_worker() { "worker" } else { "tool" };
+        push(&format!("t{}", step.index), kind, &step.to_string());
     }
     let tail = &turn.output[from..];
     if tail.is_empty() {
@@ -141,14 +142,29 @@ impl Store {
             let mut rows = stmt.query([&session])?;
             let mut items = vec![];
             let mut last = String::new();
+            // A previous version allowed forks at a worker tool. Reconnect its
+            // descendants to the nearest visible ancestor without rewriting history.
+            let mut hidden = std::collections::HashMap::<String, String>::new();
             while let Some(r) = rows.next()? {
                 let turn = read_turn(r)?;
                 let parent: Option<String> = r.get(8)?;
-                items.extend(nodes(&turn, parent.as_deref().unwrap_or(&last)));
+                for mut node in nodes(&turn, parent.as_deref().unwrap_or(&last)) {
+                    if let Some(ref mut id) = node.parent
+                        && let Some(parent) = hidden.get(id)
+                    {
+                        id.clone_from(parent);
+                    }
+                    if node.kind == "worker" {
+                        hidden.insert(node.id, node.parent.context("missing worker parent")?);
+                    } else {
+                        items.push(node);
+                    }
+                }
                 last = format!("{}:a", turn.id);
                 ensure!(items.len() <= 30000, "session tree exceeds 30000 entries");
             }
             let active = head(db, &session)?.unwrap_or(last);
+            let active = hidden.remove(&active).unwrap_or(active);
             Ok((seq, items, (!active.is_empty()).then_some(active)))
         })
         .await

@@ -1,4 +1,6 @@
 """Navigate user, assistant and tool nodes without mutating old turns."""
+import json
+import sqlite3
 import tempfile
 from models import request
 from tools import Harness
@@ -91,7 +93,30 @@ def multiple_tools(h):
     print('PASS: selecting one of multiple adjacent tools includes only its own temporary result')
 
 
+def old_worker_fork(h):
+    sid = h.run('new', '--tools', 'read')['session']
+    h.script = ['parent result', 'fork result']
+    for turn in ('start', 'fork'):
+        h.run('ask', '--session', sid, '--request-id', turn, turn)
+    h.run('server', 'stop')
+    # Recreate the history shape from before workers had their own transcripts.
+    with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
+        steps = [{'index': 0, 'name': 'read', 'status': 'done', 'agent': 'delegate'},
+                 {'index': 1, 'name': 'read', 'status': 'done', 'agent': {'worker': 'checker'}}]
+        db.execute('UPDATE turns SET tools=? WHERE session=? AND id=?', (json.dumps(steps), sid, 'start'))
+        db.executemany('INSERT INTO parents VALUES (?,?,?)', [(sid, 'start', ''), (sid, 'fork', 'start:t1')])
+        db.execute('INSERT INTO heads VALUES (?,?)', (sid, 'fork:a'))
+    assert h.run('history', sid)['turns'][-1]['output'] == 'fork result'
+    graph = request(h, op='tree', session=sid)
+    parents = {n['id']: n['parent'] for n in graph['nodes']}
+    assert 'start:t1' not in parents and parents['fork:u'] == parents['start:a'] == 'start:t0'
+    assert request(h, op='navigate', session=sid, seq=graph['seq'], target='start:a')['type'] == 'navigated'
+    assert h.run('history', sid)['turns'][-1]['output'] == 'parent result'
+    print('PASS: existing forks remain reachable without showing internal worker steps')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-tree-') as tmp, Harness(tmp) as harness:
         check(harness)
         multiple_tools(harness)
+        old_worker_fork(harness)

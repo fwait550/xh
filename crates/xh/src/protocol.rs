@@ -292,6 +292,9 @@ pub(crate) struct Turn {
 }
 
 impl Turn {
+    pub fn visible_tools(&self) -> impl Iterator<Item = &ToolStep> {
+        self.tools.iter().filter(|step| !step.is_worker())
+    }
     pub fn close_tools(&mut self) {
         if self.status.is_finished() {
             for step in &mut self.tools {
