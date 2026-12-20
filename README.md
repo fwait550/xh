@@ -18,7 +18,7 @@ cargo build --release --locked
    ./target/release/xh new --title shared-demo
    ```
 
-2. 同一用户在终端 B 进入项目根目录，打开会话列表。用方向键选中 `shared-demo`，按 Enter。
+2. 同一用户在终端 B 进入项目根目录，打开会话列表。输入标题或会话 ID 的一部分即可筛选。用方向键选中 `shared-demo`，按 Enter。按 Ctrl+U 清空筛选，按 Esc 退出列表。
 
    ```sh
    ./target/release/xh resume

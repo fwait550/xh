@@ -1,5 +1,8 @@
 mod chat;
 mod line;
+mod picker;
+
+pub(crate) use picker::pick;
 
 use futures_core::Stream;
 use line::{Line, Palette, Tone};
@@ -19,7 +22,7 @@ use crossterm::terminal::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::protocol::{MAX_PROMPT_BYTES, Snapshot, Status, Summary, safe_text};
+use crate::protocol::{MAX_PROMPT_BYTES, Snapshot, Status, safe_text};
 
 const MAX_PROMPT_CHARS: usize = 600;
 const MAX_OUTPUT_CHARS: usize = 3000;
@@ -659,164 +662,6 @@ fn layout_draft(text: &str, cursor: usize, width: usize) -> DraftLayout {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PickOutcome {
-    None,
-    Redraw,
-    Cancel,
-    Select(usize),
-}
-
-pub(crate) async fn pick(sessions: &[Summary]) -> Result<Option<String>> {
-    let mut screen = Screen::enter()?;
-    let mut selected = 0;
-    let mut dirty = true;
-    loop {
-        if dirty {
-            let (width, height) = terminal_size();
-            screen.draw(render_pick(sessions, selected, width, height))?;
-        }
-        let Some(event) = screen.next_event().await? else {
-            return Ok(None);
-        };
-        dirty = match pick_event(event, &mut selected, sessions.len()) {
-            PickOutcome::None => false,
-            PickOutcome::Redraw => true,
-            PickOutcome::Cancel => return Ok(None),
-            PickOutcome::Select(index) => return Ok(Some(sessions[index].id.clone())),
-        };
-    }
-}
-
-fn pick_event(event: Event, selected: &mut usize, count: usize) -> PickOutcome {
-    match event {
-        Event::Key(key) if key.kind != KeyEventKind::Release => {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            let alt = key.modifiers.contains(KeyModifiers::ALT);
-            if key.code == KeyCode::Esc
-                || (ctrl
-                    && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') || c.eq_ignore_ascii_case(&'d')))
-            {
-                return PickOutcome::Cancel;
-            }
-            match key.code {
-                KeyCode::Up if !ctrl && !alt => move_pick(selected, count, -1),
-                KeyCode::Down if !ctrl && !alt => move_pick(selected, count, 1),
-                KeyCode::Enter => {
-                    if count == 0 {
-                        PickOutcome::None
-                    } else {
-                        PickOutcome::Select((*selected).min(count - 1))
-                    }
-                }
-                _ => PickOutcome::None,
-            }
-        }
-        Event::Resize(_, _) => PickOutcome::Redraw,
-        Event::Mouse(mouse) => match mouse.kind {
-            MouseEventKind::ScrollUp => move_pick(selected, count, -1),
-            MouseEventKind::ScrollDown => move_pick(selected, count, 1),
-            _ => PickOutcome::None,
-        },
-        _ => PickOutcome::None,
-    }
-}
-
-fn move_pick(selected: &mut usize, count: usize, delta: isize) -> PickOutcome {
-    if count == 0 {
-        return PickOutcome::None;
-    }
-    let current = (*selected).min(count - 1);
-    let next = if delta < 0 {
-        (current + count - 1) % count
-    } else {
-        (current + 1) % count
-    };
-    let changed = next != *selected;
-    *selected = next;
-    if changed {
-        PickOutcome::Redraw
-    } else {
-        PickOutcome::None
-    }
-}
-
-fn render_pick(sessions: &[Summary], selected: usize, width: usize, height: usize) -> Frame {
-    let width = width.max(1);
-    let height = height.max(1);
-    let header_h = usize::from(height >= 2);
-    let footer_h = usize::from(height >= 3);
-    let body_h = height - header_h - footer_h;
-    let mut rows: Vec<String> = Vec::with_capacity(height);
-
-    if header_h > 0 {
-        rows.push(truncate_line(
-            &format!("xh sessions ({})", sessions.len()),
-            width,
-        ));
-    }
-
-    let selected = if sessions.is_empty() {
-        0
-    } else {
-        selected.min(sessions.len() - 1)
-    };
-    let start = if sessions.len() <= body_h {
-        0
-    } else {
-        (selected + 1)
-            .saturating_sub(body_h)
-            .min(sessions.len() - body_h)
-    };
-    if sessions.is_empty() {
-        if body_h > 0 {
-            rows.push(truncate_line("(no sessions)", width));
-        }
-    } else {
-        let end = (start + body_h).min(sessions.len());
-        for (index, session) in sessions.iter().enumerate().take(end).skip(start) {
-            rows.push(pick_line(session, index == selected, width));
-        }
-    }
-
-    while rows.len() < height - footer_h {
-        rows.push(String::new());
-    }
-    if footer_h > 0 {
-        rows.push(truncate_line(
-            "Up/Down select | Enter open | Esc cancel",
-            width,
-        ));
-    }
-    while rows.len() < height {
-        rows.push(String::new());
-    }
-    rows.truncate(height);
-    Frame {
-        lines: rows.into_iter().map(|s| Line::new(Tone::Text, s)).collect(),
-        cursor: None,
-    }
-}
-
-fn pick_line(session: &Summary, selected: bool, width: usize) -> String {
-    let marker = if selected { "> " } else { "  " };
-    let title = sanitize_inline(&session.title);
-    let running = session.running.as_ref().map_or_else(
-        || "idle".into(),
-        |id| format!("running {}", truncate_line(&sanitize_inline(id), 10)),
-    );
-    let title = truncate_line(&title, (width / 3).max(1));
-    truncate_line(
-        &format!(
-            "{marker}{title} | {running} | queued {} | connected {} | {}",
-            session.queued,
-            session.connected,
-            sanitize_inline(&session.id)
-        ),
-        width,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,7 +695,7 @@ mod tests {
     }
 
     impl Frame {
-        fn text(&self) -> String {
+        pub(super) fn text(&self) -> String {
             self.lines
                 .iter()
                 .map(|line| line.text.as_str())
@@ -1348,81 +1193,5 @@ mod tests {
         assert_eq!(truncate_line("你好世界", 5), "你好…");
         assert_eq!(truncate_line("\x1b[31mred", 10), "[31mred");
         assert_eq!(truncate_line("abc", 0), "");
-    }
-
-    #[test]
-    fn pick_event_selection_and_cancel() {
-        let down = || key(KeyCode::Down);
-        let up = || key(KeyCode::Up);
-        let enter = || key(KeyCode::Enter);
-        let mut selected = 0;
-        assert_eq!(pick_event(down(), &mut selected, 2), PickOutcome::Redraw);
-        assert_eq!(selected, 1);
-        assert_eq!(pick_event(down(), &mut selected, 2), PickOutcome::Redraw);
-        assert_eq!(selected, 0);
-        assert_eq!(pick_event(up(), &mut selected, 2), PickOutcome::Redraw);
-        assert_eq!(selected, 1);
-        assert_eq!(
-            pick_event(enter(), &mut selected, 2),
-            PickOutcome::Select(1)
-        );
-        assert_eq!(
-            pick_event(key(KeyCode::Esc), &mut selected, 2),
-            PickOutcome::Cancel
-        );
-        assert_eq!(pick_event(ctrl('c'), &mut selected, 2), PickOutcome::Cancel);
-        assert_eq!(pick_event(ctrl('d'), &mut selected, 2), PickOutcome::Cancel);
-
-        let mut empty = 0;
-        assert_eq!(pick_event(down(), &mut empty, 0), PickOutcome::None);
-        assert_eq!(pick_event(enter(), &mut empty, 0), PickOutcome::None);
-        assert_eq!(
-            pick_event(Event::Resize(10, 3), &mut selected, 2),
-            PickOutcome::Redraw
-        );
-    }
-
-    #[test]
-    fn pick_render_lists_sessions_and_sanitizes() {
-        let sessions = vec![
-            Summary {
-                id: "a".to_string(),
-                title: "first".to_string(),
-                seq: 1,
-                running: None,
-                queued: 0,
-                connected: 1,
-            },
-            Summary {
-                id: "b".to_string(),
-                title: "second\x1b[31m".to_string(),
-                seq: 2,
-                running: Some("task 1".to_string()),
-                queued: 2,
-                connected: 0,
-            },
-        ];
-        let frame = render_pick(&sessions, 1, 80, 8);
-        assert_frame_safe(&frame, 80, 8);
-        assert!(frame.cursor.is_none());
-        let joined = frame.text();
-        assert!(joined.contains("xh sessions (2)"));
-        assert!(joined.contains("first"));
-        assert!(joined.contains("second[31m"));
-        assert!(joined.contains("> second"));
-        assert!(joined.contains("running task 1"));
-        assert!(joined.contains("queued 2"));
-        assert!(joined.contains("connected 0"));
-        assert!(joined.contains("Up/Down select"));
-
-        for width in 1..=8usize {
-            for height in 1..=4usize {
-                let frame = render_pick(&sessions, 1, width, height);
-                assert_frame_safe(&frame, width, height);
-            }
-        }
-        let empty = render_pick(&[], 0, 20, 5);
-        assert_frame_safe(&empty, 20, 5);
-        assert!(empty.text().contains("(no sessions)"));
     }
 }

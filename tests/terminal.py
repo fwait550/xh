@@ -82,7 +82,11 @@ def check(home):
         session, = run('sessions')['sessions']
         sid = session['id']
         b = terminal('resume')
-        b.wait('shared-demo')
+        b.wait('Resume session', 'shared-demo', '1 connected')
+        b.send('no-such-session')
+        b.wait('No matches')
+        b.send('\x15SHARED')
+        b.wait('shared-demo', 'SHARED', absent=('No matches',))
         b.send('\r')
         b.wait('2 connected')
         a.wait('2 connected')
@@ -154,9 +158,9 @@ def check(home):
             assert not Path(f'/proc/{old_pid}').exists(), 'client did not reap old daemon'
         d.detach()
         picker = terminal('resume')
-        picker.wait('Up/Down select')
+        picker.wait('Enter open')
         picker.process.send_signal(signal.SIGTERM)
-        picker.wait(absent=('Up/Down select',))
+        picker.wait(absent=('Enter open',))
         assert picker.process.wait(timeout=3) == 0
         picker.check_restored()
         print('PASS: live stream, independent drafts, remote cancel, detach, replay, resize, Unicode and recovery')
