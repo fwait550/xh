@@ -334,8 +334,8 @@ impl Actor {
                     let current=self.state.running().context("output for inactive turn")?;
                     let at=crate::protocol::Anchor{offset:current.output.len(),seq:self.state.seq};
                     let change = match output {
-                        Output::Detail(kind,text)=>{
-                            let detail=Detail{turn:id,kind,text,at};
+                        Output::Detail(kind,text,preview)=>{
+                            let detail=Detail{turn:id,kind,text,at,preview};
                             self.details.push(detail.clone());
                             let _=self.updates.send(detail);
                             continue;

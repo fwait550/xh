@@ -139,7 +139,9 @@ async fn forward(answer: &mut Answer, tx: Destination<'_>) -> Result<(), String>
         if let Destination::Child(Some(run)) = tx {
             for segment in segments {
                 match segment {
-                    Segment::Thinking(text) => run.detail(crate::detail::Kind::Thinking, &text),
+                    Segment::Thinking(text) => {
+                        run.detail(crate::detail::Kind::Thinking, &text, None)
+                    }
                     Segment::Text(text) => run.text(&text),
                 }
             }
@@ -148,7 +150,7 @@ async fn forward(answer: &mut Answer, tx: Destination<'_>) -> Result<(), String>
     };
     for segment in segments {
         let output = match segment {
-            Segment::Thinking(text) => Output::Detail(crate::detail::Kind::Thinking, text),
+            Segment::Thinking(text) => Output::Detail(crate::detail::Kind::Thinking, text, None),
             Segment::Text(text) => Output::Text(text),
         };
         tx.send(output).await.map_err(|_| "Session closed")?;
@@ -194,7 +196,9 @@ mod tests {
         let mut outputs = Vec::new();
         while let Some(output) = rx.recv().await {
             outputs.push(match output {
-                Output::Detail(crate::detail::Kind::Thinking, text) => format!("thinking:{text}"),
+                Output::Detail(crate::detail::Kind::Thinking, text, None) => {
+                    format!("thinking:{text}")
+                }
                 Output::Text(text) => format!("text:{text}"),
                 _ => panic!("unexpected output"),
             });

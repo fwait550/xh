@@ -100,7 +100,14 @@ impl Toolbox {
                 .catalog
                 .skills
                 .get(key)
-                .map(|doc| ToolOutput::Text(doc.body.clone()))
+                .map(|doc| {
+                    ToolOutput::Annotated(
+                        doc.body.clone(),
+                        crate::detail::Preview::Skill {
+                            description: doc.description.clone(),
+                        },
+                    )
+                })
                 .context("unknown skill");
         }
         if name.starts_with("mcp__") {

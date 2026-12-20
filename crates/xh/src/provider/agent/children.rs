@@ -182,9 +182,7 @@ impl Children {
                 .begin("read", Some(super::AgentStep::Delegate))
                 .await?;
             let index = step.index;
-            self.progress
-                .detail(crate::detail::Kind::Call(index), &call.arguments)
-                .await?;
+            self.progress.call_detail(index, &call.arguments).await?;
             let request = serde_json::from_str::<Value>(&call.arguments)
                 .and_then(|mut v| serde_json::from_value::<Request>(v["agent"].take()));
             // A task-only function call expects its answer in the tool response.
@@ -211,7 +209,7 @@ impl Children {
                             Ok((ticket, scope)) => remote.run_child(scope, ticket, &task).await,
                             Err(e) => Err(e),
                         };
-                        let content = progress.finish(step, result).await?;
+                        let content = progress.finish(step, result, None).await?;
                         Ok::<_, String>((position, tool_message(&call.id, content)))
                     });
                     continue;
@@ -219,7 +217,7 @@ impl Children {
                 Ok(req) => self.action(tools, req, index).await,
                 Err(_) => Err(anyhow::anyhow!("invalid subagent arguments")),
             };
-            let content = self.progress.finish(step, result).await?;
+            let content = self.progress.finish(step, result, None).await?;
             responses.push((position, tool_message(&call.id, content)));
         }
         while let Some(done) = synchronous.join_next().await {

@@ -1,6 +1,6 @@
 //! Resolve each workspace component against a directory descriptor without following links.
 use super::function;
-use crate::protocol::Workspace;
+use crate::{detail::Preview, protocol::Workspace};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use serde::Deserialize;
@@ -22,6 +22,7 @@ const MAX_LINES: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Output {
     Text(String),
+    Annotated(String, Preview),
     Image { mime: &'static str, bytes: Vec<u8> },
 }
 
@@ -217,7 +218,7 @@ fn read(file: &File, directory: bool, start: usize, end: usize) -> Result<Output
         if truncated {
             out.push_str("[directory truncated]\n");
         }
-        return Ok(Output::Text(out));
+        return Ok(Output::Annotated(out, Preview::Directory));
     }
     let data = bytes(file)?;
     if let Some(mime) = image_mime(&data) {
@@ -322,7 +323,17 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output>
             if let Some(meta) = &previous {
                 ensure!(meta.is_file(), "expected an existing regular file");
             }
-            Ok(Output::Text(write(&dir, leaf, content, previous)?))
+            let created = previous.is_none();
+            let result = write(&dir, leaf, content, previous)?;
+            Ok(Output::Annotated(
+                result,
+                Preview::Write {
+                    path: path.to_owned(),
+                    created,
+                    lines: content.lines().count(),
+                    bytes: content.len(),
+                },
+            ))
         }
         Request::Read {
             start_line,
@@ -356,7 +367,7 @@ mod tests {
 
     fn text(output: Output) -> String {
         match output {
-            Output::Text(text) => text,
+            Output::Text(text) | Output::Annotated(text, _) => text,
             other => panic!("expected text, got {other:?}"),
         }
     }
@@ -390,6 +401,23 @@ mod tests {
     }
 
     #[test]
+    fn only_directory_results_allow_automatic_previews() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Read)?;
+        std::fs::create_dir(ws.root.join("docs"))?;
+        std::fs::write(ws.root.join("docs/readme"), "example")?;
+        std::fs::write(ws.root.join("list"), "readme")?;
+        let directory = run(&ws, "read", json!({"path":"docs"}))?;
+        let file = run(&ws, "read", json!({"path":"list"}))?;
+        assert!(matches!(
+            directory,
+            Output::Annotated(_, Preview::Directory)
+        ));
+        assert!(matches!(file, Output::Text(_)));
+        assert_eq!(text(directory), text(file));
+        Ok(())
+    }
+
+    #[test]
     fn read_pages_files_and_single_level_directories() -> Result<()> {
         let (tmp, ws) = setup(ToolMode::Write)?;
         let root = &ws.root;
@@ -399,7 +427,15 @@ mod tests {
                 "write",
                 json!({"path":"dir/note","content":"first\n第二行\nlast"})
             )?,
-            Output::Text("Wrote 20 bytes".into())
+            Output::Annotated(
+                "Wrote 20 bytes".into(),
+                Preview::Write {
+                    path: "dir/note".into(),
+                    created: true,
+                    lines: 3,
+                    bytes: 20
+                }
+            )
         );
         let page = text(run(
             &ws,
@@ -512,7 +548,15 @@ mod tests {
         let root = &ws.root;
         assert_eq!(
             run(&ws, "write", json!({"path":"dir/note","content":"first"}))?,
-            Output::Text("Wrote 5 bytes".into())
+            Output::Annotated(
+                "Wrote 5 bytes".into(),
+                Preview::Write {
+                    path: "dir/note".into(),
+                    created: true,
+                    lines: 1,
+                    bytes: 5
+                }
+            )
         );
         assert_eq!(std::fs::read_to_string(root.join("dir/note"))?, "first");
         assert!(no_temp(&root.join("dir"))?);
@@ -520,7 +564,18 @@ mod tests {
             root.join("dir/note"),
             std::fs::Permissions::from_mode(0o640),
         )?;
-        run(&ws, "write", json!({"path":"dir/note","content":"second"}))?;
+        assert!(matches!(
+            run(&ws, "write", json!({"path":"dir/note","content":"second"}))?,
+            Output::Annotated(
+                _,
+                Preview::Write {
+                    created: false,
+                    lines: 1,
+                    bytes: 6,
+                    ..
+                }
+            )
+        ));
         assert_eq!(std::fs::read_to_string(root.join("dir/note"))?, "second");
         assert_eq!(
             std::fs::metadata(root.join("dir/note"))?

@@ -8,13 +8,48 @@ pub(crate) enum Kind {
     Call(usize),
     Result(usize),
 }
+/// Verified by the executor. File text and directory listings can have identical
+/// bytes. Never infer a preview from a path suffix or by opening the file again.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Preview {
+    Directory,
+    Image {
+        mime: String,
+        bytes: usize,
+    },
+    Write {
+        path: String,
+        created: bool,
+        lines: usize,
+        bytes: usize,
+    },
+    Skill {
+        description: String,
+    },
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Detail {
     #[serde(default)]
     pub at: crate::protocol::Anchor,
     pub turn: String,
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Preview>,
     pub text: String,
+}
+
+impl Detail {
+    fn bytes(&self) -> usize {
+        self.text.len()
+            + match &self.preview {
+                Some(Preview::Image { mime, .. }) => mime.len(),
+                Some(Preview::Skill { description }) => description.len(),
+                Some(Preview::Write { path, .. }) => path.len(),
+                _ => 0,
+            }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -48,8 +83,9 @@ impl Details {
 
     pub fn push(&mut self, detail: Detail) -> bool {
         let mut discarded = false;
-        self.bytes += detail.text.len();
+        self.bytes += detail.bytes();
         if let Some(last) = self.rows.back_mut()
+            && detail.kind == Kind::Thinking
             && last.at == detail.at
             && last.turn == detail.turn
             && last.kind == detail.kind
@@ -63,7 +99,7 @@ impl Details {
             let Some(first) = self.rows.pop_front() else {
                 break;
             };
-            self.bytes -= first.text.len();
+            self.bytes -= first.bytes();
             discarded = true;
         }
         discarded

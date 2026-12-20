@@ -3,6 +3,7 @@
 mod children;
 use super::{Output, Remote, chat::Destination, magpie, wire::Call};
 use crate::{
+    detail::{Kind, Preview},
     protocol::{AgentStep, Status, ToolStatus, ToolStep, Turn, Workspace},
     tools::{ToolOutput, Toolbox},
 };
@@ -73,19 +74,22 @@ impl Progress {
             next: Arc::default(),
         }
     }
-    async fn detail(&self, kind: crate::detail::Kind, text: &str) -> Result<(), String> {
+    async fn call_detail(&self, index: usize, text: &str) -> Result<(), String> {
+        self.detail(Kind::Call(index), text, None).await
+    }
+    async fn detail(&self, kind: Kind, text: &str, meta: Option<Preview>) -> Result<(), String> {
         let mut preview = text[..text.floor_char_boundary(64 * 1024)].to_owned();
         if preview.len() < text.len() {
             preview.push_str("\n[truncated]");
         }
         match &self.sink {
             Sink::Main(tx) => tx
-                .send(Output::Detail(kind, preview))
+                .send(Output::Detail(kind, preview, meta))
                 .await
                 .map_err(|_| "Session closed".into()),
             Sink::Worker(view) => {
                 if let Some(run) = view {
-                    run.detail(kind, &preview);
+                    run.detail(kind, &preview, meta);
                 }
                 Ok(())
             }
@@ -130,6 +134,7 @@ impl Progress {
         &self,
         mut step: ToolStep,
         result: anyhow::Result<String>,
+        preview: Option<Preview>,
     ) -> Result<String, String> {
         step.status = if result.is_ok() {
             ToolStatus::Done
@@ -143,8 +148,7 @@ impl Progress {
             content.truncate(content.floor_char_boundary(64 * 1024));
             content.push_str("\n[tool output truncated]");
         }
-        self.detail(crate::detail::Kind::Result(index), &content)
-            .await?;
+        self.detail(Kind::Result(index), &content, preview).await?;
         Ok(content)
     }
 }
@@ -198,7 +202,18 @@ impl Remote {
                     .get(name)
                     .ok_or("unknown skill, run 'xh skills' and enable tools")?;
                 let step = progress.begin("read", None).await?;
-                let body = progress.finish(step, Ok(doc.body.clone())).await?;
+                progress
+                    .call_detail(step.index, &json!({"skill":name}).to_string())
+                    .await?;
+                let body = progress
+                    .finish(
+                        step,
+                        Ok(doc.body.clone()),
+                        Some(Preview::Skill {
+                            description: doc.description.clone(),
+                        }),
+                    )
+                    .await?;
                 instructions
                     .get_or_insert_default()
                     .push_str(&format!("\n\nRequested skill {name}\n{body}"));
@@ -209,14 +224,15 @@ impl Remote {
                 }
                 let step = progress.begin("read", Some(AgentStep::Delegate)).await?;
                 progress
-                    .detail(
-                        crate::detail::Kind::Call(step.index),
-                        &format!("{name} · {task}"),
+                    .call_detail(
+                        step.index,
+                        &json!({"agent":{"action":"message","name":name,"message":task}})
+                            .to_string(),
                     )
                     .await?;
                 let result = children.direct(&tools, name, task).await;
                 let failed = result.is_err();
-                let content = progress.finish(step, result).await?;
+                let content = progress.finish(step, result, None).await?;
                 if failed {
                     return Err(content);
                 }
@@ -308,15 +324,23 @@ impl Progress {
         images: &mut Vec<Value>,
     ) -> Result<Value, String> {
         let step = self.begin(&call.name, None).await?;
-        self.detail(crate::detail::Kind::Call(step.index), &call.arguments)
-            .await?;
+        self.call_detail(step.index, &call.arguments).await?;
         let args = serde_json::from_str(&call.arguments).map_err(|_| "Invalid tool arguments")?;
+        let mut preview = None;
         let result = tools
             .execute(&call.name, args)
             .await
             .map(|output| match output {
                 ToolOutput::Text(text) => text,
+                ToolOutput::Annotated(text, meta) => {
+                    preview = Some(meta);
+                    text
+                }
                 ToolOutput::Image { mime, bytes } => {
+                    preview = Some(Preview::Image {
+                        mime: mime.into(),
+                        bytes: bytes.len(),
+                    });
                     let label = format!(
                         "Image from tool {} ({mime}, {} bytes)",
                         call.id,
@@ -328,7 +352,10 @@ impl Progress {
                     label
                 }
             });
-        Ok(tool_message(&call.id, self.finish(step, result).await?))
+        Ok(tool_message(
+            &call.id,
+            self.finish(step, result, preview).await?,
+        ))
     }
 }
 

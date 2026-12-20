@@ -393,7 +393,7 @@ impl Provider {
 
 pub(crate) enum Output {
     Usage(Option<u64>),
-    Detail(crate::detail::Kind, String),
+    Detail(crate::detail::Kind, String, Option<crate::detail::Preview>),
     Text(String),
     Tool {
         step: ToolStep,

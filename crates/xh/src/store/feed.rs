@@ -100,7 +100,7 @@ impl Run {
     pub fn text(&self, s: &str) {
         self.update(|turn, _, _| turn.output.push_str(s));
     }
-    pub fn detail(&self, kind: Kind, text: &str) {
+    pub fn detail(&self, kind: Kind, text: &str, preview: Option<crate::detail::Preview>) {
         self.update(|turn, at, details| {
             let phase = match kind {
                 Kind::Call(_) => 1,
@@ -115,6 +115,7 @@ impl Run {
                 turn: turn.id.clone(),
                 at,
                 kind,
+                preview,
                 text: text.into(),
             });
         });
