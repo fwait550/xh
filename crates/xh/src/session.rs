@@ -1,0 +1,464 @@
+//! One mailbox orders every change to a session. No network writer runs here.
+use crate::{
+    protocol::{Change, Event, MAX_TURNS, Snapshot, Status, Turn, validate_prompt},
+    store::Store,
+};
+use anyhow::{Context, Result, ensure};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::{
+    sync::{broadcast, mpsc, oneshot},
+    time::{Duration, Instant, sleep_until},
+};
+
+const MAX_QUEUED: usize = 32;
+const LIVE_BUFFER: usize = 64;
+const STREAM_CHUNKS: usize = 12;
+const STREAM_TOTAL: Duration = Duration::from_millis(1200);
+
+pub struct Subscription {
+    pub snapshot: Option<Snapshot>,
+    pub replay: Vec<Event>,
+    pub seq: u64,
+    pub events: broadcast::Receiver<Event>,
+}
+
+type Answer<T> = oneshot::Sender<Result<T>>;
+enum Command {
+    Submit(String, String, Answer<Turn>),
+    Cancel(String, Answer<Turn>),
+    Watch(Option<u64>, Answer<Subscription>),
+    Shutdown(oneshot::Sender<()>),
+}
+
+#[derive(Clone)]
+pub struct Session {
+    tx: mpsc::Sender<Command>,
+    busy: Arc<AtomicBool>,
+}
+
+impl Session {
+    pub async fn start(store: Store, id: String) -> Result<Self> {
+        let state = store.load(&id).await?;
+        let (tx, rx) = mpsc::channel(32);
+        let busy = Arc::new(AtomicBool::new(has_work(&state)));
+        let mut actor = Actor {
+            store,
+            state,
+            busy: busy.clone(),
+            events: broadcast::channel(LIVE_BUFFER).0,
+        };
+        // The registry grants a single owner. Any running turn predates this
+        // owner, whether the daemon crashed or the previous actor failed.
+        if let Some(turn) = actor.state.running() {
+            actor.interrupt(turn.id.clone()).await?;
+        }
+        tokio::spawn(async move {
+            if let Err(error) = actor.run(rx).await {
+                eprintln!("session {id} stopped: {error}");
+            }
+        });
+        Ok(Self { tx, busy })
+    }
+
+    async fn call<T>(&self, make: impl FnOnce(Answer<T>) -> Command) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(make(tx))
+            .await
+            .map_err(|_| anyhow::anyhow!("session offline"))?;
+        rx.await
+            .context("session stopped before acknowledging the request")?
+    }
+
+    pub async fn submit(&self, id: String, prompt: String) -> Result<Turn> {
+        self.call(|reply| Command::Submit(id, prompt, reply)).await
+    }
+
+    pub async fn cancel(&self, id: String) -> Result<Turn> {
+        self.call(|reply| Command::Cancel(id, reply)).await
+    }
+
+    pub async fn subscribe(&self, after: Option<u64>) -> Result<Subscription> {
+        self.call(|reply| Command::Watch(after, reply)).await
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        // A worker exiting on a database error does not clear durable work.
+        self.busy.load(Ordering::Acquire)
+    }
+
+    pub async fn shutdown(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Command::Shutdown(tx)).await.is_ok() {
+            let _ = rx.await;
+        }
+        self.busy.store(false, Ordering::Release);
+    }
+}
+
+struct Actor {
+    store: Store,
+    state: Snapshot,
+    busy: Arc<AtomicBool>,
+    events: broadcast::Sender<Event>,
+}
+
+fn has_work(state: &Snapshot) -> bool {
+    state.turns.iter().any(|turn| !turn.status.is_finished())
+}
+
+impl Actor {
+    async fn publish(&mut self, change: Change) -> Result<()> {
+        let event = Event {
+            seq: self.state.seq.checked_add(1).context("sequence overflow")?,
+            change,
+        };
+        self.store.append(&self.state.id, &event).await?;
+        self.state.apply(&event)?;
+        self.busy.store(has_work(&self.state), Ordering::Release);
+        // No receivers is normal when the last terminal has left.
+        let _ = self.events.send(event);
+        Ok(())
+    }
+
+    async fn submit(&mut self, id: String, prompt: String) -> Result<Turn> {
+        validate_prompt(&prompt)?;
+        if let Some(existing) = self.store.turn(&self.state.id, &id).await? {
+            ensure!(
+                existing.prompt == prompt,
+                "request ID already used with another prompt"
+            );
+            return Ok(existing);
+        }
+        let turns = &self.state.turns;
+        ensure!(
+            turns.iter().filter(|t| t.status == Status::Queued).count() < MAX_QUEUED,
+            "session queue full"
+        );
+        // Even repeated submit/cancel pairs must never evict an active turn
+        // from the window restored from disk or sent to a new client.
+        ensure!(
+            turns.len() < MAX_TURNS || turns[0].status.is_finished(),
+            "session window full, wait for the active turn"
+        );
+        self.publish(Change::Queued { id, prompt }).await?;
+        self.state
+            .turns
+            .last()
+            .cloned()
+            .context("queued turn missing")
+    }
+
+    async fn cancel(&mut self, id: String) -> Result<Turn> {
+        let mut turn = self
+            .store
+            .turn(&self.state.id, &id)
+            .await?
+            .context("unknown turn")?;
+        if !turn.status.is_finished() {
+            self.publish(Change::Finished {
+                id,
+                status: Status::Cancelled,
+            })
+            .await?;
+            turn.status = Status::Cancelled;
+        }
+        Ok(turn)
+    }
+
+    async fn watch(&self, after: Option<u64>) -> Result<Subscription> {
+        // The mailbox cannot commit a new event between reading the cursor
+        // and registering this receiver.
+        let replay = match after {
+            Some(cursor) => self.store.replay(&self.state.id, cursor).await?,
+            None => None,
+        };
+        Ok(Subscription {
+            snapshot: replay.is_none().then(|| self.state.clone()),
+            replay: replay.unwrap_or_default(),
+            seq: self.state.seq,
+            events: self.events.subscribe(),
+        })
+    }
+
+    async fn interrupt(&mut self, id: String) -> Result<()> {
+        self.publish(Change::Finished {
+            id,
+            status: Status::Interrupted,
+        })
+        .await
+    }
+
+    async fn run(mut self, mut rx: mpsc::Receiver<Command>) -> Result<()> {
+        let mut active: Option<Simulation> = None;
+        let mut stop = None;
+        loop {
+            if active.is_none()
+                && let Some(next) = self.state.turns.iter().find(|t| t.status == Status::Queued)
+            {
+                let job = Simulation::new(next);
+                self.publish(Change::Started { id: job.id.clone() }).await?;
+                active = Some(job);
+            }
+            let deadline = active.as_ref().map_or_else(Instant::now, |job| job.next);
+            tokio::select! {
+                _ = sleep_until(deadline), if active.is_some() => {
+                    let job = active.as_mut().expect("timer armed only for active turn");
+                    let id = job.id.clone();
+                    let change = match job.chunk() {
+                        Some(text) => Change::Delta { id:id.clone(), text },
+                        None => {
+                            active = None;
+                            Change::Finished { id:id.clone(), status:Status::Completed }
+                        }
+                    };
+                    if let Err(error) = self.publish(change).await {
+                        // Never expose an uncommitted chunk or repeat the job.
+                        // If even the interruption cannot be saved, stop this
+                        // actor. Its next owner will recover from the database.
+                        eprintln!("session {}: cannot save output: {error}",self.state.id);
+                        self.interrupt(id).await?;
+                        active = None;
+                    }
+                }
+                command = rx.recv() => match command {
+                    Some(Command::Submit(id, prompt, reply)) => { let _ = reply.send(self.submit(id, prompt).await); }
+                    Some(Command::Cancel(id, reply)) => {
+                        let result = self.cancel(id).await;
+                        if self.state.running().is_none() { active = None; }
+                        let _ = reply.send(result);
+                    }
+                    Some(Command::Watch(after, reply)) => { let _ = reply.send(self.watch(after).await); }
+                    Some(Command::Shutdown(reply)) => { stop = Some(reply); break; }
+                    None => break,
+                }
+            }
+        }
+        drop(rx);
+        if let Some(reply) = stop {
+            let _ = reply.send(());
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic local stand-in. No network, file or command side effects.
+struct Simulation {
+    id: String,
+    chunks: std::vec::IntoIter<String>,
+    next: Instant,
+    step: Duration,
+}
+
+impl Simulation {
+    fn new(turn: &Turn) -> Self {
+        let mut remaining = turn.prompt.as_str();
+        let size = remaining.len().div_ceil(STREAM_CHUNKS);
+        let mut chunks = Vec::with_capacity(STREAM_CHUNKS);
+        while !remaining.is_empty() {
+            let (head, tail) = remaining.split_at(remaining.ceil_char_boundary(size));
+            chunks.push(head.to_owned());
+            remaining = tail;
+        }
+        let step = STREAM_TOTAL / (chunks.len() as u32 + 1);
+        Self {
+            id: turn.id.clone(),
+            chunks: chunks.into_iter(),
+            next: Instant::now() + step,
+            step,
+        }
+    }
+
+    fn chunk(&mut self) -> Option<String> {
+        self.next = Instant::now() + self.step;
+        self.chunks.next()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Change, Status};
+
+    async fn setup(id: &str) -> (tempfile::TempDir, Store, Session) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("sessions.sqlite3"))
+            .await
+            .unwrap();
+        store.create(id, "test").await.unwrap();
+        let session = Session::start(store.clone(), id.to_owned()).await.unwrap();
+        (dir, store, session)
+    }
+
+    #[tokio::test]
+    async fn streams_prompt_echo_persisted_before_broadcast() {
+        let (_dir, store, session) = setup("s1").await;
+        let mut sub = session.subscribe(None).await.unwrap();
+        assert!(sub.snapshot.is_some());
+        assert!(sub.replay.is_empty());
+        assert_eq!(sub.seq, 0);
+
+        let turn = session
+            .submit("a".into(), "你好，世界".into())
+            .await
+            .unwrap();
+        assert_eq!(turn.prompt, "你好，世界");
+        assert_eq!(turn.status, Status::Queued);
+
+        let mut output = String::new();
+        let mut last_seq = 0;
+        let deadline = Duration::from_secs(5);
+        let finished = tokio::time::timeout(deadline, async {
+            loop {
+                let event = sub.events.recv().await.unwrap();
+                assert_eq!(event.seq, last_seq + 1);
+                last_seq = event.seq;
+                match event.change {
+                    Change::Queued { .. } => {}
+                    Change::Started { id } => assert_eq!(id, "a"),
+                    Change::Delta { id, text } => {
+                        assert_eq!(id, "a");
+                        output.push_str(&text);
+                    }
+                    Change::Finished { id, status } => {
+                        assert_eq!(id, "a");
+                        assert_eq!(status, Status::Completed);
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(finished.is_ok(), "stream did not finish in time");
+        assert_eq!(output, "你好，世界");
+
+        let saved = store.turn("s1", "a").await.unwrap().unwrap();
+        assert_eq!(saved.status, Status::Completed);
+        assert_eq!(saved.output, "你好，世界");
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn submit_is_idempotent_and_queue_is_bounded() {
+        let (_dir, _store, session) = setup("s2").await;
+        let first = session.submit("t0".into(), "one".into()).await.unwrap();
+        let again = session.submit("t0".into(), "one".into()).await.unwrap();
+        assert_eq!(first.id, again.id);
+        assert_eq!(again.prompt, "one");
+        assert!(
+            session
+                .submit("t0".into(), "different".into())
+                .await
+                .is_err()
+        );
+
+        for i in 1..=MAX_QUEUED {
+            session
+                .submit(format!("t{i}"), format!("p{i}"))
+                .await
+                .unwrap();
+        }
+        assert!(session.submit("overflow".into(), "x".into()).await.is_err());
+        let cancelled = session.cancel("t1".into()).await.unwrap();
+        assert_eq!(cancelled.status, Status::Cancelled);
+        let other = session.cancel("t2".into()).await.unwrap();
+        assert_eq!(other.status, Status::Cancelled);
+        session.submit("after".into(), "y".into()).await.unwrap();
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_only_affects_named_turn() {
+        let (_dir, store, session) = setup("s3").await;
+        session.submit("a".into(), "first".into()).await.unwrap();
+        let cancelled = session.cancel("a".into()).await.unwrap();
+        assert_eq!(cancelled.status, Status::Cancelled);
+        assert!(session.cancel("missing".into()).await.is_err());
+
+        let next = session.submit("b".into(), "second".into()).await.unwrap();
+        assert_eq!(next.id, "b");
+        // A repeated cancel for the old turn must not touch the new one.
+        let stale = session.cancel("a".into()).await.unwrap();
+        assert_eq!(stale.status, Status::Cancelled);
+        let current = store.turn("s3", "b").await.unwrap().unwrap();
+        assert!(!current.status.is_finished());
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn subscribe_replays_or_falls_back_to_snapshot() {
+        let (_dir, _store, session) = setup("s4").await;
+        let full = session.subscribe(None).await.unwrap();
+        assert_eq!(full.snapshot.unwrap().id, "s4");
+        assert!(full.replay.is_empty());
+
+        let replayed = session.subscribe(Some(0)).await.unwrap();
+        assert!(replayed.snapshot.is_none());
+        assert!(replayed.replay.is_empty());
+        assert_eq!(replayed.seq, 0);
+
+        let stale = session.subscribe(Some(99)).await.unwrap();
+        assert!(stale.snapshot.is_some());
+        assert!(stale.replay.is_empty());
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stalled_reader_does_not_block_publication_and_recovers_from_disk() {
+        let (_dir, store, session) = setup("slow").await;
+        let mut stalled = session.subscribe(None).await.unwrap();
+        let mut live = session.subscribe(None).await.unwrap();
+        let mut view = live.snapshot.take().unwrap();
+        for n in 0..=LIVE_BUFFER {
+            let id = format!("t{n}");
+            session.submit(id.clone(), "round".into()).await.unwrap();
+            session.cancel(id.clone()).await.unwrap();
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(2), live.events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                view.apply(&event).unwrap();
+                if matches!(event.change, Change::Finished { .. }) {
+                    break;
+                }
+            }
+        }
+        assert!(matches!(
+            stalled.events.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        assert_eq!(
+            view,
+            session.subscribe(None).await.unwrap().snapshot.unwrap()
+        );
+        assert_eq!(view, store.load("slow").await.unwrap());
+        assert_eq!(view.turns.len(), MAX_TURNS);
+        let first = session.submit("t0".into(), "round".into()).await.unwrap();
+        assert_eq!(first.status, Status::Cancelled);
+        assert_eq!(
+            view.seq,
+            session.subscribe(Some(view.seq)).await.unwrap().seq
+        );
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_finishes_pending_writes_and_rejects_new_work() {
+        let (_dir, store, session) = setup("s5").await;
+        session.submit("a".into(), "keep me".into()).await.unwrap();
+        assert!(session.is_busy());
+        session.shutdown().await;
+        assert!(!session.is_busy());
+        let saved = store.turn("s5", "a").await.unwrap().unwrap();
+        assert_eq!(saved.prompt, "keep me");
+        assert!(session.submit("b".into(), "late".into()).await.is_err());
+    }
+}
