@@ -1,3 +1,4 @@
+mod agents;
 mod chat;
 mod line;
 mod markdown;
@@ -106,7 +107,17 @@ impl Terminal {
         self.state.effort.clone_from(&choice.effort);
         self.state.menu.reset();
     }
+    pub(crate) fn focus(&self) -> Option<String> {
+        self.state.focus.clone()
+    }
+    pub(crate) fn preview(&mut self, snapshot: Snapshot, rows: Vec<crate::detail::Detail>) {
+        self.state.child_view.update(true, rows);
+        self.state.child = Some(snapshot);
+    }
     pub(crate) fn agents(&mut self, agents: Vec<crate::protocol::AgentInfo>) {
+        self.state.roster = agents.clone();
+        self.state.switcher.refresh(&agents);
+        self.state.change_focus();
         self.state.menu.live = agents
             .into_iter()
             .map(|a| {
@@ -157,6 +168,12 @@ impl Terminal {
 #[derive(Debug)]
 struct State {
     editor: Editor,
+    switcher: agents::Agents,
+    roster: Vec<crate::protocol::AgentInfo>,
+    focus: Option<String>,
+    drafts: std::collections::HashMap<Option<String>, (Editor, usize, usize)>,
+    child: Option<Snapshot>,
+    child_view: transcript::Transcript,
     effort: Option<String>,
     menu: menu::Menu,
     transcript: transcript::Transcript,
@@ -172,6 +189,12 @@ impl Default for State {
     fn default() -> Self {
         Self {
             editor: Editor::default(),
+            switcher: agents::Agents::default(),
+            roster: vec![],
+            focus: None,
+            drafts: Default::default(),
+            child: None,
+            child_view: Default::default(),
             effort: None,
             menu: menu::Menu::default(),
             transcript: transcript::Transcript::default(),
@@ -186,10 +209,35 @@ impl Default for State {
 }
 
 impl State {
+    fn open_agents(&mut self) -> Action {
+        self.show_status = false;
+        self.menu.reset();
+        self.switcher.open(&self.roster, self.focus.as_deref());
+        Action::Redraw
+    }
+    fn change_focus(&mut self) {
+        let next = self.switcher.selected();
+        if next != self.focus {
+            let mut draft = self.drafts.remove(&next).unwrap_or_default();
+            std::mem::swap(&mut draft.0, &mut self.editor);
+            std::mem::swap(&mut draft.1, &mut self.scroll_back);
+            std::mem::swap(&mut draft.2, &mut self.max_scroll);
+            self.drafts
+                .insert(std::mem::replace(&mut self.focus, next), draft);
+            self.menu.reset();
+            self.child = None;
+            self.child_view = Default::default();
+        }
+    }
     fn toggle_detail(&mut self, thinking: bool) -> Action {
-        let shown = self.transcript.toggle(thinking);
+        let transcript = if self.focus.is_some() {
+            &mut self.child_view
+        } else {
+            &mut self.transcript
+        };
+        let shown = transcript.toggle(thinking);
         self.menu.hint.clear();
-        if shown && !self.transcript.available(thinking) {
+        if shown && !transcript.available(thinking) {
             self.hint(if thinking { NO_THINKING } else { NO_CALLS })
         } else {
             Action::Redraw
@@ -204,6 +252,7 @@ impl State {
                 _ => None,
             },
             Event::Paste(text) => {
+                self.switcher.close();
                 self.menu.reset();
                 if self.editor.insert_text(&text) {
                     self.show_status = false;
@@ -220,6 +269,20 @@ impl State {
     fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
         if key.kind == KeyEventKind::Release {
             return None;
+        }
+        if self.switcher.is_open() {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('d') {
+                return Some(Action::Detach);
+            }
+            self.switcher.key(key, &self.roster);
+            self.change_focus();
+            return Some(Action::Redraw);
+        }
+        if key.code == KeyCode::Down && self.editor.text.is_empty()
+            || key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('x' | 'X'))
+        {
+            return Some(self.open_agents());
         }
         if self.show_status && key.code == KeyCode::Esc {
             self.show_status = false;
@@ -253,7 +316,11 @@ impl State {
                     return Some(self.toggle_detail(false));
                 }
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'p') => return Some(self.next_model()),
-                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') => return Some(Action::Cancel),
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') => {
+                    return Some(self.focus.as_ref().map_or(Action::Cancel, |name| {
+                        Action::Agents(crate::protocol::AgentOp::Stop(name.clone()))
+                    }));
+                }
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') => return Some(Action::Detach),
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'u') => {
                     self.show_status = false;
@@ -301,6 +368,15 @@ impl State {
             Action::Submit(text) if text.trim_start().starts_with('/') => {
                 self.menu.reset();
                 Some(self.slash(text))
+            }
+            Action::Submit(text) if self.focus.is_some() => {
+                let name = self.focus.as_deref().unwrap();
+                let prompt = format!("/agent {name} {text}");
+                if prompt.len() > MAX_PROMPT_BYTES {
+                    self.editor.restore(text);
+                    return Some(self.hint("Agent message is too long"));
+                }
+                Some(Action::Submit(prompt))
             }
             action => Some(action),
         }

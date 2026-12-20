@@ -165,6 +165,10 @@ impl Hub {
         ensure!(!*self.closing.borrow(), "server is shutting down");
         self.last_active = Instant::now();
         Ok(Response::Single(match req {
+            Request::Observe { session, name } => {
+                let roster = self.session(&session).await?.session.roster.clone();
+                return Ok(Response::Observe(roster, name));
+            }
             Request::Agents { session, action } => Reply::Agents {
                 agents: self
                     .session(&session)
@@ -307,6 +311,7 @@ enum Response {
     Stop,
     Single(Reply),
     Watch(Viewer, Box<Subscription>),
+    Observe(crate::store::roster::Roster, String),
 }
 
 impl Viewer {
@@ -421,6 +426,29 @@ async fn serve_one(
         Err(e) => Err(e),
     };
     match response {
+        Ok(Response::Observe(roster, name)) => {
+            let (mut updates, saved) = roster.observe(&name).await?;
+            let mut probe = [0u8; 1];
+            loop {
+                let reply = {
+                    let current = updates.borrow_and_update();
+                    let view = current
+                        .as_ref()
+                        .or(saved.as_ref())
+                        .context("agent unavailable")?;
+                    Reply::Preview {
+                        snapshot: view.snapshot.clone(),
+                        rows: view.details.rows.iter().cloned().collect(),
+                    }
+                };
+                send_reply(io.get_mut(), &reply).await?;
+                tokio::select! {
+                    _=closing.changed()=>break,
+                    _=io.read(&mut probe)=>break,
+                    result=updates.changed()=>if result.is_err(){break;},
+                }
+            }
+        }
         Ok(Response::Stop) => return Ok(Some(io.into_inner())),
         Ok(Response::Single(reply)) => send_reply(io.get_mut(), &reply).await?,
         Ok(Response::Watch(viewer, sub)) => viewer.stream(&mut io, *sub, closing).await?,

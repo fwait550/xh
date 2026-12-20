@@ -1,5 +1,8 @@
 //! The session owns one roster. Idle agents retain text on disk, not a worker.
-use super::Store;
+use super::{
+    Store,
+    feed::{Feed, Run, View},
+};
 use crate::protocol::{AgentInfo, AgentOp, validate_id};
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
@@ -11,6 +14,7 @@ const MAX_WAITING: usize = 64;
 const HISTORY_BYTES: usize = 128 * 1024;
 
 struct Member {
+    feed: Feed,
     key: String,
     profile: String,
     stop: watch::Sender<()>,
@@ -22,6 +26,7 @@ impl Member {
             key,
             profile,
             stop: watch::channel(()).0,
+            feed: Feed::new(),
             tail: None,
         }
     }
@@ -38,6 +43,7 @@ pub(crate) struct Roster {
 /// The completion sender is dropped on every exit, including cancellation.
 /// Jobs for other names never wait on this chain.
 pub(crate) struct Ticket {
+    feed: Feed,
     pub profile: String,
     pub stop: watch::Receiver<()>,
     pub previous: Option<oneshot::Receiver<()>>,
@@ -120,6 +126,7 @@ impl Roster {
         );
         let (done, tail) = oneshot::channel();
         let ticket = Ticket {
+            feed: member.feed.clone(),
             _notify: NotifyOnDrop(self.updates.clone()),
             profile: member.profile.clone(),
             stop: member.stop.subscribe(),
@@ -130,6 +137,25 @@ impl Roster {
         };
         self.updates.send_replace(());
         Ok(ticket)
+    }
+    pub async fn observe(
+        &self,
+        name: &str,
+    ) -> Result<(watch::Receiver<Option<View>>, Option<View>)> {
+        let (key, rx) = {
+            let members = self.members.lock().await;
+            let member = members.get(name).context("agent is not open")?;
+            (member.key.clone(), member.feed.subscribe())
+        };
+        let saved = if rx.borrow().is_none() {
+            Some(View::history(
+                &key,
+                &history(&self.store, key.clone()).await?,
+            ))
+        } else {
+            None
+        };
+        Ok((rx, saved))
     }
     pub async fn control(&self, op: &AgentOp) -> Result<Vec<AgentInfo>> {
         let mut members = self.members.lock().await;
@@ -169,18 +195,23 @@ impl Roster {
     }
 }
 
+async fn history(store: &Store, key: String) -> Result<Vec<(String, String)>> {
+    store
+        .run(move |db| {
+            let json: String =
+                db.query_row("SELECT history FROM agents WHERE agent_id=?", [key], |r| {
+                    r.get(0)
+                })?;
+            Ok(serde_json::from_str(&json)?)
+        })
+        .await
+}
 impl Ticket {
     pub async fn history(&self) -> Result<Vec<(String, String)>> {
-        let key = self.key.clone();
-        self.store
-            .run(move |db| {
-                let json: String =
-                    db.query_row("SELECT history FROM agents WHERE agent_id=?", [key], |r| {
-                        r.get(0)
-                    })?;
-                Ok(serde_json::from_str(&json)?)
-            })
-            .await
+        history(&self.store, self.key.clone()).await
+    }
+    pub fn start(&self, previous: &[(String, String)], task: &str) -> Run {
+        self.feed.start(&self.key, previous, task)
     }
     pub async fn save(self, mut history: Vec<(String, String)>) -> Result<()> {
         let mut remaining = HISTORY_BYTES;

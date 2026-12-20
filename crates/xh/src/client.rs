@@ -236,6 +236,30 @@ pub(crate) async fn attach(
     Ok(())
 }
 
+fn observe(profile: &Profile, session: &str, name: String) -> mpsc::Receiver<Result<Reply>> {
+    let (tx, rx) = mpsc::channel(1);
+    let profile = profile.clone();
+    let request = Request::Observe {
+        session: session.into(),
+        name,
+    };
+    tokio::spawn(async move {
+        let follow = async {
+            let mut conn = transport::open(&profile, &request, false)
+                .await?
+                .context("service unavailable")?;
+            loop {
+                let reply = transport::read_reply(&mut conn).await?;
+                if tx.send(Ok(reply)).await.is_err() {
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+        };
+        tokio::select! {_ = tx.closed()=>(), result=follow=>if let Err(e)=result {let _=tx.send(Err(e)).await;}}
+    });
+    rx
+}
+
 pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()> {
     let mut rx = watch(profile, &session, None, true);
     let Some(frame) = rx.recv().await else {
@@ -267,7 +291,13 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
     // on the same text is idempotent even if the service already accepted it.
     let mut pending: Option<(String, String)> = None;
     let mut frames = Vec::new();
+    let mut focus = None;
+    let mut preview = None;
     loop {
+        if terminal.focus() != focus {
+            focus = terminal.focus();
+            preview = focus.clone().map(|name| observe(profile, &session, name));
+        }
         terminal.draw(&state, connected, &notice)?;
         let action = tokio::select! {
             count = rx.recv_many(&mut frames, 32) => {
@@ -280,6 +310,13 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
             result=catalog_rx.recv(), if catalog_pending=>{
                 catalog_pending=false;
                 match result {Some(Ok(catalog))=>terminal.set_catalog(catalog),Some(Err(e))=>notice=e.to_string(),None=>()}
+                continue;
+            }
+            item=async{preview.as_mut().unwrap().recv().await},if preview.is_some()=>{
+                match item{
+                    Some(Ok(Reply::Preview{snapshot,rows}))=>terminal.preview(snapshot,rows),
+                    _=>{preview=None;notice="Agent view disconnected".into();}
+                }
                 continue;
             }
             action = terminal.next_action() => action?,

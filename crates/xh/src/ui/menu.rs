@@ -8,7 +8,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/model", "Choose a model · Ctrl+P cycles"),
     ("/effort", "Set thinking level · Shift+Tab cycles"),
     ("/agent", "Send a task to a named agent"),
-    ("/agents", "Show open agents and available profiles"),
+    ("/agents", "Browse agents · Ctrl+X"),
     ("/stop", "Stop an agent and discard queued messages"),
     ("/close", "Close an agent and forget its history"),
     ("/skill", "Use a skill for this task"),
@@ -264,10 +264,10 @@ impl State {
             } else {
                 AgentOp::Close(arg.to_owned())
             }),
-            "/skills" | "/agents" | "/effort" | "/model" | "/stop" | "/close" if arg.is_empty() => {
+            "/agents" => self.open_agents(),
+            "/skills" | "/effort" | "/model" | "/stop" | "/close" if arg.is_empty() => {
                 let key = match command {
                     "/skills" => "/skill",
-                    "/agents" => "/agent",
                     other => other,
                 };
                 self.editor.restore(format!("{key} "));

@@ -1,0 +1,86 @@
+"""A terminal can follow a named worker without switching another viewer."""
+import tempfile
+import threading
+from terminal import Terminal
+from models import configure
+from tools import Harness, MODEL, delegate, can_delegate
+
+
+def check(h):
+    configure(h)
+    (h.root / 'notes.txt').write_text('unique-preview-marker')
+    started, release = threading.Event(), threading.Event()
+
+    def respond(body):
+        last = body['messages'][-1]
+        if can_delegate(body):
+            if last['role'] == 'tool':
+                return 'main-only'
+            return [delegate(action='message', name='reader', message='private task'),
+                    delegate(action='wait', name='reader')]
+        if last['role'] == 'tool':
+            assert 'unique-preview-marker' in last['content']
+            started.set()
+            assert release.wait(12)
+            return 'worker-complete'
+        if last['content'] == 'private task':
+            return 'worker-history'
+        if last['content'] == 'inspect':
+            return [('read', {'path': 'notes.txt'})]
+        assert last['content'] == 'worker-draft'
+        return 'received follow-up'
+
+    h.script = respond
+    sid = h.run('new', '--tools', 'read')['session']
+    h.run('ask', '--session', sid, 'start')
+    a, b = (Terminal(h.env, 'attach', sid) for _ in range(2))
+    try:
+        for v in a, b:
+            v.wait('main-only', MODEL, absent=('worker-history',))
+        a.send('/agent reader inspect\r')
+        assert started.wait(5)
+        a.send('main-draft\x18')
+        a.wait('Agents', 'main', 'reader', 'running')
+        a.send('\x1b[B')
+        a.wait('worker-history', 'inspect', 'read · done', absent=('main-only', 'main-draft'))
+        a.send('\x1b')
+        a.wait('main-draft', 'main-only', absent=('worker-history',))
+        a.send('\x18\x1b[B\rworker-draft')
+        a.wait('worker-history', '› worker-draft', absent=('main-draft', 'main-only'))
+        a.send('\x0f')
+        a.wait('unique-preview-marker')
+        b.send('local-draft')
+        b.wait('main-only', 'local-draft', absent=('worker-history', 'unique-preview-marker'))
+        a.send('\x18\x1b[A\r')
+        a.wait('› main-draft', 'main-only', absent=('worker-draft',))
+        a.send('\x15\x1b[B')
+        a.wait('Agents', 'main', 'reader')
+        a.send('\x1b[B\r')
+        a.wait('› worker-draft', 'worker-history')
+        release.set()
+        a.wait('worker-complete', absent=('Running',))
+        a.send('\r')
+        a.wait('received follow-up', absent=('Running',))
+        a.detach()
+        b.detach()
+    finally:
+        release.set()
+        a.close()
+        b.close()
+    h.run('server', 'stop')
+    a = Terminal(h.env, 'attach', sid)
+    try:
+        a.wait('main-only')
+        a.send('/agents\r\x1b[B')
+        a.wait('worker-history', 'received follow-up', absent=('main-only',))
+        a.send('\x18')
+        a.wait('main-only', absent=('worker-history',))
+        a.detach()
+    finally:
+        a.close()
+    print('PASS: agent preview, independent drafts and viewers, running tools, follow-up and restart')
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(prefix='xh-view-') as tmp, Harness(tmp) as harness:
+        check(harness)

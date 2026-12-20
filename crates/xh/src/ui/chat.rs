@@ -15,6 +15,18 @@ impl State {
         height: usize,
     ) -> Frame {
         let (width, height) = (width.max(1), height.max(1));
+        let empty = Snapshot {
+            id: String::new(),
+            title: String::new(),
+            seq: 0,
+            choice: None,
+            turns: vec![],
+        };
+        let session = if self.focus.is_some() {
+            self.child.as_ref().unwrap_or(&empty)
+        } else {
+            session
+        };
         let editor = &self.editor;
         let notice = if editor.limit_hit {
             format!(
@@ -41,10 +53,24 @@ impl State {
             .len()
             .clamp(1, MAX_COMPOSER_LINES)
             .min(space.saturating_sub(1).max(1));
-        let menu = self.menu_lines(width, (space - composer_h).saturating_sub(1));
+        let max_menu = (space - composer_h).saturating_sub(1);
+        let menu = if self.switcher.is_open() {
+            self.switcher.page(
+                &self.roster,
+                width,
+                max_menu.min(9).min(self.roster.len() + 3),
+            )
+        } else {
+            self.menu_lines(width, max_menu)
+        };
         let page = space - composer_h - menu.len();
         let border = Tone::level(self.effort.as_deref());
-        let body_height = self.transcript.layout(session, width);
+        let transcript = if self.focus.is_some() {
+            &mut self.child_view
+        } else {
+            &mut self.transcript
+        };
+        let body_height = transcript.layout(session, width);
         let max_scroll = if page == 0 {
             0
         } else {
@@ -58,8 +84,8 @@ impl State {
         self.max_scroll = max_scroll;
         self.page = page.max(1);
         let start = max_scroll - self.scroll_back;
-        let mut lines = self.transcript.visible(start, page);
-        if session.turns.is_empty() && page >= 5 && width >= 44 {
+        let mut lines = transcript.visible(start, page);
+        if self.focus.is_none() && session.turns.is_empty() && page >= 5 && width >= 44 {
             let mut intro = Line::new(Tone::Accent, "  /");
             intro.push(Tone::Muted, " commands    ");
             intro.push(Tone::Code, "Ctrl+P");
@@ -163,7 +189,7 @@ impl State {
         if has_rules {
             lines.push(Line::new(border, "─".repeat(width)));
         }
-        let has_menu = !menu.is_empty();
+        let has_menu = !menu.is_empty() && !self.switcher.is_open();
         lines.extend(menu);
         if has_footer {
             lines.push(self.footer(width, has_menu));
@@ -172,7 +198,7 @@ impl State {
         lines.resize_with(height, Line::default);
         Frame {
             lines,
-            cursor: Some(cursor),
+            cursor: (!self.switcher.is_open()).then_some(cursor),
         }
     }
 }
@@ -210,6 +236,15 @@ fn top_rule(
 
 impl State {
     fn footer(&self, width: usize, menu: bool) -> Line {
+        if let Some(name) = &self.focus {
+            return Line::new(
+                Tone::Accent,
+                truncate_line(
+                    &format!("  {name} · group/deepseek-flash · persistent"),
+                    width,
+                ),
+            );
+        }
         let label = sanitize_inline(self.model.as_deref().unwrap_or("Simulated"));
         let effort = self.effort.as_deref().unwrap_or_default();
         let level_width = if effort.is_empty() {

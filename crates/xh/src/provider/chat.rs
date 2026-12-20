@@ -8,6 +8,12 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+#[derive(Clone, Copy)]
+pub(super) enum Destination<'a> {
+    Parent(&'a mpsc::Sender<Output>),
+    Child(Option<&'a crate::store::feed::Run>),
+}
+
 const MAX_JSON: usize = 1024 * 1024;
 
 fn network_error(e: reqwest::Error) -> String {
@@ -26,7 +32,7 @@ impl Remote {
         &self,
         messages: &[Value],
         tools: &[Value],
-        tx: Option<&mpsc::Sender<Output>>,
+        tx: Destination<'_>,
         budget: &mut usize,
     ) -> Result<Completion, String> {
         let mut body = json!({"model":self.route.model,"messages":messages,"stream":true});
@@ -101,9 +107,17 @@ impl Remote {
     }
 }
 
-async fn forward(answer: &mut Answer, tx: Option<&mpsc::Sender<Output>>) -> Result<(), String> {
+async fn forward(answer: &mut Answer, tx: Destination<'_>) -> Result<(), String> {
     let segments = answer.take_output();
-    let Some(tx) = tx else {
+    let Destination::Parent(tx) = tx else {
+        if let Destination::Child(Some(run)) = tx {
+            for segment in segments {
+                match segment {
+                    Segment::Thinking(text) => run.detail(crate::detail::Kind::Thinking, &text),
+                    Segment::Text(text) => run.text(&text),
+                }
+            }
+        }
         return Ok(());
     };
     for segment in segments {
@@ -149,7 +163,7 @@ mod tests {
             )
             .unwrap();
         let (tx, mut rx) = mpsc::channel(8);
-        forward(&mut a, Some(&tx)).await.unwrap();
+        forward(&mut a, Destination::Parent(&tx)).await.unwrap();
         drop(tx);
         let mut outputs = Vec::new();
         while let Some(output) = rx.recv().await {

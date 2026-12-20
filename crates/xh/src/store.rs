@@ -1,5 +1,6 @@
 //! The turn projection and replay log advance in the same SQLite transaction.
 //! Only the service holding the profile lock may open this store.
+pub(crate) mod feed;
 pub(crate) mod roster;
 use crate::protocol::{
     Change, Choice, Event, MAX_TURNS, Route, Snapshot, Status, Summary, Turn, Workspace,

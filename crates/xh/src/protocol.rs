@@ -404,6 +404,10 @@ impl Snapshot {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
+    Observe {
+        session: String,
+        name: String,
+    },
     Agents {
         session: String,
         action: AgentOp,
@@ -499,6 +503,10 @@ impl Request {
                 }
                 validate_id(session)
             }
+            Self::Observe { session, name } => {
+                validate_id(name)?;
+                validate_id(session)
+            }
             Self::Agents { session, .. }
             | Self::Watch { session, .. }
             | Self::Select { session, .. } => validate_id(session),
@@ -518,6 +526,10 @@ impl Request {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    Preview {
+        snapshot: Snapshot,
+        rows: Vec<crate::detail::Detail>,
+    },
     Agents {
         agents: Vec<AgentInfo>,
     },

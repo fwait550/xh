@@ -271,13 +271,17 @@ impl Remote {
             tokio::select! {biased; _=ticket.stop.changed()=>return Err(Stopped.into()), _=previous=>()}
         }
         let mut history = ticket.history().await?;
+        let mut progress = progress.clone();
+        let view = std::sync::Arc::new(ticket.start(&history, task));
+        progress.view = Some(view.clone());
         let result = tokio::select! {
             biased;
             _=ticket.stop.changed()=>return Err(Stopped.into()),
-            answer=self.delegate(tools,&ticket.profile,&history,task,progress,index)=>answer?,
+            answer=self.delegate(tools,&ticket.profile,&history,task,&progress,index)=>answer?,
         };
         history.push((task.into(), result.clone()));
         ticket.save(history).await?;
+        view.finish(crate::protocol::Status::Completed);
         Ok(result)
     }
 }

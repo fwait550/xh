@@ -33,7 +33,9 @@ def reuse(h):
         viewer.wait('rose again')
         viewer.send('/agents\r')
         viewer.wait('idle · default')
-        viewer.send('\x15/close a\r')
+        viewer.send('\x1b')
+        viewer.wait(absent=('idle · default',))
+        viewer.send('/close a\r')
         viewer.wait('Type a message', absent=('idle · default',))
         viewer.detach()
     finally:

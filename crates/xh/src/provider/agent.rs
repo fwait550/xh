@@ -1,7 +1,7 @@
 //! One turn keeps its private tool traffic in memory. The session actor
 //! acknowledges each start on disk before this worker can run its effect.
 mod children;
-use super::{Output, Remote, magpie, wire::Call};
+use super::{Output, Remote, chat::Destination, magpie, wire::Call};
 use crate::{
     protocol::{Status, ToolStatus, ToolStep, Turn, Workspace},
     tools::{ToolOutput, Toolbox},
@@ -36,6 +36,7 @@ pub(super) fn messages(previous: &[Turn], current: &Turn) -> Vec<Value> {
 
 #[derive(Clone)]
 struct Progress {
+    view: Option<Arc<crate::store::feed::Run>>,
     tx: mpsc::Sender<Output>,
     next: Arc<Mutex<usize>>,
 }
@@ -46,12 +47,18 @@ impl Progress {
         if preview.len() < text.len() {
             preview.push_str("\n[truncated]");
         }
+        if let Some(run) = &self.view {
+            run.detail(kind.clone(), &preview);
+        }
         self.tx
             .send(Output::Detail(kind, preview))
             .await
             .map_err(|_| "Session closed".into())
     }
     async fn record(&self, step: ToolStep) -> Result<(), String> {
+        if let Some(run) = &self.view {
+            run.tool(&step);
+        }
         let (committed, rx) = oneshot::channel();
         self.tx
             .send(Output::Tool { step, committed })
@@ -133,6 +140,7 @@ impl Remote {
         .await
         .map_err(|e| e.to_string())?;
         let progress = Progress {
+            view: None,
             tx: tx.clone(),
             next: Arc::default(),
         };
@@ -182,7 +190,12 @@ impl Remote {
         let mut seen = HashSet::new();
         loop {
             let reply = self
-                .request(&history, &tools.definitions, Some(tx), &mut remaining)
+                .request(
+                    &history,
+                    &tools.definitions,
+                    Destination::Parent(tx),
+                    &mut remaining,
+                )
                 .await?;
             let idle = reply.calls.is_empty();
             if reply.calls.iter().any(|c| !seen.insert(c.id.clone())) {
@@ -307,7 +320,12 @@ impl Remote {
         let mut seen = HashSet::new();
         loop {
             let response = self
-                .request(&history, &tools.definitions, None, &mut budget)
+                .request(
+                    &history,
+                    &tools.definitions,
+                    Destination::Child(progress.view.as_deref()),
+                    &mut budget,
+                )
                 .await
                 .map_err(anyhow::Error::msg)?;
             if response.calls.is_empty() {
