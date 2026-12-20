@@ -2,7 +2,7 @@
 
 在同一台机器上，多个终端可以一起操作一个会话。任一终端都能提交和取消任务，其他终端会实时看到队列、输出和执行结果。所有终端断开后，后台继续处理已接收的任务。
 
-当前版本使用本地模拟器，分段回显输入。无需 API 密钥。它还没有接入真实模型、工具、MCP 或子代理，也不会执行输入中的命令。
+xh 支持 OpenAI 兼容的 Chat Completions 接口。没有配置文件时，底栏显示 `Simulated`，本地模拟器会分段回显输入，不发起模型请求。当前仅支持文本对话，还没有接入文件工具、Shell、MCP 或子代理。
 
 ## 在两个终端试用
 
@@ -30,10 +30,46 @@ cargo build --release --locked
 | 操作 | 效果 |
 | --- | --- |
 | Enter | 提交当前输入。已有任务在运行时，新任务按服务接收顺序排队 |
-| Ctrl+C 或 `/cancel` | 取消本终端当前看到的运行任务。其他终端会同步看到 `cancelled` |
+| Ctrl+C 或 `/cancel` | 取消本终端当前看到的运行任务。其他终端会同步看到 `Cancelled` |
 | Ctrl+D 或 `/detach` | 退出当前终端，丢弃本地未发送的草稿 |
 | Ctrl+U | 清空本地草稿 |
+| `/status` | 仅在当前终端显示本会话的连接数、名称和 ID，按 Esc 或继续输入可收起 |
 | 方向键 ↑ ↓、Page Up、Page Down 或滚轮 | 在当前终端滚动记录 |
+
+## 接入模型
+
+把配置保存到 `~/.xh/settings.json`。如果已设置 `XH_HOME`，使用 `$XH_HOME/settings.json`。一个目录共用一个后台服务和一套模型配置。想单独试用时，在两个终端都设置 `export XH_HOME="$HOME/.xh-test"`，再用 `mkdir -p -m 700 "$XH_HOME"` 创建私有目录。
+
+以下示例假设本机已有兼容服务监听 8080 端口，模型 ID 是 `smollm2`。xh 不会安装或启动模型服务。
+
+```json
+{
+  "provider": {
+    "base_url": "http://127.0.0.1:8080/v1",
+    "model": "smollm2"
+  }
+}
+```
+
+使用需要 Bearer 认证的服务时，填写服务商提供的 API 根地址和模型 ID，将 `api_key_env` 设为保存密钥的环境变量名。以下地址和模型名是占位符。
+
+```json
+{
+  "provider": {
+    "base_url": "https://api.example.com/v1",
+    "model": "your-model-id",
+    "api_key_env": "XH_API_KEY"
+  }
+}
+```
+
+- xh 在 `base_url` 后追加 `/chat/completions`。远程地址需要 HTTPS。本机的 `localhost`、`127.0.0.1` 和 `[::1]` 可用 HTTP。请求不跟随重定向。
+- 在启动服务的终端导出指定的环境变量。自动启动的服务空闲退出后，下次启动仍需要该变量。不要把密钥放进 JSON、URL 或会话。配置错误和服务异常都会报错。
+- 更换地址、模型或密钥前，先等任务结束并处理各终端的草稿，再运行 `xh server stop`。该命令会断开当前 `XH_HOME` 中的所有订阅。下一次启动时加载新配置。`xh server status` 可查看运行中的服务使用的模型。
+- 会话固定使用创建时的地址和模型。切换配置后可以查看旧会话，继续发送需要恢复原配置。若要使用新的配置，请运行 `xh new`。从模拟器切换到真实模型也适用这条规则。
+- 发送时，服务会带上当前问题及最近已完成的问答，按完整轮次选取，合计最多 128 KiB 的 UTF-8 文本。取消和中断的任务不进入上下文。单次回复上限为 64 KiB，按 JSON 转义后的文本长度计算。超限或断流会保留已保存的部分并显示中断原因。
+
+保存配置后，用 `xh ask "请写一句简短的问候"` 测试。交互界面的底栏会显示当前会话的模型 ID。远程调用可能产生费用。
 
 ## 从脚本使用会话
 
@@ -54,7 +90,7 @@ session=$("$xh_bin" new --detach --title script-demo)
 - `"$xh_bin" cancel "$session" --turn first` 按 ID 取消运行中或排队的任务。再次取消已经结束的任务会返回原来的结果。
 - `"$xh_bin" history "$session" --before first --json` 读取指定任务之前的记录。历史按每页最多 64 条返回，页内从早到晚排序。用上一页的第一条任务 ID 继续向前查询。
 
-每个会话同时运行一个任务，最多排队 32 个。单条输入最多 8192 字节。终端展示最近 64 个任务的预览，长内容可通过 `history` 查看。
+每个会话同时运行一个任务，最多排队 32 个。单条输入最多 8192 字节。终端可以滚动查看最近 64 个任务的完整问答。更早的记录可通过 `history` 分页查看。
 
 ## 服务和数据
 
@@ -75,5 +111,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --all-targets --locked
 cargo build --release --locked
-python3 tests/terminal.py target/release/xh
+python3 -B tests/terminal.py target/release/xh
+python3 -B tests/provider.py target/release/xh
 ```
+
+`tests/provider.py` 只在本机启动测试 HTTP 服务，覆盖流式回复、上下文、重复请求、断流、取消和认证错误。不会调用配置中的模型。
