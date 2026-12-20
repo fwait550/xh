@@ -184,7 +184,7 @@ impl State {
         let has_menu = !menu.is_empty() && !self.switcher.is_open();
         lines.extend(menu);
         if has_footer {
-            lines.push(self.footer(width, has_menu));
+            lines.push(self.footer(session, width, has_menu));
         }
         debug_assert!(lines.len() <= height);
         lines.resize_with(height, Line::default);
@@ -237,7 +237,52 @@ impl State {
             self.effort.as_deref()
         }
     }
-    fn footer(&self, width: usize, menu: bool) -> Line {
+    fn context_label(&self, session: &Snapshot) -> Option<String> {
+        let worker = self.focus.is_some();
+        let model = if worker {
+            AGENT_MODEL
+        } else {
+            self.model.as_deref()?
+        };
+        let window = self
+            .menu
+            .models
+            .iter()
+            .find(|m| m.id == model)?
+            .context_window
+            .filter(|&n| n > 0)?;
+        let previous = session.turns.iter().rev().find(|turn| {
+            (turn.status == Status::Completed || turn.context_tokens.is_some())
+                && (worker || turn.prompt.split_whitespace().next() != Some("/agent"))
+        });
+        let tokens = match previous {
+            None => Some(0),
+            Some(turn) => {
+                let used_model = turn
+                    .choice
+                    .as_ref()
+                    .map(|c| c.model.as_str())
+                    .or_else(|| self.menu.models.first().map(|m| m.id.as_str()));
+                if worker || used_model == Some(model) {
+                    turn.context_tokens
+                } else {
+                    None
+                }
+            }
+        };
+        let capacity = token_count(window);
+        let Some(used) = tokens else {
+            return Some(format!("— / {capacity}"));
+        };
+        let pct = used as f64 * 100.0 / window as f64;
+        let percent = if used != 0 && pct < 0.1 {
+            "<0.1".into()
+        } else {
+            format!("{pct:.1}").trim_end_matches(".0").to_owned()
+        };
+        Some(format!("{} / {capacity} ({percent}%)", token_count(used)))
+    }
+    fn footer(&self, session: &Snapshot, width: usize, menu: bool) -> Line {
         let label = if let Some(name) = &self.focus {
             format!("@{} · {AGENT_MODEL}", sanitize_inline(name))
         } else {
@@ -249,8 +294,12 @@ impl State {
         } else {
             effort.width() + 3
         };
-        let name_width = if width > level_width + 9 {
-            width - level_width
+        let context = self
+            .context_label(session)
+            .filter(|label| !menu && label.width() + level_width + 12 <= width);
+        let left = width - context.as_ref().map_or(0, |label| label.width() + 2);
+        let name_width = if left > level_width + 9 {
+            left - level_width
         } else {
             width
         };
@@ -266,9 +315,12 @@ impl State {
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
             let place = format!(" · {}", sanitize_inline(name));
-            if line.width() + place.width() + 20 <= width {
+            if line.width() + place.width() < left {
                 line.push(Tone::Muted, &place);
             }
+        }
+        if let Some(context) = context {
+            line.right(Tone::Muted, &context, width);
         }
         if menu {
             let room = width.saturating_sub(line.width() + 4);
@@ -283,4 +335,12 @@ impl State {
         }
         line
     }
+}
+
+fn token_count(n: u64) -> String {
+    let mut text = n.to_string();
+    for index in (1..text.len()).rev().skip(2).step_by(3) {
+        text.insert(index, ',');
+    }
+    text
 }

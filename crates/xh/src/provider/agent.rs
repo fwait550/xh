@@ -241,6 +241,9 @@ impl Remote {
                     &mut remaining,
                 )
                 .await?;
+            tx.send(Output::Usage(reply.context_tokens))
+                .await
+                .map_err(|_| "Session closed")?;
             let idle = reply.calls.is_empty();
             if reply.calls.iter().any(|c| !seen.insert(c.id.clone())) {
                 return Err("Duplicate tool call ID".into());
@@ -371,6 +374,9 @@ impl Remote {
                 )
                 .await
                 .map_err(anyhow::Error::msg)?;
+            if let Some(run) = &view {
+                run.usage(response.context_tokens);
+            }
             if response.calls.is_empty() {
                 return Ok(response.assistant["content"]
                     .as_str()

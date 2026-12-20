@@ -103,6 +103,7 @@ impl Reference {
             models.push(Model {
                 id: id.clone(),
                 efforts,
+                context_window: meta["context_window"].as_u64(),
             });
         }
         models.sort_by_key(|m| m.id != MODEL);
@@ -112,8 +113,65 @@ impl Reference {
                 model: MODEL.into(),
                 api_key_env: None,
                 reasoning_effort: Some(EFFORT.into()),
+                context_window: None,
             },
             models,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn catalog_reads_optional_context_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut metadata = serde_json::Map::new();
+        let mut default = serde_json::json!({"context_window": 131072, "reasoning_efforts": {}});
+        default["reasoning_efforts"][EFFORT] = serde_json::json!({"reasoning_effort": EFFORT});
+        metadata.insert(MODEL.into(), default);
+        let mut second = serde_json::json!({"context_window": 32768, "reasoning_efforts": {}});
+        second["reasoning_efforts"]["low"] = serde_json::json!({"reasoning_effort": "low"});
+        metadata.insert("group/example-2".into(), second);
+        metadata.insert(
+            "group/example-3".into(),
+            serde_json::json!({"reasoning_efforts": {}}),
+        );
+        metadata.insert(
+            "group/example-4".into(),
+            serde_json::json!({"context_window": "unknown", "reasoning_efforts": {}}),
+        );
+        let profile = serde_json::json!({
+            "providers": {
+                "magpie": {
+                    "base_url": "http://127.0.0.1:8080/v1",
+                    "protocol": "openai-chat-completions",
+                    "auth": {"type": "none"},
+                    "model_metadata": Value::Object(metadata),
+                }
+            }
+        });
+        let path = dir.path().join("settings.json");
+        fs::write(&path, profile.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let reference = Reference {
+            source: Source::Fx,
+            fx_home: Some(dir.path().to_owned()),
+            model: None,
+        };
+        let (_, models) = reference.load().unwrap();
+        let context_window = |id: &str| {
+            models
+                .iter()
+                .find(|model| model.id == id)
+                .unwrap()
+                .context_window
+        };
+        assert_eq!(context_window(MODEL), Some(131072));
+        assert_eq!(context_window("group/example-2"), Some(32768));
+        assert_eq!(context_window("group/example-3"), None);
+        assert_eq!(context_window("group/example-4"), None);
     }
 }

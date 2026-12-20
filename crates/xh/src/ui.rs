@@ -776,6 +776,7 @@ mod tests {
     fn turn(id: &str, prompt: &str, output: &str, status: Status) -> Turn {
         Turn {
             boundary: None,
+            context_tokens: None,
             choice: None,
             id: id.to_string(),
             prompt: prompt.to_string(),

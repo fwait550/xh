@@ -35,14 +35,7 @@ impl Remote {
         tx: Destination<'_>,
         budget: &mut usize,
     ) -> Result<Completion, String> {
-        let mut body = json!({"model":self.route.model,"messages":messages,"stream":true});
-        if let Some(effort) = self.effort.as_ref() {
-            body["reasoning_effort"] = json!(effort);
-        }
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
-            body["tool_choice"] = json!("auto");
-        }
+        let body = request_body(&self.route.model, messages, tools, self.effort.as_deref());
         let encoded = serde_json::to_vec(&body).map_err(|_| "Cannot encode model request")?;
         if encoded.len() > 2 * 1024 * 1024 {
             return Err("Tool conversation reached the request size limit".into());
@@ -93,18 +86,51 @@ impl Remote {
             result?;
         } else {
             let mut decoder = Decoder::default();
-            while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+            // Some compatible endpoints leave the stream open after finish_reason.
+            // Wait briefly for the usage trailer without holding a completed tool call.
+            let mut trailer_deadline = None;
+            loop {
+                let chunk = if let Some(until) = trailer_deadline {
+                    match tokio::time::timeout_at(until, response.chunk()).await {
+                        Ok(Ok(chunk)) => chunk,
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                } else {
+                    response.chunk().await.map_err(network_error)?
+                };
+                let Some(chunk) = chunk else { break };
                 let result = decoder.feed(&chunk, |data| answer.append(data, true));
                 forward(&mut answer, tx).await?;
                 result?;
-                if answer.done() {
+                if answer.ended() {
                     break;
+                }
+                if answer.done() && trailer_deadline.is_none() {
+                    trailer_deadline =
+                        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
                 }
             }
         }
         *budget = answer.remaining;
         answer.finish().map_err(str::to_owned)
     }
+}
+
+fn request_body(model: &str, messages: &[Value], tools: &[Value], effort: Option<&str>) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    if let Some(effort) = effort {
+        body["reasoning_effort"] = json!(effort);
+    }
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+        body["tool_choice"] = json!("auto");
+    }
+    body
 }
 
 async fn forward(answer: &mut Answer, tx: Destination<'_>) -> Result<(), String> {
@@ -182,5 +208,48 @@ mod tests {
                 "text:t2".to_owned(),
             ]
         );
+    }
+    #[test]
+    fn request_body_requests_stream_usage() {
+        let body = request_body(
+            "model",
+            &[json!({"role": "user", "content": "hi"})],
+            &[json!({"type": "function", "function": {"name": "read"}})],
+            Some("high"),
+        );
+        assert_eq!(body["model"], "model");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["tool_choice"], "auto");
+        let plain = request_body("model", &[], &[], None);
+        assert_eq!(plain["stream_options"]["include_usage"], true);
+        assert!(plain.get("tools").is_none());
+        assert!(plain.get("reasoning_effort").is_none());
+    }
+    #[test]
+    fn streaming_keeps_reading_for_usage_after_finish() {
+        let mut answer = Answer::default();
+        answer.remaining = 64 * 1024;
+        let mut decoder = Decoder::default();
+        decoder
+            .feed(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                |data| answer.append(data, true),
+            )
+            .unwrap();
+        assert!(answer.done() && !answer.ended());
+        decoder
+            .feed(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+                |data| answer.append(data, true),
+            )
+            .unwrap();
+        assert!(!answer.ended());
+        decoder
+            .feed(b"data: [DONE]\n\n", |data| answer.append(data, true))
+            .unwrap();
+        assert!(answer.ended());
+        assert_eq!(answer.finish().unwrap().context_tokens, Some(5));
     }
 }

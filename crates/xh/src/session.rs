@@ -179,7 +179,10 @@ impl Actor {
         self.state.apply(&event)?;
         self.busy.store(has_work(&self.state), Ordering::Release);
         // The picker follows lifecycle changes without refreshing for each token.
-        if !matches!(event.change, Change::Delta { .. } | Change::Tool { .. }) {
+        if !matches!(
+            event.change,
+            Change::Delta { .. } | Change::Tool { .. } | Change::Usage { .. }
+        ) {
             self.store.list_changes.send_replace(());
         }
         // No receivers is normal when the last terminal has left.
@@ -335,6 +338,10 @@ impl Actor {
                             let _=self.updates.send(detail);
                             continue;
                         }
+                        Output::Usage(context_tokens)=>{
+                            if current.context_tokens==context_tokens{continue;}
+                            Change::Usage{id:id.clone(),context_tokens}
+                        }
                         Output::Text(text) => Change::Delta { id: id.clone(), text },
                         Output::Tool{mut step,committed}=>{
                             step.at=current.tools.iter().find(|s|s.index==step.index).map_or(at, |s|s.at);
@@ -427,6 +434,7 @@ mod tests {
                 match event.change {
                     Change::Selected { .. } => unreachable!(),
                     Change::Queued { .. } => {}
+                    Change::Usage { .. } => panic!("simulator has no usage"),
                     Change::Tool { .. } => panic!("the simulator should never use tools"),
                     Change::Started { id } => assert_eq!(id, "a"),
                     Change::Delta { id, text } => {

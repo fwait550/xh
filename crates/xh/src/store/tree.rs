@@ -84,6 +84,7 @@ fn project(turn: &mut Turn, suffix: &str) -> Result<()> {
     } else {
         Boundary::Before(step.at)
     });
+    turn.context_tokens = None;
     turn.output.truncate(step.at.offset);
     turn.tools
         .retain(|s| s.index < index || (suffix.starts_with('t') && s.index == index));
@@ -115,7 +116,7 @@ pub(super) fn page(
     while !cursor.is_empty() && turns.len() < MAX_TURNS {
         let (id, suffix) = cursor.split_once(':').context("invalid branch cursor")?;
         let (mut turn, parent): (Turn, String) =
-            stmt.query_row([session, id], |r| Ok((read_turn(r)?, r.get(7)?)))?;
+            stmt.query_row([session, id], |r| Ok((read_turn(r)?, r.get(8)?)))?;
         project(&mut turn, suffix)?;
         turns.push(turn);
         cursor = parent;
@@ -124,7 +125,7 @@ pub(super) fn page(
     Ok(Some(turns))
 }
 
-const AT_NODE: &str = "SELECT t.id,prompt,output,status,error,tools,choice,p.node
+const AT_NODE: &str = "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,p.node
     FROM turns t JOIN parents p ON p.session=t.session AND p.id=t.id
     WHERE t.session=? AND t.id=?";
 
@@ -133,7 +134,7 @@ impl Store {
         self.run(move |db| {
             let (_, seq) = header(db, &session)?;
             let mut stmt = db.prepare(
-                "SELECT t.id,prompt,output,status,error,tools,choice,p.node
+                "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,p.node
                  FROM turns t LEFT JOIN parents p ON p.session=t.session AND p.id=t.id
                  WHERE t.session=? ORDER BY t.ordinal",
             )?;
@@ -142,7 +143,7 @@ impl Store {
             let mut last = String::new();
             while let Some(r) = rows.next()? {
                 let turn = read_turn(r)?;
-                let parent: Option<String> = r.get(7)?;
+                let parent: Option<String> = r.get(8)?;
                 items.extend(nodes(&turn, parent.as_deref().unwrap_or(&last)));
                 last = format!("{}:a", turn.id);
                 ensure!(items.len() <= 30000, "session tree exceeds 30000 entries");
@@ -177,7 +178,7 @@ impl Store {
             let (id, suffix) = target.split_once(':').context("invalid tree node")?;
             let (turn, parent): (Turn, String) = tx
                 .query_row(AT_NODE, params![session, id], |r| {
-                    Ok((read_turn(r)?, r.get(7)?))
+                    Ok((read_turn(r)?, r.get(8)?))
                 })
                 .optional()?
                 .context("turn not found")?;

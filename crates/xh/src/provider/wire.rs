@@ -13,6 +13,7 @@ const INVALID: &str = "Invalid model tool call";
 struct Envelope {
     choices: Option<Vec<Choice>>,
     error: Option<serde::de::IgnoredAny>,
+    usage: Option<Value>,
 }
 #[derive(Deserialize)]
 struct Choice {
@@ -54,6 +55,7 @@ pub(super) struct Call {
 pub(super) struct Completion {
     pub assistant: Value,
     pub calls: Vec<Call>,
+    pub context_tokens: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -69,26 +71,46 @@ pub(super) struct Answer {
     calls: Vec<Call>,
     refused: bool,
     done: bool,
+    ended: bool,
+    context_tokens: Option<u64>,
     output: Vec<Segment>,
     pub remaining: usize,
 }
 
+fn usage_tokens(usage: &Value) -> Option<u64> {
+    let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
+    let completion = usage.get("completion_tokens").and_then(Value::as_u64);
+    let total = usage.get("total_tokens").and_then(Value::as_u64);
+    let tokens = match (prompt, completion) {
+        (Some(prompt), Some(completion)) => prompt.checked_add(completion).or(total),
+        _ => total,
+    };
+    tokens.filter(|&n| n <= i64::MAX as u64)
+}
+
 impl Answer {
     pub fn append(&mut self, data: &[u8], stream: bool) -> Result<(), &'static str> {
-        if self.done || data.is_empty() {
+        if self.ended || data.is_empty() {
             return Ok(());
         }
         if stream && data.trim_ascii() == b"[DONE]" {
-            if !self.calls.is_empty() {
+            if !self.done && !self.calls.is_empty() {
                 return Err("Tool stream ended before finish_reason");
             }
             self.done = true;
+            self.ended = true;
             return Ok(());
         }
         let response: Envelope =
             serde_json::from_slice(data).map_err(|_| "Invalid model response")?;
         if response.error.is_some() {
             return Err("Model provider returned an error");
+        }
+        if let Some(tokens) = response.usage.as_ref().and_then(usage_tokens) {
+            self.context_tokens = Some(tokens);
+        }
+        if self.done {
+            return Ok(());
         }
         let choices = response.choices.ok_or("Missing model choices")?;
         if stream && choices.is_empty() {
@@ -204,6 +226,9 @@ impl Answer {
     pub fn done(&self) -> bool {
         self.done
     }
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
     pub fn finish(self) -> Result<Completion, &'static str> {
         if !self.done {
             return Err("Model stream ended without a completion marker");
@@ -244,6 +269,7 @@ impl Answer {
         Ok(Completion {
             assistant,
             calls: self.calls,
+            context_tokens: self.context_tokens,
         })
     }
 }
@@ -352,5 +378,119 @@ mod tests {
         assert_eq!(r.assistant["content"], "answer");
         assert_eq!(r.assistant["reasoning_content"], "reason");
         assert_eq!(r.calls.len(), 1);
+    }
+    #[test]
+    fn stream_usage_after_finish_supports_empty_choices_and_does_not_accumulate() {
+        let mut a = answer();
+        a.append(br#"{"choices":[{"delta":{"content":"ok"}}]}"#, true)
+            .unwrap();
+        a.append(
+            br#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+            true,
+        )
+        .unwrap();
+        a.append(
+            br#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            true,
+        )
+        .unwrap();
+        assert!(a.done() && !a.ended());
+        a.append(
+            br#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":25,"total_tokens":125}}"#,
+            true,
+        )
+        .unwrap();
+        a.append(
+            br#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":25}}"#,
+            true,
+        )
+        .unwrap();
+        assert!(a.done() && !a.ended());
+        a.append(b"[DONE]", true).unwrap();
+        assert!(a.ended());
+        let r = a.finish().unwrap();
+        assert_eq!(r.assistant["content"], "ok");
+        assert_eq!(r.context_tokens, Some(125));
+    }
+    #[test]
+    fn usage_reads_token_sum_or_total_and_keeps_missing_values_none() {
+        for (usage, expected) in [
+            (
+                Some(json!({"prompt_tokens": 10, "completion_tokens": 5})),
+                Some(15),
+            ),
+            (
+                Some(json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 99})),
+                Some(15),
+            ),
+            (Some(json!({"total_tokens": 42})), Some(42)),
+            (
+                Some(json!({"prompt_tokens": 10, "total_tokens": 12})),
+                Some(12),
+            ),
+            (Some(json!({"prompt_tokens": 10})), None),
+            (
+                Some(json!({"prompt_tokens": 10, "completion_tokens": "5"})),
+                None,
+            ),
+            (None, None),
+        ] {
+            let mut a = answer();
+            a.append(
+                br#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                true,
+            )
+            .unwrap();
+            if let Some(usage) = usage {
+                let chunk = json!({"choices": [], "usage": usage});
+                a.append(chunk.to_string().as_bytes(), true).unwrap();
+            }
+            a.append(b"[DONE]", true).unwrap();
+            assert_eq!(a.finish().unwrap().context_tokens, expected);
+        }
+    }
+    #[test]
+    fn json_response_reads_usage_and_missing_usage_stays_none() {
+        for (usage, expected) in [
+            (
+                Some(json!({"prompt_tokens": 12, "completion_tokens": 3})),
+                Some(15),
+            ),
+            (Some(json!({"total_tokens": 20})), Some(20)),
+            (None, None),
+        ] {
+            let mut a = answer();
+            let mut response = json!({
+                "choices": [{"message": {"content": "answer"}, "finish_reason": "stop"}],
+            });
+            if let Some(usage) = usage {
+                response["usage"] = usage;
+            }
+            a.append(response.to_string().as_bytes(), false).unwrap();
+            assert_eq!(a.finish().unwrap().context_tokens, expected);
+        }
+    }
+    #[test]
+    fn each_completion_keeps_only_its_own_usage() {
+        let complete = |usage: Value| {
+            let mut a = answer();
+            a.append(
+                br#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                true,
+            )
+            .unwrap();
+            let chunk = json!({"choices": [], "usage": usage});
+            a.append(chunk.to_string().as_bytes(), true).unwrap();
+            a.append(b"[DONE]", true).unwrap();
+            a.finish().unwrap().context_tokens
+        };
+        assert_eq!(
+            complete(json!({"prompt_tokens": 10, "completion_tokens": 2})),
+            Some(12)
+        );
+        assert_eq!(
+            complete(json!({"prompt_tokens": 20, "completion_tokens": 4})),
+            Some(24)
+        );
     }
 }

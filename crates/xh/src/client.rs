@@ -220,6 +220,7 @@ pub(crate) async fn attach(
                     )?,
                     Change::Queued { prompt, .. } => writeln!(out, "\n> {}", safe_text(&prompt))?,
                     Change::Started { id } => writeln!(out, "[{id} running]")?,
+                    Change::Usage { .. } => (),
                     Change::Tool { step, .. } => writeln!(out, "[{step}]")?,
                     Change::Delta { text, .. } => write!(out, "{}", safe_text(&text))?,
                     Change::Finished { id, status, error } => {

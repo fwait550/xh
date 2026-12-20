@@ -39,6 +39,7 @@ struct Config {
     model: String,
     api_key_env: Option<String>,
     reasoning_effort: Option<String>,
+    context_window: Option<u64>,
 }
 
 impl Config {
@@ -133,6 +134,7 @@ impl Source {
                 let model = Model {
                     id: config.model.clone(),
                     efforts: config.reasoning_effort.iter().cloned().collect(),
+                    context_window: config.context_window,
                 };
                 Ok((config, vec![model]))
             }
@@ -368,6 +370,7 @@ impl Provider {
 }
 
 pub(crate) enum Output {
+    Usage(Option<u64>),
     Detail(crate::detail::Kind, String),
     Text(String),
     Tool {
@@ -441,6 +444,7 @@ mod tests {
                 model: "example".into(),
                 api_key_env: None,
                 reasoning_effort: None,
+                context_window: None,
             }
             .route()
         };
@@ -464,6 +468,25 @@ mod tests {
             "http://localhost.example.org",
         ] {
             assert!(route(url).is_err());
+        }
+    }
+    #[test]
+    fn direct_provider_reads_optional_context_window() {
+        for (settings, expected) in [
+            (
+                r#"{"provider":{"base_url":"https://example.org/v1","model":"example"}}"#,
+                None,
+            ),
+            (
+                r#"{"provider":{"base_url":"https://example.org/v1","model":"example","context_window":131072}}"#,
+                Some(131072),
+            ),
+        ] {
+            let settings: Settings = serde_json::from_str(settings).unwrap();
+            let (config, models) = settings.provider.unwrap().config().unwrap();
+            assert_eq!(config.context_window, expected);
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0].context_window, expected);
         }
     }
 }

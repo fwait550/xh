@@ -24,6 +24,8 @@ pub(crate) struct Choice {
 pub(crate) struct Model {
     pub id: String,
     pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
@@ -273,6 +275,8 @@ pub(crate) enum Boundary {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Turn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
     #[serde(skip)]
     pub boundary: Option<Boundary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,6 +355,10 @@ pub(crate) enum Change {
     Started {
         id: String,
     },
+    Usage {
+        id: String,
+        context_tokens: Option<u64>,
+    },
     Delta {
         id: String,
         text: String,
@@ -394,6 +402,7 @@ impl Snapshot {
                     self.turns.remove(0);
                 }
                 self.turns.push(Turn {
+                    context_tokens: None,
                     boundary: None,
                     choice: self.choice.clone(),
                     id: id.clone(),
@@ -413,6 +422,11 @@ impl Snapshot {
                     .context("no queued turn")?;
                 ensure!(&first.id == id, "turn is out of order");
                 first.status = Status::Running;
+            }
+            Change::Usage { id, context_tokens } => {
+                let turn = self.turn_mut(id)?;
+                ensure!(turn.status == Status::Running, "usage for inactive turn");
+                turn.context_tokens = *context_tokens;
             }
             Change::Delta { id, text } => {
                 let turn = self.turn_mut(id)?;
@@ -752,5 +766,30 @@ mod tests {
     #[test]
     fn display_replaces_terminal_controls() {
         assert_eq!(safe_text("a\x1b[2J\r\u{9b}\n中"), "a�[2J��\n中");
+    }
+    #[test]
+    fn model_context_window_is_optional_on_the_wire() {
+        let plain: Model = serde_json::from_str(r#"{"id":"m","efforts":[]}"#).unwrap();
+        assert_eq!(plain.context_window, None);
+        let with_window = Model {
+            id: "m".into(),
+            efforts: vec![],
+            context_window: Some(131072),
+        };
+        assert_eq!(
+            serde_json::to_value(&with_window).unwrap()["context_window"],
+            131072
+        );
+        let without_window = Model {
+            id: "m".into(),
+            efforts: vec![],
+            context_window: None,
+        };
+        assert!(
+            serde_json::to_value(&without_window)
+                .unwrap()
+                .get("context_window")
+                .is_none()
+        );
     }
 }

@@ -16,6 +16,7 @@ pub(crate) struct Feed(watch::Sender<Option<View>>);
 
 fn turn(id: String, prompt: &str, output: &str, status: Status) -> Turn {
     Turn {
+        context_tokens: None,
         boundary: None,
         id,
         prompt: prompt.into(),
@@ -92,6 +93,9 @@ impl Run {
             view.snapshot.seq += 1;
             true
         });
+    }
+    pub fn usage(&self, tokens: Option<u64>) {
+        self.update(|turn, _, _| turn.context_tokens = tokens);
     }
     pub fn text(&self, s: &str) {
         self.update(|turn, _, _| turn.output.push_str(s));

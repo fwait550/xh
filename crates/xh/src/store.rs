@@ -67,6 +67,7 @@ impl Store {
             conn.execute_batch(SCHEMA)?;
             for (name, definition) in [
                 ("error", "TEXT"),
+                ("context_tokens", "INTEGER"),
                 ("choice", "TEXT"),
                 ("tools", "TEXT NOT NULL DEFAULT '[]'"),
             ] {
@@ -259,7 +260,7 @@ impl Store {
         self.run(move |db| {
             Ok(db
                 .query_row(
-                    "SELECT id,prompt,output,status,error,tools,choice FROM turns WHERE session=?1 AND id=?2",
+                    "SELECT id,prompt,output,status,error,tools,choice,context_tokens FROM turns WHERE session=?1 AND id=?2",
                     params![session, id],
                     read_turn,
                 )
@@ -390,7 +391,7 @@ fn page(db: &Connection, session: &str, before: Option<&str>) -> Result<Vec<Turn
             .optional()?
             .context("unknown history cursor")?,
     };
-    let mut stmt = db.prepare("SELECT id,prompt,output,status,error,tools,choice FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
+    let mut stmt = db.prepare("SELECT id,prompt,output,status,error,tools,choice,context_tokens FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
     let mut turns: Vec<_> = stmt
         .query_map(params![session, end, MAX_TURNS], read_turn)?
         .collect::<rusqlite::Result<_>>()?;
@@ -409,6 +410,7 @@ fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
     };
     let mut turn = Turn {
         boundary: None,
+        context_tokens: r.get(7)?,
         choice: r
             .get::<_, Option<String>>(6)?
             .map(|s| serde_json::from_str(&s))
@@ -451,6 +453,10 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
             "UPDATE turns SET status='running' WHERE session=?1 AND id=?2 AND status='queued'
              AND ordinal=(SELECT min(ordinal) FROM turns WHERE session=?1 AND status='queued')",
             params![session, id],
+        )?,
+        Change::Usage{id,context_tokens}=>db.execute(
+            "UPDATE turns SET context_tokens=?3 WHERE session=?1 AND id=?2 AND status='running'",
+            params![session,id,context_tokens],
         )?,
         Change::Delta { id, text } => db.execute(
             "UPDATE turns SET output=output||?3 WHERE session=?1 AND id=?2 AND status='running'",
