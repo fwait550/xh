@@ -293,6 +293,21 @@ impl Search {
     }
 }
 
+// Closing the descriptor need not release flock immediately: a concurrent
+// fork may hold a duplicate until exec. Unlock the open file description.
+struct EditLock<'a>(&'a File);
+impl<'a> EditLock<'a> {
+    fn acquire(dir: &'a File) -> Result<Self> {
+        dir.try_lock().context("another edit is in progress")?;
+        Ok(Self(dir))
+    }
+}
+impl Drop for EditLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<String> {
     let request: Request = serde_json::from_value(json!({"name":name,"args":args}))
         .context("invalid file tool arguments")?;
@@ -316,12 +331,12 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<String>
         }
         dir = open(&dir, part, true)?;
     }
-    if matches!(
+    let _lock = matches!(
         request,
         Request::WriteFile { .. } | Request::EditFile { .. }
-    ) {
-        dir.try_lock().context("another edit is in progress")?;
-    }
+    )
+    .then(|| EditLock::acquire(&dir))
+    .transpose()?;
     let Some(leaf) = leaf else {
         ensure!(
             matches!(
@@ -407,6 +422,20 @@ mod tests {
     use super::*;
     use crate::protocol::ToolMode;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn edit_lock_is_released_even_if_a_child_inherits_a_descriptor() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = File::open(tmp.path())?;
+        let lock = EditLock::acquire(&dir)?;
+        let other = File::open(tmp.path())?;
+        let _inherited = dir.try_clone()?;
+        assert!(EditLock::acquire(&other).is_err());
+        drop(lock);
+        drop(dir);
+        let _second = EditLock::acquire(&other)?;
+        Ok(())
+    }
 
     #[test]
     fn page_search_and_atomic_edits_stay_in_the_workspace() -> Result<()> {
