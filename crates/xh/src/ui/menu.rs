@@ -1,6 +1,6 @@
 //! Completion stays in the client. Only a finished command reaches dispatch.
 use super::{Action, Line, State, Tone, sanitize_inline, truncate_line};
-use crate::protocol::{Choice, Model};
+use crate::protocol::{AgentOp, Choice, Model};
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keyboard shortcuts"),
@@ -8,7 +8,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/model", "Choose a model"),
     ("/effort", "Set thinking level"),
     ("/agent", "Send a task to a named agent"),
-    ("/agents", "Show agents"),
+    ("/agents", "Show open agents and available profiles"),
+    ("/stop", "Stop an agent and discard queued messages"),
+    ("/close", "Close an agent and forget its history"),
     ("/skill", "Use a skill for this task"),
     ("/skills", "Browse available skills"),
     ("/cancel", "Cancel the running task"),
@@ -22,6 +24,7 @@ pub(super) struct Menu {
     pub models: Vec<Model>,
     pub skills: Vec<(String, String)>,
     pub agents: Vec<(String, String)>,
+    pub live: Vec<(String, String)>,
     pub hint: String,
 }
 
@@ -96,13 +99,17 @@ impl State {
                     )
                 })
                 .collect(),
-            "/agent" | "/skill" => {
-                let list = if command == "/skill" {
-                    &self.menu.skills
-                } else {
-                    &self.menu.agents
+            "/agent" | "/skill" | "/stop" | "/close" => {
+                let active = self.menu.live.iter().filter(|_| command != "/skill");
+                let list = match command {
+                    "/skill" => self.menu.skills.as_slice(),
+                    "/agent" => self.menu.agents.as_slice(),
+                    _ => &[],
                 };
-                list.iter()
+                active
+                    .chain(list.iter().filter(|(name, _)| {
+                        command == "/skill" || !self.menu.live.iter().any(|(n, _)| n == name)
+                    }))
                     .filter(|(name, _)| matches(name))
                     .map(|(name, desc)| (name.as_str(), desc.as_str()))
                     .collect()
@@ -172,7 +179,8 @@ impl State {
             None => (name, name.to_owned()),
         };
         let needs_task = matches!(command, "/agent" | "/skill");
-        let needs_arg = matches!(command, "/effort" | "/model") && !insert.contains(' ');
+        let needs_arg =
+            matches!(command, "/effort" | "/model" | "/stop" | "/close") && !insert.contains(' ');
         let fill = needs_task || needs_arg;
         let text = if fill { format!("{insert} ") } else { insert };
         self.menu.reset();
@@ -240,7 +248,12 @@ impl State {
                 self.show_status = true;
                 Action::Redraw
             }
-            "/skills" | "/agents" | "/effort" | "/model" if arg.is_empty() => {
+            "/stop" | "/close" if !arg.is_empty() => Action::Agents(if command == "/stop" {
+                AgentOp::Stop(arg.to_owned())
+            } else {
+                AgentOp::Close(arg.to_owned())
+            }),
+            "/skills" | "/agents" | "/effort" | "/model" | "/stop" | "/close" if arg.is_empty() => {
                 let key = match command {
                     "/skills" => "/skill",
                     "/agents" => "/agent",

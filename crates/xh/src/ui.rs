@@ -38,6 +38,7 @@ const SCROLL_STEP: usize = 3;
 pub(crate) enum Action {
     Submit(String),
     Select(crate::protocol::Choice),
+    Agents(crate::protocol::AgentOp),
     Cancel,
     Detach,
     Redraw,
@@ -96,6 +97,21 @@ impl Terminal {
         self.state.model = Some(choice.model.clone());
         self.state.effort.clone_from(&choice.effort);
         self.state.menu.reset();
+    }
+    pub(crate) fn agents(&mut self, agents: Vec<crate::protocol::AgentInfo>) {
+        self.state.menu.live = agents
+            .into_iter()
+            .map(|a| {
+                let status = if a.queued != 0 {
+                    format!("running · {} queued", a.queued)
+                } else if a.running {
+                    "running".into()
+                } else {
+                    "idle".into()
+                };
+                (a.name, format!("{status} · {}", a.profile))
+            })
+            .collect();
     }
     pub(crate) fn set_catalog(&mut self, catalog: crate::tools::Catalog) {
         let menu = &mut self.state.menu;

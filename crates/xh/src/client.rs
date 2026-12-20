@@ -84,6 +84,7 @@ async fn follow(
                 }
             };
             match &frame {
+                Reply::Agents { .. } if interactive => (),
                 Reply::Error { message } => bail!("{message}"),
                 Reply::Closing => return Ok(()),
                 Reply::Snapshot { session: snapshot } if snapshot.id == session => {
@@ -276,6 +277,25 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
         match action {
             Action::Detach => break,
             Action::Redraw => (),
+            Action::Agents(action) => {
+                match rpc(
+                    profile,
+                    Request::Agents {
+                        session: session.clone(),
+                        action,
+                    },
+                    true,
+                )
+                .await
+                {
+                    Ok(Reply::Agents { agents }) => {
+                        terminal.agents(agents);
+                        notice.clear();
+                    }
+                    Ok(_) => notice = "Unexpected agent control response".into(),
+                    Err(error) => notice = error.to_string(),
+                }
+            }
             Action::Select(choice) => {
                 let result = async {
                     let route = crate::provider::expected_route(&profile.dir)?
@@ -351,6 +371,7 @@ fn apply_frame(
 ) -> Result<()> {
     match frame {
         Reply::Snapshot { session } => *state = session,
+        Reply::Agents { agents } => terminal.agents(agents),
         Reply::Details { reset, rows, .. } => terminal.details(reset, rows),
         Reply::Event { event, .. } => {
             state.apply(&event)?;
