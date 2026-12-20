@@ -43,6 +43,16 @@ struct Progress {
 }
 
 impl Progress {
+    async fn detail(&self, kind: crate::detail::Kind, text: &str) -> Result<(), String> {
+        let mut preview = text[..text.floor_char_boundary(64 * 1024)].to_owned();
+        if preview.len() < text.len() {
+            preview.push_str("\n[truncated]");
+        }
+        self.tx
+            .send(Output::Detail(kind, preview))
+            .await
+            .map_err(|_| "Session closed".into())
+    }
     async fn record(&self, step: ToolStep) -> Result<(), String> {
         let (committed, rx) = oneshot::channel();
         self.tx
@@ -78,12 +88,15 @@ impl Progress {
         } else {
             ToolStatus::Failed
         };
+        let index = step.index;
         self.record(step).await?;
         let mut content = result.unwrap_or_else(|error| format!("Tool error: {error}"));
         if content.len() > 64 * 1024 {
             content.truncate(content.floor_char_boundary(64 * 1024));
             content.push_str("\n[tool output truncated]");
         }
+        self.detail(crate::detail::Kind::Result(index), &content)
+            .await?;
         Ok(content)
     }
 }
@@ -230,6 +243,8 @@ impl Progress {
         prefix: &str,
     ) -> Result<Value, String> {
         let step = self.begin(&format!("{prefix}{}", call.name)).await?;
+        self.detail(crate::detail::Kind::Call(step.index), &call.arguments)
+            .await?;
         let args = serde_json::from_str(&call.arguments).map_err(|_| "Invalid tool arguments")?;
         let result = tools.execute(&call.name, args).await;
         Ok(tool_message(&call.id, self.finish(step, result).await?))

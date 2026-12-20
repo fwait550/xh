@@ -114,6 +114,9 @@ impl Terminal {
         );
     }
 
+    pub(crate) fn details(&mut self, reset: bool, rows: Vec<crate::detail::Detail>) {
+        self.state.transcript.update(reset, rows);
+    }
     pub(crate) fn workspace(&self) -> Option<&crate::protocol::Workspace> {
         self.state.workspace.as_ref()
     }
@@ -154,6 +157,14 @@ impl Default for State {
 }
 
 impl State {
+    fn toggle_detail(&mut self, thinking: bool) -> Action {
+        let shown = self.transcript.toggle(thinking);
+        let label = if thinking { "Thinking" } else { "Tool details" };
+        self.hint(&format!(
+            "{label} {}",
+            if shown { "expanded" } else { "collapsed" }
+        ))
+    }
     fn handle_event(&mut self, event: Event) -> Option<Action> {
         match event {
             Event::Key(key) => self.handle_key(key),
@@ -205,6 +216,12 @@ impl State {
         }
         if ctrl && !alt {
             match key.code {
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'t') => {
+                    return Some(self.toggle_detail(true));
+                }
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'o') => {
+                    return Some(self.toggle_detail(false));
+                }
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'p') => return Some(self.next_model()),
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') => return Some(Action::Cancel),
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') => return Some(Action::Detach),

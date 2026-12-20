@@ -1,6 +1,7 @@
 //! Reflow changed turns only. Store byte offsets for off-screen rows so a
 //! long answer does not allocate padding and styles for the entire history.
 use super::{Line, Tone, sanitize_inline, truncate_line, wrap_plain};
+use crate::detail::{Detail, Details, Kind};
 use crate::protocol::{Snapshot, Status, ToolStatus, ToolStep, Turn, safe_text};
 
 #[derive(Debug, Default)]
@@ -10,17 +11,41 @@ pub(super) struct Transcript {
     width: usize,
     turns: Vec<Block>,
     height: usize,
+    details: Details,
+    thinking: bool,
+    expanded: bool,
+    dirty: bool,
 }
 
 impl Transcript {
+    pub(super) fn update(&mut self, reset: bool, rows: Vec<Detail>) {
+        if reset {
+            self.details = Details::default();
+        }
+        for row in rows {
+            self.details.push(row);
+        }
+        self.dirty |= self.thinking || self.expanded;
+    }
+    pub(super) fn toggle(&mut self, thinking: bool) -> bool {
+        self.dirty = true;
+        let visible = if thinking {
+            &mut self.thinking
+        } else {
+            &mut self.expanded
+        };
+        *visible = !*visible;
+        *visible
+    }
     pub(super) fn layout(&mut self, session: &Snapshot, width: usize) -> usize {
         if self.width != width || self.session != session.id {
             self.width = width;
             self.session.clone_from(&session.id);
             self.turns.clear();
-        } else if self.seq == session.seq {
+        } else if !self.dirty && self.seq == session.seq {
             return self.height;
         }
+        let dirty = std::mem::take(&mut self.dirty);
         self.seq = session.seq;
         // The actor appends text and advances statuses. Existing prompts and
         // completed turns cannot change. A full session window drops its head.
@@ -33,15 +58,22 @@ impl Transcript {
         self.height = 2; // The version and one blank line scroll with the turns.
         for (index, turn) in session.turns.iter().enumerate() {
             if let Some(cached) = self.turns.get_mut(index) {
-                if cached.id != turn.id
+                if dirty
+                    || cached.id != turn.id
                     || cached.status != turn.status
                     || cached.bytes != turn.output.len()
                     || cached.tools != turn.tools
                 {
-                    *cached = Block::new(turn, inner);
+                    *cached = Block::new(turn, inner, &self.details, self.thinking, self.expanded);
                 }
             } else {
-                self.turns.push(Block::new(turn, inner));
+                self.turns.push(Block::new(
+                    turn,
+                    inner,
+                    &self.details,
+                    self.thinking,
+                    self.expanded,
+                ));
             }
             self.height += self.turns[index].len() + usize::from(index > 0);
         }
@@ -95,6 +127,7 @@ struct Block {
     status: Status,
     bytes: usize,
     tools: Vec<ToolStep>,
+    activity: Vec<Line>,
     text: String,
     ends: Vec<u32>,
     prompt_rows: usize,
@@ -102,7 +135,46 @@ struct Block {
 }
 
 impl Block {
-    fn new(turn: &Turn, inner: usize) -> Self {
+    fn new(turn: &Turn, inner: usize, details: &Details, thinking: bool, expanded: bool) -> Self {
+        let mut activity = Vec::new();
+        let mut sections = std::collections::BTreeMap::<usize, Vec<&Detail>>::new();
+        if thinking || expanded {
+            let mut thought = String::new();
+            for d in details.rows.iter().filter(|d| d.turn == turn.id) {
+                match d.kind {
+                    Kind::Thinking if thinking => thought.push_str(&d.text),
+                    Kind::Call(i) | Kind::Result(i) if expanded => {
+                        sections.entry(i).or_default().push(d)
+                    }
+                    _ => (),
+                }
+            }
+            if !thought.is_empty() {
+                activity.push(Line::new(Tone::Violet, "Thinking"));
+                append_preview(&mut activity, &thought, inner);
+            }
+        }
+        for step in &turn.tools {
+            let tone = match step.status {
+                ToolStatus::Running => Tone::Accent,
+                ToolStatus::Done => Tone::Success,
+                _ => Tone::Warning,
+            };
+            let mut label = Line::new(tone, "↳ ");
+            label.push(Tone::Muted, &step.to_string());
+            activity.push(label);
+            if let Some(rows) = sections.get(&step.index) {
+                for row in rows {
+                    let tag = match row.kind {
+                        Kind::Call(_) => "Input",
+                        Kind::Result(_) => "Result",
+                        _ => continue,
+                    };
+                    activity.push(Line::new(Tone::Code, format!("  {tag}")));
+                    append_preview(&mut activity, &row.text, inner);
+                }
+            }
+        }
         let output = turn.output.trim_end_matches('\n');
         let mut text = String::new();
         let mut ends = Vec::new();
@@ -137,6 +209,7 @@ impl Block {
             status: turn.status,
             bytes: turn.output.len(),
             tools: turn.tools.clone(),
+            activity,
             text,
             ends,
             prompt_rows,
@@ -145,21 +218,25 @@ impl Block {
     }
 
     fn len(&self) -> usize {
-        self.ends.len() + self.tools.len() + usize::from(self.label.is_some())
+        self.ends.len() + self.activity.len() + usize::from(self.label.is_some())
     }
 
     fn row(&self, i: usize, width: usize) -> Line {
         let i = if i < self.prompt_rows {
             i
-        } else if let Some(step) = self.tools.get(i - self.prompt_rows) {
-            let tone = match step.status {
-                ToolStatus::Running => Tone::Accent,
-                ToolStatus::Done => Tone::Success,
-                ToolStatus::Failed | ToolStatus::Stopped => Tone::Warning,
-            };
-            return Line::new(tone, truncate_line(&format!("   ↳ {step}"), width));
+        } else if let Some(detail) = self.activity.get(i - self.prompt_rows) {
+            let mut line = Line::new(Tone::Text, if width >= 8 { "   " } else { "" });
+            if line.width() + detail.width() <= width {
+                line.append(detail);
+            } else {
+                line.push(
+                    Tone::Muted,
+                    &truncate_line(&detail.text, width - line.width()),
+                );
+            }
+            return line;
         } else {
-            i - self.tools.len()
+            i - self.activity.len()
         };
         if i == self.ends.len()
             && let Some((tone, label)) = &self.label
@@ -185,5 +262,17 @@ impl Block {
             line.push(Tone::Text, part);
             line
         }
+    }
+}
+
+fn append_preview(lines: &mut Vec<Line>, text: &str, width: usize) {
+    let prefix = if width >= 5 { "  │ " } else { "" };
+    for row in wrap_plain(
+        &safe_text(text.trim_end_matches('\n')),
+        width - prefix.chars().count(),
+    ) {
+        let mut line = Line::new(Tone::Rule, prefix);
+        line.push(Tone::Muted, &row);
+        lines.push(line);
     }
 }

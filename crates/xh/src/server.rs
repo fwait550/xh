@@ -93,6 +93,7 @@ impl Live {
 }
 
 struct Viewer {
+    interactive: bool,
     id: String,
     session: Session,
     count: watch::Sender<usize>,
@@ -242,19 +243,24 @@ impl Hub {
                 let turn = self.session(&session).await?.session.cancel(id).await?;
                 Reply::Turn { session, turn }
             }
-            Request::Watch { session, after } => {
+            Request::Watch {
+                session,
+                after,
+                interactive,
+            } => {
                 // Leave capacity for cancellation, status and other commands.
                 ensure!(self.connected() < MAX_CLIENTS - 1, "too many subscribers");
                 let live = self.session(&session).await?;
-                let sub = live.session.subscribe(after).await?;
+                let sub = live.session.subscribe(after, interactive).await?;
                 live.connected.send_modify(|n| *n += 1);
                 let viewer = Viewer {
+                    interactive,
                     id: session,
                     session: live.session.clone(),
                     count: live.connected.clone(),
                     updates: live.connected.subscribe(),
                 };
-                return Ok(Response::Watch(viewer, sub));
+                return Ok(Response::Watch(viewer, Box::new(sub)));
             }
         }))
     }
@@ -291,7 +297,7 @@ impl Hub {
 enum Response {
     Stop,
     Single(Reply),
-    Watch(Viewer, Subscription),
+    Watch(Viewer, Box<Subscription>),
 }
 
 impl Viewer {
@@ -312,6 +318,17 @@ impl Viewer {
                     &Reply::Event {
                         session: self.id.clone(),
                         event,
+                    },
+                )
+                .await?;
+            }
+            if self.interactive {
+                send_reply(
+                    io.get_mut(),
+                    &Reply::Details {
+                        session: self.id.clone(),
+                        reset: true,
+                        rows: std::mem::take(&mut sub.details),
                     },
                 )
                 .await?;
@@ -340,6 +357,11 @@ impl Viewer {
                         Err(broadcast::error::RecvError::Lagged(_)) => break,
                         Err(broadcast::error::RecvError::Closed) => bail!("session stopped"),
                     },
+                    update=sub.updates.recv(), if self.interactive=>match update{
+                        Ok(detail)=>Reply::Details{session:self.id.clone(),reset:false,rows:vec![detail]},
+                        Err(broadcast::error::RecvError::Lagged(_))=>break,
+                        Err(broadcast::error::RecvError::Closed)=>bail!("session stopped"),
+                    },
                     _ = self.updates.changed() => Reply::Presence {
                         session: self.id.clone(), connected: *self.updates.borrow_and_update(),
                     },
@@ -351,7 +373,7 @@ impl Viewer {
             }
             // Our bounded broadcast ring wrapped. Never make a producer wait
             // for the viewer, or splice live deltas across the missing range.
-            sub = self.session.subscribe(None).await?;
+            sub = self.session.subscribe(None, self.interactive).await?;
         }
     }
 }
@@ -376,7 +398,7 @@ async fn serve_one(
     match response {
         Ok(Response::Stop) => return Ok(Some(io.into_inner())),
         Ok(Response::Single(reply)) => send_reply(io.get_mut(), &reply).await?,
-        Ok(Response::Watch(viewer, sub)) => viewer.stream(&mut io, sub, closing).await?,
+        Ok(Response::Watch(viewer, sub)) => viewer.stream(&mut io, *sub, closing).await?,
         Err(error) => {
             send_reply(
                 io.get_mut(),

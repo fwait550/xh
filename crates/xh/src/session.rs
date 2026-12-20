@@ -1,5 +1,6 @@
 //! One mailbox orders every change to a session. No network writer runs here.
 use crate::{
+    detail::{Detail, Details},
     protocol::{
         Change, Choice, Event, MAX_TURNS, Model, Route, Snapshot, Status, Turn, Workspace,
         validate_prompt,
@@ -22,6 +23,8 @@ pub(crate) struct Subscription {
     pub replay: Vec<Event>,
     pub seq: u64,
     pub events: broadcast::Receiver<Event>,
+    pub details: Vec<Detail>,
+    pub updates: broadcast::Receiver<Detail>,
 }
 
 type Answer<T> = oneshot::Sender<Result<T>>;
@@ -29,7 +32,7 @@ enum Command {
     Select(Choice, Answer<()>),
     Submit(String, String, Answer<Turn>),
     Cancel(String, Answer<Turn>),
-    Watch(Option<u64>, Answer<Subscription>),
+    Watch(Option<u64>, bool, Answer<Subscription>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -66,6 +69,8 @@ impl Session {
             state,
             busy: busy.clone(),
             events: broadcast::channel(LIVE_BUFFER).0,
+            updates: broadcast::channel(LIVE_BUFFER).0,
+            details: Details::default(),
         };
         // The registry grants a single owner. Any running turn predates this
         // owner, whether the daemon crashed or the previous actor failed.
@@ -111,8 +116,9 @@ impl Session {
         self.call(|reply| Command::Cancel(id, reply)).await
     }
 
-    pub async fn subscribe(&self, after: Option<u64>) -> Result<Subscription> {
-        self.call(|reply| Command::Watch(after, reply)).await
+    pub async fn subscribe(&self, after: Option<u64>, interactive: bool) -> Result<Subscription> {
+        self.call(|reply| Command::Watch(after, interactive, reply))
+            .await
     }
 
     pub fn is_closed(&self) -> bool {
@@ -141,6 +147,8 @@ struct Actor {
     state: Snapshot,
     busy: Arc<AtomicBool>,
     events: broadcast::Sender<Event>,
+    details: Details,
+    updates: broadcast::Sender<Detail>,
 }
 
 fn has_work(state: &Snapshot) -> bool {
@@ -224,7 +232,7 @@ impl Actor {
         Ok(turn)
     }
 
-    async fn watch(&self, after: Option<u64>) -> Result<Subscription> {
+    async fn watch(&self, after: Option<u64>, interactive: bool) -> Result<Subscription> {
         // The mailbox cannot commit a new event between reading the cursor
         // and registering this receiver.
         let replay = match after {
@@ -236,6 +244,12 @@ impl Actor {
             replay: replay.unwrap_or_default(),
             seq: self.state.seq,
             events: self.events.subscribe(),
+            details: if interactive {
+                self.details.rows.iter().cloned().collect()
+            } else {
+                vec![]
+            },
+            updates: self.updates.subscribe(),
         })
     }
 
@@ -277,6 +291,12 @@ impl Actor {
                 (id, output) = Stream::next(&mut active) => {
                     let mut ack = None;
                     let change = match output {
+                        Output::Detail(kind,text)=>{
+                            let detail=Detail{turn:id,kind,text};
+                            self.details.push(detail.clone());
+                            let _=self.updates.send(detail);
+                            continue;
+                        }
                         Output::Text(text) => Change::Delta { id: id.clone(), text },
                         Output::Tool{step,committed}=>{
                             ack=Some(committed);
@@ -308,7 +328,7 @@ impl Actor {
                         if self.state.running().is_none() { Stream::stop(&mut active).await; }
                         let _ = reply.send(result);
                     }
-                    Some(Command::Watch(after, reply)) => { let _ = reply.send(self.watch(after).await); }
+                    Some(Command::Watch(after,interactive,reply)) => { let _ = reply.send(self.watch(after,interactive).await); }
                     Some(Command::Shutdown(reply)) => { stop = Some(reply); break; }
                     None => break,
                 }
@@ -344,7 +364,7 @@ mod tests {
     #[tokio::test]
     async fn streams_prompt_echo_persisted_before_broadcast() {
         let (_dir, store, session) = setup("s1").await;
-        let mut sub = session.subscribe(None).await.unwrap();
+        let mut sub = session.subscribe(None, false).await.unwrap();
         assert!(sub.snapshot.is_some());
         assert!(sub.replay.is_empty());
         assert_eq!(sub.seq, 0);
@@ -442,16 +462,16 @@ mod tests {
     #[tokio::test]
     async fn subscribe_replays_or_falls_back_to_snapshot() {
         let (_dir, _store, session) = setup("s4").await;
-        let full = session.subscribe(None).await.unwrap();
+        let full = session.subscribe(None, false).await.unwrap();
         assert_eq!(full.snapshot.unwrap().id, "s4");
         assert!(full.replay.is_empty());
 
-        let replayed = session.subscribe(Some(0)).await.unwrap();
+        let replayed = session.subscribe(Some(0), false).await.unwrap();
         assert!(replayed.snapshot.is_none());
         assert!(replayed.replay.is_empty());
         assert_eq!(replayed.seq, 0);
 
-        let stale = session.subscribe(Some(99)).await.unwrap();
+        let stale = session.subscribe(Some(99), false).await.unwrap();
         assert!(stale.snapshot.is_some());
         assert!(stale.replay.is_empty());
         session.shutdown().await;
@@ -460,8 +480,8 @@ mod tests {
     #[tokio::test]
     async fn stalled_reader_does_not_block_publication_and_recovers_from_disk() {
         let (_dir, store, session) = setup("slow").await;
-        let mut stalled = session.subscribe(None).await.unwrap();
-        let mut live = session.subscribe(None).await.unwrap();
+        let mut stalled = session.subscribe(None, false).await.unwrap();
+        let mut live = session.subscribe(None, false).await.unwrap();
         let mut view = live.snapshot.take().unwrap();
         for n in 0..=LIVE_BUFFER {
             let id = format!("t{n}");
@@ -484,7 +504,12 @@ mod tests {
         ));
         assert_eq!(
             view,
-            session.subscribe(None).await.unwrap().snapshot.unwrap()
+            session
+                .subscribe(None, false)
+                .await
+                .unwrap()
+                .snapshot
+                .unwrap()
         );
         assert_eq!(view, store.load("slow").await.unwrap());
         assert_eq!(view.turns.len(), MAX_TURNS);
@@ -492,7 +517,7 @@ mod tests {
         assert_eq!(first.status, Status::Cancelled);
         assert_eq!(
             view.seq,
-            session.subscribe(Some(view.seq)).await.unwrap().seq
+            session.subscribe(Some(view.seq), false).await.unwrap().seq
         );
         session.shutdown().await;
     }

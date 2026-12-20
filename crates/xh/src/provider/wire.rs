@@ -64,6 +64,7 @@ pub(super) struct Answer {
     refused: bool,
     done: bool,
     sent: usize,
+    thinking_sent: usize,
     pub remaining: usize,
 }
 
@@ -172,6 +173,11 @@ impl Answer {
     }
     pub fn done(&self) -> bool {
         self.done
+    }
+    pub fn take_thinking(&mut self) -> &str {
+        let tail = &self.reasoning[self.thinking_sent..];
+        self.thinking_sent = self.reasoning.len();
+        tail
     }
     pub fn take_text(&mut self) -> &str {
         let tail = &self.text[self.sent..];

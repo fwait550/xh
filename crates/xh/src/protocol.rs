@@ -405,6 +405,8 @@ pub(crate) enum Request {
         id: String,
     },
     Watch {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interactive: bool,
         session: String,
         after: Option<u64>,
     },
@@ -475,6 +477,11 @@ impl Request {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    Details {
+        session: String,
+        reset: bool,
+        rows: Vec<crate::detail::Detail>,
+    },
     Selected {
         choice: Choice,
     },

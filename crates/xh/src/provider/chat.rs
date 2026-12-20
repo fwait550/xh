@@ -102,6 +102,17 @@ impl Remote {
 }
 
 async fn forward(answer: &mut Answer, tx: Option<&mpsc::Sender<Output>>) -> Result<(), String> {
+    if let Some(tx) = tx {
+        let thinking = answer.take_thinking();
+        if !thinking.is_empty() {
+            tx.send(Output::Detail(
+                crate::detail::Kind::Thinking,
+                thinking.to_owned(),
+            ))
+            .await
+            .map_err(|_| "Session closed")?;
+        }
+    }
     let text = answer.take_text();
     if let Some(tx) = tx
         && !text.is_empty()

@@ -343,6 +343,7 @@ impl Provider {
 }
 
 pub(crate) enum Output {
+    Detail(crate::detail::Kind, String),
     Text(String),
     Tool {
         step: ToolStep,

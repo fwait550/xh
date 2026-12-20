@@ -35,8 +35,14 @@ pub(crate) async fn submit(
     Ok(turn)
 }
 
-async fn connect(profile: &Profile, session: &str, after: Option<u64>) -> Result<Connection> {
+async fn connect(
+    profile: &Profile,
+    session: &str,
+    after: Option<u64>,
+    interactive: bool,
+) -> Result<Connection> {
     let request = Request::Watch {
+        interactive,
         session: session.into(),
         after,
     };
@@ -51,11 +57,12 @@ async fn follow(
     profile: Profile,
     session: String,
     mut cursor: Option<u64>,
+    interactive: bool,
     tx: &mpsc::Sender<Result<Reply>>,
 ) -> Result<()> {
     let mut attempts = 0;
     loop {
-        let mut conn = connect(&profile, &session, cursor).await?;
+        let mut conn = connect(&profile, &session, cursor, interactive).await?;
         let mut ready = false;
         loop {
             let result = if ready {
@@ -96,7 +103,8 @@ async fn follow(
                     ready = true;
                     attempts = 0;
                 }
-                Reply::Presence { session: id, .. } if id == &session => (),
+                Reply::Presence { session: id, .. } | Reply::Details { session: id, .. }
+                    if id == &session => {}
                 _ => bail!("unexpected session response"),
             }
             if tx.send(Ok(frame)).await.is_err() {
@@ -106,14 +114,19 @@ async fn follow(
     }
 }
 
-fn watch(profile: &Profile, session: &str, after: Option<u64>) -> mpsc::Receiver<Result<Reply>> {
+fn watch(
+    profile: &Profile,
+    session: &str,
+    after: Option<u64>,
+    interactive: bool,
+) -> mpsc::Receiver<Result<Reply>> {
     let (tx, rx) = mpsc::channel(32);
     let profile = profile.clone();
     let session = session.to_owned();
     tokio::spawn(async move {
         tokio::select! {
             _ = tx.closed() => (),
-            result = follow(profile, session, after, &tx) => if let Err(err) = result {
+            result = follow(profile, session, after,interactive, &tx) => if let Err(err) = result {
                 let _ = tx.send(Err(err)).await;
             },
         }
@@ -122,7 +135,7 @@ fn watch(profile: &Profile, session: &str, after: Option<u64>) -> mpsc::Receiver
 }
 
 pub(crate) async fn wait_for_turn(profile: &Profile, session: &str, id: &str) -> Result<Turn> {
-    let mut rx = watch(profile, session, None);
+    let mut rx = watch(profile, session, None, false);
     while let Some(frame) = rx.recv().await {
         match frame? {
             Reply::Snapshot { session: view } => {
@@ -162,7 +175,7 @@ pub(crate) async fn attach(
     if terminal {
         return interactive(profile, session).await;
     }
-    let mut rx = watch(profile, &session, after);
+    let mut rx = watch(profile, &session, after, false);
     while let Some(frame) = rx.recv().await {
         let reply = frame?;
         let mut out = io::stdout().lock();
@@ -213,7 +226,7 @@ pub(crate) async fn attach(
 }
 
 pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()> {
-    let mut rx = watch(profile, &session, None);
+    let mut rx = watch(profile, &session, None, true);
     let Some(frame) = rx.recv().await else {
         bail!("session closed")
     };
@@ -338,6 +351,7 @@ fn apply_frame(
 ) -> Result<()> {
     match frame {
         Reply::Snapshot { session } => *state = session,
+        Reply::Details { reset, rows, .. } => terminal.details(reset, rows),
         Reply::Event { event, .. } => {
             state.apply(&event)?;
             if let Change::Selected { choice } = &event.change {

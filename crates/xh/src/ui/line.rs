@@ -129,6 +129,14 @@ impl Line {
         }
     }
 
+    pub fn append(&mut self, other: &Self) {
+        let mut start = 0;
+        for &(end, tone) in &other.runs {
+            self.push(tone, &other.text[start..end]);
+            start = end;
+        }
+    }
+
     pub fn width(&self) -> usize {
         self.text.width()
     }

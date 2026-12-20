@@ -1,4 +1,5 @@
 mod client;
+mod detail;
 mod protocol;
 mod provider;
 mod server;
