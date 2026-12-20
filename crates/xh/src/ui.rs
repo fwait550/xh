@@ -1,6 +1,7 @@
 mod chat;
 mod line;
 mod picker;
+mod text;
 
 pub(crate) use picker::pick;
 
@@ -20,7 +21,10 @@ use crossterm::terminal::{
     self, BeginSynchronizedUpdate, Clear, ClearType, DisableLineWrap, EnableLineWrap,
     EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use unicode_width::UnicodeWidthChar;
+use text::{
+    append_ellipsis, layout_draft, next_boundary, paste_boundary, prev_boundary, take_head_chars,
+    take_tail_chars, truncate_line, wrap_plain,
+};
 
 use crate::protocol::{MAX_PROMPT_BYTES, Snapshot, Status, safe_text};
 
@@ -218,7 +222,7 @@ impl Editor {
         if clean.is_empty() {
             return false;
         }
-        let end = clean.floor_char_boundary(MAX_PROMPT_BYTES.saturating_sub(self.text.len()));
+        let end = paste_boundary(&clean, MAX_PROMPT_BYTES.saturating_sub(self.text.len()));
         let was_limited = self.limit_hit;
         self.limit_hit = end < clean.len();
         self.text.insert_str(self.cursor, &clean[..end]);
@@ -231,7 +235,7 @@ impl Editor {
             return false;
         }
         let prev = prev_boundary(&self.text, self.cursor);
-        self.text.remove(prev);
+        self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
         self.limit_hit = false;
         true
@@ -241,7 +245,8 @@ impl Editor {
         if self.cursor >= self.text.len() {
             return false;
         }
-        self.text.remove(self.cursor);
+        let next = next_boundary(&self.text, self.cursor);
+        self.text.replace_range(self.cursor..next, "");
         self.limit_hit = false;
         true
     }
@@ -308,14 +313,6 @@ impl Editor {
         self.cursor = self.text.len();
         self.limit_hit = false;
     }
-}
-
-fn prev_boundary(text: &str, index: usize) -> usize {
-    text.floor_char_boundary(index.saturating_sub(1))
-}
-
-fn next_boundary(text: &str, index: usize) -> usize {
-    text.ceil_char_boundary(index + 1)
 }
 
 fn sanitize_input(raw: &str) -> String {
@@ -492,174 +489,6 @@ fn sanitize_inline(raw: &str) -> String {
         })
         .collect();
     take_head_chars(&text, MAX_INLINE_CHARS)
-}
-
-fn take_head_chars(raw: &str, max: usize) -> String {
-    match raw.char_indices().nth(max) {
-        None => raw.to_owned(),
-        Some((index, _)) => format!("{}…", &raw[..index]),
-    }
-}
-
-fn take_tail_chars(raw: &str, max: usize) -> (String, bool) {
-    match raw.char_indices().rev().nth(max) {
-        None => (raw.to_owned(), false),
-        Some((index, ch)) => (raw[index + ch.len_utf8()..].to_owned(), true),
-    }
-}
-
-fn wrap_plain(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut out = Vec::new();
-    for raw_line in text.split('\n') {
-        let expanded = raw_line.replace('\t', "    ");
-        if expanded.is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        let mut line = String::new();
-        let mut used = 0usize;
-        for ch in expanded.chars() {
-            if ch.is_control() {
-                continue;
-            }
-            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if cw > width {
-                continue;
-            }
-            if used > 0 && used + cw > width {
-                out.push(std::mem::take(&mut line));
-                used = 0;
-            }
-            line.push(ch);
-            used += cw;
-        }
-        out.push(line);
-    }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
-}
-
-fn append_ellipsis(line: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let mut out = truncate_plain(line, width - 1);
-    out.push('…');
-    out
-}
-
-fn truncate_plain(text: &str, width: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        if ch.is_control() {
-            continue;
-        }
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + cw > width {
-            break;
-        }
-        out.push(ch);
-        used += cw;
-    }
-    out
-}
-
-fn truncate_line(text: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let mut plain =
-        String::with_capacity(text.len().min(width.saturating_mul(4).saturating_add(8)));
-    let mut used = 0usize;
-    let mut overflow = false;
-    for ch in text.chars() {
-        if ch.is_control() {
-            continue;
-        }
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + cw > width {
-            overflow = true;
-            break;
-        }
-        plain.push(ch);
-        used += cw;
-    }
-    if overflow {
-        let mut out = truncate_plain(text, width - 1);
-        out.push('…');
-        out
-    } else {
-        plain
-    }
-}
-
-struct DraftLayout {
-    lines: Vec<String>,
-    cursor_line: usize,
-    cursor_col: usize,
-}
-
-fn layout_draft(text: &str, cursor: usize, width: usize) -> DraftLayout {
-    let width = width.max(1);
-    let mut cursor = cursor.min(text.len());
-    while cursor > 0 && !text.is_char_boundary(cursor) {
-        cursor -= 1;
-    }
-    let mut lines: Vec<String> = Vec::new();
-    let mut line = String::new();
-    let mut line_width = 0usize;
-    let mut cursor_pos: Option<(usize, usize)> = None;
-
-    for (index, ch) in text.char_indices() {
-        if cursor_pos.is_none() && index == cursor {
-            cursor_pos = Some((lines.len(), line_width));
-        }
-        if ch == '\n' {
-            lines.push(std::mem::take(&mut line));
-            line_width = 0;
-            continue;
-        }
-        let cw = if ch == '\t' {
-            4
-        } else {
-            UnicodeWidthChar::width(ch).unwrap_or(0)
-        };
-        if ch.is_control() || cw > width {
-            continue;
-        }
-        if line_width > 0 && line_width + cw > width {
-            let old_line = lines.len();
-            lines.push(std::mem::take(&mut line));
-            if let Some((cl, cc)) = cursor_pos
-                && cl == old_line
-                && cc == line_width
-            {
-                cursor_pos = Some((old_line + 1, 0));
-            }
-            line_width = 0;
-        }
-        if ch == '\t' {
-            line.push_str("    ");
-        } else {
-            line.push(ch);
-        }
-        line_width += cw;
-    }
-    if cursor_pos.is_none() {
-        cursor_pos = Some((lines.len(), line_width));
-    }
-    lines.push(line);
-    let (cursor_line, cursor_col) = cursor_pos.unwrap_or((0, 0));
-    let cursor_line = cursor_line.min(lines.len() - 1);
-    DraftLayout {
-        lines,
-        cursor_line,
-        cursor_col,
-    }
 }
 
 #[cfg(test)]
@@ -1171,6 +1000,36 @@ mod tests {
         let (col, row) = frame.cursor.unwrap();
         assert_eq!(col, 5);
         assert_eq!(frame.lines[row as usize].text, "   cd");
+    }
+
+    #[test]
+    fn word_wrap_and_deletion_keep_user_perceived_characters_intact() {
+        let combined = "e\u{301}";
+        let joined = "\u{1f469}\u{200d}\u{1f4bb}";
+        let mut editor = Editor::default();
+        editor.restore(format!("{combined}{joined}x"));
+        assert!(editor.move_left());
+        assert!(editor.backspace());
+        assert_eq!(editor.text, format!("{combined}x"));
+        assert!(editor.move_home());
+        assert!(editor.delete());
+        assert_eq!(editor.text, "x");
+        assert_eq!(wrap_plain(joined, 2), [joined]);
+        assert_eq!(wrap_plain("你好", 1), ["?", "?"]);
+        assert_eq!(truncate_line(joined, 2), joined);
+        assert_eq!(wrap_plain("one two three", 9), ["one two", "three"]);
+        assert_eq!(wrap_plain("hello world", 5), ["hello", "world"]);
+        assert_eq!(wrap_plain("  abcd", 5), ["  abc", "d"]);
+        assert_eq!(wrap_plain("a\n\nb", 4), ["a", "", "b"]);
+        let draft = layout_draft("one two three", 8, 9);
+        assert_eq!((draft.cursor_line, draft.cursor_col), (1, 0));
+        assert_eq!(draft.lines.concat(), "one two three");
+        let draft = layout_draft(joined, joined.len(), 2);
+        assert_eq!((draft.cursor_line, draft.cursor_col), (1, 0));
+        let mut limited = Editor::default();
+        limited.insert_text(&format!("{}{combined}", "x".repeat(MAX_PROMPT_BYTES - 1)));
+        assert_eq!(limited.text.len(), MAX_PROMPT_BYTES - 1);
+        assert!(limited.limit_hit);
     }
 
     #[test]
