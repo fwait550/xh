@@ -121,7 +121,7 @@ def clear_composer(view):
 
 
 def send_bytes(view, payload):
-    data = payload.encode() if isinstance(payload, str) else payload
+    data = memoryview(payload.encode() if isinstance(payload, str) else payload)
     while data:
         data = data[os.write(view.fd, data[:65536]):]
 

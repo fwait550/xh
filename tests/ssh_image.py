@@ -16,6 +16,7 @@ import termios
 import time
 
 from images import png_bytes
+from large_images import padded_png, send_bytes
 from terminal import Terminal
 from tools import Harness
 
@@ -52,7 +53,7 @@ def full_reply(png=PNG):
 
 
 def send(term, payload):
-    os.write(term.fd, payload)
+    send_bytes(term, payload)
 
 
 def drain(term, seconds=0.12):
@@ -261,7 +262,6 @@ def test_large_image_retains_dimensions_and_input_order(h):
         send(term, b"\x16")
         pump(term, lambda: REQUEST in term.seen)
         send(term, MODE_SUPPORTED + packet("OK"))
-        from large_images import padded_png
         original = padded_png(1_700_000, 'SSH')
         for offset in range(0, len(original), 3072):
             send(term, data_packet(original[offset:offset + 3072]))
@@ -286,12 +286,45 @@ def test_large_image_retains_dimensions_and_input_order(h):
         term.close()
 
 
+def test_large_png_bracketed_paste_and_next_key(h):
+    term = Terminal(h.env, "attach", new_session(h), size=(30, 120))
+    try:
+        term.wait("────")
+        encoded = base64.b64encode(padded_png(1_700_000, 'SSH-URL'))
+        send(term, b"\x1b[200~" + IMAGE_URI.encode() + encoded + b"\x1b[201~next")
+        term.wait("[Image #1]next", "1×1")
+        assert encoded[:40] not in term.seen
+        assert_no_protocol_text(term.screen.text(), IMAGE_URI)
+        term.detach()
+    finally:
+        term.close()
+
+
+def test_oversized_packet_keeps_next_key(h):
+    term = Terminal(h.env, "attach", new_session(h), size=(30, 120))
+    try:
+        term.wait("────")
+        send(term, b"\x16")
+        pump(term, lambda: REQUEST in term.seen)
+        send(term, MODE_SUPPORTED + packet("OK"))
+        send(term, packet("DATA", b"x" * 9000, MIME) + packet("DONE"))
+        term.wait("use /image", absent=("64 MiB",))
+        assert_no_protocol_text(term.screen.text(), IMAGE_URI)
+        term.send("limitok")
+        term.wait("  limitok")
+        term.detach()
+    finally:
+        term.close()
+
+
 def main():
     tests = [
         test_raw_owner_keys_paste_resize_and_no_auto_query,
         test_ctrl_v_main_chat_only_and_success_synthesis,
         test_failure_hint_timeout_and_late_data_isolation,
         test_large_image_retains_dimensions_and_input_order,
+        test_large_png_bracketed_paste_and_next_key,
+        test_oversized_packet_keeps_next_key,
     ]
     for test in tests:
         with tempfile.TemporaryDirectory(prefix="xh-ssh-") as tmp, harness(tmp) as h:

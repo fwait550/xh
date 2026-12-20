@@ -119,7 +119,7 @@ pub enum Outcome {
     Denied,
     /// The terminal was busy (`EBUSY`).
     Busy,
-    /// A packet or the decoded image exceeded a configured limit.
+    /// The decoded image exceeded the source byte limit.
     TooLarge,
     /// The reply did not follow OSC 5522.
     Malformed,
@@ -368,7 +368,7 @@ impl PasteReader {
                                 ) {
                                     self.parser = Parser::Packet(packet);
                                 } else {
-                                    self.fail_active(Outcome::TooLarge, outcome);
+                                    self.fail_active(Outcome::Malformed, outcome);
                                     self.parser = self.resync();
                                 }
                             }
@@ -524,7 +524,7 @@ impl PasteReader {
         };
         self.packets += 1;
         if self.packets > self.config.max_packets {
-            self.fail_active(Outcome::TooLarge, outcome);
+            self.fail_active(Outcome::Malformed, outcome);
             return;
         }
         let Some(packet) = parse_packet(body) else {
@@ -1192,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_packet_is_too_large_and_the_rest_is_resynced() {
+    fn oversized_packet_is_malformed_and_the_rest_is_resynced() {
         let mut cfg = config();
         cfg.max_packet_bytes = 64;
         let mut reader = PasteReader::new(cfg);
@@ -1204,7 +1204,7 @@ mod tests {
         raw.extend_from_slice(b"type=read:status=DATA:mime=aW1hZ2UvcG5n;");
         raw.extend(std::iter::repeat_n(b'A', 30));
         let outcome = feed_all(&mut reader, 2, &raw, &mut input);
-        expect_kind(outcome, "too_large");
+        expect_kind(outcome, "malformed");
         assert!(input.is_empty());
         // The remainder is reply text and is dropped until a non-reply byte.
         let mut rest = b"QUJD".to_vec();
@@ -1248,7 +1248,7 @@ mod tests {
         feed_all(&mut reader, 3, &data_packet(b"", false), &mut input);
         feed_all(&mut reader, 4, &data_packet(b"", false), &mut input);
         let outcome = feed_all(&mut reader, 5, &data_packet(b"", false), &mut input);
-        expect_kind(outcome, "too_large");
+        expect_kind(outcome, "malformed");
         assert!(input.is_empty());
     }
 
