@@ -9,6 +9,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/status", "Session, workspace and connections"),
     ("/new", "Start a new session here"),
     ("/resume", "Browse saved sessions"),
+    ("/queue", "Recall a queued message · Alt+↑ recalls last"),
     ("/model", "Choose a model · Ctrl+P cycles"),
     ("/effort", "Set thinking level · Shift+Tab cycles"),
     ("/agent", "Send a task to a named agent"),
@@ -274,6 +275,7 @@ impl State {
                 self.hint("Use /new without arguments")
             }
             "/resume" => Action::Resume,
+            "/queue" => self.open_queue(),
             "/status" => {
                 self.show_status = true;
                 Action::Redraw

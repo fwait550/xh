@@ -1,7 +1,7 @@
 mod resume;
 use crate::{
     new_id,
-    protocol::{Change, Choice, NewSession, Reply, Request, Snapshot, Turn, safe_text},
+    protocol::{Change, Choice, NewSession, Reply, Request, Snapshot, Status, Turn, safe_text},
     transport::{self, Connection, Profile, rpc},
     ui::{Action, Terminal},
 };
@@ -197,6 +197,9 @@ pub(crate) async fn wait_for_turn(profile: &Profile, session: &str, id: &str) ->
                 }
             }
             Reply::Event { event, .. } => match event.change {
+                Change::Withdrawn { id: removed, .. } if removed == id => {
+                    bail!("queued message was recalled")
+                }
                 Change::Finished { id: done, .. } if done == id => {}
                 _ => continue,
             },
@@ -256,6 +259,7 @@ pub(crate) async fn attach(
                         safe_text(choice.effort.as_deref().unwrap_or("default"))
                     )?,
                     Change::Queued { prompt, .. } => writeln!(out, "\n> {}", safe_text(&prompt))?,
+                    Change::Withdrawn { id, .. } => writeln!(out, "[{id} recalled]")?,
                     Change::Started { id } => writeln!(out, "[{id} running]")?,
                     Change::Usage { .. } => (),
                     Change::Tool { ref step, .. } if step.is_worker() => (),
@@ -486,7 +490,50 @@ async fn conversation(
                 }
                 Err(error) => notice = error.to_string(),
             },
-            Action::Submit(prompt) => {
+            Action::Recall(id) => {
+                let result: Result<String> = async {
+                    let turn = state
+                        .turns
+                        .iter()
+                        .find(|t| t.id == id && t.status == Status::Queued)
+                        .context("Message is no longer queued")?;
+                    let draft = terminal.recovered_draft(&turn.prompt)?;
+                    let operation = new_id();
+                    let withdraw = || {
+                        rpc(
+                            profile,
+                            Request::Withdraw {
+                                session: session.clone(),
+                                id: id.clone(),
+                                operation: operation.clone(),
+                            },
+                            false,
+                        )
+                    };
+                    // The same receipt can only acknowledge this exact withdrawal.
+                    let reply = match withdraw().await {
+                        Ok(reply) => reply,
+                        Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
+                            withdraw().await?
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    ensure!(
+                        matches!(reply,Reply::Withdrawn{id:ref ack} if ack==&id),
+                        "Could not confirm recall"
+                    );
+                    Ok(draft)
+                }
+                .await;
+                match result {
+                    Ok(draft) => {
+                        terminal.restore_draft(draft);
+                        notice.clear();
+                    }
+                    Err(e) => notice = e.to_string(),
+                }
+            }
+            Action::Submit(prompt) | Action::Enqueue(prompt) => {
                 let id = pending
                     .take()
                     .filter(|(_, previous)| previous == &prompt)

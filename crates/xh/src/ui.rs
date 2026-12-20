@@ -4,6 +4,7 @@ mod line;
 mod markdown;
 mod menu;
 mod picker;
+mod queue;
 mod text;
 mod tool_card;
 mod transcript;
@@ -46,6 +47,8 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Submit(String),
+    Enqueue(String),
+    Recall(String),
     New,
     Resume,
     Tree,
@@ -237,6 +240,23 @@ impl Terminal {
     pub(crate) fn workspace(&self) -> Option<&crate::protocol::Workspace> {
         self.state.workspace.as_ref()
     }
+    pub(crate) fn recovered_draft(&self, text: &str) -> Result<String> {
+        let editor = &self.state.editor;
+        anyhow::ensure!(
+            !editor.limit_hit && sanitize_input(text) == text,
+            "Draft cannot hold this message unchanged"
+        );
+        let combined = if editor.text.is_empty() {
+            text.to_owned()
+        } else {
+            format!("{text}\n{}", editor.text)
+        };
+        anyhow::ensure!(
+            combined.len() <= MAX_PROMPT_BYTES,
+            "Keep or clear your current draft before recalling this message"
+        );
+        Ok(combined)
+    }
     pub(crate) fn restore_draft(&mut self, text: String) {
         // The worker prefix is implicit while the worker is focused.
         let text = if let Some(name) = &self.state.focus
@@ -258,6 +278,7 @@ struct State {
     thinking_display: ThinkingDisplay,
     editor: Editor,
     last_escape: Option<std::time::Instant>,
+    queue: queue::Queue,
     switcher: agents::Agents,
     roster: Vec<crate::protocol::AgentInfo>,
     focus: Option<String>,
@@ -291,6 +312,7 @@ impl State {
             thinking_display,
             editor: Editor::default(),
             last_escape: None,
+            queue: Default::default(),
             switcher: agents::Agents::default(),
             roster: vec![],
             focus: None,
@@ -351,6 +373,7 @@ impl State {
     fn handle_event(&mut self, event: Event) -> Option<Action> {
         match event {
             Event::Key(key) => self.handle_key(key),
+            Event::Paste(_) | Event::Mouse(_) if self.queue.is_open() => None,
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::Down(crossterm::event::MouseButton::Left)
                     if !self.switcher.is_open() =>
@@ -395,6 +418,12 @@ impl State {
             return None;
         }
         let last_escape = self.last_escape.take();
+        if self.queue.is_open() {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('d') {
+                return Some(Action::Detach);
+            }
+            return Some(self.queue.key(key));
+        }
         if self.switcher.is_open() {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('d') {
                 return Some(Action::Detach);
@@ -415,6 +444,23 @@ impl State {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if alt && !ctrl {
+            match key.code {
+                KeyCode::Up if self.focus.is_none() => {
+                    return Some(match self.queue.latest() {
+                        Some(id) => Action::Recall(id),
+                        None => self.hint("No queued messages"),
+                    });
+                }
+                KeyCode::Enter | KeyCode::Char('\r' | '\n') => {
+                    return self.submit().map(|action| match action {
+                        Action::Submit(text) => Action::Enqueue(text),
+                        other => other,
+                    });
+                }
+                _ => (),
+            }
+        }
         match key.code {
             KeyCode::BackTab => return Some(self.next_level()),
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {

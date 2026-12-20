@@ -355,6 +355,10 @@ pub(crate) enum Change {
         id: String,
         prompt: String,
     },
+    Withdrawn {
+        id: String,
+        operation: String,
+    },
     Started {
         id: String,
     },
@@ -415,6 +419,14 @@ impl Snapshot {
                     tools: Vec::new(),
                     error: None,
                 });
+            }
+            Change::Withdrawn { id, .. } => {
+                let pos = self
+                    .turns
+                    .iter()
+                    .position(|t| t.id == *id && t.status == Status::Queued)
+                    .context("Message is no longer queued")?;
+                self.turns.remove(pos);
             }
             Change::Started { id } => {
                 ensure!(self.running().is_none(), "a turn is already running");
@@ -526,6 +538,11 @@ pub(crate) enum Request {
         id: String,
         prompt: String,
     },
+    Withdraw {
+        session: String,
+        id: String,
+        operation: String,
+    },
     Cancel {
         session: String,
         id: String,
@@ -609,6 +626,15 @@ impl Request {
             | Self::Agents { session, .. }
             | Self::Watch { session, .. }
             | Self::Select { session, .. } => validate_id(session),
+            Self::Withdraw {
+                session,
+                id,
+                operation,
+            } => {
+                validate_id(session)?;
+                validate_id(id)?;
+                validate_id(operation)
+            }
             Self::Get { session, id }
             | Self::Cancel { session, id }
             | Self::Submit { session, id, .. } => {
@@ -666,6 +692,9 @@ pub(crate) enum Reply {
     },
     Created {
         session: String,
+    },
+    Withdrawn {
+        id: String,
     },
     Deleted {
         session: String,

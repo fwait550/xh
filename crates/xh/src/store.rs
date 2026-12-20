@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS turns (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_running ON turns(session) WHERE status='running';
 CREATE INDEX IF NOT EXISTS queue ON turns(session,ordinal) WHERE status='queued';
+CREATE TABLE IF NOT EXISTS input_receipts (
+    session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, id TEXT NOT NULL,
+    operation TEXT NOT NULL, PRIMARY KEY(session,id)
+);
 CREATE TABLE IF NOT EXISTS events (
     session TEXT NOT NULL REFERENCES sessions(id), seq INTEGER NOT NULL,
     payload TEXT NOT NULL, PRIMARY KEY(session,seq)
@@ -263,6 +267,11 @@ impl Store {
             Ok(())
         })
         .await
+    }
+
+    pub async fn withdrawn(&self, session: &str, id: &str, operation: &str) -> Result<bool> {
+        let args = [session.to_owned(), id.to_owned(), operation.to_owned()];
+        self.run(move |db|Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM input_receipts WHERE session=? AND id=? AND operation=?)",args,|r|r.get(0))?)).await
     }
 
     pub async fn load(&self, session: &str) -> Result<Snapshot> {
@@ -517,6 +526,42 @@ fn save_draft(db: &rusqlite::Transaction<'_>, session: &str) -> Result<()> {
     Ok(())
 }
 
+// A pending turn has no side effects. It can, however, be in the middle of
+// a materialized branch. Reconnect the next turn (or the head) atomically.
+fn remove_queued(db: &Connection, session: &str, id: &str, operation: &str) -> Result<()> {
+    let parent: Option<String> = db
+        .query_row(
+            "SELECT node FROM parents WHERE session=? AND id=?",
+            [session, id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(parent) = parent {
+        for sql in [
+            "UPDATE parents SET node=?3 WHERE session=?1 AND node=?2",
+            "UPDATE heads SET node=?3 WHERE session=?1 AND node=?2",
+        ] {
+            db.execute(sql, params![session, format!("{id}:a"), parent])?;
+        }
+        db.execute(
+            "DELETE FROM parents WHERE session=? AND id=?",
+            [session, id],
+        )?;
+    }
+    ensure!(
+        db.execute(
+            "DELETE FROM turns WHERE session=? AND id=? AND status='queued'",
+            [session, id]
+        )? == 1,
+        "Message is no longer queued"
+    );
+    db.execute(
+        "INSERT INTO input_receipts(session,id,operation) VALUES (?,?,?)",
+        [session, id, operation],
+    )?;
+    Ok(())
+}
+
 fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Result<()> {
     let seq = event.seq;
     match &event.change {
@@ -529,7 +574,15 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
                 return Ok(());
             }
         }
-        Change::Queued { .. } => save_draft(db, session)?,
+        Change::Queued { id, .. } => {
+            save_draft(db, session)?;
+            let used: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM input_receipts WHERE session=? AND id=?)",
+                [session, id],
+                |r| r.get(0),
+            )?;
+            ensure!(!used, "request ID already consumed");
+        }
         _ => (),
     }
     let updated = db.execute(
@@ -544,6 +597,12 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
             "INSERT INTO turns(session,id,ordinal,prompt,status,choice) VALUES (?1,?2,?3,?4,'queued',(SELECT choice FROM session_choices WHERE session=?1))",
             params![session, id, seq, prompt],
         )?,
+        Change::Withdrawn{id,operation}=>{
+            remove_queued(db,session,id,operation)?;
+            // Remove the queued prompt from replay too. Older cursors take a snapshot.
+            db.execute("DELETE FROM events WHERE session=?",[session])?;
+            1
+        }
         Change::Started { id } => db.execute(
             "UPDATE turns SET status='running' WHERE session=?1 AND id=?2 AND status='queued'
              AND ordinal=(SELECT min(ordinal) FROM turns WHERE session=?1 AND status='queued')",

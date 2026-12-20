@@ -30,6 +30,7 @@ impl State {
         };
         self.just_created &= session.turns.is_empty();
         self.jump_hit = None;
+        self.queue.refresh(session);
         let session = if self.focus.is_some() {
             self.child.as_ref().unwrap_or(&empty)
         } else {
@@ -69,7 +70,9 @@ impl State {
             .clamp(1, MAX_COMPOSER_LINES)
             .min(space.saturating_sub(1).max(1));
         let max_menu = (space - composer_h).saturating_sub(1);
-        let menu = if self.switcher.is_open() {
+        let menu = if self.queue.is_open() {
+            self.queue.lines(width, max_menu)
+        } else if self.switcher.is_open() {
             self.switcher.page(
                 &self.roster,
                 width,
@@ -223,7 +226,7 @@ impl State {
         if has_rules {
             lines.push(Line::new(border, "─".repeat(width)));
         }
-        let has_menu = !menu.is_empty() && !self.switcher.is_open();
+        let has_menu = !menu.is_empty() && !self.switcher.is_open() && !self.queue.is_open();
         lines.extend(menu);
         if let Some(directory) = directory {
             lines.push(Line::new(
@@ -242,7 +245,7 @@ impl State {
         Frame {
             lines,
             spinner,
-            cursor: (!self.switcher.is_open()).then_some(cursor),
+            cursor: (!self.switcher.is_open() && !self.queue.is_open()).then_some(cursor),
         }
     }
 }

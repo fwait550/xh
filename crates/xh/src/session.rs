@@ -34,6 +34,7 @@ enum Command {
     Navigate(u64, String, Answer<Option<String>>),
     Select(Choice, Answer<()>),
     Submit(String, String, Answer<Turn>),
+    Withdraw(String, String, Answer<()>),
     Cancel(String, Answer<Turn>),
     Watch(Option<u64>, bool, Answer<Subscription>),
     Shutdown(oneshot::Sender<()>),
@@ -124,6 +125,11 @@ impl Session {
 
     pub async fn submit(&self, id: String, prompt: String) -> Result<Turn> {
         self.call(|reply| Command::Submit(id, prompt, reply)).await
+    }
+
+    pub async fn withdraw(&self, id: String, operation: String) -> Result<()> {
+        self.call(|reply| Command::Withdraw(id, operation, reply))
+            .await
     }
 
     pub async fn cancel(&self, id: String) -> Result<Turn> {
@@ -250,6 +256,25 @@ impl Actor {
             .context("queued turn missing")
     }
 
+    async fn withdraw(&mut self, id: String, operation: String) -> Result<()> {
+        if self
+            .state
+            .turns
+            .iter()
+            .any(|t| t.id == id && t.status == Status::Queued)
+        {
+            return self.publish(Change::Withdrawn { id, operation }).await;
+        }
+        // A retry after a lost acknowledgement must refer to the same operation.
+        ensure!(
+            self.store
+                .withdrawn(&self.state.id, &id, &operation)
+                .await?,
+            "Message is no longer queued"
+        );
+        Ok(())
+    }
+
     async fn cancel(&mut self, id: String) -> Result<Turn> {
         let mut turn = self
             .store
@@ -372,6 +397,7 @@ impl Actor {
                     Some(Command::Navigate(seq,target,reply))=>{let _=reply.send(self.navigate(seq,target).await);}
                     Some(Command::Select(choice,reply))=>{let _=reply.send(self.select(choice).await);}
                     Some(Command::Submit(id, prompt, reply)) => { let _ = reply.send(self.submit(id, prompt).await); }
+                    Some(Command::Withdraw(id,operation,reply))=> { let _=reply.send(self.withdraw(id,operation).await); }
                     Some(Command::Cancel(id, reply)) => {
                         let result = self.cancel(id).await;
                         if self.state.running().is_none() { Stream::stop(&mut active).await; }
@@ -434,7 +460,7 @@ mod tests {
                 assert_eq!(event.seq, last_seq + 1);
                 last_seq = event.seq;
                 match event.change {
-                    Change::Selected { .. } => unreachable!(),
+                    Change::Selected { .. } | Change::Withdrawn { .. } => unreachable!(),
                     Change::Queued { .. } => {}
                     Change::Usage { .. } => panic!("simulator has no usage"),
                     Change::Tool { .. } => panic!("the simulator should never use tools"),

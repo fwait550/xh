@@ -311,6 +311,18 @@ impl Hub {
                     .await?;
                 Reply::Turn { session, turn }
             }
+            Request::Withdraw {
+                session,
+                id,
+                operation,
+            } => {
+                self.session(&session)
+                    .await?
+                    .session
+                    .withdraw(id.clone(), operation)
+                    .await?;
+                Reply::Withdrawn { id }
+            }
             Request::Cancel { session, id } => {
                 let turn = self.session(&session).await?.session.cancel(id).await?;
                 Reply::Turn { session, turn }
