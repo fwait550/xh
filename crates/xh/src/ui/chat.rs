@@ -25,6 +25,7 @@ impl State {
             choice: None,
             turns: vec![],
         };
+        self.just_created &= session.turns.is_empty();
         let session = if self.focus.is_some() {
             self.child.as_ref().unwrap_or(&empty)
         } else {
@@ -87,7 +88,12 @@ impl State {
         let start = max_scroll - self.scroll_back;
         let mut lines = transcript.visible(start, page);
         transcript.set_viewport(start, page, padding);
-        if self.focus.is_none() && session.turns.is_empty() && page >= 5 && width >= 44 {
+        if self.just_created && self.focus.is_none() && page >= 3 {
+            lines.push(Line::new(
+                Tone::Accent,
+                truncate_line("✓ New session started", width),
+            ));
+        } else if self.focus.is_none() && session.turns.is_empty() && page >= 5 && width >= 44 {
             let mut intro = Line::new(Tone::Accent, "/");
             intro.push(Tone::Muted, " commands    ");
             intro.push(Tone::Code, "Ctrl+P");

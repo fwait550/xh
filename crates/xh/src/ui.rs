@@ -42,6 +42,7 @@ const SCROLL_STEP: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Submit(String),
+    New,
     Resume,
     Tree,
     Navigate(u64, String),
@@ -109,11 +110,12 @@ impl Terminal {
         }
     }
 
-    pub(crate) fn switch(&mut self, old: &str, new: &str) {
+    pub(crate) fn switch(&mut self, old: &str, new: &str, created: bool) {
         // Only local drafts and viewport offsets survive a switch. All model,
         // catalog, tool, and agent state comes from the destination subscription.
         let mut state = std::mem::take(&mut self.state);
         self.state.padding = state.padding;
+        self.state.just_created = created;
         state.drafts.insert(
             state.focus,
             (state.editor, state.scroll_back, state.max_scroll),
@@ -142,6 +144,7 @@ impl Terminal {
         effort: Option<String>,
         models: Vec<crate::protocol::Model>,
         workspace: Option<crate::protocol::Workspace>,
+        directory: Option<std::path::PathBuf>,
         views: bool,
     ) {
         if !views {
@@ -152,6 +155,7 @@ impl Terminal {
         self.state.effort = effort;
         self.state.menu.models = models;
         self.state.workspace = workspace;
+        self.state.directory = directory;
     }
 
     pub(crate) fn select(&mut self, choice: &crate::protocol::Choice) {
@@ -226,6 +230,9 @@ impl Terminal {
             self.state.menu.hint.clear();
         }
     }
+    pub(crate) fn directory(&self) -> Option<&std::path::Path> {
+        self.state.directory.as_deref()
+    }
     pub(crate) fn workspace(&self) -> Option<&crate::protocol::Workspace> {
         self.state.workspace.as_ref()
     }
@@ -259,6 +266,8 @@ struct State {
     menu: menu::Menu,
     transcript: transcript::Transcript,
     show_status: bool,
+    just_created: bool,
+    directory: Option<std::path::PathBuf>,
     model: Option<String>,
     workspace: Option<crate::protocol::Workspace>,
     scroll_back: usize,
@@ -282,6 +291,8 @@ impl Default for State {
             menu: menu::Menu::default(),
             transcript: transcript::Transcript::default(),
             show_status: false,
+            just_created: false,
+            directory: None,
             model: None,
             workspace: None,
             scroll_back: 0,
@@ -1029,6 +1040,27 @@ mod tests {
         small.seq = snap.seq + 1;
         state.frame(&small, 2, "", 40, 10);
         assert_eq!(state.scroll_back, 0);
+    }
+
+    #[test]
+    fn new_command_never_becomes_a_model_prompt() {
+        for focus in [None, Some("checker".to_owned())] {
+            let mut state = State {
+                focus,
+                ..State::default()
+            };
+            state.editor.restore("/n".into());
+            assert_eq!(state.handle_event(key(KeyCode::Tab)), Some(Action::Redraw));
+            assert_eq!(state.editor.text, "/new");
+            assert_eq!(state.handle_event(key(KeyCode::Enter)), Some(Action::New));
+            assert!(state.editor.text.is_empty());
+            state.editor.restore("/new extra".into());
+            assert_eq!(
+                state.handle_event(key(KeyCode::Enter)),
+                Some(Action::Redraw)
+            );
+            assert_eq!(state.editor.text, "/new extra");
+        }
     }
 
     #[test]

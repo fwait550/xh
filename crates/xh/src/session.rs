@@ -46,13 +46,14 @@ pub(crate) struct Session {
     pub models: Vec<Model>,
     pub effort: Option<String>,
     pub workspace: Option<Workspace>,
+    pub directory: Option<std::path::PathBuf>,
     tx: mpsc::Sender<Command>,
     busy: Arc<AtomicBool>,
 }
 
 impl Session {
     pub async fn start(store: Store, id: String, provider: Provider) -> Result<Self> {
-        let (route, workspace) = store.binding(&id).await?;
+        let (route, workspace, directory) = store.binding(&id).await?;
         let model = route.as_ref().map(|r| r.model.clone());
         let state = store.load(&id).await?;
         let (models, effort) = if route.is_some() && provider.route() == route.as_ref() {
@@ -99,6 +100,7 @@ impl Session {
             effort,
             models,
             workspace,
+            directory,
         })
     }
 

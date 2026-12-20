@@ -681,6 +681,8 @@ pub(crate) enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<Workspace>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,

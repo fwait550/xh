@@ -1,7 +1,7 @@
 mod resume;
 use crate::{
     new_id,
-    protocol::{Change, Reply, Request, Snapshot, Turn, safe_text},
+    protocol::{Change, Choice, Reply, Request, Route, Snapshot, Turn, Workspace, safe_text},
     transport::{self, Connection, Profile, rpc},
     ui::{Action, Terminal},
 };
@@ -15,6 +15,41 @@ use tokio::{
     sync::mpsc,
     time::{sleep, timeout},
 };
+
+pub(crate) async fn create(
+    profile: &Profile,
+    title: String,
+    route: Option<Route>,
+    workspace: Option<Workspace>,
+    directory: Option<std::path::PathBuf>,
+) -> Result<String> {
+    let session = new_id();
+    let request = Request::Create {
+        session: session.clone(),
+        title,
+        route,
+        workspace,
+        directory,
+    };
+    let Reply::Created { session: id } = rpc(profile, request, true).await? else {
+        bail!("expected session ID")
+    };
+    ensure!(id == session, "unexpected new session ID");
+    Ok(session)
+}
+
+async fn select_model(profile: &Profile, session: &str, choice: Choice) -> Result<Choice> {
+    let route = crate::provider::expected_route(&profile.dir)?.context("No model configured")?;
+    let request = Request::Select {
+        session: session.to_owned(),
+        route,
+        choice,
+    };
+    let Reply::Selected { choice } = rpc(profile, request, true).await? else {
+        bail!("Unexpected model selection response")
+    };
+    Ok(choice)
+}
 
 pub(crate) async fn submit(
     profile: &Profile,
@@ -280,7 +315,7 @@ pub(crate) async fn interactive(profile: &Profile, session: Option<String>) -> R
         if let Some(retry) = pending {
             retries.insert(session.clone(), retry);
         }
-        terminal.switch(&session, &next.state.id);
+        terminal.switch(&session, &next.state.id, next.created);
         attached = next;
     };
     drop(terminal);
@@ -301,6 +336,7 @@ async fn conversation(
         mut state,
         mut rx,
         initial,
+        ..
     } = attached;
     let session = state.id.clone();
     let mut connected = 0;
@@ -361,6 +397,10 @@ async fn conversation(
         match action {
             Action::Detach => break,
             Action::Redraw => (),
+            Action::New => match resume::Attached::fresh(profile, terminal, &state).await {
+                Ok(next) => return Ok(Some(next)),
+                Err(error) => notice = format!("{error:#}"),
+            },
             Action::Resume => match resume::choose(profile, terminal, Some(&session)).await {
                 Ok(Selection::Open(next)) => return Ok(Some(next)),
                 Ok(Selection::Exit) => break,
@@ -424,31 +464,14 @@ async fn conversation(
                     Err(error) => notice = error.to_string(),
                 }
             }
-            Action::Select(choice) => {
-                let result = async {
-                    let route = crate::provider::expected_route(&profile.dir)?
-                        .context("No model configured")?;
-                    rpc(
-                        profile,
-                        Request::Select {
-                            session: session.clone(),
-                            route,
-                            choice,
-                        },
-                        true,
-                    )
-                    .await
+            Action::Select(choice) => match select_model(profile, &session, choice).await {
+                Ok(choice) => {
+                    terminal.select(&choice);
+                    state.choice = Some(choice);
+                    notice.clear();
                 }
-                .await;
-                match result {
-                    Ok(Reply::Selected { choice }) => {
-                        terminal.select(&choice);
-                        notice.clear();
-                    }
-                    Ok(_) => notice = "Unexpected model selection response".into(),
-                    Err(error) => notice = error.to_string(),
-                }
-            }
+                Err(error) => notice = error.to_string(),
+            },
             Action::Submit(prompt) => {
                 let id = pending
                     .take()
@@ -508,11 +531,12 @@ fn apply_frame(
             models,
             effort,
             workspace,
+            directory,
             views,
             ..
         } => {
             *connected = count;
-            terminal.set_session(model, effort, models, workspace, views);
+            terminal.set_session(model, effort, models, workspace, directory, views);
         }
         Reply::Presence {
             connected: count, ..

@@ -185,17 +185,7 @@ async fn create(profile: &Profile, title: String, tools: Option<ToolMode>) -> Re
     } else {
         None
     };
-    let request = Request::Create {
-        directory,
-        workspace,
-        route,
-        session: new_id(),
-        title,
-    };
-    let Reply::Created { session } = rpc(profile, request, true).await? else {
-        bail!("expected session ID")
-    };
-    Ok(session)
+    client::create(profile, title, route, workspace, directory).await
 }
 
 async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {

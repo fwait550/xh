@@ -433,6 +433,7 @@ impl Viewer {
                         .choice
                         .map_or_else(|| self.session.effort.clone(), |c| c.effort),
                     workspace: self.session.workspace.clone(),
+                    directory: self.session.directory.clone(),
                     session: self.id.clone(),
                     seq: sub.seq,
                     connected,

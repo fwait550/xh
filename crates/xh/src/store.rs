@@ -136,18 +136,11 @@ impl Store {
                 params![id, title],
             )?;
             if created == 0 {
-                let stored_dir: Option<String> = tx
-                    .query_row(
-                        "SELECT directory FROM session_directories WHERE session=?",
-                        [&id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
                 ensure!(
                     header(&tx, &id)?.0 == title
                         && read_route(&tx, &id)? == route
                         && read_workspace(&tx, &id)? == workspace
-                        && stored_dir.map(PathBuf::from) == directory,
+                        && read_directory(&tx, &id)? == directory,
                     "session already exists with different settings"
                 );
                 return Ok(());
@@ -176,10 +169,21 @@ impl Store {
         .await
     }
 
-    pub async fn binding(&self, id: &str) -> Result<(Option<Route>, Option<Workspace>)> {
+    pub async fn binding(
+        &self,
+        id: &str,
+    ) -> Result<(Option<Route>, Option<Workspace>, Option<PathBuf>)> {
         let id = id.to_owned();
-        self.run(move |db| Ok((read_route(db, &id)?, read_workspace(db, &id)?)))
-            .await
+        self.run(move |db| {
+            let workspace = read_workspace(db, &id)?;
+            let directory = if workspace.is_none() {
+                read_directory(db, &id)?
+            } else {
+                None
+            };
+            Ok((read_route(db, &id)?, workspace, directory))
+        })
+        .await
     }
 
     pub async fn list(&self, preview: bool) -> Result<Vec<Summary>> {
@@ -336,6 +340,17 @@ fn snapshot(db: &Connection, id: String) -> Result<Snapshot> {
         seq,
         turns,
     })
+}
+
+fn read_directory(db: &Connection, session: &str) -> Result<Option<PathBuf>> {
+    let dir: Option<String> = db
+        .query_row(
+            "SELECT directory FROM session_directories WHERE session=?",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(dir.map(PathBuf::from))
 }
 
 fn read_workspace(db: &Connection, session: &str) -> Result<Option<Workspace>> {
@@ -504,6 +519,7 @@ mod tests {
         let db = Store::open(":memory:".into()).await?;
         let dir = Some(PathBuf::from("/example"));
         db.create("s", "test", None, None, dir.clone()).await?;
+        assert_eq!(db.binding("s").await?, (None, None, dir.clone()));
         assert!(db.create("s", "test", None, None, None).await.is_err());
         db.append(
             "s",

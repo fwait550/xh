@@ -9,10 +9,47 @@ use tokio::sync::mpsc;
 
 pub(super) struct Attached {
     pub state: Snapshot,
+    pub created: bool,
     pub rx: mpsc::Receiver<Result<Reply>>,
     pub initial: Vec<Reply>,
 }
 impl Attached {
+    pub async fn fresh(profile: &Profile, terminal: &Terminal, current: &Snapshot) -> Result<Self> {
+        // Carry the exact workspace identity, including permissions, across /resume.
+        // Directory metadata alone never enables tools.
+        let workspace = terminal.workspace().cloned();
+        let mut directory = terminal.directory().map(ToOwned::to_owned);
+        if workspace.is_none() && directory.is_none() {
+            // Older services sent the directory only in the session list.
+            let Reply::Sessions { sessions } = rpc(profile, Request::List, true).await? else {
+                bail!("missing session list")
+            };
+            directory = sessions
+                .into_iter()
+                .find(|s| s.id == current.id)
+                .and_then(|s| s.directory)
+                .or_else(|| std::env::current_dir().ok());
+        }
+        let route = crate::provider::expected_route(&profile.dir)?;
+        let id = super::create(
+            profile,
+            crate::protocol::DEFAULT_TITLE.to_owned(),
+            route,
+            workspace,
+            directory,
+        )
+        .await?;
+        let recover = || format!("Session {id} created. Use /resume to open it");
+        if let Some(choice) = current.choice.clone() {
+            super::select_model(profile, &id, choice)
+                .await
+                .with_context(recover)?;
+        }
+        let mut next = Self::open(profile, &id).await.with_context(recover)?;
+        next.created = true;
+        Ok(next)
+    }
+
     pub async fn open(profile: &Profile, id: &str) -> Result<Self> {
         let mut rx = watch(profile, id, None, true);
         let Reply::Snapshot { session: state } = rx.recv().await.context("session closed")?? else {
@@ -24,7 +61,12 @@ impl Attached {
             let ready = matches!(frame, Reply::Ready { .. });
             initial.push(frame);
             if ready {
-                return Ok(Self { rx, state, initial });
+                return Ok(Self {
+                    rx,
+                    state,
+                    initial,
+                    created: false,
+                });
             }
         }
     }

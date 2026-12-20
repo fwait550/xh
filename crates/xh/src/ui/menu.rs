@@ -7,6 +7,7 @@ const FIXED_AGENT: &str = "Select main to change models or thinking level";
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keyboard shortcuts"),
     ("/status", "Session, workspace and connections"),
+    ("/new", "Start a new session here"),
     ("/resume", "Browse saved sessions"),
     ("/model", "Choose a model · Ctrl+P cycles"),
     ("/effort", "Set thinking level · Shift+Tab cycles"),
@@ -267,6 +268,11 @@ impl State {
             "/help" => self.hint(SHORTCUTS),
             "/thinking" => self.toggle_detail(true),
             "/tools" => self.toggle_detail(false),
+            "/new" if arg.is_empty() => Action::New,
+            "/new" => {
+                self.editor.restore(text);
+                self.hint("Use /new without arguments")
+            }
             "/resume" => Action::Resume,
             "/status" => {
                 self.show_status = true;
