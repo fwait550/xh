@@ -29,8 +29,8 @@ def check(h):
                 [('read', {'path': 'notes.txt'})], 'child-answer', 'final-answer']
     answer = h.run('ask', '--tools', 'full', 'main-task')['turn']
     assert answer['output'] == 'final-answer'
-    assert [s['name'] for s in answer['tools']] == ['read', 'read', 'read']
-    assert [s.get('agent') for s in answer['tools']] == [None, 'delegate', {'worker': 'reviewer'}]
+    assert [s['name'] for s in answer['tools']] == ['read', 'read']
+    assert [s.get('agent') for s in answer['tools']] == [None, 'delegate']
     assert all(s['status'] == 'done' for s in answer['tools'])
     main, after, child, follow, last = h.requests
     for r in h.requests:

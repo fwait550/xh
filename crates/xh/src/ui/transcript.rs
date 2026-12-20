@@ -207,10 +207,18 @@ impl Block {
         // Tools are durable and previews are volatile. Anchor both against the
         // same assistant byte stream, even when the two sockets deliver out of order.
         let mut parts = Vec::new();
-        for step in &turn.tools {
+        for step in turn.tools.iter().filter(|step| !step.is_worker()) {
             parts.push((step.at, 1, Part::Step(step)));
         }
         for detail in details.rows.iter().filter(|d| d.turn == turn.id) {
+            if let Kind::Call(index) | Kind::Result(index) = detail.kind
+                && turn
+                    .tools
+                    .iter()
+                    .any(|step| step.index == index && step.is_worker())
+            {
+                continue;
+            }
             if detail.kind == Kind::Thinking || expanded {
                 parts.push((detail.at, 0, Part::Detail(detail)));
             }

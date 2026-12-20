@@ -59,8 +59,11 @@ def check(h):
         a.wait('unique-preview-marker')
         a.send('\x10\x1b[Z')
         a.wait('Select main', 'worker-draft', 'persistent')
-        b.send('local-draft')
-        b.wait('main-only', 'local-draft', MODEL, ' · low', absent=('worker-history', 'unique-preview-marker', 'example-2'))
+        b.send('local-draft\x0f')
+        b.wait('main-only', 'local-draft', MODEL, ' · low', 'Input', 'Report from reader',
+               absent=('unique-preview-marker', 'example-2', 'notes.txt', 'read · done'))
+        b.send('\x0f')
+        b.wait('main-only', absent=('worker-history', 'Input', 'unique-preview-marker'))
         a.send('\x18\x1b[A\r')
         a.wait('› main-draft', 'main-only', absent=('worker-draft',))
         a.send('\x15\x1b[B')

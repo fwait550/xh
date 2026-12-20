@@ -56,36 +56,60 @@ pub(super) fn messages(
 
 #[derive(Clone)]
 struct Progress {
-    view: Option<Arc<crate::store::feed::Run>>,
-    tx: mpsc::Sender<Output>,
+    sink: Sink,
     next: Arc<Mutex<usize>>,
 }
 
+#[derive(Clone)]
+enum Sink {
+    Main(mpsc::Sender<Output>),
+    Worker(Option<Arc<crate::store::feed::Run>>),
+}
+
 impl Progress {
+    fn worker(view: Option<Arc<crate::store::feed::Run>>) -> Self {
+        Self {
+            sink: Sink::Worker(view),
+            next: Arc::default(),
+        }
+    }
     async fn detail(&self, kind: crate::detail::Kind, text: &str) -> Result<(), String> {
         let mut preview = text[..text.floor_char_boundary(64 * 1024)].to_owned();
         if preview.len() < text.len() {
             preview.push_str("\n[truncated]");
         }
-        if let Some(run) = &self.view {
-            run.detail(kind.clone(), &preview);
+        match &self.sink {
+            Sink::Main(tx) => tx
+                .send(Output::Detail(kind, preview))
+                .await
+                .map_err(|_| "Session closed".into()),
+            Sink::Worker(view) => {
+                if let Some(run) = view {
+                    run.detail(kind, &preview);
+                }
+                Ok(())
+            }
         }
-        self.tx
-            .send(Output::Detail(kind, preview))
-            .await
-            .map_err(|_| "Session closed".into())
     }
     async fn record(&self, step: ToolStep) -> Result<(), String> {
-        if let Some(run) = &self.view {
-            run.tool(&step);
+        match &self.sink {
+            Sink::Main(tx) => {
+                let (committed, rx) = oneshot::channel();
+                tx.send(Output::Tool { step, committed })
+                    .await
+                    .map_err(|_| "Session closed")?;
+                rx.await
+                    .map_err(|_| "Tool step was not committed".to_owned())
+            }
+            // Only the delegation itself belongs to the parent's history. All
+            // tools inside a read-only investigation belong to that worker.
+            Sink::Worker(view) => {
+                if let Some(run) = view {
+                    run.tool(&step);
+                }
+                Ok(())
+            }
         }
-        let (committed, rx) = oneshot::channel();
-        self.tx
-            .send(Output::Tool { step, committed })
-            .await
-            .map_err(|_| "Session closed")?;
-        rx.await
-            .map_err(|_| "Tool step was not committed".to_owned())
     }
 
     async fn begin(&self, name: &str, agent: Option<AgentStep>) -> Result<ToolStep, String> {
@@ -161,8 +185,7 @@ impl Remote {
         .await
         .map_err(|e| e.to_string())?;
         let progress = Progress {
-            view: None,
-            tx: tx.clone(),
+            sink: Sink::Main(tx.clone()),
             next: Arc::default(),
         };
         let mut children = children::Children::new(roster, self, &progress);
@@ -191,7 +214,7 @@ impl Remote {
                         &format!("{name} · {task}"),
                     )
                     .await?;
-                let result = children.direct(&tools, name, task, step.index).await;
+                let result = children.direct(&tools, name, task).await;
                 let failed = result.is_err();
                 let content = progress.finish(step, result).await?;
                 if failed {
@@ -233,11 +256,7 @@ impl Remote {
                     }
                     children.dispatch(&tools, group, &mut history).await?;
                 } else {
-                    history.push(
-                        progress
-                            .execute(&mut tools, call, None, &mut images)
-                            .await?,
-                    );
+                    history.push(progress.execute(&mut tools, call, &mut images).await?);
                 }
             }
             attach_images(&mut history, images);
@@ -283,15 +302,9 @@ impl Progress {
         &self,
         tools: &mut Toolbox,
         call: Call,
-        worker: Option<&str>,
         images: &mut Vec<Value>,
     ) -> Result<Value, String> {
-        let step = self
-            .begin(
-                &call.name,
-                worker.map(|name| AgentStep::Worker(name.into())),
-            )
-            .await?;
+        let step = self.begin(&call.name, None).await?;
         self.detail(crate::detail::Kind::Call(step.index), &call.arguments)
             .await?;
         let args = serde_json::from_str(&call.arguments).map_err(|_| "Invalid tool arguments")?;
@@ -323,8 +336,7 @@ impl Remote {
         name: &str,
         previous: &[(String, String)],
         task: &str,
-        progress: &Progress,
-        worker: &str,
+        view: Option<Arc<crate::store::feed::Run>>,
     ) -> anyhow::Result<String> {
         let role = match name {
             "default" => "Investigate the assigned question and report concise evidence.",
@@ -346,6 +358,7 @@ impl Remote {
             history.push(json!({"role":"assistant","content":answer}));
         }
         history.push(json!({"role":"user","content":task}));
+        let progress = Progress::worker(view.clone());
         let mut budget = MAX_OUTPUT / 2;
         let mut seen = HashSet::new();
         loop {
@@ -353,7 +366,7 @@ impl Remote {
                 .request(
                     &history,
                     &tools.definitions,
-                    Destination::Child(progress.view.as_deref()),
+                    Destination::Child(view.as_deref()),
                     &mut budget,
                 )
                 .await
@@ -369,7 +382,7 @@ impl Remote {
             for call in response.calls {
                 ensure!(seen.insert(call.id.clone()), "duplicate subagent call");
                 let msg = progress
-                    .execute(&mut tools, call, Some(worker), &mut images)
+                    .execute(&mut tools, call, &mut images)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 history.push(msg);

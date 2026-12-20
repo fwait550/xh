@@ -72,17 +72,9 @@ impl Children {
         let ticket = self.roster.reserve(name, profile, fallback).await?;
         Ok((ticket, scope))
     }
-    pub async fn direct(
-        &self,
-        tools: &Toolbox,
-        name: &str,
-        task: &str,
-        index: usize,
-    ) -> Result<String> {
+    pub async fn direct(&self, tools: &Toolbox, name: &str, task: &str) -> Result<String> {
         let (ticket, scope) = self.prepare(tools, name, None, task).await?;
-        self.remote
-            .run_child(scope, Some(ticket), task, &self.progress, index)
-            .await
+        self.remote.run_child(scope, Some(ticket), task).await
     }
     async fn action(&mut self, tools: &Toolbox, req: Request, index: usize) -> Result<String> {
         let name = req.agent.as_deref();
@@ -94,13 +86,10 @@ impl Children {
                     .prepare(tools, &name, req.profile.as_deref(), &task)
                     .await?;
                 let remote = self.remote.clone();
-                let progress = self.progress.clone();
                 self.pending.insert(index, name.clone());
                 let receipt = format!("Sent to {name}. Continue working while it runs.");
                 self.tasks.spawn(async move {
-                    let result = remote
-                        .run_child(scope, Some(ticket), &task, &progress, index)
-                        .await;
+                    let result = remote.run_child(scope, Some(ticket), &task).await;
                     let text = match result {
                         Ok(text) => text,
                         Err(e) if e.is::<Stopped>() => return (index, None),
@@ -219,11 +208,7 @@ impl Children {
                     let progress = self.progress.clone();
                     synchronous.spawn(async move {
                         let result = match prepared {
-                            Ok((ticket, scope)) => {
-                                remote
-                                    .run_child(scope, ticket, &task, &progress, index)
-                                    .await
-                            }
+                            Ok((ticket, scope)) => remote.run_child(scope, ticket, &task).await,
                             Err(e) => Err(e),
                         };
                         let content = progress.finish(step, result).await?;
@@ -261,33 +246,20 @@ impl Remote {
         tools: Toolbox,
         ticket: Option<Ticket>,
         task: &str,
-        progress: &Progress,
-        index: usize,
     ) -> Result<String> {
         validate_prompt(task)?;
         let Some(mut ticket) = ticket else {
-            return self
-                .delegate(
-                    tools,
-                    "default",
-                    &[],
-                    task,
-                    progress,
-                    &format!("worker-{index}"),
-                )
-                .await;
+            return self.delegate(tools, "default", &[], task, None).await;
         };
         if let Some(previous) = ticket.previous.take() {
             tokio::select! {biased; _=ticket.stop.changed()=>return Err(Stopped.into()), _=previous=>()}
         }
         let mut history = ticket.history().await?;
-        let mut progress = progress.clone();
         let view = std::sync::Arc::new(ticket.start(&history, task));
-        progress.view = Some(view.clone());
         let result = tokio::select! {
             biased;
             _=ticket.stop.changed()=>return Err(Stopped.into()),
-            answer=self.delegate(tools,&ticket.profile,&history,task,&progress,&ticket.name)=>answer?,
+            answer=self.delegate(tools,&ticket.profile,&history,task,Some(view.clone()))=>answer?,
         };
         history.push((task.into(), result.clone()));
         ticket.save(history).await?;

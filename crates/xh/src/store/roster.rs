@@ -43,7 +43,6 @@ pub(crate) struct Roster {
 /// The completion sender is dropped on every exit, including cancellation.
 /// Jobs for other names never wait on this chain.
 pub(crate) struct Ticket {
-    pub name: String,
     feed: Feed,
     pub profile: String,
     pub stop: watch::Receiver<()>,
@@ -127,7 +126,6 @@ impl Roster {
         );
         let (done, tail) = oneshot::channel();
         let ticket = Ticket {
-            name: name.into(),
             feed: member.feed.clone(),
             _notify: NotifyOnDrop(self.updates.clone()),
             profile: member.profile.clone(),

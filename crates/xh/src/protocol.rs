@@ -197,6 +197,15 @@ pub(crate) struct ToolStep {
 }
 
 impl ToolStep {
+    // Sessions created before worker views stored internal steps on the parent.
+    pub fn is_worker(&self) -> bool {
+        matches!(self.agent, Some(AgentStep::Worker(_)))
+            || self.name.split_once('/').is_some_and(|(prefix, _)| {
+                prefix
+                    .strip_prefix("agent")
+                    .is_some_and(|n| n.parse::<usize>().is_ok())
+            })
+    }
     pub fn apply(&self, steps: &mut Vec<Self>) -> Result<()> {
         ensure!(
             self.name.len() <= 96
@@ -246,11 +255,10 @@ impl fmt::Display for ToolStep {
             ToolStatus::Failed => "failed",
             ToolStatus::Stopped => "stopped",
         };
-        write!(f, "{} · {status}", self.name)?;
         match &self.agent {
-            Some(AgentStep::Delegate) => write!(f, "  ·  delegate"),
-            Some(AgentStep::Worker(name)) => write!(f, "  ·  @{name}"),
-            None => Ok(()),
+            Some(AgentStep::Delegate) => write!(f, "delegate · {status}"),
+            Some(AgentStep::Worker(name)) => write!(f, "{} · {status}  ·  @{name}", self.name),
+            None => write!(f, "{} · {status}", self.name),
         }
     }
 }
