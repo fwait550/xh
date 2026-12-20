@@ -1,7 +1,7 @@
 //! The session owns one roster. Idle agents retain text on disk, not a worker.
 use super::{
     Store,
-    feed::{Feed, Run, View},
+    feed::{Feed, Run, View, summarize_task},
 };
 use crate::protocol::{AgentInfo, AgentOp, validate_id};
 use anyhow::{Context, Result, ensure};
@@ -21,12 +21,17 @@ struct Member {
     tail: Option<oneshot::Receiver<()>>,
 }
 impl Member {
-    fn new(key: String, profile: String) -> Self {
+    fn new(
+        key: String,
+        profile: String,
+        notify: watch::Sender<()>,
+        restored_task: Option<String>,
+    ) -> Self {
         Self {
             key,
             profile,
             stop: watch::channel(()).0,
-            feed: Feed::new(),
+            feed: Feed::new(notify, restored_task),
             tail: None,
         }
     }
@@ -67,12 +72,25 @@ impl Roster {
     }
     pub async fn load(store: &Store, session: &str) -> Result<Self> {
         let id = session.to_owned();
+        let updates = watch::channel(()).0;
+        let notify = updates.clone();
         let members = store
             .run(move |db| {
                 let mut query =
-                    db.prepare("SELECT name,agent_id,profile FROM agents WHERE session=?")?;
+                    db.prepare("SELECT name,agent_id,profile,coalesce(substr(json_extract(history,'$[#-1][0]'),1,160),'') FROM agents WHERE session=?")?;
                 Ok(query
-                    .query_map([id], |r| Ok((r.get(0)?, Member::new(r.get(1)?, r.get(2)?))))?
+                    .query_map([id], |r| {
+                        let history: String = r.get(3)?;
+                        Ok((
+                            r.get(0)?,
+                            Member::new(
+                                r.get(1)?,
+                                r.get(2)?,
+                                notify.clone(),
+                                summarize_task(&history),
+                            ),
+                        ))
+                    })?
                     .collect::<rusqlite::Result<_>>()?)
             })
             .await?;
@@ -80,7 +98,7 @@ impl Roster {
             session: session.into(),
             store: store.clone(),
             members: Arc::new(Mutex::new(members)),
-            updates: watch::channel(()).0,
+            updates,
         })
     }
     pub async fn reserve(
@@ -99,6 +117,7 @@ impl Roster {
             let profile = profile.unwrap_or(fallback).to_owned();
             let id = crate::new_id();
             let (session, user) = (self.session.clone(), name.to_owned());
+            let notify = self.updates.clone();
             let member = self
                 .store
                 .run(move |db| {
@@ -108,9 +127,14 @@ impl Roster {
                         "INSERT INTO agents(session,name,agent_id,profile) VALUES (?1,?2,?3,?4) ON CONFLICT(session,name) DO NOTHING",
                         params![session, user, id, profile],
                     )?==0 {
-                        return Ok(db.query_row("SELECT agent_id,profile FROM agents WHERE session=? AND name=?",params![session,user],|r|Ok(Member::new(r.get(0)?,r.get(1)?)))?);
+                        let (id, profile, history): (String, String, String) = db.query_row(
+                            "SELECT agent_id,profile,coalesce(substr(json_extract(history,'$[#-1][0]'),1,160),'') FROM agents WHERE session=? AND name=?",
+                            params![session, user],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )?;
+                        return Ok(Member::new(id, profile, notify, summarize_task(&history)));
                     }
-                    Ok(Member::new(id, profile))
+                    Ok(Member::new(id, profile, notify, None))
                 })
                 .await?;
             members.insert(name.into(), member);
@@ -189,6 +213,9 @@ impl Roster {
                     profile: m.profile.clone(),
                     running: count > 0,
                     queued: count.saturating_sub(1),
+                    task: m.feed.task(),
+                    started_at_ms: m.feed.started_at_ms(),
+                    progress: m.feed.progress(),
                 }
             })
             .collect())

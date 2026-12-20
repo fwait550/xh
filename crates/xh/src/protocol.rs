@@ -154,12 +154,51 @@ pub(crate) enum AgentOp {
     Stop(String),
     Close(String),
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AgentInfo {
     pub name: String,
     pub profile: String,
     pub running: bool,
     pub queued: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<AgentProgress>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AgentPhase {
+    #[default]
+    CallingModel,
+    RunningTool,
+    Completed,
+    Interrupted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AgentToolProgress {
+    pub name: String,
+    pub status: ToolStatus,
+}
+
+/// Bounded probe for the current or last task. Never carries model thinking,
+/// tool arguments, paths, result bodies or assistant text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct AgentProgress {
+    pub phase: AgentPhase,
+    pub tools_started: usize,
+    pub tools_finished: usize,
+    pub tools_failed: usize,
+    pub current_tool: Option<AgentToolProgress>,
+    pub last_tool: Option<AgentToolProgress>,
+    pub output_bytes: usize,
+    pub model_requests: usize,
+    pub context_tokens: Option<u64>,
+    pub last_activity_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

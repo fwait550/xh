@@ -2,7 +2,7 @@
 //! enter the parent's next model request, including after a provisional answer.
 use super::{Call, Progress, Remote, Toolbox, magpie, tool_message};
 use crate::{
-    protocol::{AgentOp, validate_prompt},
+    protocol::{AgentInfo, AgentOp, validate_prompt},
     store::roster::{Roster, Ticket},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -134,9 +134,13 @@ impl Children {
                 let r = self.arrived.remove(i).unwrap();
                 Ok(format!("Report from {}\n{}", r.name, r.text))
             }
-            "status" => Ok(serde_json::to_string(
-                &self.roster.control(&AgentOp::Status).await?,
-            )?),
+            "status" => {
+                let mut agents = self.roster.control(&AgentOp::Status).await?;
+                if let Some(name) = name {
+                    agents.retain(|agent| agent.name == name);
+                }
+                Ok(status_json(agents))
+            }
             action @ ("stop" | "close") => {
                 let name = name.context("missing agent name")?;
                 let op = if action == "close" {
@@ -282,5 +286,74 @@ impl Remote {
         ticket.save(history).await?;
         view.finish(crate::protocol::Status::Completed);
         Ok(result)
+    }
+}
+
+const MAX_STATUS_BYTES: usize = 16 * 1024;
+
+fn status_json(agents: Vec<AgentInfo>) -> String {
+    let mut out = String::from("[");
+    for agent in agents {
+        let Ok(item) = serde_json::to_string(&agent) else {
+            continue;
+        };
+        let separator = usize::from(out.len() > 1);
+        if out.len() + separator + item.len() + 1 > MAX_STATUS_BYTES {
+            break;
+        }
+        if separator != 0 {
+            out.push(',');
+        }
+        out.push_str(&item);
+    }
+    out.push(']');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{AgentPhase, AgentProgress, AgentToolProgress, ToolStatus};
+
+    fn agent(index: usize) -> AgentInfo {
+        AgentInfo {
+            name: format!("worker-{index:03}"),
+            profile: "default".into(),
+            running: true,
+            queued: 0,
+            task: Some("t".repeat(160)),
+            started_at_ms: Some(1_700_000_000_000),
+            progress: Some(AgentProgress {
+                phase: AgentPhase::RunningTool,
+                tools_started: 3,
+                tools_finished: 2,
+                tools_failed: 1,
+                current_tool: Some(AgentToolProgress {
+                    name: "read".into(),
+                    status: ToolStatus::Running,
+                }),
+                last_tool: Some(AgentToolProgress {
+                    name: "read".into(),
+                    status: ToolStatus::Failed,
+                }),
+                output_bytes: 1234,
+                model_requests: 2,
+                context_tokens: Some(2048),
+                last_activity_ms: Some(1_700_000_001_000),
+            }),
+        }
+    }
+
+    #[test]
+    fn status_payload_stays_bounded_and_valid_json() {
+        let small = status_json(vec![agent(0)]);
+        let decoded: Vec<AgentInfo> = serde_json::from_str(&small).unwrap();
+        assert_eq!(decoded.len(), 1);
+
+        let many: Vec<_> = (0..200).map(agent).collect();
+        let bounded = status_json(many);
+        assert!(bounded.len() <= MAX_STATUS_BYTES);
+        let decoded: Vec<AgentInfo> = serde_json::from_str(&bounded).unwrap();
+        assert!(!decoded.is_empty() && decoded.len() < 200);
     }
 }

@@ -178,6 +178,7 @@ mod tests {
             profile: name.into(),
             running,
             queued,
+            ..Default::default()
         }
     }
     fn key(code: KeyCode) -> KeyEvent {
