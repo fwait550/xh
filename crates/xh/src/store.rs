@@ -1,0 +1,369 @@
+//! The turn projection and replay log advance in the same SQLite transaction.
+//! Only the service holding the profile lock may open this store.
+use crate::protocol::{Change, Event, MAX_TURNS, Snapshot, Status, Summary, Turn};
+use anyhow::{Context, Result, anyhow, ensure};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+const RETAIN_EVENTS: u64 = 512;
+const SCHEMA: &str = "
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
+    activity INTEGER NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS turns (
+    session TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL, prompt TEXT NOT NULL, output TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('queued','running','completed','cancelled','interrupted')),
+    PRIMARY KEY(session,id), UNIQUE(session,ordinal)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_running ON turns(session) WHERE status='running';
+CREATE INDEX IF NOT EXISTS queue ON turns(session,ordinal) WHERE status='queued';
+CREATE TABLE IF NOT EXISTS events (
+    session TEXT NOT NULL REFERENCES sessions(id), seq INTEGER NOT NULL,
+    payload TEXT NOT NULL, PRIMARY KEY(session,seq)
+);";
+
+#[derive(Clone)]
+pub struct Store(Arc<Mutex<Connection>>);
+
+impl Store {
+    pub async fn open(path: PathBuf) -> Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(path).context("cannot open session database")?;
+            conn.execute_batch(SCHEMA)?;
+            Ok(Self(Arc::new(Mutex::new(conn))))
+        })
+        .await?
+    }
+
+    /// Both halves use partial indexes, regardless of how much history is saved.
+    pub async fn unfinished(&self) -> Result<Vec<String>> {
+        self.run(|db| {
+            let mut stmt = db.prepare(
+                "SELECT session FROM turns WHERE status='running'
+                 UNION SELECT session FROM turns WHERE status='queued'",
+            )?;
+            Ok(stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let conn = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut db = conn.lock().map_err(|_| anyhow!("database worker failed"))?;
+            op(&mut db)
+        })
+        .await?
+    }
+
+    pub async fn create(&self, id: &str, title: &str) -> Result<()> {
+        let (id, title) = (id.to_owned(), title.to_owned());
+        self.run(move |db| {
+            let created = db.execute(
+                "INSERT INTO sessions(id,title,activity)
+                 VALUES (?1,?2,(SELECT coalesce(max(activity),0)+1 FROM sessions))
+                 ON CONFLICT(id) DO NOTHING",
+                params![id, title],
+            )?;
+            if created == 0 {
+                ensure!(
+                    header(db, &id)?.0 == title,
+                    "session already exists with a different title"
+                );
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list(&self) -> Result<Vec<Summary>> {
+        self.run(|db| {
+            let mut stmt = db.prepare(
+                "SELECT id,title,seq,
+                (SELECT id FROM turns WHERE session=s.id AND status='running'),
+                (SELECT count(*) FROM turns WHERE session=s.id AND status='queued')
+                FROM sessions s ORDER BY activity DESC",
+            )?;
+            Ok(stmt
+                .query_map([], |r| {
+                    Ok(Summary {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        seq: r.get(2)?,
+                        running: r.get(3)?,
+                        queued: r.get(4)?,
+                        connected: 0,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn load(&self, session: &str) -> Result<Snapshot> {
+        let id = session.to_owned();
+        self.run(move |db| {
+            let (title, seq) = header(db, &id)?;
+            let turns = page(db, &id, None)?;
+            Ok(Snapshot {
+                id,
+                title,
+                seq,
+                turns,
+            })
+        })
+        .await
+    }
+
+    pub async fn turn(&self, session: &str, id: &str) -> Result<Option<Turn>> {
+        let (session, id) = (session.to_owned(), id.to_owned());
+        self.run(move |db| {
+            Ok(db
+                .query_row(
+                    "SELECT id,prompt,output,status FROM turns WHERE session=?1 AND id=?2",
+                    params![session, id],
+                    read_turn,
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn history(&self, session: &str, before: Option<&str>) -> Result<Vec<Turn>> {
+        let (session, before) = (session.to_owned(), before.map(str::to_owned));
+        self.run(move |db| {
+            header(db, &session)?;
+            page(db, &session, before.as_deref())
+        })
+        .await
+    }
+
+    pub async fn append(&self, session: &str, event: &Event) -> Result<()> {
+        let (session, event) = (session.to_owned(), event.clone());
+        self.run(move |db| {
+            let tx = db.transaction()?;
+            persist(&tx, &session, &event)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn replay(&self, session: &str, after: u64) -> Result<Option<Vec<Event>>> {
+        let session = session.to_owned();
+        self.run(move |db| {
+            let (_, seq) = header(db, &session)?;
+            if after > seq || seq - after > RETAIN_EVENTS {
+                return Ok(None);
+            }
+            let mut stmt = db.prepare(
+                "SELECT seq,payload FROM events WHERE session=?1 AND seq>?2 ORDER BY seq",
+            )?;
+            let mut rows = stmt.query(params![session, after])?;
+            let mut events = Vec::new();
+            while let Some(row) = rows.next()? {
+                let next: u64 = row.get(0)?;
+                if next != after + events.len() as u64 + 1 {
+                    return Ok(None);
+                }
+                events.push(Event {
+                    seq: next,
+                    change: serde_json::from_str(&row.get::<_, String>(1)?)?,
+                });
+            }
+            Ok((events.len() as u64 == seq - after).then_some(events))
+        })
+        .await
+    }
+}
+
+fn header(db: &Connection, session: &str) -> Result<(String, u64)> {
+    db.query_row(
+        "SELECT title,seq FROM sessions WHERE id=?",
+        [session],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?
+    .context("session not found")
+}
+
+fn page(db: &Connection, session: &str, before: Option<&str>) -> Result<Vec<Turn>> {
+    let end: i64 = match before {
+        None => i64::MAX,
+        Some(id) => db
+            .query_row(
+                "SELECT ordinal FROM turns WHERE session=?1 AND id=?2",
+                [session, id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("unknown history cursor")?,
+    };
+    let mut stmt = db.prepare("SELECT id,prompt,output,status FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
+    let mut turns: Vec<_> = stmt
+        .query_map(params![session, end, MAX_TURNS], read_turn)?
+        .collect::<rusqlite::Result<_>>()?;
+    turns.reverse();
+    Ok(turns)
+}
+
+fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
+    let status = match r.get::<_, String>(3)?.as_str() {
+        "queued" => Status::Queued,
+        "running" => Status::Running,
+        "completed" => Status::Completed,
+        "cancelled" => Status::Cancelled,
+        "interrupted" => Status::Interrupted,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    Ok(Turn {
+        id: r.get(0)?,
+        prompt: r.get(1)?,
+        output: r.get(2)?,
+        status,
+    })
+}
+
+fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Result<()> {
+    let seq = event.seq;
+    let updated = db.execute(
+        "UPDATE sessions SET seq=?2, activity=(SELECT max(activity)+1 FROM sessions)
+         WHERE id=?1 AND seq+1=?2",
+        params![session, seq],
+    )?;
+    ensure!(updated == 1, "invalid event sequence");
+    let count = match &event.change {
+        Change::Queued { id, prompt } => db.execute(
+            "INSERT INTO turns(session,id,ordinal,prompt,status) VALUES (?1,?2,?3,?4,'queued')",
+            params![session, id, seq, prompt],
+        )?,
+        Change::Started { id } => db.execute(
+            "UPDATE turns SET status='running' WHERE session=?1 AND id=?2 AND status='queued'
+             AND ordinal=(SELECT min(ordinal) FROM turns WHERE session=?1 AND status='queued')",
+            params![session, id],
+        )?,
+        Change::Delta { id, text } => db.execute(
+            "UPDATE turns SET output=output||?3 WHERE session=?1 AND id=?2 AND status='running'",
+            params![session, id, text],
+        )?,
+        Change::Finished { id, status } => {
+            ensure!(status.is_finished(), "invalid final status");
+            db.execute("UPDATE turns SET status=?3 WHERE session=?1 AND id=?2 AND (status='running' OR (status='queued' AND ?3='cancelled'))",
+                params![session,id,status.to_string()])?
+        }
+    };
+    ensure!(count == 1, "invalid turn transition");
+    db.execute(
+        "INSERT INTO events(session,seq,payload) VALUES (?1,?2,?3)",
+        params![session, seq, serde_json::to_string(&event.change)?],
+    )?;
+    if seq > RETAIN_EVENTS {
+        db.execute(
+            "DELETE FROM events WHERE session=?1 AND seq<=?2",
+            params![session, seq - RETAIN_EVENTS],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_transition_rolls_back_projection_and_sequence() -> Result<()> {
+        let db = Store::open(":memory:".into()).await?;
+        db.create("s", "shared").await?;
+        db.create("s", "shared").await?;
+        assert!(db.create("s", "different").await.is_err());
+        let event = |seq, change| Event { seq, change };
+        let queue = |id: &str| Change::Queued {
+            id: id.into(),
+            prompt: "test".into(),
+        };
+        let start = |id: &str| Change::Started { id: id.into() };
+        db.append("s", &event(1, queue("a"))).await?;
+        db.append("s", &event(2, queue("b"))).await?;
+        let before = db.load("s").await?;
+        for invalid in [
+            event(3, queue("a")),
+            event(3, start("b")),
+            event(4, start("a")),
+            event(2, start("a")),
+        ] {
+            assert!(db.append("s", &invalid).await.is_err());
+            assert_eq!(db.load("s").await?, before);
+        }
+        db.append("s", &event(3, start("a"))).await?;
+        assert!(db.append("s", &event(4, start("b"))).await.is_err());
+        assert_eq!(db.replay("s", 0).await?.unwrap().len(), 3);
+        assert_eq!(db.list().await?[0].queued, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replay_cursor_expiry_is_independent_of_history_pagination() -> Result<()> {
+        let db = Store::open(":memory:".into()).await?;
+        db.create("s", "shared").await?;
+        let total = RETAIN_EVENTS + 2;
+        for i in 0..total / 2 {
+            let id = format!("turn-{i}");
+            db.append(
+                "s",
+                &Event {
+                    seq: i * 2 + 1,
+                    change: Change::Queued {
+                        id: id.clone(),
+                        prompt: "hi".into(),
+                    },
+                },
+            )
+            .await?;
+            db.append(
+                "s",
+                &Event {
+                    seq: i * 2 + 2,
+                    change: Change::Finished {
+                        id,
+                        status: Status::Cancelled,
+                    },
+                },
+            )
+            .await?;
+        }
+        assert!(db.replay("s", 1).await?.is_none());
+        assert_eq!(
+            db.replay("s", 2).await?.unwrap().len() as u64,
+            RETAIN_EVENTS
+        );
+        assert_eq!(db.replay("s", total).await?, Some(vec![]));
+        assert!(db.replay("s", u64::MAX).await?.is_none());
+        let mut rows = db.load("s").await?.turns;
+        assert_eq!(rows.len(), MAX_TURNS);
+        let mut count = rows.len();
+        while let Some(first) = rows.first() {
+            rows = db.history("s", Some(&first.id)).await?;
+            count += rows.len();
+        }
+        assert_eq!(count as u64, total / 2);
+        assert!(db.history("s", Some("missing")).await.is_err());
+        assert_eq!(
+            db.turn("s", "turn-0").await?.unwrap().status,
+            Status::Cancelled
+        );
+        Ok(())
+    }
+}
