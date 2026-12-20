@@ -87,7 +87,12 @@ impl Terminal {
         effort: Option<String>,
         models: Vec<crate::protocol::Model>,
         workspace: Option<crate::protocol::Workspace>,
+        views: bool,
     ) {
+        if !views {
+            self.state.menu.hint =
+                "Older service · detach all terminals and restart xh to enable new controls".into();
+        }
         self.state.model = model;
         self.state.effort = effort;
         self.state.menu.models = models;

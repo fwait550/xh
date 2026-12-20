@@ -61,8 +61,9 @@ async fn follow(
     tx: &mpsc::Sender<Result<Reply>>,
 ) -> Result<()> {
     let mut attempts = 0;
+    let mut details = interactive;
     loop {
-        let mut conn = connect(&profile, &session, cursor, interactive).await?;
+        let mut conn = connect(&profile, &session, cursor, details).await?;
         let mut ready = false;
         loop {
             let result = if ready {
@@ -79,12 +80,21 @@ async fn follow(
                         return Err(error);
                     }
                     attempts += 1;
+                    details = interactive;
                     sleep(Duration::from_millis(100 * attempts)).await;
                     break;
                 }
             };
             match &frame {
                 Reply::Agents { .. } if interactive => (),
+                // A service from before the upgrade rejects the interactive field.
+                // Retry only this read-only subscription, never a submission.
+                Reply::Error { message }
+                    if !ready && details && message == "invalid xh message" =>
+                {
+                    details = false;
+                    break;
+                }
                 Reply::Error { message } => bail!("{message}"),
                 Reply::Closing => return Ok(()),
                 Reply::Snapshot { session: snapshot } if snapshot.id == session => {
@@ -385,10 +395,11 @@ fn apply_frame(
             models,
             effort,
             workspace,
+            views,
             ..
         } => {
             *connected = count;
-            terminal.set_session(model, effort, models, workspace);
+            terminal.set_session(model, effort, models, workspace, views);
             if let Some(choice) = &state.choice {
                 terminal.select(choice);
             }

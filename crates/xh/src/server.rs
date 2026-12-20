@@ -354,6 +354,7 @@ impl Viewer {
             send_reply(
                 io.get_mut(),
                 &Reply::Ready {
+                    views: true,
                     model: self.session.model.clone(),
                     models: self.session.models.clone(),
                     effort: self.session.effort.clone(),

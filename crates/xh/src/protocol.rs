@@ -550,6 +550,8 @@ pub(crate) enum Reply {
         event: Event,
     },
     Ready {
+        #[serde(default)]
+        views: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         models: Vec<Model>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
