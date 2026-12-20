@@ -22,13 +22,13 @@ BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/xh').resolve(s
 
 
 class Terminal:
-    def __init__(self, env, *args, binary=BINARY):
+    def __init__(self, env, *args, binary=BINARY, size=(25, 120)):
         self.fd, self.slave = pty.openpty()
         self.original = termios.tcgetattr(self.slave)
-        termios.tcsetwinsize(self.slave, (25, 120))
+        termios.tcsetwinsize(self.slave, size)
         self.process = subprocess.Popen([binary, *args], env=env, stdin=self.slave,
                                         stdout=self.slave, stderr=self.slave, start_new_session=True)
-        self.screen = Screen(25, 120)
+        self.screen = Screen(*size)
         self.seen = b''
 
     def wait(self, *markers, absent=()):

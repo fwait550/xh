@@ -1,10 +1,11 @@
 //! Reflow changed turns only. Store byte offsets for off-screen rows so a
 //! long answer does not allocate padding and styles for the entire history.
-use super::ThinkingDisplay;
 use super::markdown::Markdown;
 use super::{Line, Tone, sanitize_inline, truncate_line, wrap_plain};
+use super::{ThinkingDisplay, tool_card::ToolDetails};
 use crate::detail::{Detail, Details, Kind};
-use crate::protocol::{Anchor, Snapshot, Status, ToolStatus, ToolStep, Turn, safe_text};
+use crate::protocol::{AgentStep, Anchor, Snapshot, Status, ToolStatus, ToolStep, Turn, safe_text};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Default)]
 pub(super) struct Transcript {
@@ -19,7 +20,8 @@ pub(super) struct Transcript {
     pub(super) expanded: bool,
     dirty: bool,
     changed: std::collections::HashSet<String>,
-    overrides: std::collections::BTreeMap<String, std::collections::BTreeSet<Anchor>>,
+    overrides: BTreeMap<String, BTreeSet<Anchor>>,
+    tool_overrides: BTreeMap<String, BTreeSet<usize>>,
     viewport: Viewport,
 }
 
@@ -46,17 +48,20 @@ impl Transcript {
         }
         self.dirty |= reset;
         for row in rows {
-            if (row.kind == Kind::Thinking
-                && (self.thinking
-                    || self
-                        .overrides
-                        .get(&row.turn)
-                        .is_some_and(|a| a.contains(&row.at))
-                    || self.details.rows.back().is_none_or(|d| {
-                        d.at != row.at || d.turn != row.turn || d.kind != row.kind
-                    })))
-                || (row.kind != Kind::Thinking && self.expanded)
-            {
+            // A folded label does not change for every streamed token. Tool
+            // fields, including a late result on an otherwise unchanged turn,
+            // can affect the collapsed preview as well as the expanded one.
+            let visible = row.kind != Kind::Thinking
+                || self.thinking
+                || self.overrides.contains_key(&row.turn)
+                || (!self.hide_label
+                    && self.details.rows.back().is_none_or(|prev| {
+                        prev.at != row.at
+                            || prev.turn != row.turn
+                            || prev.kind != row.kind
+                            || prev.text.trim().is_empty()
+                    }));
+            if visible {
                 self.changed.insert(row.turn.clone());
             }
             let discarded = self.details.push(row);
@@ -66,27 +71,32 @@ impl Transcript {
     // Enrich only the local picker. A raw command, a file body and the
     // provider's tool arguments never belong in the saved tree.
     pub(super) fn annotate(&self, nodes: &mut [crate::protocol::Node]) {
-        let paths: std::collections::HashMap<_, _> = self
-            .details
-            .rows
-            .iter()
-            .filter_map(|row| {
-                let Kind::Call(index) = row.kind else {
-                    return None;
-                };
-                let args = serde_json::from_str::<serde_json::Value>(&row.text).ok()?;
-                let label = args
-                    .get("path")
-                    .or_else(|| args.get("skill"))
-                    .or_else(|| args.pointer("/agent/name"))?
-                    .as_str()?;
-                Some((format!("{}:t{index}", row.turn), sanitize_inline(label)))
-            })
-            .collect();
+        let mut live: HashMap<String, ToolDetails<'_>> = HashMap::new();
+        for d in &self.details.rows {
+            match d.kind {
+                Kind::Call(i) => {
+                    live.entry(format!("{}:t{i}", d.turn)).or_default().input = Some(&d.text)
+                }
+                Kind::Result(i) => {
+                    live.entry(format!("{}:t{i}", d.turn)).or_default().result = Some(d)
+                }
+                Kind::Thinking => (),
+            }
+        }
         for node in nodes.iter_mut().filter(|node| node.kind == "tool") {
-            if let Some(path) = paths.get(&node.id) {
-                node.label.push_str("  ");
-                node.label.push_str(path);
+            if let Some((name, state)) = node.label.split_once(" · ") {
+                let status = match state {
+                    "done" => ToolStatus::Done,
+                    "failed" => ToolStatus::Failed,
+                    "stopped" => ToolStatus::Stopped,
+                    "running" => ToolStatus::Running,
+                    _ => continue,
+                };
+                node.label = live
+                    .remove(&node.id)
+                    .unwrap_or_default()
+                    .heading(name, status, 256)
+                    .0;
             }
         }
     }
@@ -99,12 +109,11 @@ impl Transcript {
     }
     pub(super) fn toggle(&mut self, thinking: bool) -> bool {
         self.dirty = true;
-        if thinking {
-            self.overrides.clear();
-        }
         let visible = if thinking {
+            self.overrides.clear();
             &mut self.thinking
         } else {
+            self.tool_overrides.clear();
             &mut self.expanded
         };
         *visible = !*visible;
@@ -115,6 +124,7 @@ impl Transcript {
             self.width = width;
             if self.session != session.id {
                 self.overrides.clear();
+                self.tool_overrides.clear();
             }
             self.session.clone_from(&session.id);
             self.turns.clear();
@@ -132,6 +142,8 @@ impl Transcript {
         self.turns.truncate(session.turns.len());
         let inner = width;
         self.overrides
+            .retain(|id, _| session.turns.iter().any(|turn| &turn.id == id));
+        self.tool_overrides
             .retain(|id, _| session.turns.iter().any(|turn| &turn.id == id));
         self.height = 2; // The version and one blank line scroll with the turns.
         for (index, turn) in session.turns.iter().enumerate() {
@@ -188,10 +200,13 @@ impl Transcript {
             return false;
         };
         for block in &self.turns {
-            if let Some((_, Row::Thinking(at))) = block.rows.get(offset) {
-                let overrides = self.overrides.entry(block.id.clone()).or_default();
-                if !overrides.insert(*at) {
-                    overrides.remove(at);
+            if let Some((_, role)) = block.rows.get(offset) {
+                match *role {
+                    Row::Thinking(at) => toggle_one(&mut self.overrides, &block.id, at),
+                    Row::Tool { index, .. } => {
+                        toggle_one(&mut self.tool_overrides, &block.id, index)
+                    }
+                    _ => return false,
                 }
                 self.changed.insert(block.id.clone());
                 return true;
@@ -245,13 +260,26 @@ impl Transcript {
     }
 }
 
+fn toggle_one<T: Copy + Ord>(map: &mut BTreeMap<String, BTreeSet<T>>, turn: &str, key: T) {
+    let set = map.entry(turn.to_owned()).or_default();
+    if !set.insert(key) {
+        set.remove(&key);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Row {
     Prompt,
-    Styled { runs: (u32, u32) },
+    Styled {
+        runs: (u32, u32),
+    },
     Thinking(Anchor),
     Space,
-    Tool(Tone),
+    Tool {
+        index: usize,
+        tone: Tone,
+        split: u32,
+    },
     Status(Tone),
 }
 
@@ -268,13 +296,13 @@ struct Block {
 
 enum Part<'a> {
     Step(&'a ToolStep),
-    Detail(&'a Detail),
+    Thinking(&'a str),
 }
 
 impl Block {
     fn new(turn: &Turn, inner: usize, view: &Transcript) -> Self {
         let details = &view.details;
-        let expanded = view.expanded;
+        let mut calls: BTreeMap<usize, ToolDetails<'_>> = BTreeMap::new();
         let mut block = Self {
             id: turn.id.clone(),
             status: turn.status,
@@ -294,18 +322,13 @@ impl Block {
             parts.push((step.at, 1, Part::Step(step)));
         }
         for detail in details.rows.iter().filter(|d| d.turn == turn.id) {
-            if let Kind::Call(index) | Kind::Result(index) = detail.kind
-                && turn
-                    .tools
-                    .iter()
-                    .any(|step| step.index == index && step.is_worker())
-            {
-                continue;
-            }
-            if (detail.kind == Kind::Thinking && (view.thinking || !view.hide_label))
-                || (detail.kind != Kind::Thinking && expanded)
-            {
-                parts.push((detail.at, 0, Part::Detail(detail)));
+            match detail.kind {
+                Kind::Call(index) => calls.entry(index).or_default().input = Some(&detail.text),
+                Kind::Result(index) => calls.entry(index).or_default().result = Some(detail),
+                Kind::Thinking if view.thinking || !view.hide_label => {
+                    parts.push((detail.at, 0, Part::Thinking(&detail.text)))
+                }
+                Kind::Thinking => (),
             }
         }
         parts.sort_by_key(|(at, rank, _)| (*at, *rank));
@@ -321,58 +344,49 @@ impl Block {
             }
             match part {
                 Part::Step(step) => {
-                    let tone = match step.status {
-                        ToolStatus::Running => Tone::Accent,
-                        ToolStatus::Done => Tone::Tool,
-                        _ => Tone::Warning,
-                    };
-                    block.spacer();
-                    block.push(&truncate_line(&step.to_string(), inner), Row::Tool(tone));
+                    let open = view.expanded
+                        ^ view
+                            .tool_overrides
+                            .get(&turn.id)
+                            .is_some_and(|s| s.contains(&step.index));
+                    block.tool(
+                        step,
+                        calls.remove(&step.index).unwrap_or_default(),
+                        open,
+                        inner,
+                    );
+                    last_thought = None;
                 }
-                Part::Detail(detail) => match detail.kind {
-                    Kind::Thinking => {
-                        if detail.text.trim().is_empty() {
-                            continue;
-                        }
-                        let open = view.thinking
-                            ^ view
-                                .overrides
-                                .get(&turn.id)
-                                .is_some_and(|a| a.contains(&at));
-                        if !open && view.hide_label {
-                            continue;
-                        }
-                        if last_thought != Some(at) {
-                            block.spacer();
-                        } else if matches!(block.rows.last(), Some((_, Row::Space))) {
-                            block.rows.pop();
-                        }
-                        if open {
-                            block.wrap(detail.text.trim(), inner, Row::Thinking(at));
-                        } else if last_thought != Some(at) {
-                            block.push(&truncate_line("Thinking…", inner), Row::Thinking(at));
-                        }
+                Part::Thinking(text) => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let continued =
+                        last_thought.is_some_and(|prev: Anchor| prev.offset == at.offset);
+                    let key = last_thought
+                        .filter(|prev| prev.offset == at.offset)
+                        .unwrap_or(at);
+                    let open = view.thinking
+                        ^ view
+                            .overrides
+                            .get(&turn.id)
+                            .is_some_and(|a| a.contains(&key));
+                    if !open && (view.hide_label || continued) {
+                        continue;
+                    }
+                    if continued && matches!(block.rows.last(), Some((_, Row::Space))) {
+                        block.rows.pop();
+                    } else {
                         block.spacer();
-                        last_thought = Some(at);
                     }
-                    Kind::Call(_) | Kind::Result(_) => {
-                        if matches!(detail.kind, Kind::Call(_)) {
-                            block.wrap(
-                                &format!("Input   {}", detail.text.trim_end_matches('\n')),
-                                inner,
-                                Row::Tool(Tone::ToolDetail),
-                            );
-                        } else {
-                            block
-                                .push(&truncate_line("Result", inner), Row::Tool(Tone::ToolDetail));
-                            block.wrap(
-                                detail.text.trim_end_matches('\n'),
-                                inner,
-                                Row::Tool(Tone::ToolResult),
-                            );
-                        }
+                    if open {
+                        block.wrap(text.trim(), inner, Row::Thinking(key));
+                    } else {
+                        block.push(&truncate_line("Thinking…", inner), Row::Thinking(key));
                     }
-                },
+                    block.spacer();
+                    last_thought = Some(key);
+                }
             }
         }
         block.answer(&turn.output[start..], inner);
@@ -395,6 +409,56 @@ impl Block {
         }
         block
     }
+    fn tool(&mut self, step: &ToolStep, details: ToolDetails<'_>, open: bool, width: usize) {
+        let name = if matches!(step.agent, Some(AgentStep::Delegate)) {
+            "delegate"
+        } else {
+            &step.name
+        };
+        let (heading, split) = details.heading(name, step.status, width);
+        let role = |tone, split| Row::Tool {
+            index: step.index,
+            split: if step.status == ToolStatus::Done {
+                split as u32
+            } else {
+                0
+            },
+            tone: match step.status {
+                ToolStatus::Done => tone,
+                ToolStatus::Running => Tone::ToolPending,
+                ToolStatus::Failed | ToolStatus::Stopped => Tone::ToolError,
+            },
+        };
+        let output = role(Tone::ToolResult, 0);
+        self.spacer();
+        self.push("", output);
+        self.push(&heading, role(Tone::Tool, split));
+        if open {
+            self.push("", output);
+            if let Some(input) = details.input {
+                self.wrap(
+                    &format!("Input   {}", input.trim_end_matches('\n')),
+                    width,
+                    role(Tone::ToolDetail, 0),
+                );
+            }
+            if let Some(result) = details.result {
+                self.push(&truncate_line("Result", width), role(Tone::ToolDetail, 0));
+                self.wrap(result.text.trim_end_matches('\n'), width, output);
+            } else if details.input.is_none() && step.status != ToolStatus::Running {
+                self.push(&truncate_line("Details unavailable", width), output);
+            }
+        } else {
+            let preview = details.summary(name, step.status);
+            if !preview.is_empty() {
+                self.push("", output);
+            }
+            for line in preview {
+                self.push(&truncate_line(&line, width), output);
+            }
+        }
+        self.push("", output);
+    }
     fn spacer(&mut self) {
         if !matches!(self.rows.last(), Some((_, Row::Space))) {
             self.push("", Row::Space);
@@ -414,7 +478,7 @@ impl Block {
         if s.is_empty() {
             return;
         }
-        if matches!(self.rows.last(), Some((_, Row::Prompt | Row::Tool(_)))) {
+        if matches!(self.rows.last(), Some((_, Row::Prompt | Row::Tool { .. }))) {
             self.spacer();
         }
         let mut md = Markdown::default();
@@ -478,9 +542,21 @@ impl Block {
                 }
                 line.push(Tone::Text, &text[previous..]);
             }
-            Row::Tool(tone) => {
-                line.push(tone, text);
-                line.fill(Tone::ToolResult, width);
+            Row::Tool { tone, split, .. } => {
+                if split != 0 {
+                    line.push(tone, &text[..split as usize]);
+                    line.push(Tone::ToolDetail, &text[split as usize..]);
+                } else {
+                    line.push(tone, text);
+                }
+                line.fill(
+                    if matches!(tone, Tone::ToolPending | Tone::ToolError) {
+                        tone
+                    } else {
+                        Tone::ToolResult
+                    },
+                    width,
+                );
             }
             Row::Thinking(_) => line.push(Tone::Thinking, text),
             Row::Space => (),

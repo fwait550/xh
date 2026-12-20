@@ -52,7 +52,7 @@ def check(h):
         a.send('local-draft')
         b.send('start shell\r')
         for view in a, b:
-            view.wait('shell · running')
+            view.wait('shell sleep 60', 'wait · running')
         marker = h.root / 'child.pid'
         end = time.monotonic() + 5
         while not marker.exists() or not marker.stat().st_size:
@@ -62,7 +62,7 @@ def check(h):
         os.kill(pid, 0)
         a.send('\x03')
         for view in a, b:
-            view.wait('shell · stopped', 'Cancelled', absent=('shell · running',))
+            view.wait('shell sleep 60', 'wait · stopped', 'Cancelled', absent=(' · running',))
         assert '  local-draft' in a.screen.text() and 'local-draft' not in b.screen.text()
         while True:
             try:

@@ -41,19 +41,20 @@ def stream(self):
 
 def check(h):
     sid = h.run('new', '--tools', 'full')['session']
-    view = Terminal(h.env, 'attach', sid)
+    view = Terminal(h.env, 'attach', sid, size=(38, 120))
     try:
         view.wait('────')
         view.send('inspect\r')
         view.wait('after-call', absent=('Working',))
         view.send('\x14\x0f')
-        view.wait('thought-B', 'result-marker')
+        view.wait('thought-B', 'result-marker', 'stdout:')
         text = view.screen.text()
         ordered(text, 'initial-message', 'thought-A', 'before-call', 'shell', 'result-marker', 'thought-B', 'after-call')
         assert '●' not in text and '╰─' not in text
         assert all(v not in text.splitlines()[-1] for v in ('Ctrl+T', 'Ctrl+O', '/ commands'))
         view.send('\x14\x0f')
-        view.wait('after-call', absent=('thought-A', 'thought-B', 'result-marker'))
+        view.wait('after-call', 'shell printf result-marker', absent=('thought-A', 'thought-B', 'stdout:'))
+        assert view.screen.text().count('result-marker') == 2
         ordered(view.screen.text(), 'before-call', 'shell', 'after-call')
         view.detach()
     finally:

@@ -29,7 +29,7 @@ def check(h):
     try:
         v.wait('last reply')
         assert jump(tool['id'], graph['seq'])['type'] == 'navigated'
-        v.wait('read · done', absent=('last reply', 'reply to discard'))
+        v.wait('read sample', absent=('last reply', 'reply to discard'))
         assert jump(graph['active'], graph['seq'])['type'] == 'error'
         h.script = ['different reply']
         h.run('ask', '--session', sid, '--request-id', 'delta', 'branch question')
@@ -47,7 +47,7 @@ def check(h):
         v.send('/tree\rbeta question\r')
         v.wait('  beta question', 'first reply', absent=('last reply', 'Session tree'))
         v.send('\x15/tree\rread\r')
-        v.wait('read · done', '────', absent=('Session tree', 'last reply'))
+        v.wait('read sample', '────', absent=('Session tree', 'last reply'))
         v.detach()
     finally:
         v.close()
@@ -66,7 +66,7 @@ def multiple_tools(h):
     for name in ('first', 'second'):
         (h.root / name).write_text(f'result-{name}')
     h.script = [[('read', {'path': name}) for name in ('first', 'second')], 'old-answer', 'new-answer']
-    v = Terminal(h.env, 'attach', sid)
+    v = Terminal(h.env, 'attach', sid, size=(36, 120))
     try:
         v.wait('────')
         v.send('inspect\r')

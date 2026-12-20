@@ -34,10 +34,11 @@ def check(h):
     h.script = respond
     sid = h.run('new', '--tools', 'read')['session']
     h.run('ask', '--session', sid, 'start')
-    a, b = (Terminal(h.env, 'attach', sid) for _ in range(2))
+    a, b = (Terminal(h.env, 'attach', sid, size=(54, 120)) for _ in range(2))
     try:
         for v in a, b:
-            v.wait('main-only', MODEL, absent=('worker-history',))
+            v.wait('main-only', MODEL, 'agent reader · message', 'agent reader · wait',
+                   absent=('worker-history', 'private task', '· done'))
         a.send('/agent reader inspect\r')
         assert started.wait(5)
         b.send('\x1b[Z')
@@ -47,7 +48,7 @@ def check(h):
         a.wait('Agents', 'main', 'reader', 'running')
         before = len(a.seen)
         a.send('\x1b[B')
-        a.wait('worker-history', 'inspect', 'read · done', absent=('main-only', 'main-draft'))
+        a.wait('worker-history', 'inspect', 'read notes.txt', absent=('main-only', 'main-draft'))
         update = a.seen[before:]
         code = re.findall(rb'\x1b\[([0-9;]+)mpersistent', update)[-1]
         assert update.count(b'\x1b[' + code + b'm' + '─'.encode()) >= 2
@@ -81,9 +82,9 @@ def check(h):
         a.close()
         b.close()
     h.run('server', 'stop')
-    a = Terminal(h.env, 'attach', sid)
+    a = Terminal(h.env, 'attach', sid, size=(42, 120))
     try:
-        a.wait('main-only')
+        a.wait('main-only', 'received follow-up', absent=('notes.txt', '· done'))
         a.send('/agents\r\x1b[B')
         a.wait('worker-history', 'received follow-up', absent=('main-only',))
         a.send('\x18')

@@ -14,9 +14,9 @@ def check(h):
         b.wait('────')
         h.script = [[('read', {'path': 'notes.txt'})], 'final-answer']
         a.send('inspect\r')
-        hidden = (PRIVATE, 'notes.txt', 'tool-output-marker')
+        hidden = (PRIVATE, 'tool-output-marker')
         for v in a, b:
-            v.wait('final-answer', 'read', absent=('Working', *hidden))
+            v.wait('final-answer', 'read notes.txt', absent=('Working', *hidden))
         a.send('draft-a\x14')
         a.wait('draft-a', PRIVATE, 'final-answer', absent=('tool-output-marker',))
         a.send('\x0f')
@@ -37,9 +37,10 @@ def check(h):
         finally:
             c.close()
         b.detach()
-        assert all(s not in json.dumps(h.run('history', sid)) for s in hidden)
+        private = (*hidden, 'notes.txt')
+        assert all(s not in json.dumps(h.run('history', sid)) for s in private)
         for db in h.profile.glob('sessions.sqlite3*'):
-            assert all(s.encode() not in db.read_bytes() for s in hidden)
+            assert all(s.encode() not in db.read_bytes() for s in private)
         print('PASS: independent Ctrl+T / Ctrl+O, sanitized details, reattach, history privacy')
     finally:
         a.close()

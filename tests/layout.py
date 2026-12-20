@@ -77,7 +77,7 @@ def check(h):
     (h.root / 'notes.txt').write_text('notes-body\n')
     (h.root / 'other.txt').write_text('other-body\n')
     sid = h.run('new', '--tools', 'read')['session']
-    view = Terminal(h.env, 'attach', sid)
+    view = Terminal(h.env, 'attach', sid, size=(34, 120))
     try:
         view.wait(MODEL, '────')
         check_padding(view, 2)
@@ -85,8 +85,8 @@ def check(h):
         view.wait('draft')
         assert '›' not in view.screen.text() and col_of(view, 'draft') == 2
         view.send('\x15inspect\r')
-        view.wait('Name', 'Value', 'alpha', 'beta', 'Thinking', 'read', 'done',
-                  absent=('Working', 'Running'))
+        view.wait('Name', 'Value', 'alpha', 'beta', 'Thinking', 'read notes.txt', 'read other.txt',
+                  absent=('Working', 'Running', '· done', 'notes-body', 'other-body'))
         lines = view.screen.text().splitlines()
         assert '┃' not in '\n'.join(lines) and '›' not in '\n'.join(lines), lines
         assert col_of(view, 'inspect') == 2
@@ -94,14 +94,15 @@ def check(h):
         assert any('alpha' in line and 'beta' in line for line in lines), lines
 
         thinking = [i for i, line in enumerate(lines) if 'Thinking' in line]
-        tools = [i for i, line in enumerate(lines) if 'read' in line and 'done' in line]
+        tools = [i for i, line in enumerate(lines) if 'read ' in line and '.txt' in line]
         assert len(thinking) == 2 and len(tools) == 2, (thinking, tools, lines)
         assert thinking[0] < tools[0] < tools[1] < thinking[1], (thinking, tools, lines)
         for index in thinking + tools:
             assert index > 0 and index + 1 < len(lines), (index, lines)
             assert not lines[index - 1].strip(), (index, lines)
             assert not lines[index + 1].strip(), (index, lines)
-        assert tools[1] == tools[0] + 2, (tools, lines)
+        # One background row on each side of the title, plus the gap between calls.
+        assert tools[1] == tools[0] + 4, (tools, lines)
 
         # One click folds one Thinking section; the other stays unchanged.
         click_thinking(view, 0, 'thought-one')

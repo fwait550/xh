@@ -5,6 +5,7 @@ mod markdown;
 mod menu;
 mod picker;
 mod text;
+mod tool_card;
 mod transcript;
 mod tree;
 
