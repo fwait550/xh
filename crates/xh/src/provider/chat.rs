@@ -162,6 +162,8 @@ impl Remote {
             model: &'a str,
             messages: Vec<Message>,
             stream: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reasoning_effort: Option<&'a str>,
         }
         let mut request = self
             .client
@@ -171,6 +173,7 @@ impl Remote {
                 model: &self.route.model,
                 messages,
                 stream: true,
+                reasoning_effort: self.effort.as_deref(),
             });
         if let Some(key) = &self.auth {
             request = request.header(AUTHORIZATION, key.clone());

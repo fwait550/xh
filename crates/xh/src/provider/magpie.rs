@@ -1,0 +1,82 @@
+//! Read only the named connection from fx. Its active model, project overrides,
+//! permissions and other provider settings do not control an xh session.
+use super::Config;
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{env, fs, os::unix::fs::MetadataExt, path::PathBuf};
+
+pub(crate) const MODEL: &str = "group/deepseek-flash";
+pub(crate) const EFFORT: &str = "persistent";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Reference {
+    source: Source,
+    fx_home: Option<PathBuf>,
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+enum Source {
+    #[serde(rename = "fx")]
+    Fx,
+}
+
+impl Reference {
+    pub(super) fn load(self) -> Result<Config> {
+        let Source::Fx = self.source;
+        ensure!(
+            self.model.as_deref().is_none_or(|name| name == MODEL),
+            "fx Magpie requires {MODEL}"
+        );
+        let dir = self
+            .fx_home
+            .or_else(|| env::var_os("FX_HOME").map(PathBuf::from))
+            .or_else(|| env::home_dir().map(|h| h.join(".fx")))
+            .context("set provider.fx_home to the fx profile directory")?;
+        ensure!(dir.is_absolute(), "provider.fx_home must be absolute");
+        let path = dir.join("settings.json");
+        let meta = path
+            .symlink_metadata()
+            .context("cannot locate fx settings.json, check provider.fx_home")?;
+        ensure!(
+            meta.is_file()
+                && meta.uid() == rustix::process::geteuid().as_raw()
+                && meta.mode() & 0o022 == 0
+                && meta.len() <= 4 * 1024 * 1024,
+            "fx settings.json must be a trusted user-owned file"
+        );
+        let profile: Value = serde_json::from_slice(&fs::read(path)?)
+            .map_err(|_| anyhow::anyhow!("invalid fx settings.json"))?;
+        let provider = &profile["providers"]["magpie"];
+        ensure!(
+            provider["protocol"] == "openai-chat-completions",
+            "configure the magpie Chat Completions provider in fx"
+        );
+        ensure!(
+            provider["auth"]["type"] == "none",
+            "expected the local Magpie gateway with auth type none"
+        );
+        let metadata = &provider["model_metadata"][MODEL];
+        ensure!(
+            metadata["reasoning_efforts"][EFFORT]["reasoning_effort"] == EFFORT,
+            "fx Magpie does not advertise {MODEL} with {EFFORT} effort"
+        );
+        let base = provider["base_url"]
+            .as_str()
+            .context("missing fx Magpie base URL")?;
+        let url =
+            reqwest::Url::parse(base).map_err(|_| anyhow::anyhow!("invalid Magpie base URL"))?;
+        ensure!(
+            matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")),
+            "expected a local fx Magpie gateway"
+        );
+        Ok(Config {
+            base_url: base.into(),
+            model: MODEL.into(),
+            api_key_env: None,
+            reasoning_effort: Some(EFFORT.into()),
+        })
+    }
+}

@@ -1,6 +1,7 @@
 //! A profile selects one OpenAI-compatible endpoint. Only the daemon owns the
 //! HTTP client. The persisted route and socket messages contain no credentials.
 mod chat;
+mod magpie;
 mod sse;
 
 use crate::protocol::{Route, Turn};
@@ -13,7 +14,14 @@ use tokio::{process::Command, sync::mpsc};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    provider: Config,
+    provider: Source,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Source {
+    Fx(magpie::Reference),
+    Direct(Config),
 }
 
 #[derive(Deserialize)]
@@ -22,6 +30,7 @@ struct Config {
     base_url: String,
     model: String,
     api_key_env: Option<String>,
+    reasoning_effort: Option<String>,
 }
 
 impl Config {
@@ -63,6 +72,16 @@ impl Config {
                 "provider.api_key_env must name an environment variable"
             );
         }
+        if let Some(effort) = &self.reasoning_effort {
+            ensure!(
+                !effort.is_empty()
+                    && effort.len() <= 32
+                    && effort
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+                "invalid provider.reasoning_effort"
+            );
+        }
         Ok(Route {
             endpoint: format!("{}/chat/completions", url.as_str().trim_end_matches('/')),
             model: self.model.clone(),
@@ -70,7 +89,7 @@ impl Config {
     }
 }
 
-fn settings(dir: &Path) -> Result<Option<Settings>> {
+fn settings(dir: &Path) -> Result<Option<Config>> {
     let path = dir.join("settings.json");
     let data = match fs::read(path) {
         Ok(data) => data,
@@ -78,11 +97,15 @@ fn settings(dir: &Path) -> Result<Option<Settings>> {
         Err(e) => return Err(e).context("cannot read xh settings.json"),
     };
     // Do not include a malformed field's contents in startup diagnostics.
-    serde_json::from_slice(&data).map(Some).map_err(|_| anyhow::anyhow!("invalid settings.json, expected provider.base_url, provider.model and optional provider.api_key_env"))
+    let settings:Settings=serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid settings.json, expected provider.source = fx or provider.base_url and provider.model"))?;
+    match settings.provider {
+        Source::Fx(reference) => reference.load().map(Some),
+        Source::Direct(config) => Ok(Some(config)),
+    }
 }
 
 pub(crate) fn expected_route(dir: &Path) -> Result<Option<Route>> {
-    settings(dir)?.map(|s| s.provider.route()).transpose()
+    settings(dir)?.map(|s| s.route()).transpose()
 }
 
 // Never copy the shell environment wholesale or use a configured name as
@@ -90,13 +113,18 @@ pub(crate) fn expected_route(dir: &Path) -> Result<Option<Route>> {
 const CHILD_ROUTE: &str = "XH_SERVER_ROUTE";
 const CHILD_KEY: &str = "XH_SERVER_CREDENTIAL";
 
-fn resolve(dir: &Path) -> Result<Option<(Route, Option<String>)>> {
+#[derive(serde::Serialize, Deserialize)]
+struct Connection {
+    route: Route,
+    effort: Option<String>,
+}
+
+fn resolve(dir: &Path) -> Result<Option<(Connection, Option<String>)>> {
     let Some(settings) = settings(dir)? else {
         return Ok(None);
     };
-    let route = settings.provider.route()?;
+    let route = settings.route()?;
     let key = settings
-        .provider
         .api_key_env
         .map(|name| {
             let value = env::var(&name)
@@ -110,7 +138,13 @@ fn resolve(dir: &Path) -> Result<Option<(Route, Option<String>)>> {
             Ok::<_, anyhow::Error>(value)
         })
         .transpose()?;
-    Ok(Some((route, key)))
+    Ok(Some((
+        Connection {
+            route,
+            effort: settings.reasoning_effort,
+        },
+        key,
+    )))
 }
 
 pub(crate) fn configure_child(dir: &Path, cmd: &mut Command) -> Result<()> {
@@ -127,6 +161,7 @@ struct Remote {
     client: Client,
     route: Route,
     auth: Option<HeaderValue>,
+    effort: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -137,13 +172,13 @@ impl Provider {
         let config = if detached {
             env::var(CHILD_ROUTE)
                 .ok()
-                .map(|json| serde_json::from_str::<Route>(&json))
+                .map(|json| serde_json::from_str::<Connection>(&json))
                 .transpose()?
                 .map(|route| (route, env::var(CHILD_KEY).ok()))
         } else {
             resolve(dir)?
         };
-        let Some((route, key)) = config else {
+        let Some((Connection { route, effort }, key)) = config else {
             return Ok(Self::default());
         };
         let auth = key
@@ -166,6 +201,7 @@ impl Provider {
             client,
             route,
             auth,
+            effort,
         }))))
     }
 
@@ -270,6 +306,7 @@ mod tests {
                 base_url: url.into(),
                 model: "example".into(),
                 api_key_env: None,
+                reasoning_effort: None,
             }
             .route()
         };
