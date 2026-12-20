@@ -1,6 +1,6 @@
 use crate::{
-    protocol::{Change, Reply, Request, safe_text},
-    transport::{self, Connection, Profile},
+    protocol::{Change, Reply, Request, Turn, safe_text},
+    transport::{self, Connection, Profile, rpc},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -11,6 +11,26 @@ use tokio::{
     sync::mpsc,
     time::{sleep, timeout},
 };
+
+pub(crate) async fn submit(
+    profile: &Profile,
+    session: &str,
+    id: &str,
+    prompt: String,
+) -> Result<Turn> {
+    let request = Request::Submit {
+        session: session.into(),
+        id: id.into(),
+        prompt,
+    };
+    let Reply::Turn { turn, .. } = rpc(profile, request, true)
+        .await
+        .with_context(|| format!("session {session}, request {id}"))?
+    else {
+        bail!("expected a turn")
+    };
+    Ok(turn)
+}
 
 async fn connect(profile: &Profile, session: &str, after: Option<u64>) -> Result<Connection> {
     let request = Request::Watch {
@@ -96,6 +116,37 @@ fn watch(profile: &Profile, session: &str, after: Option<u64>) -> mpsc::Receiver
         }
     });
     rx
+}
+
+pub(crate) async fn wait_for_turn(profile: &Profile, session: &str, id: &str) -> Result<Turn> {
+    let mut rx = watch(profile, session, None);
+    while let Some(frame) = rx.recv().await {
+        match frame? {
+            Reply::Snapshot { session: view } => {
+                if let Some(turn) = view.turns.into_iter().find(|t| t.id == id) {
+                    if turn.status.is_finished() {
+                        return Ok(turn);
+                    }
+                    continue;
+                }
+            }
+            Reply::Event { event, .. } => match event.change {
+                Change::Finished { id: done, .. } if done == id => {}
+                _ => continue,
+            },
+            _ => continue,
+        }
+        let req = Request::Get {
+            session: session.into(),
+            id: id.into(),
+        };
+        if let Reply::Turn { turn, .. } = rpc(profile, req, true).await?
+            && turn.status.is_finished()
+        {
+            return Ok(turn);
+        }
+    }
+    bail!("service stopped while waiting for turn {id}")
 }
 
 pub(crate) async fn attach(

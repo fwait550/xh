@@ -5,9 +5,9 @@ mod session;
 mod store;
 mod transport;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
-use protocol::{Reply, Request, safe_text};
+use protocol::{Reply, Request, Status, safe_text, validate_prompt};
 use std::{
     io::{self, Write},
     process::ExitCode,
@@ -19,7 +19,7 @@ use uuid::Uuid;
 #[command(
     name = "xh",
     version,
-    about = "X Harness — local session service",
+    about = "X Harness — shared terminal sessions with a simulated agent",
     after_help = "Set XH_HOME to an absolute private directory to isolate another profile."
 )]
 struct Cli {
@@ -48,6 +48,25 @@ enum Command {
     },
     /// List sessions, including live connections and queued work.
     Sessions,
+    /// Submit a prompt to the local simulator and wait for its answer.
+    Ask {
+        prompt: String,
+        /// Add work to a session. Omit to create a session.
+        #[arg(short, long)]
+        session: Option<String>,
+        /// Reuse the same ID and prompt to retrieve an earlier submission safely.
+        #[arg(long, requires = "session")]
+        request_id: Option<String>,
+        /// Return the turn ID immediately after durable acceptance.
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Cancel a specific turn or the currently running turn.
+    Cancel {
+        session: String,
+        #[arg(long)]
+        turn: Option<String>,
+    },
     /// Read a page of turns, in chronological order.
     History {
         session: String,
@@ -169,6 +188,74 @@ async fn execute(cli: Cli, profile: Profile) -> Result<()> {
             return client::attach(&profile, session, None, json).await;
         }
         Command::Resume { session: None } => rpc(&profile, Request::List, true).await?,
+        Command::Ask {
+            session,
+            prompt,
+            request_id,
+            detach,
+        } => {
+            validate_prompt(&prompt)?;
+            let session = match session {
+                Some(id) => id,
+                None => {
+                    let title: String = prompt
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(60)
+                        .collect();
+                    create(
+                        &profile,
+                        if title.is_empty() {
+                            "New session".into()
+                        } else {
+                            title
+                        },
+                    )
+                    .await?
+                }
+            };
+            let id = request_id.unwrap_or_else(new_id);
+            let turn = client::submit(&profile, &session, &id, prompt).await?;
+            let turn = if detach || turn.status.is_finished() {
+                turn
+            } else {
+                client::wait_for_turn(&profile, &session, &id).await?
+            };
+            let failed = turn.status != Status::Completed && !detach;
+            let reply = Reply::Turn { session, turn };
+            if !json
+                && !detach
+                && let Reply::Turn { session, turn } = &reply
+            {
+                writeln!(io::stdout().lock(), "{}", safe_text(&turn.output))?;
+                eprintln!("session {session} · turn {} · {}", turn.id, turn.status);
+            } else {
+                print_reply(&reply, json)?;
+            }
+            ensure!(!failed, "turn did not complete");
+            return Ok(());
+        }
+        Command::Cancel { session, turn } => {
+            let id = match turn {
+                Some(id) => id,
+                None => {
+                    let Reply::Sessions { sessions } = rpc(&profile, Request::List, true).await?
+                    else {
+                        bail!("expected sessions")
+                    };
+                    sessions
+                        .into_iter()
+                        .find(|s| s.id == session)
+                        .context("session not found")?
+                        .running
+                        .context("no running turn")?
+                }
+            };
+            rpc(&profile, Request::Cancel { session, id }, true).await?
+        }
     };
     print_reply(&reply, json)
 }
@@ -212,6 +299,11 @@ fn print_reply(reply: &Reply, json: bool) -> Result<()> {
                     )?;
                 }
             }
+            Reply::Turn { session, turn } => writeln!(
+                out,
+                "session {session} · turn {} · {}",
+                turn.id, turn.status
+            )?,
             Reply::History { turns, .. } => {
                 for t in turns {
                     writeln!(
