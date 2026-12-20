@@ -1,5 +1,4 @@
-//! Workspace-relative operations. Walk directory descriptors with NOFOLLOW
-//! so a symlink cannot redirect a checked path between lookup and opening.
+//! Resolve each workspace component against a directory descriptor without following links.
 use super::function;
 use crate::protocol::Workspace;
 use anyhow::{Context, Result, bail, ensure};
@@ -18,42 +17,42 @@ use uuid::Uuid;
 const MAX_FILE: u64 = 1024 * 1024;
 const MAX_TEXT: usize = 48 * 1024;
 const MAX_ENTRIES: usize = 4000;
+const MAX_LINES: usize = 200;
 
-pub(super) fn definitions(write: bool) -> Vec<Value> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Output {
+    Text(String),
+    Image { mime: &'static str, bytes: Vec<u8> },
+}
+
+pub(super) fn definitions(write: bool, delegate: bool, skills: bool) -> Vec<Value> {
     let path = json!({"type":"string","description":"Workspace-relative path"});
-    let text = json!({"type":"string"});
-    let mut tools = vec![
-        function(
-            "read_file",
-            "Read a UTF-8 file with line numbers. Line numbers start at 1. Up to 200 lines per call.",
-            json!({"path":path,"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
-            &["path"],
-        ),
-        function(
-            "list_files",
-            "List files recursively below a relative directory, default .",
-            json!({"path":path}),
-            &[],
-        ),
-        function(
-            "grep_files",
-            "Search a file or directory for a literal string. Returns path, line number and text.",
-            json!({"path":path,"pattern":text}),
-            &["pattern"],
-        ),
-    ];
+    let mut properties = json!({"path":path,"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}});
+    let mut description = String::from(
+        "Read a file, an image (PNG/JPEG/GIF/WebP), or a directory listing with path. Use . for the project root. Lines start at 1. Up to 200 per call.",
+    );
+    if skills {
+        properties["skill"] = json!({"type":"string","description":"Name of a listed skill"});
+        description.push_str(" Or supply skill instead of path to load instructions.");
+    }
+    if delegate {
+        properties["agent"] = json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
+            "action":{"type":"string","enum":["message","wait","status","stop","close"]},
+            "name":{"type":"string"},"message":{"type":"string"},"profile":{"type":"string"}}});
+        description.push_str(" Or use agent instead of path to delegate a read-only investigation. agent={action:message,name,message} starts or queues work for a named DeepSeek agent and returns immediately. Choose profile at creation. Reports arrive automatically. wait waits for any or a named report. status lists agents. stop cancels work. close forgets a named agent.");
+    }
+    let mut tools = vec![function(
+        "read",
+        &description,
+        properties,
+        if delegate || skills { &[] } else { &["path"] },
+    )];
     if write {
         tools.push(function(
-            "write_file",
+            "write",
             "Create or replace a UTF-8 file, creating missing parent directories.",
-            json!({"path":path,"content":text}),
+            json!({"path":path,"content":{"type":"string"}}),
             &["path", "content"],
-        ));
-        tools.push(function(
-            "edit_file",
-            "Replace exactly one unique literal occurrence in an existing UTF-8 file.",
-            json!({"path":path,"old_string":text,"new_string":text}),
-            &["path", "old_string", "new_string"],
         ));
     }
     tools
@@ -67,26 +66,14 @@ pub(super) fn definitions(write: bool) -> Vec<Value> {
     deny_unknown_fields
 )]
 enum Request {
-    ReadFile {
+    Read {
         path: String,
         start_line: Option<usize>,
         end_line: Option<usize>,
     },
-    WriteFile {
+    Write {
         path: String,
         content: String,
-    },
-    EditFile {
-        path: String,
-        old_string: String,
-        new_string: String,
-    },
-    ListFiles {
-        path: Option<String>,
-    },
-    GrepFiles {
-        path: Option<String>,
-        pattern: String,
     },
 }
 
@@ -150,19 +137,95 @@ pub(super) fn open(parent: &File, name: &str, directory: bool) -> Result<File> {
     Ok(f)
 }
 
-fn text(file: &File) -> Result<String> {
+fn bytes(file: &File) -> Result<Vec<u8>> {
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= MAX_FILE,
-        "expected a regular text file up to 1 MiB"
+        "expected a regular file up to 1 MiB"
     );
-    let mut data = String::new();
-    file.take(MAX_FILE + 1).read_to_string(&mut data)?;
-    ensure!(
-        data.len() <= MAX_FILE as usize && !data.contains('\0'),
-        "oversized or binary file"
-    );
+    let mut data = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= MAX_FILE, "file exceeds 1 MiB");
     Ok(data)
+}
+
+fn image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn range(start: Option<usize>, end: Option<usize>) -> Result<(usize, usize)> {
+    let start = start.unwrap_or(1);
+    let end = end.unwrap_or(usize::MAX);
+    ensure!(start > 0 && start <= end, "invalid line range");
+    Ok((start, end))
+}
+
+fn page<'a>(lines: impl Iterator<Item = &'a str>, start: usize, end: usize) -> Result<String> {
+    let mut out = String::new();
+    for (offset, line) in lines.skip(start - 1).take(end - start + 1).enumerate() {
+        if offset >= MAX_LINES || out.len() >= MAX_TEXT {
+            out.push_str("[more lines available]\n");
+            break;
+        }
+        let end = line.floor_char_boundary(MAX_TEXT.saturating_sub(out.len()));
+        writeln!(out, "{}\t{}", start + offset, &line[..end])?;
+        if end < line.len() {
+            out.push_str("[line truncated]\n");
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn read(file: &File, directory: bool, start: usize, end: usize) -> Result<Output> {
+    if directory {
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        for (i, entry) in Dir::read_from(file)?.enumerate() {
+            if i >= MAX_ENTRIES {
+                truncated = true;
+                break;
+            }
+            let entry = entry?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if matches!(name, "." | "..") || !allowed(name) {
+                continue;
+            }
+            let Ok(stat) = fs::statat(file, name, AtFlags::SYMLINK_NOFOLLOW) else {
+                continue;
+            };
+            match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Directory => entries.push(format!("{name}/")),
+                FileType::RegularFile if stat.st_nlink == 1 => entries.push(name.to_owned()),
+                _ => (),
+            }
+        }
+        entries.sort_unstable();
+        let mut out = page(entries.iter().map(String::as_str), start, end)?;
+        if truncated {
+            out.push_str("[directory truncated]\n");
+        }
+        return Ok(Output::Text(out));
+    }
+    let data = bytes(file)?;
+    if let Some(mime) = image_mime(&data) {
+        return Ok(Output::Image { mime, bytes: data });
+    }
+    ensure!(!data.contains(&0), "binary file");
+    let text = String::from_utf8(data).context("file must be UTF-8")?;
+    Ok(Output::Text(page(text.lines(), start, end)?))
 }
 
 fn write(
@@ -212,87 +275,6 @@ fn write(
     Ok(format!("Wrote {} bytes", content.len()))
 }
 
-#[derive(Default)]
-struct Search {
-    visited: usize,
-    files: usize,
-    hits: usize,
-    output: String,
-    truncated: bool,
-}
-impl Search {
-    fn visit(
-        &mut self,
-        file: &File,
-        path: &str,
-        pattern: Option<&str>,
-        depth: usize,
-    ) -> Result<()> {
-        if file.metadata()?.is_file() {
-            self.files += 1;
-            if let Some(needle) = pattern {
-                if let Ok(contents) = text(file) {
-                    for (i, line) in contents.lines().enumerate() {
-                        if line.contains(needle) {
-                            self.hits += 1;
-                            writeln!(
-                                self.output,
-                                "{path}:{}:{}",
-                                i + 1,
-                                &line[..line.floor_char_boundary(2048)]
-                            )?;
-                            if self.hits >= 200 || self.output.len() >= MAX_TEXT {
-                                self.truncated = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            } else {
-                writeln!(self.output, "{path}")?;
-            }
-            return Ok(());
-        }
-        if depth >= 20 {
-            self.truncated = true;
-            return Ok(());
-        }
-        let mut entries = Vec::new();
-        for entry in Dir::read_from(file)? {
-            if self.visited >= MAX_ENTRIES {
-                self.truncated = true;
-                break;
-            }
-            self.visited += 1;
-            let entry = entry?;
-            let Ok(name) = entry.file_name().to_str() else {
-                continue;
-            };
-            if !matches!(name, "." | ".." | "target" | "node_modules" | "__pycache__")
-                && allowed(name)
-            {
-                entries.push(name.to_owned());
-            }
-        }
-        entries.sort_unstable();
-        for name in entries {
-            if self.files >= 500 || self.hits >= 200 || self.output.len() >= MAX_TEXT {
-                self.truncated = true;
-                break;
-            }
-            if let Ok(child) = open(file, &name, false) {
-                let next = if path.is_empty() {
-                    name
-                } else {
-                    format!("{path}/{name}")
-                };
-                self.visit(&child, &next, pattern, depth + 1)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 // Closing the descriptor need not release flock immediately: a concurrent
 // fork may hold a duplicate until exec. Unlock the open file description.
 struct EditLock<'a>(&'a File);
@@ -308,22 +290,18 @@ impl Drop for EditLock<'_> {
     }
 }
 
-pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<String> {
+pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output> {
     let request: Request = serde_json::from_value(json!({"name":name,"args":args}))
         .context("invalid file tool arguments")?;
     let path = match &request {
-        Request::ReadFile { path, .. }
-        | Request::EditFile { path, .. }
-        | Request::WriteFile { path, .. } => path.as_str(),
-        Request::ListFiles { path } | Request::GrepFiles { path, .. } => {
-            path.as_deref().unwrap_or(".")
-        }
+        Request::Read { path, .. } | Request::Write { path, .. } => path.as_str(),
     };
     let mut parts = components(path)?;
     let leaf = parts.pop();
+    let write_mode = matches!(request, Request::Write { .. });
     let mut dir = ws.open_root()?;
     for part in &parts {
-        if matches!(request, Request::WriteFile { .. }) {
+        if write_mode {
             match fs::mkdirat(&dir, *part, Mode::from_raw_mode(0o755)) {
                 Ok(()) | Err(rustix::io::Errno::EXIST) => (),
                 Err(e) => return Err(e.into()),
@@ -331,97 +309,71 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<String>
         }
         dir = open(&dir, part, true)?;
     }
-    let _lock = matches!(
-        request,
-        Request::WriteFile { .. } | Request::EditFile { .. }
-    )
-    .then(|| EditLock::acquire(&dir))
-    .transpose()?;
-    let Some(leaf) = leaf else {
-        ensure!(
-            matches!(
-                request,
-                Request::ListFiles { .. } | Request::GrepFiles { .. }
-            ),
-            "file path required"
-        );
-        return search(&dir, "", &request);
-    };
-    if let Request::WriteFile { content, .. } = &request {
-        let previous = match fs::statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(rustix::io::Errno::NOENT) => None,
-            Err(e) => return Err(e.into()),
-            Ok(_) => Some(open(&dir, leaf, false)?.metadata()?),
-        };
-        return write(&dir, leaf, content, previous);
-    }
-    let file = open(&dir, leaf, false)?;
+
     match &request {
-        Request::ReadFile {
+        Request::Write { content, .. } => {
+            let leaf = leaf.context("file path required")?;
+            let _lock = EditLock::acquire(&dir)?;
+            let previous = match fs::statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => None,
+                Err(e) => return Err(e.into()),
+                Ok(_) => Some(open(&dir, leaf, false)?.metadata()?),
+            };
+            if let Some(meta) = &previous {
+                ensure!(meta.is_file(), "expected an existing regular file");
+            }
+            Ok(Output::Text(write(&dir, leaf, content, previous)?))
+        }
+        Request::Read {
             start_line,
             end_line,
             ..
         } => {
-            let contents = text(&file)?;
-            let start = start_line.unwrap_or(1);
-            let end = end_line.unwrap_or(usize::MAX);
-            ensure!(start > 0 && start <= end, "invalid line range");
-            let mut out = String::new();
-            for (i, line) in contents
-                .lines()
-                .enumerate()
-                .skip(start - 1)
-                .take(end - start + 1)
-            {
-                if i - (start - 1) >= 200 || out.len() >= MAX_TEXT {
-                    out.push_str("[more lines available]\n");
-                    break;
-                }
-                writeln!(out, "{}\t{}", i + 1, line)?;
-            }
-            Ok(out)
+            let (start, end) = range(*start_line, *end_line)?;
+            let file = match leaf {
+                Some(name) => open(&dir, name, false)?,
+                None => dir,
+            };
+            let directory = file.metadata()?.is_dir();
+            read(&file, directory, start, end)
         }
-        Request::EditFile {
-            old_string,
-            new_string,
-            ..
-        } => {
-            ensure!(!old_string.is_empty(), "old_string cannot be empty");
-            let original = file.metadata()?;
-            let data = text(&file)?;
-            let at = data.find(old_string).context("no matching text")?;
-            ensure!(data.rfind(old_string) == Some(at), "match is not unique");
-            let updated = data.replacen(old_string, new_string, 1);
-            write(&dir, leaf, &updated, Some(original))
-        }
-        _ => search(&file, path, &request),
     }
-}
-
-fn search(file: &File, path: &str, request: &Request) -> Result<String> {
-    let pattern = match request {
-        Request::GrepFiles { pattern, .. } => {
-            ensure!(
-                !pattern.is_empty() && pattern.len() <= 1024,
-                "invalid search pattern"
-            );
-            Some(pattern.as_str())
-        }
-        _ => None,
-    };
-    let mut search = Search::default();
-    search.visit(file, path, pattern, 0)?;
-    if search.truncated {
-        search.output.push_str("[search truncated]\n");
-    }
-    Ok(search.output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::ToolMode;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn setup(mode: ToolMode) -> Result<(tempfile::TempDir, Workspace)> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("work");
+        std::fs::create_dir(&root)?;
+        let ws = Workspace::at(root.canonicalize()?, mode)?;
+        Ok((tmp, ws))
+    }
+
+    fn text(output: Output) -> String {
+        match output {
+            Output::Text(text) => text,
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    fn run(ws: &Workspace, name: &str, args: Value) -> Result<Output> {
+        execute(ws, name, args)
+    }
+
+    fn no_temp(dir: &Path) -> Result<bool> {
+        Ok(std::fs::read_dir(dir)?.all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".xh-tmp-")
+        }))
+    }
 
     #[test]
     fn edit_lock_is_released_even_if_a_child_inherits_a_descriptor() -> Result<()> {
@@ -438,40 +390,68 @@ mod tests {
     }
 
     #[test]
-    fn page_search_and_atomic_edits_stay_in_the_workspace() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let root = tmp.path().join("work");
-        std::fs::create_dir(&root)?;
-        let ws = Workspace::at(root.canonicalize()?, ToolMode::Write)?;
-        let run = |name, args| execute(&ws, name, args);
-        run(
-            "write_file",
-            json!({"path":"dir/note","content":"first\n第二行\nlast"}),
-        )?;
-        let page = run(
-            "read_file",
+    fn read_pages_files_and_single_level_directories() -> Result<()> {
+        let (tmp, ws) = setup(ToolMode::Write)?;
+        let root = &ws.root;
+        assert_eq!(
+            run(
+                &ws,
+                "write",
+                json!({"path":"dir/note","content":"first\n第二行\nlast"})
+            )?,
+            Output::Text("Wrote 20 bytes".into())
+        );
+        let page = text(run(
+            &ws,
+            "read",
             json!({"path":"dir/note","start_line":2,"end_line":2}),
-        )?;
-        assert!(page.contains("第二行") && !page.contains("first") && !page.contains("last"));
-        run(
-            "edit_file",
-            json!({"path":"dir/note","old_string":"last","new_string":"first"}),
-        )?;
+        )?);
+        assert_eq!(page, "2\t第二行\n");
+        assert!(run(&ws, "read", json!({"path":"dir/note","start_line":0})).is_err());
         assert!(
             run(
-                "edit_file",
-                json!({"path":"dir/note","old_string":"first","new_string":"x"})
+                &ws,
+                "read",
+                json!({"path":"dir/note","start_line":2,"end_line":1})
             )
             .is_err()
         );
+        let many: String = (1..=201).map(|i| format!("line{i}\n")).collect();
+        run(&ws, "write", json!({"path":"many","content":many}))?;
+        let page = text(run(&ws, "read", json!({"path":"many"}))?);
+        assert!(page.contains("200\tline200"));
+        assert!(!page.contains("line201"));
+        assert!(page.ends_with("[more lines available]\n"));
+
+        std::fs::create_dir_all(root.join("dir/sub"))?;
+        std::fs::write(root.join("dir/a.txt"), "a")?;
+        std::fs::write(root.join("dir/z.txt"), "z")?;
+        std::fs::write(root.join("dir/sub/deep"), "deep")?;
         assert_eq!(
-            run("grep_files", json!({"pattern":"first"}))?
-                .lines()
-                .count(),
-            2
+            text(run(&ws, "read", json!({"path":"dir"}))?),
+            "1\ta.txt\n2\tnote\n3\tsub/\n4\tz.txt\n"
         );
+        assert_eq!(
+            text(run(
+                &ws,
+                "read",
+                json!({"path":"dir/","start_line":3,"end_line":3})
+            )?),
+            "3\tsub/\n"
+        );
+        assert_eq!(
+            text(run(&ws, "read", json!({"path":"."}))?),
+            "1\tdir/\n2\tmany\n"
+        );
+
+        for name in ["list_files", "grep_files", "edit_file"] {
+            assert!(run(&ws, name, json!({})).is_err());
+        }
+        assert!(run(&ws, "read", json!({"path":"dir","extra":1})).is_err());
+
         std::fs::write(root.join(".env"), "hidden")?;
         symlink(tmp.path(), root.join("escape"))?;
+        symlink(root.join("dir/note"), root.join("note_link"))?;
         std::fs::hard_link(root.join(".env"), root.join("link"))?;
         for path in [
             "..",
@@ -479,22 +459,104 @@ mod tests {
             "escape/note",
             ".env",
             ".git/config",
-            "link",
             "./.xh/settings.json",
+            "link",
+            "note_link",
         ] {
-            assert!(run("read_file", json!({"path":path})).is_err());
-            assert!(run("write_file", json!({"path":path,"content":"bad"})).is_err());
+            assert!(run(&ws, "read", json!({"path":path})).is_err());
+            assert!(run(&ws, "write", json!({"path":path,"content":"bad"})).is_err());
         }
+        assert_eq!(
+            text(run(&ws, "read", json!({"path":"."}))?),
+            "1\tdir/\n2\tmany\n"
+        );
         assert!(!tmp.path().join("note").exists());
-        assert_eq!(run("list_files", json!({}))?.trim(), "dir/note");
+        Ok(())
+    }
+
+    #[test]
+    fn read_recognizes_images_and_rejects_binary_or_oversized_files() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Read)?;
+        let root = &ws.root;
+        let cases: [(&str, &[u8], &str); 5] = [
+            ("a.png", b"\x89PNG\r\n\x1a\n\x00\x01", "image/png"),
+            ("b.jpg", b"\xff\xd8\xffrest", "image/jpeg"),
+            ("c.gif", b"GIF87arest", "image/gif"),
+            ("d.gif", b"GIF89arest", "image/gif"),
+            ("e.webp", b"RIFF\x00\x00\x00\x00WEBPrest", "image/webp"),
+        ];
+        for (name, data, mime) in cases {
+            std::fs::write(root.join(name), data)?;
+            match run(&ws, "read", json!({"path":name}))? {
+                Output::Image { mime: got, bytes } => {
+                    assert_eq!(got, mime);
+                    assert_eq!(bytes, data);
+                }
+                other => panic!("expected image, got {other:?}"),
+            }
+        }
+        let mut big = vec![b'x'; MAX_FILE as usize + 1];
+        big[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        std::fs::write(root.join("big.png"), big)?;
+        assert!(run(&ws, "read", json!({"path":"big.png"})).is_err());
+        std::fs::write(root.join("binary"), [0u8, 1, 2])?;
+        assert!(run(&ws, "read", json!({"path":"binary"})).is_err());
+        std::fs::write(root.join("latin1"), [0xff, 0xfe])?;
+        assert!(run(&ws, "read", json!({"path":"latin1"})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn write_is_atomic_preserves_mode_and_rejects_concurrent_changes() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Write)?;
+        let root = &ws.root;
+        assert_eq!(
+            run(&ws, "write", json!({"path":"dir/note","content":"first"}))?,
+            Output::Text("Wrote 5 bytes".into())
+        );
+        assert_eq!(std::fs::read_to_string(root.join("dir/note"))?, "first");
+        assert!(no_temp(&root.join("dir"))?);
+        std::fs::set_permissions(
+            root.join("dir/note"),
+            std::fs::Permissions::from_mode(0o640),
+        )?;
+        run(&ws, "write", json!({"path":"dir/note","content":"second"}))?;
+        assert_eq!(std::fs::read_to_string(root.join("dir/note"))?, "second");
+        assert_eq!(
+            std::fs::metadata(root.join("dir/note"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        assert!(
+            run(
+                &ws,
+                "write",
+                json!({"path":"dir/note","content":"x".repeat(MAX_FILE as usize + 1)})
+            )
+            .is_err()
+        );
+        assert!(run(&ws, "write", json!({"path":"dir/note","content":"a\u{0}b"})).is_err());
+        assert_eq!(std::fs::read_to_string(root.join("dir/note"))?, "second");
+        assert!(run(&ws, "write", json!({"path":".","content":"x"})).is_err());
+        assert!(run(&ws, "write", json!({"path":"dir","content":"x"})).is_err());
+
         let dir = ws.open_root()?;
+        let parent = open(&dir, "dir", true)?;
         let before = std::fs::metadata(root.join("dir/note"))?;
-        std::fs::write(root.join("dir/note"), "new contents")?;
-        assert!(write(&open(&dir, "dir", true)?, "note", "lost", Some(before)).is_err());
+        std::fs::write(root.join("dir/note"), "changed elsewhere")?;
+        assert!(write(&parent, "note", "lost", Some(before)).is_err());
         assert_eq!(
             std::fs::read_to_string(root.join("dir/note"))?,
-            "new contents"
+            "changed elsewhere"
         );
+        assert!(write(&parent, "note", "clobber", None).is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("dir/note"))?,
+            "changed elsewhere"
+        );
+        assert!(no_temp(&root.join("dir"))?);
         Ok(())
     }
 }

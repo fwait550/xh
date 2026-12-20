@@ -262,8 +262,8 @@ mod tests {
         let mut a = answer();
         for delta in [
             json!({"role":"assistant","content":null,"reasoning_content":"internal"}),
-            json!({"tool_calls":[{"index":1,"id":"b","function":{"name":"list_files","arguments":"{}"}},{"index":0,"id":"a","function":{"name":"read_","arguments":"{\"path\":"}}]}),
-            json!({"tool_calls":[{"index":0,"function":{"name":"file","arguments":"\"a\"}"}}]}),
+            json!({"tool_calls":[{"index":1,"id":"b","function":{"name":"read","arguments":"{}"}},{"index":0,"id":"a","function":{"name":"re","arguments":"{\"path\":"}}]}),
+            json!({"tool_calls":[{"index":0,"function":{"name":"ad","arguments":"\"a\"}"}}]}),
         ] {
             a.append(
                 json!({"choices":[{"delta":delta}]}).to_string().as_bytes(),
@@ -282,7 +282,7 @@ mod tests {
         )
         .unwrap();
         let r = a.finish().unwrap();
-        assert_eq!(r.calls[0].name, "read_file");
+        assert_eq!(r.calls[0].name, "read");
         assert_eq!(r.calls[1].id, "b");
         assert_eq!(r.assistant["reasoning_content"], "internal");
     }
@@ -290,7 +290,7 @@ mod tests {
     fn reject_truncated_and_malformed_calls_before_execution() {
         for (i, arguments) in [(usize::MAX, "{}"), (1, "{}"), (0, "[]"), (0, "{")] {
             let mut a = answer();
-            let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":i,"id":"a","function":{"name":"write_file","arguments":arguments}}]},"finish_reason":"tool_calls"}]});
+            let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":i,"id":"a","function":{"name":"write","arguments":arguments}}]},"finish_reason":"tool_calls"}]});
             assert!(a.append(chunk.to_string().as_bytes(), true).is_err() || a.finish().is_err());
         }
         let mut a = answer();
@@ -337,7 +337,7 @@ mod tests {
     fn json_reasoning_and_content_emit_thinking_first_and_keep_tool_reasoning() {
         let mut a = answer();
         a.append(
-            br#"{"choices":[{"message":{"content":"answer","reasoning_content":"reason","tool_calls":[{"id":"a","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+            br#"{"choices":[{"message":{"content":"answer","reasoning_content":"reason","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
             false,
         )
         .unwrap();

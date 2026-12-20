@@ -4,9 +4,10 @@ mod children;
 use super::{Output, Remote, magpie, wire::Call};
 use crate::{
     protocol::{Status, ToolStatus, ToolStep, Turn, Workspace},
-    tools::Toolbox,
+    tools::{ToolOutput, Toolbox},
 };
 use anyhow::{Context, ensure};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -144,7 +145,7 @@ impl Remote {
                     .skills
                     .get(name)
                     .ok_or("unknown skill, run 'xh skills' and enable tools")?;
-                let step = progress.begin("load_skill").await?;
+                let step = progress.begin("read").await?;
                 let body = progress.finish(step, Ok(doc.body.clone())).await?;
                 instructions
                     .get_or_insert_default()
@@ -188,18 +189,20 @@ impl Remote {
                 return Err("Duplicate tool call ID".into());
             }
             history.push(reply.assistant);
+            let mut images = vec![];
             let mut calls = reply.calls.into_iter().peekable();
             while let Some(call) = calls.next() {
-                if call.name == "subagent" && tools.enabled("subagent") {
+                if tools.delegate && is_delegation(&call) {
                     let mut group = vec![call];
-                    while let Some(next) = calls.next_if(|c| c.name == "subagent") {
+                    while let Some(next) = calls.next_if(is_delegation) {
                         group.push(next);
                     }
                     children.dispatch(&tools, group, &mut history).await?;
                 } else {
-                    history.push(progress.execute(&mut tools, call, "").await?);
+                    history.push(progress.execute(&mut tools, call, "", &mut images).await?);
                 }
             }
+            attach_images(&mut history, images);
             let reports = children.reports(idle, &mut history).await?;
             if idle {
                 if !reports {
@@ -216,6 +219,23 @@ impl Remote {
     }
 }
 
+fn is_delegation(call: &Call) -> bool {
+    call.name == "read"
+        && serde_json::from_str::<Value>(&call.arguments)
+            .ok()
+            .is_some_and(|v| {
+                v.get("agent").is_some() && v.as_object().is_some_and(|o| o.len() == 1)
+            })
+}
+
+// OpenAI-compatible chat servers require a contiguous block of tool replies.
+// Supply the image parts immediately after the last response in the batch.
+fn attach_images(history: &mut Vec<Value>, images: Vec<Value>) {
+    if !images.is_empty() {
+        history.push(json!({"role":"user","content":images}));
+    }
+}
+
 fn tool_message(id: &str, content: String) -> Value {
     json!({"role":"tool","tool_call_id":id,"content":content})
 }
@@ -226,12 +246,29 @@ impl Progress {
         tools: &mut Toolbox,
         call: Call,
         prefix: &str,
+        images: &mut Vec<Value>,
     ) -> Result<Value, String> {
         let step = self.begin(&format!("{prefix}{}", call.name)).await?;
         self.detail(crate::detail::Kind::Call(step.index), &call.arguments)
             .await?;
         let args = serde_json::from_str(&call.arguments).map_err(|_| "Invalid tool arguments")?;
-        let result = tools.execute(&call.name, args).await;
+        let result = tools
+            .execute(&call.name, args)
+            .await
+            .map(|output| match output {
+                ToolOutput::Text(text) => text,
+                ToolOutput::Image { mime, bytes } => {
+                    let label = format!(
+                        "Image from tool {} ({mime}, {} bytes)",
+                        call.id,
+                        bytes.len()
+                    );
+                    images.push(json!({"type":"text","text":label}));
+                    let url = format!("data:{mime};base64,{}", BASE64_STANDARD.encode(bytes));
+                    images.push(json!({"type":"image_url","image_url":{"url":url}}));
+                    label
+                }
+            });
         Ok(tool_message(&call.id, self.finish(step, result).await?))
     }
 }
@@ -280,14 +317,16 @@ impl Remote {
                     .to_owned());
             }
             history.push(response.assistant);
+            let mut images = vec![];
             for call in response.calls {
                 ensure!(seen.insert(call.id.clone()), "duplicate subagent call");
                 let msg = progress
-                    .execute(&mut tools, call, &format!("agent{index}/"))
+                    .execute(&mut tools, call, &format!("agent{index}/"), &mut images)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 history.push(msg);
             }
+            attach_images(&mut history, images);
         }
     }
 }

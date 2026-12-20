@@ -100,6 +100,14 @@ def names(request):
     return {tool['function']['name'] for tool in request.get('tools', [])}
 
 
+def delegate(**options):
+    return ('read', {'agent': options})
+
+
+def can_delegate(request):
+    return any('agent' in t['function']['parameters']['properties'] for t in request.get('tools', []))
+
+
 def results(request):
     messages = request['messages']
     calls = [c['id'] for m in messages for c in m.get('tool_calls', [])]
@@ -111,18 +119,18 @@ def results(request):
 def check(h):
     file = h.root / 'notes.txt'
     command = 'printf "ran\\n" >> count; printf "shell-result"'
-    h.script = [[('write_file', {'path': file.name, 'content': 'first 内容'})],
-                [('edit_file', {'path': file.name, 'old_string': 'first', 'new_string': 'second'})],
-                [('read_file', {'path': file.name}), ('grep_files', {'pattern': 'second'})],
+    h.script = [[('write', {'path': file.name, 'content': 'first 内容'})],
+                [('write', {'path': file.name, 'content': 'second 内容'})],
+                [('read', {'path': file.name}), ('read', {'path': '.'})],
                 [('shell', {'command': command})], 'complete']
     reply = h.run('ask', '--tools', 'full', 'test')
     assert reply['turn']['output'] == 'complete' and file.read_text() == 'second 内容'
     assert len(h.requests) == 5
-    assert {'read_file', 'list_files', 'grep_files', 'edit_file', 'write_file', 'shell'} <= names(h.requests[0])
+    assert names(h.requests[0]) == {'read', 'write', 'shell'}
     messages = h.requests[-1]['messages']
     assert all(m['reasoning_content'] == PRIVATE for m in messages if m['role'] == 'assistant')
     contents = results(h.requests[-1])
-    assert 'second 内容' in contents[2] and 'notes.txt:1' in contents[3] and 'shell-result' in contents[4]
+    assert 'second 内容' in contents[2] and 'notes.txt' in contents[3] and 'shell-result' in contents[4]
     assert [s['status'] for s in reply['turn']['tools']] == ['done'] * 5
     assert PRIVATE not in json.dumps(reply)
     same = h.run('ask', '--session', reply['session'], '--request-id', reply['turn']['id'], 'test')
@@ -133,10 +141,10 @@ def check(h):
     for db in h.profile.glob('sessions.sqlite3*'):
         assert PRIVATE.encode() not in db.read_bytes() and b'shell-result' not in db.read_bytes()
 
-    h.script = [[('shell', {'command': 'touch forbidden'}), ('write_file', {'path': 'bad', 'content': 'bad'})], 'denied']
+    h.script = [[('shell', {'command': 'touch forbidden'}), ('write', {'path': 'bad', 'content': 'bad'})], 'denied']
     read = h.run('ask', '--tools', 'read', 'read only')
     assert all(s['status'] == 'failed' for s in read['turn']['tools'])
-    assert not names(h.requests[-1]) & {'shell', 'write_file', 'edit_file'}
+    assert names(h.requests[-1]) == {'read'}
     assert not (h.root / 'forbidden').exists() and not (h.root / 'bad').exists()
 
     h.hold = 'shell'
@@ -148,7 +156,7 @@ def check(h):
     h.release.set()
     h.run('ask', '--session', pending['session'], '--request-id', pending['turn']['id'], 'partial', success=False)
     assert not (h.root / 'never').exists()
-    print('PASS: split calls, reasoning, file edits, shell, read-only scope, cancellation and deduplication')
+    print('PASS: split calls, reasoning, file creation and replacement, shell, read-only scope, cancellation and deduplication')
 
 
 if __name__ == '__main__':

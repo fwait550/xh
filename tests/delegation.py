@@ -3,18 +3,18 @@ import tempfile
 import threading
 from models import configure
 from terminal import Terminal
-from tools import Harness, MODEL, names, results
+from tools import Harness, MODEL, names, results, delegate, can_delegate
 
 
 def send(name, text):
-    return ('subagent', {'action': 'message', 'agent': name, 'message': text})
+    return delegate(action='message', name=name, message=text)
 
 
 def child(body):
-    if 'subagent' in names(body):
+    if can_delegate(body):
         return False
     assert body['model'] == MODEL and body['reasoning_effort'] == 'persistent'
-    assert 'read_file' in names(body) and not names(body) & {'write_file', 'edit_file', 'shell'}
+    assert names(body) == {'read'}
     return True
 
 
@@ -58,7 +58,7 @@ def simultaneous(h):
         if len(parent) == 2:
             # No child can finish until the parent sends its next request.
             barrier.wait(timeout=6)
-            return [('subagent', {'action': 'wait', 'agent': f'worker{i}'}) for i in range(count)]
+            return [delegate(action='wait', name=f'worker{i}') for i in range(count)]
         assert all(f'report-task{i}' in str(body['messages']) for i in range(count))
         return 'combined'
 
@@ -82,13 +82,13 @@ def asynchronous(h):
             return 'late-result'
         parent.append(body)
         if len(parent) == 1:
-            return [send('reader', 'first'), send('reader', 'second'), ('subagent', {'action': 'status'})]
+            return [send('reader', 'first'), send('reader', 'second'), delegate(action='status')]
         if len(parent) == 2:
             assert '"queued":1' in results(body)[-1]
             release.set()
             return 'own work'
         if 'late-result' not in str(body['messages']):
-            return [('subagent', {'action': 'wait'})]
+            return [delegate(action='wait')]
         return 'combined'
 
     h.script = respond
@@ -113,9 +113,9 @@ def stop(h):
             return [send('worker', 'blocked')]
         if len(parent) == 2:
             assert blocked.wait(4)
-            return [('subagent', {'action': 'stop', 'agent': 'worker'}), send('worker', 'again')]
+            return [delegate(action='stop', name='worker'), send('worker', 'again')]
         if len(parent) == 3:
-            return [('subagent', {'action': 'wait', 'agent': 'worker'})]
+            return [delegate(action='wait', name='worker')]
         assert 'new-result' in str(body['messages']) and 'obsolete-result' not in str(body['messages'])
         return 'stopped'
 

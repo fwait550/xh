@@ -2,6 +2,7 @@
 mod context;
 mod files;
 pub(crate) use context::Catalog;
+pub(crate) use files::Output as ToolOutput;
 pub(crate) mod mcp;
 mod process;
 mod shell;
@@ -16,6 +17,7 @@ pub(crate) struct Toolbox {
     workspace: Option<Workspace>,
     pub catalog: Arc<Catalog>,
     mcp: mcp::Pool,
+    pub delegate: bool,
 }
 
 fn function(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -37,18 +39,11 @@ impl Toolbox {
             let scope = ws.clone();
             catalog =
                 tokio::task::spawn_blocking(move || Catalog::load(&scope, &profile_dir)).await??;
-            definitions = files::definitions(matches!(ws.mode, ToolMode::Write | ToolMode::Full));
-            if !catalog.skills.is_empty() {
-                definitions.push(function("load_skill","Load the full instructions for a skill listed in the catalog.",json!({"name":{"type":"string","enum":catalog.skills.keys().collect::<Vec<_>>()}}),&["name"]));
-            }
-            if delegate {
-                definitions.push(function(
-                    "subagent",
-                    "Work with named read-only DeepSeek agents. message starts an agent or queues work for the same name and returns immediately. An optional profile sets the role at creation. Continue your own work. Reports arrive automatically. wait gets a report, status lists names, stop cancels current and queued work, close forgets the conversation. Pass necessary context in message.",
-                    json!({"action":{"type":"string","enum":["message","status","wait","stop","close"]},"agent":{"type":"string"},"message":{"type":"string"},"profile":{"type":"string"}}),
-                    &["action"],
-                ));
-            }
+            definitions = files::definitions(
+                matches!(ws.mode, ToolMode::Write | ToolMode::Full),
+                delegate,
+                !catalog.skills.is_empty(),
+            );
             if ws.mode == ToolMode::Full {
                 definitions.push(shell::definition());
                 let servers = crate::provider::mcp_servers(profile)?;
@@ -57,6 +52,7 @@ impl Toolbox {
         }
         Ok(Self {
             definitions,
+            delegate: delegate && workspace.is_some(),
             workspace,
             catalog: Arc::new(catalog),
             mcp,
@@ -68,53 +64,50 @@ impl Toolbox {
     }
 
     pub fn child(&self) -> Result<Self> {
-        ensure!(self.enabled("subagent"), "subagent tool not enabled");
+        ensure!(self.delegate, "subagent tool not enabled");
         let mut scope = self.workspace.clone().context("tools disabled")?;
         scope.mode = ToolMode::Read;
         scope.verify()?;
-        let definitions = self
-            .definitions
-            .iter()
-            .filter(|d| {
-                matches!(
-                    d["function"]["name"].as_str(),
-                    Some("read_file" | "list_files" | "grep_files" | "load_skill")
-                )
-            })
-            .cloned()
-            .collect();
+        let definitions = files::definitions(false, false, !self.catalog.skills.is_empty());
         Ok(Self {
             workspace: Some(scope),
+            delegate: false,
             catalog: self.catalog.clone(),
             mcp: mcp::Pool::default(),
             definitions,
         })
     }
 
-    pub fn enabled(&self, name: &str) -> bool {
+    fn enabled(&self, name: &str) -> bool {
         self.definitions
             .iter()
             .any(|d| d["function"]["name"] == name)
     }
 
-    pub async fn execute(&mut self, name: &str, args: Value) -> Result<String> {
+    pub async fn execute(&mut self, name: &str, args: Value) -> Result<ToolOutput> {
         ensure!(self.enabled(name), "tool is not enabled in this session");
         let ws = self.workspace.as_ref().context("tools disabled")?;
         ws.verify()?;
-        if name == "load_skill" {
-            let key = args["name"].as_str().context("expected skill name")?;
+        if name == "read"
+            && let Some(skill) = args.get("skill")
+        {
+            ensure!(
+                args.as_object().is_some_and(|a| a.len() == 1),
+                "read one source at a time"
+            );
+            let key = skill.as_str().context("expected skill name")?;
             return self
                 .catalog
                 .skills
                 .get(key)
-                .map(|doc| doc.body.clone())
+                .map(|doc| ToolOutput::Text(doc.body.clone()))
                 .context("unknown skill");
         }
         if name.starts_with("mcp__") {
-            return self.mcp.call(name, args).await;
+            return self.mcp.call(name, args).await.map(ToolOutput::Text);
         }
         if name == "shell" {
-            return shell::execute(&ws.root, args).await;
+            return shell::execute(&ws.root, args).await.map(ToolOutput::Text);
         }
         let ws = ws.clone();
         let name = name.to_string();

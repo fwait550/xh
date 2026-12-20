@@ -175,7 +175,10 @@ impl Catalog {
     pub fn instructions(&self) -> String {
         let mut prompt = self.rules.clone();
         for (label, entries) in [
-            ("Available skills (load_skill)", &self.skills),
+            (
+                "Available skills (read with the skill parameter)",
+                &self.skills,
+            ),
             ("Named agents", &self.agents),
         ] {
             if !entries.is_empty() {

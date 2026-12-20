@@ -12,11 +12,11 @@ def check(h):
     try:
         a.wait('Type a message')
         b.wait('Type a message')
-        h.script = [[('read_file', {'path': 'notes.txt'})], 'final-answer']
+        h.script = [[('read', {'path': 'notes.txt'})], 'final-answer']
         a.send('inspect\r')
         hidden = (PRIVATE, 'notes.txt', 'tool-output-marker')
         for v in a, b:
-            v.wait('final-answer', 'read_file', absent=('Running', *hidden))
+            v.wait('final-answer', 'read', absent=('Running', *hidden))
         a.send('draft-a\x14')
         a.wait('draft-a', PRIVATE, 'final-answer', absent=('tool-output-marker',))
         a.send('\x0f')

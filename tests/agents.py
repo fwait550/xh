@@ -1,7 +1,7 @@
 """DeepSeek subagents get a fresh conversation, a role, and read-only tools."""
 import json
 import tempfile
-from tools import Harness, MODEL, names, results
+from tools import Harness, MODEL, names, results, delegate, can_delegate
 
 
 def check(h):
@@ -24,12 +24,12 @@ def check(h):
     (h.root / 'notes.txt').write_text('note-marker')
     assert h.run('skills') == {'demo': {'description': 'skill-marker'}}
     assert h.run('agents') == {'reviewer': {'description': 'review'}}
-    h.script = [[('load_skill', {'name': 'demo'})],
-                [('subagent', {'agent': 'reviewer', 'task': 'child-task'})],
-                [('read_file', {'path': 'notes.txt'})], 'child-answer', 'final-answer']
+    h.script = [[('read', {'skill': 'demo'})],
+                [delegate(name='reviewer', task='child-task')],
+                [('read', {'path': 'notes.txt'})], 'child-answer', 'final-answer']
     answer = h.run('ask', '--tools', 'full', 'main-task')['turn']
     assert answer['output'] == 'final-answer'
-    assert [s['name'] for s in answer['tools']] == ['load_skill', 'subagent', 'agent1/read_file']
+    assert [s['name'] for s in answer['tools']] == ['read', 'subagent', 'agent1/read']
     assert all(s['status'] == 'done' for s in answer['tools'])
     main, after, child, follow, last = h.requests
     for r in h.requests:
@@ -40,24 +40,24 @@ def check(h):
     for r in (child, follow):
         assert 'reviewer-marker' in str(r) and 'child-task' in str(r)
         assert 'main-task' not in str(r) and 'private-skill-body' not in str(r)
-        assert 'read_file' in names(r) and not names(r) & {'subagent', 'write_file', 'edit_file', 'shell'}
+        assert names(r) == {'read'} and not can_delegate(r)
     assert 'note-marker' in results(follow)[0]
     assert results(last)[-1] == 'child-answer'
     assert 'reviewer-marker' not in str(last) and 'note-marker' not in str(last)
     h.script = ['used skill']
     direct = h.run('ask', '--tools', 'read', '/skill demo check')['turn']
     assert direct['output'] == 'used skill' and 'private-skill-body' in str(h.requests[-1])
-    assert direct['tools'][0]['name'] == 'load_skill'
+    assert direct['tools'][0]['name'] == 'read'
     h.script = ['direct reply']
     direct = h.run('ask', '--tools', 'read', '/agent reviewer inspect')['turn']
     assert direct['output'] == 'direct reply' and 'reviewer-marker' in str(h.requests[-1])
     assert h.requests[-1]['messages'][-1]['content'] == 'inspect'
-    assert 'subagent' not in names(h.requests[-1])
+    assert not can_delegate(h.requests[-1])
     # An arbitrary name starts an agent, but explicitly unknown profiles are rejected.
     h.script = ['new agent']
     assert h.run('ask', '--tools', 'read', '/agent analyst task')['turn']['output'] == 'new agent'
     before = len(h.requests)
-    h.script = [[('subagent', {'action': 'message', 'agent': 'analyst', 'profile': 'missing', 'message': 'task'})], 'rejected']
+    h.script = [[delegate(action='message', name='analyst', profile='missing', message='task')], 'rejected']
     missing = h.run('ask', '--tools', 'read', 'missing profile')['turn']
     assert len(h.requests) == before + 2 and missing['tools'][0]['status'] == 'failed'
     assert 'unknown agent' in results(h.requests[-1])[0]

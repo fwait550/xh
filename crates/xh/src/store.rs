@@ -425,7 +425,7 @@ mod tests {
             step: ToolStep {
                 at: Default::default(),
                 index,
-                name: "read_file".into(),
+                name: "read".into(),
                 status,
             },
         };

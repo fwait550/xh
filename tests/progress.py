@@ -6,7 +6,7 @@ import threading
 import time
 
 from terminal import Terminal
-from tools import Harness, names, results
+from tools import Harness, results, delegate, can_delegate
 
 
 def parallel(h):
@@ -16,10 +16,10 @@ def parallel(h):
     def respond(body):
         text = body['messages'][-1]['content']
         if text == 'parent':
-            return [('subagent', {'task': 'first'}), ('subagent', {'task': 'second'})]
+            return [delegate(task='first'), delegate(task='second')]
         if text in ('first', 'second'):
             assert body['reasoning_effort'] == 'persistent'
-            assert 'subagent' not in names(body)
+            assert not can_delegate(body)
             barrier.wait(timeout=5)
             if text == 'first':
                 # Require the second reply to commit before sending the first.

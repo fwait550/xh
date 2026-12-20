@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 #[serde(deny_unknown_fields)]
 struct Request {
     action: Option<String>,
+    #[serde(rename = "name")]
     agent: Option<String>,
     profile: Option<String>,
     message: Option<String>,
@@ -192,7 +193,8 @@ impl Children {
             self.progress
                 .detail(crate::detail::Kind::Call(index), &call.arguments)
                 .await?;
-            let request = serde_json::from_str::<Request>(&call.arguments);
+            let request = serde_json::from_str::<Value>(&call.arguments)
+                .and_then(|mut v| serde_json::from_value::<Request>(v["agent"].take()));
             // A task-only function call expects its answer in the tool response.
             // Keep parallel sibling reads, without batching them in groups of four.
             let result = match request {
