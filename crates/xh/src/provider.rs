@@ -19,6 +19,7 @@ use tokio::{process::Command, sync::mpsc};
 struct Settings {
     provider: Option<Source>,
     padding: Option<u16>,
+    thinking_display: Option<ThinkingDisplay>,
     #[serde(default)]
     tools: ToolMode,
     #[serde(default)]
@@ -111,7 +112,7 @@ fn settings(dir: &Path) -> Result<Option<Settings>> {
     ))?;
     ensure!(
         settings.provider.is_some()
-            || (settings.padding.is_some()
+            || ((settings.padding.is_some() || settings.thinking_display.is_some())
                 && settings.tools == ToolMode::Off
                 && settings.mcp_servers.is_empty()),
         "invalid settings.json, expected a provider"
@@ -120,10 +121,31 @@ fn settings(dir: &Path) -> Result<Option<Settings>> {
 }
 
 pub(crate) const DEFAULT_PADDING: usize = 2;
-pub(crate) fn padding(dir: &Path) -> Result<usize> {
-    Ok(settings(dir)?
-        .and_then(|s| s.padding)
-        .map_or(DEFAULT_PADDING, usize::from))
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ThinkingDisplay {
+    #[default]
+    Collapsed,
+    Expanded,
+    Hidden,
+}
+
+pub(crate) struct DisplaySettings {
+    pub padding: usize,
+    pub thinking_display: ThinkingDisplay,
+}
+
+pub(crate) fn display_settings(dir: &Path) -> Result<DisplaySettings> {
+    let settings = settings(dir)?;
+    Ok(DisplaySettings {
+        padding: settings
+            .as_ref()
+            .and_then(|s| s.padding)
+            .map_or(DEFAULT_PADDING, usize::from),
+        thinking_display: settings
+            .and_then(|s| s.thinking_display)
+            .unwrap_or_default(),
+    })
 }
 
 impl Source {

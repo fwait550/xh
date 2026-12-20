@@ -1,5 +1,6 @@
 //! Reflow changed turns only. Store byte offsets for off-screen rows so a
 //! long answer does not allocate padding and styles for the entire history.
+use super::ThinkingDisplay;
 use super::markdown::Markdown;
 use super::{Line, Tone, sanitize_inline, truncate_line, wrap_plain};
 use crate::detail::{Detail, Details, Kind};
@@ -14,6 +15,7 @@ pub(super) struct Transcript {
     height: usize,
     details: Details,
     pub(super) thinking: bool,
+    hide_label: bool,
     pub(super) expanded: bool,
     dirty: bool,
     changed: std::collections::HashSet<String>,
@@ -30,6 +32,14 @@ struct Viewport {
 }
 
 impl Transcript {
+    pub(super) fn new(mode: ThinkingDisplay) -> Self {
+        Self {
+            thinking: mode == ThinkingDisplay::Expanded,
+            hide_label: mode == ThinkingDisplay::Hidden,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn update(&mut self, reset: bool, rows: Vec<Detail>) {
         if reset {
             self.details = Details::default();
@@ -292,7 +302,9 @@ impl Block {
             {
                 continue;
             }
-            if detail.kind == Kind::Thinking || expanded {
+            if (detail.kind == Kind::Thinking && (view.thinking || !view.hide_label))
+                || (detail.kind != Kind::Thinking && expanded)
+            {
                 parts.push((detail.at, 0, Part::Detail(detail)));
             }
         }
@@ -327,6 +339,9 @@ impl Block {
                                 .overrides
                                 .get(&turn.id)
                                 .is_some_and(|a| a.contains(&at));
+                        if !open && view.hide_label {
+                            continue;
+                        }
                         if last_thought != Some(at) {
                             block.spacer();
                         } else if matches!(block.rows.last(), Some((_, Row::Space))) {

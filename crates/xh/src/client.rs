@@ -304,7 +304,7 @@ pub(crate) enum Entry {
 }
 
 pub(crate) async fn interactive(profile: &Profile, entry: Entry) -> Result<()> {
-    let mut terminal = Terminal::enter(crate::provider::padding(&profile.dir)?)?;
+    let mut terminal = Terminal::enter(crate::provider::display_settings(&profile.dir)?)?;
     let mut attached = match entry {
         Entry::Open(id) => resume::Attached::open(profile, &id, None).await?,
         Entry::New(init) => {

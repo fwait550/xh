@@ -32,6 +32,7 @@ use text::{
 };
 
 use crate::protocol::{MAX_PROMPT_BYTES, Snapshot, Status};
+use crate::provider::{DisplaySettings, ThinkingDisplay};
 
 const NO_THINKING: &str = "Thinking enabled · no provider thinking text available yet";
 const NO_CALLS: &str = "Tool details enabled · no calls available yet";
@@ -62,14 +63,11 @@ pub(crate) struct Terminal {
 }
 
 impl Terminal {
-    pub(crate) fn enter(padding: usize) -> Result<Self> {
+    pub(crate) fn enter(display: DisplaySettings) -> Result<Self> {
         let screen = Screen::enter()?;
         Ok(Self {
             screen,
-            state: State {
-                padding,
-                ..State::default()
-            },
+            state: State::new(display.padding, display.thinking_display),
             tree: None,
             saved: Default::default(),
         })
@@ -114,8 +112,8 @@ impl Terminal {
     pub(crate) fn switch(&mut self, old: &str, new: &str, created: bool) {
         // Only local drafts and viewport offsets survive a switch. All model,
         // catalog, tool, and agent state comes from the destination subscription.
-        let mut state = std::mem::take(&mut self.state);
-        self.state.padding = state.padding;
+        let next = State::new(self.state.padding, self.state.thinking_display);
+        let mut state = std::mem::replace(&mut self.state, next);
         self.state.just_created = created;
         state.drafts.insert(
             state.focus,
@@ -255,6 +253,7 @@ type Drafts = std::collections::HashMap<Option<String>, (Editor, usize, usize)>;
 #[derive(Debug)]
 struct State {
     padding: usize,
+    thinking_display: ThinkingDisplay,
     editor: Editor,
     last_escape: Option<std::time::Instant>,
     switcher: agents::Agents,
@@ -278,8 +277,15 @@ struct State {
 
 impl Default for State {
     fn default() -> Self {
+        Self::new(crate::provider::DEFAULT_PADDING, ThinkingDisplay::default())
+    }
+}
+
+impl State {
+    fn new(padding: usize, thinking_display: ThinkingDisplay) -> Self {
         Self {
-            padding: crate::provider::DEFAULT_PADDING,
+            padding,
+            thinking_display,
             editor: Editor::default(),
             last_escape: None,
             switcher: agents::Agents::default(),
@@ -287,10 +293,10 @@ impl Default for State {
             focus: None,
             drafts: Default::default(),
             child: None,
-            child_view: Default::default(),
+            child_view: transcript::Transcript::new(thinking_display),
             effort: None,
             menu: menu::Menu::default(),
-            transcript: transcript::Transcript::default(),
+            transcript: transcript::Transcript::new(thinking_display),
             show_status: false,
             just_created: false,
             directory: None,
@@ -321,7 +327,7 @@ impl State {
                 .insert(std::mem::replace(&mut self.focus, next), draft);
             self.menu.reset();
             self.child = None;
-            self.child_view = Default::default();
+            self.child_view = transcript::Transcript::new(self.thinking_display);
         }
     }
     fn toggle_detail(&mut self, thinking: bool) -> Action {
