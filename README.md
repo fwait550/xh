@@ -12,16 +12,16 @@ xh 支持 OpenAI 兼容的 Chat Completions 接口。没有配置文件时，底
 cargo build --release --locked
 ```
 
-1. 在终端 A 创建会话。第一次启动会自动运行本地服务。
+1. 在终端 A 创建会话。第一次启动会自动运行本地服务。输入 `/status` 查看会话 ID。
 
    ```sh
    ./target/release/xh new --title shared-demo
    ```
 
-2. 同一用户在终端 B 进入项目根目录，打开会话列表。输入标题或会话 ID 的一部分即可筛选。用方向键选中 `shared-demo`，按 Enter。按 Ctrl+U 清空筛选，按 Esc 退出列表。
+2. 用同一用户在终端 B 进入项目根目录，把下面的 `ID` 换成 A 显示的完整 ID。发送第一条消息后，也可以用 `xh resume` 在历史列表中选择 `shared-demo`。
 
    ```sh
-   ./target/release/xh resume
+   ./target/release/xh attach ID
    ```
 
 3. 在 A 输入 `/status` 并按 Enter，可以看到 `2 connected`。按 Esc 或继续输入即可收起。B 看不到这个本地命令。先在 B 输入草稿，暂时不要发送。回到 A 输入一段文字并按 Enter。任务运行时，两个终端的输入框上边框都会显示转动的 `Working` 指示器。两边都能看到回复，B 的草稿仍在本地。
@@ -54,7 +54,11 @@ cargo build --release --locked
 
 ### 新建、查找、切换和删除会话
 
-输入 `/new` 并按 Enter，或输入 `/n` 后按 Tab 补全。新会话沿用当前会话的项目目录、工具权限、主模型和思考等级。对话记录、分支、子代理和上下文用量从空白开始。命令本身不调用模型。原会话里的任务继续运行，其他终端留在原会话。用 `/resume` 可以切回去。
+输入 `/new` 并按 Enter，或输入 `/n` 后按 Tab 补全。新会话沿用当前会话的项目目录、工具权限、主模型和思考等级。对话记录、分支、子代理和上下文用量从空白开始。命令本身不调用模型。原会话里的任务继续运行，其他终端留在原会话。有对话记录的会话可通过 `/resume` 切回去。
+
+直接启动 `xh`、交互式 `xh new` 和 `/new` 创建的空会话只保存在服务内存中。切换模型或思考等级、输入草稿和使用本地命令都不会让空会话出现在历史列表中。其他终端可通过 `/status` 显示的 ID 加入。最后一个客户端离开或服务停止时，空会话随之释放。
+
+第一条消息入队时，服务会在同一事务中保存会话、当前配置和消息，随后才调用模型。即使回复中断，仍可从历史列表中找到原消息。旧版创建的空会话也会从列表中过滤，已有记录仍可通过 ID 访问。
 
 在对话中输入 `/resume`，或在终端运行 `xh resume`。两者使用同一个列表。前者默认显示当前会话所在目录的会话，后者使用启动命令时的目录。按 Tab 在当前目录和全部项目之间切换。没有目录信息的旧会话可在全部项目中找到。`xh resume ID` 和 `xh attach ID` 仍可直接进入指定会话。
 
@@ -62,13 +66,13 @@ cargo build --release --locked
 - 输入标题、摘要或 ID 可搜索，全部项目视图还可以按路径搜索。按 ↑ ↓ 移动，Enter 打开，Esc 取消。切换只影响本终端，原来的任务继续运行。打开的会话仍使用它创建时的目录和工具权限。
 - 搜索框有文字时，Backspace 删除一个字符，Ctrl+U 清空搜索。搜索框为空时，Backspace 显示删除确认。按 Esc 取消，按 Enter 永久删除所选会话及其分支和子代理历史。项目文件不受影响。当前会话、仍有客户端连接的会话和有未完成任务的会话都不能删除。
 
-`xh sessions --json` 和 `xh resume --json` 返回全部会话的快照。`directory` 为已知的项目路径，即使会话关闭了工具也会记录创建目录。仅记录目录不会授予文件访问权限。
+`xh sessions --json` 和 `xh resume --json` 返回所有项目中已有消息的会话快照。`directory` 为已知的项目路径，即使会话关闭了工具也会记录创建目录。仅记录目录不会授予文件访问权限。
 
 ### 对话布局和上下文
 
 版本号显示在首行，随对话向上滚动。用户消息的背景上下各留一行。短对话靠近输入框显示，空输入框只显示光标。任务运行时，上边框显示 `Working` 和排队数量，任务结束或取消后恢复。窗口太窄时只显示旋转符号。
 
-在 `~/.xh/settings.json` 顶层设置 `"padding": 2` 控制对话和输入区每侧留出的字符数，默认值为 2。设为 0 可以贴边显示。新开的终端读取该设置，窄屏会自动减少留白。思考块上下各留一行，连续工具调用之间留一行。常见 Markdown 管道表格支持列对齐和中文换行。窗口过窄时保留原始文本，代码围栏内的表格按代码显示。
+在 `~/.xh/settings.json` 顶层设置 `"padding": 2` 控制对话和输入区每侧留出的字符数，默认值为 2。设为 0 可以贴边显示。新开的终端读取该设置，窄屏会自动减少留白。思考块上下各留一行，连续工具调用之间留一行。Markdown 表格按列对齐，在数据行之间绘制分隔线。长单元格会换行，行内代码和强调样式随文字一起换行。极窄窗口会缩减表格留白，无法容纳列时回退到文本。代码围栏内的内容按原文显示。
 
 底栏第一行显示项目目录。下一行右侧显示模型和思考等级，左侧显示最近一次模型请求的 token 用量、当前模型的上下文窗口及占比，例如 `2,500 / 10,000 (25%)`。用量来自服务商返回的 `usage`，各轮请求独立计算。主代理和子代理分别显示。服务商未返回计数或切换模型后尚未收到新数据时，用 `—` 表示未知。没有窗口信息或终端空间不足时隐藏此项。Magpie 从模型目录读取 `context_window`。直连服务可在 `provider` 内设置该字段，单位为 token。模型窗口与下文的会话历史发送上限分别生效。
 
@@ -214,7 +218,7 @@ description: 检查修改是否有遗漏的调用方或测试。
 
 ## 从脚本使用会话
 
-在项目根目录的同一个 shell 中运行以下命令。`new --detach` 输出会话 ID，`ask` 默认等到任务结束。加上 `--detach` 可以在任务入队后立即返回。
+在项目根目录的同一个 shell 中运行以下命令。`new --detach`、`new --json` 和非交互式 `new` 会预留可跨服务重启使用的 ID 及其配置。发送第一条消息前，这些 ID 不在历史列表中。`ask` 默认等到任务结束。加上 `--detach` 可以在任务入队后立即返回。
 
 ```sh
 xh_bin=./target/release/xh
@@ -237,7 +241,7 @@ session=$("$xh_bin" new --detach --title script-demo)
 
 默认目录是 `~/.xh`。要隔离测试环境，请在两个终端设置相同的绝对路径，例如 `export XH_HOME="$HOME/.xh-demo"`。目录必须属于当前用户，权限设为 `0700`。请使用本地文件系统。输入和输出以明文保存在 `sessions.sqlite3`，不要输入密钥。
 
-服务通过本地 Unix 套接字 `xh.sock` 通信。每个会话按顺序处理命令，先在 SQLite 事务中保存任务和事件，再广播变化。草稿、滚动位置和终端尺寸仅保存在各自客户端。服务意外退出后，下一次启动会保留已写入的输出，把原本运行中的任务标为 `interrupted`，仅继续执行尚未开始的队列。
+服务通过本地 Unix 套接字 `xh.sock` 通信。每个会话按顺序处理命令，任务和回复事件先在 SQLite 事务中保存，再广播变化。草稿、滚动位置和终端尺寸仅保存在各自客户端。服务意外退出后，下一次启动会保留已写入的输出，把原本运行中的任务标为 `interrupted`，仅继续执行尚未开始的队列。
 
 - `./target/release/xh server status` 查看状态，不会启动服务。
 - `./target/release/xh server stop` 在没有未完成任务时停止服务并断开所有订阅。先处理各终端的草稿。
@@ -270,6 +274,7 @@ python3 -B tests/tree.py target/release/xh
 python3 -B tests/session_list.py target/release/xh
 python3 -B tests/resume.py target/release/xh
 python3 -B tests/new.py target/release/xh
+python3 -B tests/empty.py target/release/xh
 python3 -B tests/working.py target/release/xh
 python3 -B tests/layout.py target/release/xh
 python3 -B tests/markdown.py target/release/xh
