@@ -56,7 +56,8 @@ impl State {
     }
     fn entries(&self) -> Vec<(&str, &str)> {
         let text = &self.editor.text;
-        if self.menu.dismissed
+        if !self.images.is_empty()
+            || self.menu.dismissed
             || !text.starts_with('/')
             || text.len() != self.editor.cursor
             || text.contains('\n')

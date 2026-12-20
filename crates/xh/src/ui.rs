@@ -36,8 +36,7 @@ use text::{
 };
 
 use crate::protocol::{
-    ImageData, MAX_IMAGE_BYTES, MAX_PROMPT_BYTES, Snapshot, Status, image_prompt,
-    leading_image_count, strip_image_labels,
+    ImageData, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_PROMPT_BYTES, Snapshot, Status, image_label,
 };
 use crate::provider::{DisplaySettings, ThinkingDisplay};
 
@@ -51,6 +50,7 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Submit(String),
+    PasteImage,
     SubmitWithImages {
         prompt: String,
         images: Vec<ImageData>,
@@ -135,17 +135,7 @@ impl Terminal {
                 if self.state.focus.is_some() {
                     return Ok(self.state.hint("Images are not supported in agent view"));
                 }
-                match crate::clipboard::read().await {
-                    Ok(bytes) => match self.state.add_image_bytes(bytes) {
-                        Ok(()) => return Ok(Action::Redraw),
-                        Err(error) => return Ok(self.state.hint(&error.to_string())),
-                    },
-                    Err(error) => {
-                        return Ok(self
-                            .state
-                            .hint(&format!("Clipboard image unavailable: {error:#}")));
-                    }
-                }
+                return Ok(Action::PasteImage);
             }
             if let Some(action) = self.state.handle_event(event) {
                 return Ok(action);
@@ -290,58 +280,39 @@ impl Terminal {
     pub(crate) fn workspace(&self) -> Option<&crate::protocol::Workspace> {
         self.state.workspace.as_ref()
     }
-    pub(crate) fn recall_check(&self, prompt: &str, image_count: usize) -> Result<()> {
-        anyhow::ensure!(
-            image_count == 0 || self.state.focus.is_none(),
-            "Images are not supported in agent view"
-        );
-        let raw = strip_image_labels(prompt, image_count);
+    pub(crate) fn paste_image(&mut self, bytes: Vec<u8>) -> Result<()> {
+        self.state.add_image_bytes(bytes)
+    }
+    pub(crate) fn recall_check(&self, prompt: &str) -> Result<()> {
         let editor = &self.state.editor;
         anyhow::ensure!(
-            !editor.limit_hit && sanitize_input(&raw) == raw,
+            !editor.limit_hit && sanitize_input(prompt) == prompt,
             "Draft cannot hold this message unchanged"
         );
-        let combined = if editor.text.is_empty() {
-            raw
-        } else if raw.is_empty() {
-            editor.text.clone()
-        } else {
-            format!("{raw}\n{}", editor.text)
-        };
-        let count = image_count.saturating_add(self.state.images.len());
         anyhow::ensure!(
-            image_prompt(&combined, count).len() <= MAX_PROMPT_BYTES,
+            prompt.len() + editor.text.len() + usize::from(!editor.text.is_empty())
+                <= MAX_PROMPT_BYTES,
             "Keep or clear your current draft before recalling this message"
+        );
+        anyhow::ensure!(
+            !prompt.contains("[Image #")
+                || (self.state.images.is_empty() && !editor.text.contains("[Image #")),
+            "Send or clear your current images before recalling this message"
         );
         Ok(())
     }
     pub(crate) fn restore_recalled(&mut self, prompt: &str, images: Vec<ImageData>) -> Result<()> {
-        let count = images.len();
-        anyhow::ensure!(
-            leading_image_count(prompt) == count,
-            "Images are no longer available to recall"
-        );
-        self.recall_check(prompt, count)?;
-        let raw = strip_image_labels(prompt, count);
-        let mut combined_images = images;
-        combined_images.extend(self.state.images.iter().cloned());
-        let total = combined_images
-            .iter()
-            .map(ImageData::byte_len)
-            .sum::<usize>();
-        anyhow::ensure!(
-            total <= MAX_IMAGE_BYTES,
-            "Keep or clear your current images before recalling this message"
-        );
-        let combined = if self.state.editor.text.is_empty() {
-            raw
-        } else if raw.is_empty() {
-            self.state.editor.text.clone()
+        self.recall_check(prompt)?;
+        let editor = &mut self.state.editor;
+        let combined = if editor.text.is_empty() {
+            prompt.to_owned()
         } else {
-            format!("{raw}\n{}", self.state.editor.text)
+            format!("{prompt}\n{}", editor.text)
         };
-        self.state.editor.restore(combined);
-        self.state.images = combined_images;
+        editor.restore(combined);
+        if !images.is_empty() {
+            self.state.images = images;
+        }
         self.state.menu.reset();
         Ok(())
     }
@@ -632,8 +603,9 @@ impl State {
         match key.code {
             KeyCode::Enter => self.submit(),
             KeyCode::Char('\r' | '\n') if !ctrl && !alt => self.submit(),
-            KeyCode::Backspace if self.editor.text.is_empty() && !self.images.is_empty() => {
-                self.images.pop();
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right
+                if self.image_key(key.code) =>
+            {
                 Some(Action::Redraw)
             }
             KeyCode::Backspace => self.editor.backspace().then_some(Action::Redraw),
@@ -688,55 +660,71 @@ impl State {
             .sum::<usize>()
             .saturating_add(image.byte_len());
         anyhow::ensure!(total <= MAX_IMAGE_BYTES, "images exceed 1 MiB total");
+        anyhow::ensure!(
+            self.images.len() < MAX_IMAGES,
+            "Too many images (limit {MAX_IMAGES})"
+        );
+        let label = image_label(self.images.len());
+        anyhow::ensure!(
+            !self.editor.text.contains(&label),
+            "Remove the duplicate {label} before attaching"
+        );
+        anyhow::ensure!(
+            !self.editor.limit_hit && self.editor.text.len() + label.len() <= MAX_PROMPT_BYTES,
+            "No room for the image placeholder"
+        );
+        self.editor.insert_text(&label);
         self.images.push(image);
         self.show_status = false;
         self.menu.reset();
         Ok(())
+    }
+    // Each attachment moves and deletes as one editor token. Ordinary text
+    // that happens to look like a label has no effect without an attachment.
+    fn image_key(&mut self, key: KeyCode) -> bool {
+        let before = matches!(key, KeyCode::Backspace | KeyCode::Left);
+        let cursor = self.editor.cursor;
+        for i in 0..self.images.len() {
+            let label = image_label(i);
+            let Some(start) = self.editor.text.find(&label) else {
+                continue;
+            };
+            let end = start + label.len();
+            if cursor != if before { end } else { start } {
+                continue;
+            }
+            if matches!(key, KeyCode::Left | KeyCode::Right) {
+                self.editor.cursor = if before { start } else { end };
+                return true;
+            }
+            self.editor.text.replace_range(start..end, "");
+            self.editor.cursor = start;
+            self.editor.limit_hit = false;
+            self.images.remove(i);
+            for slot in i..self.images.len() {
+                self.editor.text = self
+                    .editor
+                    .text
+                    .replace(&image_label(slot + 1), &image_label(slot));
+            }
+            return true;
+        }
+        false
     }
     fn submit(&mut self) -> Option<Action> {
         if !self.images.is_empty() {
             if self.editor.limit_hit {
                 return None;
             }
-            let trimmed = self.editor.text.trim();
-            if trimmed == "/detach" {
-                self.editor.clear();
-                self.images.clear();
-                self.show_status = false;
-                self.menu.reset();
-                return Some(Action::Detach);
+            if !(0..self.images.len())
+                .all(|i| self.editor.text.matches(&image_label(i)).count() == 1)
+            {
+                return Some(self.hint("Missing or duplicate image placeholder · Ctrl+U to clear"));
             }
-            if trimmed == "/cancel" {
-                self.editor.clear();
-                self.images.clear();
-                self.show_status = false;
-                self.menu.reset();
-                return Some(Action::Cancel);
-            }
-            if trimmed.is_empty() {
-                let images = std::mem::take(&mut self.images);
-                return Some(Action::SubmitWithImages {
-                    prompt: String::new(),
-                    images,
-                });
-            }
-            if trimmed.starts_with('/') {
-                self.menu.reset();
-                let text = self.editor.take();
-                return Some(match self.slash(text) {
-                    Action::Submit(prompt) => {
-                        let images = std::mem::take(&mut self.images);
-                        Action::SubmitWithImages { prompt, images }
-                    }
-                    other => other,
-                });
-            }
-            if self.focus.is_some() {
-                return Some(self.hint("Images are not supported in agent view"));
-            }
-            let prompt = self.editor.take();
-            let images = std::mem::take(&mut self.images);
-            return Some(Action::SubmitWithImages { prompt, images });
+            return Some(Action::SubmitWithImages {
+                prompt: self.editor.take(),
+                images: std::mem::take(&mut self.images),
+            });
         }
         match self.editor.submit()? {
             Action::Cancel => Some(self.cancel_action()),
@@ -2034,7 +2022,7 @@ mod tests {
         let snap = snapshot(vec![]);
         state.add_image_bytes(PNG.to_vec()).unwrap();
         state.add_image_bytes(PNG.to_vec()).unwrap();
-        state.editor.restore("look".into());
+        state.editor.insert_text("look");
         let frame = state.frame(&snap, 0, "", 40, 16);
         let text = frame
             .lines
@@ -2042,11 +2030,11 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("[Image #1] [Image #2]"), "{text}");
+        assert!(text.contains("[Image #1][Image #2]"), "{text}");
         assert!(text.contains("look"), "{text}");
         match state.submit().unwrap() {
             Action::SubmitWithImages { prompt, images } => {
-                assert_eq!(prompt, "look");
+                assert_eq!(prompt, "[Image #1][Image #2]look");
                 assert_eq!(images.len(), 2);
             }
             other => panic!("unexpected action: {other:?}"),
@@ -2065,14 +2053,14 @@ mod tests {
             Some(Action::Redraw)
         );
         assert_eq!(state.images.len(), 1);
-        assert!(state.editor.text.is_empty());
+        assert_eq!(state.editor.text, "[Image #1]");
         assert_eq!(
             state.handle_event(Event::Paste("/tmp/icon.png".into())),
             Some(Action::Redraw)
         );
-        assert_eq!(state.editor.text, "/tmp/icon.png");
+        assert_eq!(state.editor.text, "[Image #1]/tmp/icon.png");
         assert_eq!(state.images.len(), 1);
-        state.editor.clear();
+        state.editor.restore("[Image #1]".into());
         assert_eq!(
             state.handle_event(key(KeyCode::Backspace)),
             Some(Action::Redraw)
@@ -2090,6 +2078,7 @@ mod tests {
         assert_eq!(state.images.len(), 1);
 
         state.images.clear();
+        state.editor.clear();
         state.focus = Some("worker".into());
         assert_eq!(state.handle_event(Event::Paste(url)), Some(Action::Redraw));
         assert!(state.images.is_empty());
@@ -2109,10 +2098,10 @@ mod tests {
         assert_eq!(state.slash("/image missing.png".into()), Action::Redraw);
         assert!(state.menu.hint.contains("cannot open image path"));
         assert_eq!(state.editor.text, "/image missing.png");
-        state.editor.clear();
+        state.editor.restore("[Image #1]".into());
         match state.submit().unwrap() {
             Action::SubmitWithImages { prompt, images } => {
-                assert!(prompt.is_empty());
+                assert_eq!(prompt, "[Image #1]");
                 assert_eq!(images.len(), 1);
             }
             other => panic!("unexpected action: {other:?}"),

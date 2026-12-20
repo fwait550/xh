@@ -500,13 +500,19 @@ impl Actor {
                 .await?,
             "Message is no longer queued"
         );
-        Ok(self
+        let expected = self.store.turn_image_count(&self.state.id, &id).await?;
+        let images = self
             .recalled
             .iter()
             .rev()
             .find(|(turn, op, _)| turn == &id && op == &operation)
             .map(|(_, _, images)| images.clone())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        ensure!(
+            expected == images.len(),
+            "Recalled images expired. Paste them again."
+        );
+        Ok(images)
     }
 
     async fn cancel(&mut self, id: String) -> Result<Turn> {
@@ -647,7 +653,11 @@ impl Actor {
                     phase: CompactionPhase::Summarizing,
                     percent: compaction::summarizing_percent(0, total),
                     automatic,
-                    message: Some(format!("{total} parts")),
+                    message: Some(if total == 1 {
+                        "1 part".into()
+                    } else {
+                        format!("{total} parts")
+                    }),
                 });
             }
             CompactOutput::Chunk { completed, total } => {

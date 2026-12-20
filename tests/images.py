@@ -49,7 +49,7 @@ def pump(term, pred, what):
 def composer(term):
     lines = term.screen.text().splitlines()
     rules = [i for i, line in enumerate(lines)
-             if line.strip() and set(line.strip()) == {'─'}]
+             if line.strip().startswith('──') and line.strip().endswith('─')]
     bottom = rules[-1]
     top = rules[-2] if len(rules) >= 2 else bottom - 1
     return '\n'.join(line.strip() for line in lines[top + 1:bottom]).strip()
@@ -172,8 +172,10 @@ def check(h):
         # Bracketed paste of a PNG data URI becomes an image attachment.
         view.send(f'\x1b[200~{uris[4]}\x1b[201~')
         wait_composer(view, '[Image #1]', absent=(uris[4], base64s[4]))
-        view.send('pasted-data')
-        wait_composer(view, 'pasted-data')
+        view.send('tail\x01head')
+        wait_composer(view,'head[Image #1]tail')
+        view.send('\x1b[Cpasted-data')
+        wait_composer(view,'head[Image #1]pasted-datatail')
         view.send('\r')
         view.wait('reply-4', absent=('Working',))
         text, images = parts(h.requests[-1]['messages'][-1])

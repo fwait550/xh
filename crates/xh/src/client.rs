@@ -2,8 +2,7 @@ mod resume;
 use crate::{
     new_id,
     protocol::{
-        Change, Choice, ImageData, NewSession, Reply, Request, Snapshot, Status, Turn,
-        leading_image_count, safe_text,
+        Change, Choice, ImageData, NewSession, Reply, Request, Snapshot, Status, Turn, safe_text,
     },
     transport::{self, Connection, Profile, rpc},
     ui::{Action, Terminal},
@@ -536,7 +535,7 @@ async fn conversation(
                         .find(|t| t.id == id && t.status == Status::Queued)
                         .context("Message is no longer queued")?;
                     let prompt = turn.prompt.clone();
-                    terminal.recall_check(&prompt, leading_image_count(&prompt))?;
+                    terminal.recall_check(&prompt)?;
                     let operation = new_id();
                     let withdraw = || {
                         rpc(
@@ -608,6 +607,18 @@ async fn conversation(
                         // The CLI needs the request ID for manual retries. The
                         // editor keeps it with the draft, so lead with the cause.
                         notice = error.root_cause().to_string();
+                    }
+                }
+            }
+            Action::PasteImage => {
+                let result = match crate::clipboard::read().await {
+                    Ok(bytes) => terminal.paste_image(bytes),
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(()) => notice.clear(),
+                    Err(error) => {
+                        notice = format!("Clipboard image unavailable · {error} · use /image PATH")
                     }
                 }
             }

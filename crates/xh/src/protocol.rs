@@ -214,66 +214,35 @@ fn mime_matches(declared: &str, detected: &str) -> bool {
         || (detected == "image/jpeg" && declared.eq_ignore_ascii_case("image/jpg"))
 }
 
-pub(crate) fn image_prompt(prompt: &str, count: usize) -> String {
-    if count == 0 {
-        return prompt.to_owned();
-    }
-    let labels = (1..=count)
-        .map(|index| format!("[Image #{index}]"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    if prompt.is_empty() {
-        labels
-    } else {
-        format!("{labels} {prompt}")
-    }
-}
+pub(crate) const MAX_IMAGES: usize = 8;
 
-pub(crate) fn leading_image_count(prompt: &str) -> usize {
-    let mut count = 0;
-    let mut rest = prompt;
-    loop {
-        let label = format!("[Image #{}]", count + 1);
-        let Some(after) = rest.strip_prefix(&label) else {
-            break;
-        };
-        if after.is_empty() {
-            count += 1;
-            break;
-        }
-        let Some(after) = after.strip_prefix(' ') else {
-            break;
-        };
-        count += 1;
-        rest = after;
-    }
-    count
-}
-
-pub(crate) fn strip_image_labels(prompt: &str, count: usize) -> String {
-    if count == 0 {
-        return prompt.to_owned();
-    }
-    let labels = (1..=count)
-        .map(|index| format!("[Image #{index}]"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    if prompt == labels {
-        String::new()
-    } else if let Some(rest) = prompt.strip_prefix(&format!("{labels} ")) {
-        rest.to_owned()
-    } else {
-        prompt.to_owned()
-    }
+pub(crate) fn image_label(index: usize) -> String {
+    format!("[Image #{}]", index + 1)
 }
 
 pub(crate) fn validate_prompt_with_images(prompt: &str, count: usize) -> Result<String> {
-    let full = image_prompt(prompt, count);
-    ensure!(!full.trim().is_empty(), "prompt cannot be empty");
-    ensure!(
-        full.len() <= MAX_PROMPT_BYTES,
-        "prompt exceeds {MAX_PROMPT_BYTES} bytes"
-    );
+    ensure!(count <= MAX_IMAGES, "Too many images (limit {MAX_IMAGES})");
+    if count == 0 {
+        validate_prompt(prompt)?;
+        return Ok(prompt.to_owned());
+    }
+    // Clients that send unlabelled text get the canonical prefix. Inline labels
+    // reference the same numbered array regardless of their cursor position.
+    let full = if prompt.contains("[Image #") {
+        ensure!(
+            (0..count).all(|i| prompt.matches(&image_label(i)).count() == 1),
+            "Missing or duplicate image placeholder"
+        );
+        prompt.to_owned()
+    } else {
+        let labels = (0..count).map(image_label).collect::<Vec<_>>().join(" ");
+        if prompt.is_empty() {
+            labels
+        } else {
+            format!("{labels} {prompt}")
+        }
+    };
+    validate_prompt(&full)?;
     Ok(full)
 }
 
@@ -1239,13 +1208,19 @@ mod tests {
     }
 
     #[test]
-    fn image_placeholders_only_cover_complete_prefixes() {
-        assert_eq!(image_prompt("", 2), "[Image #1] [Image #2]");
-        assert_eq!(image_prompt("hi", 1), "[Image #1] hi");
-        assert_eq!(leading_image_count("[Image #1] [Image #2] hi"), 2);
-        assert_eq!(strip_image_labels("[Image #1] [Image #2] hi", 2), "hi");
-        assert_eq!(leading_image_count("[Image #1]x"), 0);
-        assert_eq!(strip_image_labels("[Image #1] hi", 1), "hi");
+    fn image_placeholders_are_inline_and_unambiguous() {
+        assert_eq!(
+            validate_prompt_with_images("", 2).unwrap(),
+            "[Image #1] [Image #2]"
+        );
+        assert_eq!(
+            validate_prompt_with_images("hi", 1).unwrap(),
+            "[Image #1] hi"
+        );
+        let inline = "左[Image #2]中[Image #1]右";
+        assert_eq!(validate_prompt_with_images(inline, 2).unwrap(), inline);
+        assert!(validate_prompt_with_images("[Image #1][Image #1]", 1).is_err());
+        assert!(validate_prompt_with_images("x", MAX_IMAGES + 1).is_err());
         assert_eq!(validate_prompt_with_images("", 1).unwrap(), "[Image #1]");
         assert!(validate_prompt_with_images("", 0).is_err());
         let huge = format!("[Image #1] {}", "x".repeat(MAX_PROMPT_BYTES));

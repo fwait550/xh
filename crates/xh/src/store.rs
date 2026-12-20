@@ -621,10 +621,9 @@ fn remove_queued(db: &Connection, session: &str, id: &str, operation: &str) -> R
         "DELETE FROM pending_images WHERE session=? AND turn=?",
         [session, id],
     )?;
-    db.execute(
-        "DELETE FROM turn_images WHERE session=? AND turn=?",
-        [session, id],
-    )?;
+    // Keep the expected count with the withdrawal receipt. A retry after a
+    // restart must not turn an expired image payload into a plain text draft.
+
     ensure!(
         db.execute(
             "DELETE FROM turns WHERE session=? AND id=? AND status='queued'",
@@ -870,7 +869,7 @@ mod tests {
         )
         .await?;
         assert!(db.pending_images("s", "c").await?.is_empty());
-        assert_eq!(db.turn_image_count("s", "c").await?, 0);
+        assert_eq!(db.turn_image_count("s", "c").await?, 1);
         assert!(db.withdrawn("s", "c", "op").await?);
         assert!(db.turn("s", "c").await?.is_none());
         Ok(())
