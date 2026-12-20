@@ -77,6 +77,7 @@ impl ToolDetails<'_> {
             ToolStatus::Done => "",
             ToolStatus::Failed => " · failed",
             ToolStatus::Stopped => " · stopped",
+            ToolStatus::Running if matches!(meta, Some(Preview::Background)) => " · background",
             ToolStatus::Running => " · running",
         };
         let target = sanitize_inline(&target);
@@ -104,6 +105,9 @@ impl ToolDetails<'_> {
             return vec![];
         };
         let text = result.text.trim_end();
+        if matches!(result.preview, Some(Preview::Background)) {
+            return vec![];
+        }
         if name == "shell" {
             return shell_preview(text);
         }

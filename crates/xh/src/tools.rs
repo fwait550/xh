@@ -85,6 +85,19 @@ impl Toolbox {
             .any(|d| d["function"]["name"] == name)
     }
 
+    // Capture the same authorized workspace as ordinary tools. The owned
+    // future can outlive the foreground wait without borrowing the toolbox.
+    pub fn shell_job(&self, args: Value) -> impl Future<Output = Result<String>> + use<> {
+        let workspace = self
+            .workspace
+            .clone()
+            .filter(|ws| ws.mode == ToolMode::Full && self.enabled("shell"));
+        async move {
+            let ws = workspace.context("tool is not enabled in this session")?;
+            ws.verify()?;
+            shell::execute(&ws.root, args).await
+        }
+    }
     pub async fn execute(&mut self, name: &str, args: Value) -> Result<ToolOutput> {
         ensure!(self.enabled(name), "tool is not enabled in this session");
         let ws = self.workspace.as_ref().context("tools disabled")?;
@@ -113,9 +126,6 @@ impl Toolbox {
         }
         if name.starts_with("mcp__") {
             return self.mcp.call(name, args).await.map(ToolOutput::Text);
-        }
-        if name == "shell" {
-            return shell::execute(&ws.root, args).await.map(ToolOutput::Text);
         }
         let ws = ws.clone();
         let name = name.to_string();

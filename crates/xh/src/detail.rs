@@ -13,6 +13,7 @@ pub(crate) enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Preview {
+    Background,
     Directory,
     Image {
         mime: String,

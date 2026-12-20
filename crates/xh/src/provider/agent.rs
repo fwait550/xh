@@ -337,7 +337,9 @@ impl Remote {
                     ));
                     continue;
                 }
-                if tools.delegate && is_agent_call(&call) {
+                if call.name == "shell" {
+                    history.push(children.shell(&tools, call).await?);
+                } else if tools.delegate && is_agent_call(&call) {
                     let mut group = vec![call];
                     while let Some(next) = calls.next_if(is_agent_call) {
                         group.push(next);
