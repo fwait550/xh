@@ -1,11 +1,13 @@
 mod agents;
 mod chat;
 mod compaction;
+mod input;
 mod line;
 mod markdown;
 mod menu;
 mod picker;
 mod queue;
+mod terminal_image;
 mod text;
 mod tool_card;
 mod transcript;
@@ -14,9 +16,7 @@ mod tree;
 pub(crate) use picker::{Pick, Picker};
 
 use crate::theme::{Palette, Tone};
-use futures_core::Stream;
 use line::Line;
-use std::future::poll_fn;
 use std::io::{self, IsTerminal, Write};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -24,7 +24,7 @@ use anyhow::{Context, Result};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::terminal::{
     self, BeginSynchronizedUpdate, Clear, ClearType, DisableLineWrap, EnableLineWrap,
@@ -42,6 +42,7 @@ use crate::provider::{DisplaySettings, ThinkingDisplay};
 
 const NO_THINKING: &str = "Thinking enabled · no provider thinking text available yet";
 const NO_CALLS: &str = "Tool details enabled · no calls available yet";
+const IMAGE_PASTE_HINT: &str = "Image paste unavailable · use /image";
 const MAX_INLINE_CHARS: usize = 256;
 const MAX_COMPOSER_LINES: usize = 5;
 const SCROLL_STEP: usize = 3;
@@ -73,6 +74,7 @@ pub(crate) struct Terminal {
     screen: Screen,
     state: State,
     tree: Option<tree::Tree>,
+    expecting_image: bool,
     saved: std::collections::HashMap<String, Drafts>,
 }
 
@@ -83,6 +85,7 @@ impl Terminal {
             screen,
             state: State::new(display.padding, display.thinking_display),
             tree: None,
+            expecting_image: false,
             saved: Default::default(),
         })
     }
@@ -111,8 +114,33 @@ impl Terminal {
                 result=self.screen.next_event()=>result?,
                 _=tokio::time::sleep(std::time::Duration::from_secs(1)), if ticking=>return Ok(Action::Redraw),
             };
-            let Some(event) = next else {
+            let Some(next) = next else {
                 return Ok(Action::Detach);
+            };
+            let event = match next {
+                input::InputEvent::Image(bytes) => {
+                    if !std::mem::take(&mut self.expecting_image)
+                        || self.tree.is_some()
+                        || self.state.focus.is_some()
+                        || self.state.switcher.is_open()
+                        || self.state.queue.is_open()
+                    {
+                        continue;
+                    }
+                    return Ok(match self.paste_image(bytes) {
+                        Ok(()) => Action::Redraw,
+                        Err(e) => self.state.hint(&e.to_string()),
+                    });
+                }
+                input::InputEvent::ImagePasteFailed => {
+                    if !std::mem::take(&mut self.expecting_image) {
+                        continue;
+                    }
+
+                    self.state.menu.hint = IMAGE_PASTE_HINT.into();
+                    return Ok(Action::Redraw);
+                }
+                input::InputEvent::Event(event) => event,
             };
             if let Some(tree) = &mut self.tree {
                 let action = match tree.handle(event) {
@@ -124,20 +152,23 @@ impl Terminal {
                 self.tree = None;
                 return Ok(action);
             }
-            if let Event::Key(key) = &event
-                && key.kind != KeyEventKind::Release
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::ALT)
-                && matches!(key.code, KeyCode::Char('v' | 'V'))
-                && !self.state.queue.is_open()
-                && !self.state.switcher.is_open()
-            {
+            if is_ctrl_v(&event) && !self.state.queue.is_open() && !self.state.switcher.is_open() {
                 if self.state.focus.is_some() {
                     return Ok(self.state.hint("Images are not supported in agent view"));
+                }
+                if self.screen.can_paste_image() {
+                    self.expecting_image |= self.screen.begin_image_paste()?;
+                    continue;
                 }
                 return Ok(Action::PasteImage);
             }
             if let Some(action) = self.state.handle_event(event) {
+                if !matches!(action, Action::Redraw)
+                    || self.state.switcher.is_open()
+                    || self.state.queue.is_open()
+                {
+                    self.expecting_image = false;
+                }
                 return Ok(action);
             }
         }
@@ -908,7 +939,7 @@ fn sanitize_input(raw: &str) -> String {
 
 struct Screen {
     stdout: io::Stdout,
-    events: EventStream,
+    input: input::Input,
     previous: Frame,
     animation: tokio::time::Interval,
     step: usize,
@@ -926,10 +957,11 @@ impl Screen {
         let hangup = signal(SignalKind::hangup())?;
         let mut animation = tokio::time::interval(std::time::Duration::from_millis(80));
         animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let input = input::Input::open().context("open terminal input")?;
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
         let mut screen = Self {
             stdout: io::stdout(),
-            events: EventStream::new(),
+            input,
             previous: Frame::default(),
             animation,
             step: 0,
@@ -949,22 +981,35 @@ impl Screen {
         Ok(screen)
     }
 
-    async fn next_event(&mut self) -> Result<Option<Event>> {
+    async fn next_event(&mut self) -> Result<Option<input::InputEvent>> {
         let event = loop {
             tokio::select! {
                 _ = self.animation.tick(), if self.previous.spinner.is_some() => self.draw_spinner()?,
                 _ = self.terminate.recv() => break None,
                 _ = self.hangup.recv() => break None,
                 _ = tokio::signal::ctrl_c() => break None,
-                event = poll_fn(|cx| std::pin::Pin::new(&mut self.events).poll_next(cx)) => {
-                    break event.transpose().context("read terminal input")?;
-                }
+                event = self.input.next() => break event?,
             }
         };
-        if matches!(event, Some(Event::Resize(..))) {
+        if matches!(event, Some(input::InputEvent::Event(Event::Resize(..)))) {
             self.previous = Frame::default();
         }
         Ok(event)
+    }
+
+    fn can_paste_image(&self) -> bool {
+        self.input.can_paste_image()
+    }
+
+    fn begin_image_paste(&mut self) -> Result<bool> {
+        if let Some(request) = self.input.begin_image_paste() {
+            self.stdout
+                .write_all(request)
+                .context("write image request")?;
+            self.stdout.flush().context("flush image request")?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     // Silent model calls still animate. Leave the transcript, input and their
@@ -1025,6 +1070,17 @@ impl Drop for Screen {
         let _ = self.stdout.flush();
         let _ = terminal::disable_raw_mode();
     }
+}
+
+fn is_ctrl_v(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(key)
+            if key.kind == KeyEventKind::Press
+                && matches!(key.code, KeyCode::Char('v' | 'V'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+    )
 }
 
 fn terminal_size() -> (usize, usize) {

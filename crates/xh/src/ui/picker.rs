@@ -14,8 +14,14 @@ impl Terminal {
     }
     pub(crate) async fn picker_event(&mut self, picker: &mut Picker) -> Result<Pick> {
         loop {
-            let Some(event) = self.screen.next_event().await? else {
+            let Some(next) = self.screen.next_event().await? else {
                 return Ok(Pick::Exit);
+            };
+            let event = match next {
+                super::input::InputEvent::Event(event) => event,
+                super::input::InputEvent::ImagePasteFailed | super::input::InputEvent::Image(_) => {
+                    continue;
+                }
             };
             let action = picker.handle(event);
             if action != Pick::Ignore {
