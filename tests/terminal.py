@@ -130,7 +130,7 @@ def check(home):
         assert [t['status'] for t in rows] == ['cancelled', 'completed']
         assert rows[1]['output'] == 'second-task'
         c = terminal('attach', sid)
-        c.wait('┃ second-task', '● second-task', '2 turns', absent=('Running',))
+        c.wait('┃ second-task', '● second-task', absent=('Running', '2 turns'))
         # Queue input alongside each resize. Each draft must appear without
         # a later key waking the terminal reader.
         for width in range(65, 49, -1):

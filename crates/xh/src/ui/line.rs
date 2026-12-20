@@ -11,7 +11,31 @@ pub(super) enum Tone {
     Violet,
     Muted,
     Rule,
+    Low,
+    Medium,
+    High,
+    Extra,
+    Max,
+    Ultra,
+    Persistent,
+    Success,
+    Code,
     Warning,
+}
+
+impl Tone {
+    pub fn level(level: Option<&str>) -> Self {
+        match level {
+            Some("low" | "minimal") => Self::Low,
+            Some("medium") => Self::Medium,
+            Some("high") => Self::High,
+            Some("xhigh") => Self::Extra,
+            Some("max") => Self::Max,
+            Some("ultra") => Self::Ultra,
+            Some("persistent") => Self::Persistent,
+            _ => Self::Rule,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +83,15 @@ impl Palette {
             Violet => ("1;35", "1;38;5;141", "1;38;5;97"),
             Muted => ("2", "38;5;246", "38;5;242"),
             Rule => ("2", "38;5;240", "38;5;249"),
+            Low => ("36", "38;5;73", "38;5;30"),
+            Medium => ("34", "38;5;75", "38;5;25"),
+            High => ("94", "38;5;111", "38;5;62"),
+            Extra => ("35", "38;5;141", "38;5;97"),
+            Max => ("95", "38;5;177", "38;5;127"),
+            Ultra => ("91", "38;5;211", "38;5;161"),
+            Persistent => ("93", "38;5;215", "38;5;166"),
+            Success => ("32", "38;5;114", "38;5;28"),
+            Code => ("36", "38;5;116", "38;5;24"),
             Warning => ("33", "38;5;215", "38;5;130"),
         };
         match self {

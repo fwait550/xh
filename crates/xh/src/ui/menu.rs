@@ -1,0 +1,273 @@
+//! Completion stays in the client. Only a finished command reaches dispatch.
+use super::{Action, Line, State, Tone, sanitize_inline, truncate_line};
+use crate::protocol::{Choice, Model};
+
+const COMMANDS: &[(&str, &str)] = &[
+    ("/help", "Keyboard shortcuts"),
+    ("/status", "Session, workspace and connections"),
+    ("/model", "Choose a model"),
+    ("/effort", "Set thinking level"),
+    ("/agent", "Send a task to a named agent"),
+    ("/agents", "Show agents"),
+    ("/skill", "Use a skill for this task"),
+    ("/skills", "Browse available skills"),
+    ("/cancel", "Cancel the running task"),
+    ("/detach", "Leave this terminal"),
+];
+
+#[derive(Debug, Default)]
+pub(super) struct Menu {
+    pub index: usize,
+    pub dismissed: bool,
+    pub models: Vec<Model>,
+    pub skills: Vec<(String, String)>,
+    pub agents: Vec<(String, String)>,
+    pub hint: String,
+}
+
+impl Menu {
+    pub fn reset(&mut self) {
+        self.index = 0;
+        self.dismissed = false;
+        self.hint.clear();
+    }
+}
+
+impl State {
+    fn levels(&self) -> &[String] {
+        self.menu
+            .models
+            .iter()
+            .find(|m| Some(&m.id) == self.model.as_ref())
+            .map_or(&[], |m| &m.efforts)
+    }
+    fn entries(&self) -> Vec<(&str, &str)> {
+        let text = &self.editor.text;
+        if self.menu.dismissed
+            || !text.starts_with('/')
+            || text.len() != self.editor.cursor
+            || text.contains('\n')
+        {
+            return vec![];
+        }
+        let Some((command, pattern)) = text.split_once(' ') else {
+            return COMMANDS
+                .iter()
+                .copied()
+                .filter(|(name, _)| name.starts_with(text))
+                .collect();
+        };
+        if pattern.contains(char::is_whitespace) {
+            return vec![];
+        }
+        let matches = |s: &str| {
+            s.get(..pattern.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(pattern))
+        };
+        match command {
+            "/model" => self
+                .menu
+                .models
+                .iter()
+                .filter(|m| matches(&m.id))
+                .map(|m| {
+                    (
+                        m.id.as_str(),
+                        if Some(&m.id) == self.model.as_ref() {
+                            "current"
+                        } else {
+                            ""
+                        },
+                    )
+                })
+                .collect(),
+            "/effort" => self
+                .levels()
+                .iter()
+                .filter(|s| matches(s))
+                .map(|s| {
+                    (
+                        s.as_str(),
+                        if Some(s) == self.effort.as_ref() {
+                            "current"
+                        } else {
+                            ""
+                        },
+                    )
+                })
+                .collect(),
+            "/agent" | "/skill" => {
+                let list = if command == "/skill" {
+                    &self.menu.skills
+                } else {
+                    &self.menu.agents
+                };
+                list.iter()
+                    .filter(|(name, _)| matches(name))
+                    .map(|(name, desc)| (name.as_str(), desc.as_str()))
+                    .collect()
+            }
+            _ => vec![],
+        }
+    }
+    pub fn menu_lines(&self, width: usize, max: usize) -> Vec<Line> {
+        let items = self.entries();
+        if items.is_empty() || max == 0 {
+            return vec![];
+        }
+        let selected = self.menu.index.min(items.len() - 1);
+        let page = max.min(6);
+        let start = selected
+            .saturating_sub(page / 2)
+            .min(items.len().saturating_sub(page));
+        let mut lines = Vec::new();
+        for (i, (name, desc)) in items.iter().enumerate().skip(start).take(page) {
+            let active = i == selected;
+            let mut row = Line::new(
+                if active { Tone::Accent } else { Tone::Muted },
+                truncate_line(&format!(" {} ", if active { "›" } else { " " }), width),
+            );
+            row.push(
+                if active { Tone::Bold } else { Tone::Text },
+                &truncate_line(name, width.saturating_sub(row.width())),
+            );
+            if !desc.is_empty() {
+                let pad = 16usize.saturating_sub(row.width()).max(2);
+                if width > row.width() + pad + 3 {
+                    row.push(Tone::Text, &" ".repeat(pad));
+                    row.push(
+                        if active { Tone::Accent } else { Tone::Muted },
+                        &truncate_line(&sanitize_inline(desc), width - row.width()),
+                    );
+                }
+            }
+            if active {
+                row.fill(Tone::Muted, width);
+            }
+            lines.push(row);
+        }
+        lines
+    }
+    pub fn move_menu(&mut self, down: bool) -> bool {
+        let len = self.entries().len();
+        if len == 0 {
+            return false;
+        }
+        self.menu.index = (self.menu.index + if down { 1 } else { len - 1 }) % len;
+        true
+    }
+    pub fn dismiss_menu(&mut self) -> bool {
+        if self.entries().is_empty() && self.menu.hint.is_empty() {
+            return false;
+        }
+        self.menu.reset();
+        self.menu.dismissed = true;
+        true
+    }
+    pub fn accept_menu(&mut self, enter: bool) -> Option<Action> {
+        let items = self.entries();
+        let &(name, _) = items.get(self.menu.index).or_else(|| items.first())?;
+        let (command, insert) = match self.editor.text.split_once(' ') {
+            Some((cmd, _)) => (cmd, format!("{cmd} {name}")),
+            None => (name, name.to_owned()),
+        };
+        let needs_task = matches!(command, "/agent" | "/skill");
+        let needs_arg = matches!(command, "/effort" | "/model") && !insert.contains(' ');
+        let fill = needs_task || needs_arg;
+        let text = if fill { format!("{insert} ") } else { insert };
+        self.menu.reset();
+        self.editor.restore(text);
+        if enter && !fill {
+            return self.submit();
+        }
+        if !fill {
+            self.menu.dismissed = true;
+        }
+        if self.entries().is_empty() && fill && self.editor.text.split_whitespace().count() == 1 {
+            self.menu.hint = "No matching entries · type a name or press Esc".into();
+        }
+        Some(Action::Redraw)
+    }
+    pub fn next_model(&mut self) -> Action {
+        if self.menu.models.len() < 2 {
+            return self.hint("No other model available");
+        }
+        let index = self
+            .menu
+            .models
+            .iter()
+            .position(|m| Some(&m.id) == self.model.as_ref())
+            .map_or(0, |i| (i + 1) % self.menu.models.len());
+        self.choose_model(&self.menu.models[index])
+    }
+    fn choose_model(&self, model: &Model) -> Action {
+        let effort = self
+            .effort
+            .clone()
+            .filter(|s| model.efforts.contains(s))
+            .or_else(|| model.efforts.last().cloned());
+        Action::Select(Choice {
+            model: model.id.clone(),
+            effort,
+        })
+    }
+    pub fn next_level(&mut self) -> Action {
+        let levels = self.levels();
+        if levels.len() < 2 {
+            return self.hint("No other thinking level available");
+        }
+        let index = levels
+            .iter()
+            .position(|s| Some(s) == self.effort.as_ref())
+            .map_or(0, |i| (i + 1) % levels.len());
+        Action::Select(Choice {
+            model: self.model.clone().unwrap(),
+            effort: Some(levels[index].clone()),
+        })
+    }
+    pub fn hint(&mut self, text: &str) -> Action {
+        self.menu.hint = text.to_owned();
+        Action::Redraw
+    }
+    pub fn slash(&mut self, text: String) -> Action {
+        let (command, arg) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
+        let arg = arg.trim();
+        const SHORTCUTS: &str =
+            "Ctrl+P model · Shift+Tab level · Ctrl+T thinking · Ctrl+O tools · Ctrl+D detach";
+        match command {
+            "/help" => self.hint(SHORTCUTS),
+            "/status" => {
+                self.show_status = true;
+                Action::Redraw
+            }
+            "/skills" | "/agents" | "/effort" | "/model" if arg.is_empty() => {
+                let key = match command {
+                    "/skills" => "/skill",
+                    "/agents" => "/agent",
+                    other => other,
+                };
+                self.editor.restore(format!("{key} "));
+                if self.entries().is_empty() {
+                    self.hint("No matching entries")
+                } else {
+                    Action::Redraw
+                }
+            }
+            "/model" => match self.menu.models.iter().find(|m| m.id == arg) {
+                Some(m) => self.choose_model(m),
+                None => self.hint("Unknown model · use /model"),
+            },
+            "/effort" => {
+                if self.levels().iter().any(|s| s == arg) {
+                    Action::Select(Choice {
+                        model: self.model.clone().unwrap(),
+                        effort: Some(arg.to_owned()),
+                    })
+                } else {
+                    self.hint("Unsupported thinking level · use /effort")
+                }
+            }
+            _ => Action::Submit(text),
+        }
+    }
+}

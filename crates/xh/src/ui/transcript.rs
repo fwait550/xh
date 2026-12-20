@@ -154,7 +154,7 @@ impl Block {
         } else if let Some(step) = self.tools.get(i - self.prompt_rows) {
             let tone = match step.status {
                 ToolStatus::Running => Tone::Accent,
-                ToolStatus::Done => Tone::Muted,
+                ToolStatus::Done => Tone::Success,
                 ToolStatus::Failed | ToolStatus::Stopped => Tone::Warning,
             };
             return Line::new(tone, truncate_line(&format!("   ↳ {step}"), width));

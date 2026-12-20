@@ -1,5 +1,6 @@
 mod chat;
 mod line;
+mod menu;
 mod picker;
 mod text;
 mod transcript;
@@ -36,6 +37,7 @@ const SCROLL_STEP: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Submit(String),
+    Select(crate::protocol::Choice),
     Cancel,
     Detach,
     Redraw,
@@ -80,12 +82,41 @@ impl Terminal {
     pub(crate) fn set_session(
         &mut self,
         model: Option<String>,
+        effort: Option<String>,
+        models: Vec<crate::protocol::Model>,
         workspace: Option<crate::protocol::Workspace>,
     ) {
         self.state.model = model;
+        self.state.effort = effort;
+        self.state.menu.models = models;
         self.state.workspace = workspace;
     }
 
+    pub(crate) fn select(&mut self, choice: &crate::protocol::Choice) {
+        self.state.model = Some(choice.model.clone());
+        self.state.effort.clone_from(&choice.effort);
+        self.state.menu.reset();
+    }
+    pub(crate) fn set_catalog(&mut self, catalog: crate::tools::Catalog) {
+        let menu = &mut self.state.menu;
+        menu.skills = catalog
+            .skills
+            .into_iter()
+            .map(|(n, d)| (n, d.description))
+            .collect();
+        menu.agents = vec![("default".into(), "General investigation".into())];
+        menu.agents.extend(
+            catalog
+                .agents
+                .into_iter()
+                .filter(|(n, _)| n != "default")
+                .map(|(n, d)| (n, d.description)),
+        );
+    }
+
+    pub(crate) fn workspace(&self) -> Option<&crate::protocol::Workspace> {
+        self.state.workspace.as_ref()
+    }
     pub(crate) fn restore_draft(&mut self, text: String) {
         self.state.editor.restore(text);
     }
@@ -94,6 +125,8 @@ impl Terminal {
 #[derive(Debug)]
 struct State {
     editor: Editor,
+    effort: Option<String>,
+    menu: menu::Menu,
     transcript: transcript::Transcript,
     show_status: bool,
     model: Option<String>,
@@ -107,6 +140,8 @@ impl Default for State {
     fn default() -> Self {
         Self {
             editor: Editor::default(),
+            effort: None,
+            menu: menu::Menu::default(),
             transcript: transcript::Transcript::default(),
             show_status: false,
             model: None,
@@ -128,6 +163,7 @@ impl State {
                 _ => None,
             },
             Event::Paste(text) => {
+                self.menu.reset();
                 if self.editor.insert_text(&text) {
                     self.show_status = false;
                     Some(Action::Redraw)
@@ -150,8 +186,26 @@ impl State {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::BackTab => return Some(self.next_level()),
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                return Some(self.next_level());
+            }
+            KeyCode::Tab => return self.accept_menu(false),
+            KeyCode::Up if self.move_menu(false) => return Some(Action::Redraw),
+            KeyCode::Down if self.move_menu(true) => return Some(Action::Redraw),
+            KeyCode::Esc if self.dismiss_menu() => return Some(Action::Redraw),
+            KeyCode::Enter if !self.editor.limit_hit => {
+                if let Some(action) = self.accept_menu(true) {
+                    return Some(action);
+                }
+            }
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => self.menu.reset(),
+            _ => (),
+        }
         if ctrl && !alt {
             match key.code {
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'p') => return Some(self.next_model()),
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') => return Some(Action::Cancel),
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') => return Some(Action::Detach),
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'u') => {
@@ -197,9 +251,9 @@ impl State {
 
     fn submit(&mut self) -> Option<Action> {
         match self.editor.submit()? {
-            Action::Submit(text) if text.trim() == "/status" => {
-                self.show_status = true;
-                Some(Action::Redraw)
+            Action::Submit(text) if text.trim_start().starts_with('/') => {
+                self.menu.reset();
+                Some(self.slash(text))
             }
             action => Some(action),
         }
@@ -809,8 +863,8 @@ mod tests {
         assert!(!text.contains(&snap.id));
         assert!(!text.contains("seq 0") && !text.contains("queued 0"));
         assert!(
-            frame.cursor.unwrap().1 < 12,
-            "keep the first prompt near the version"
+            frame.cursor.unwrap().1 == 21,
+            "anchor the composer above its rule and footer"
         );
     }
 
@@ -858,7 +912,7 @@ mod tests {
         assert!(!joined.contains("connected"));
         assert!(joined.contains("Simulated"));
         assert!(!joined.contains("demo"));
-        assert!(joined.contains("3 turns"));
+        assert!(!joined.contains("3 turns"));
         assert!(joined.contains("Running · 1 queued"));
         assert!(!joined.contains("cancelled 0"));
         assert!(joined.contains("┃ first prompt"));

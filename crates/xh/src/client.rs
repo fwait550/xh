@@ -228,6 +228,16 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
         let frame = rx.recv().await.context("session closed before ready")??;
         apply_frame(&mut state, &mut connected, &mut terminal, frame)?;
     }
+    let (catalog_tx, mut catalog_rx) = mpsc::channel(1);
+    if let Some(ws) = terminal.workspace().cloned() {
+        let home = profile.dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = catalog_tx.blocking_send(crate::tools::Catalog::load(&ws, &home));
+        });
+    } else {
+        drop(catalog_tx);
+    }
+    let mut catalog_pending = true;
     let mut notice = String::new();
     // A failed acknowledgement keeps the request ID with the draft. Enter
     // on the same text is idempotent even if the service already accepted it.
@@ -243,11 +253,41 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
                 }
                 continue;
             }
+            result=catalog_rx.recv(), if catalog_pending=>{
+                catalog_pending=false;
+                match result {Some(Ok(catalog))=>terminal.set_catalog(catalog),Some(Err(e))=>notice=e.to_string(),None=>()}
+                continue;
+            }
             action = terminal.next_action() => action?,
         };
         match action {
             Action::Detach => break,
             Action::Redraw => (),
+            Action::Select(choice) => {
+                let result = async {
+                    let route = crate::provider::expected_route(&profile.dir)?
+                        .context("No model configured")?;
+                    rpc(
+                        profile,
+                        Request::Select {
+                            session: session.clone(),
+                            route,
+                            choice,
+                        },
+                        true,
+                    )
+                    .await
+                }
+                .await;
+                match result {
+                    Ok(Reply::Selected { choice }) => {
+                        terminal.select(&choice);
+                        notice.clear();
+                    }
+                    Ok(_) => notice = "Unexpected model selection response".into(),
+                    Err(error) => notice = error.to_string(),
+                }
+            }
             Action::Submit(prompt) => {
                 let id = pending
                     .take()
@@ -298,15 +338,25 @@ fn apply_frame(
 ) -> Result<()> {
     match frame {
         Reply::Snapshot { session } => *state = session,
-        Reply::Event { event, .. } => state.apply(&event)?,
+        Reply::Event { event, .. } => {
+            state.apply(&event)?;
+            if let Change::Selected { choice } = &event.change {
+                terminal.select(choice);
+            }
+        }
         Reply::Ready {
             connected: count,
             model,
+            models,
+            effort,
             workspace,
             ..
         } => {
             *connected = count;
-            terminal.set_session(model, workspace);
+            terminal.set_session(model, effort, models, workspace);
+            if let Some(choice) = &state.choice {
+                terminal.select(choice);
+            }
         }
         Reply::Presence {
             connected: count, ..
