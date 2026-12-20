@@ -2,6 +2,7 @@
 //! never a slow socket write or the execution of a turn.
 use crate::{
     protocol::{Reply, Request},
+    provider::Provider,
     session::{Session, Subscription},
     store::Store,
     transport::{Profile, read_request, send_reply, verify_peer},
@@ -105,6 +106,7 @@ impl Drop for Viewer {
 }
 
 struct Hub {
+    provider: Provider,
     store: Store,
     live: HashMap<String, Live>,
     closing: watch::Sender<bool>,
@@ -112,9 +114,14 @@ struct Hub {
 }
 
 impl Hub {
-    async fn open(profile: &Profile, closing: watch::Sender<bool>) -> Result<Self> {
+    async fn open(
+        profile: &Profile,
+        closing: watch::Sender<bool>,
+        provider: Provider,
+    ) -> Result<Self> {
         let store = Store::open(profile.dir.join("sessions.sqlite3")).await?;
         let mut hub = Self {
+            provider,
             store,
             live: HashMap::new(),
             closing,
@@ -132,7 +139,8 @@ impl Hub {
             .get(id)
             .is_none_or(|live| live.session.is_closed())
         {
-            let session = Session::start(self.store.clone(), id.to_owned()).await?;
+            let session =
+                Session::start(self.store.clone(), id.to_owned(), self.provider.clone()).await?;
             self.live.insert(
                 id.to_owned(),
                 Live {
@@ -157,6 +165,7 @@ impl Hub {
         self.last_active = Instant::now();
         Ok(Response::Single(match req {
             Request::Status => Reply::Server {
+                model: self.provider.route().map(|r| r.model.clone()),
                 running: true,
                 pid: Some(std::process::id()),
                 connected: self.connected(),
@@ -170,8 +179,15 @@ impl Hub {
                 self.closing.send_replace(true);
                 return Ok(Response::Stop);
             }
-            Request::Create { session, title } => {
-                self.store.create(&session, &title).await?;
+            Request::Create {
+                session,
+                title,
+                route,
+            } => {
+                self.provider.check(route.as_ref())?;
+                self.store
+                    .create(&session, &title, self.provider.route())
+                    .await?;
                 Reply::Created { session }
             }
             Request::List => {
@@ -197,7 +213,9 @@ impl Hub {
                 session,
                 id,
                 prompt,
+                route,
             } => {
+                self.provider.check(route.as_ref())?;
                 let turn = self
                     .session(&session)
                     .await?
@@ -232,7 +250,7 @@ impl Hub {
         // from committed state, retaining the busy flag if recovery fails.
         for (id, live) in &mut self.live {
             if live.session.is_closed() && live.session.is_busy() {
-                match Session::start(self.store.clone(), id.clone()).await {
+                match Session::start(self.store.clone(), id.clone(), self.provider.clone()).await {
                     Ok(session) => live.session = session,
                     Err(error) => eprintln!("cannot recover session {id}: {error}"),
                 }
@@ -288,6 +306,7 @@ impl Viewer {
             send_reply(
                 io.get_mut(),
                 &Reply::Ready {
+                    model: self.session.model.clone(),
                     session: self.id.clone(),
                     seq: sub.seq,
                     connected,
@@ -361,7 +380,10 @@ pub(crate) async fn serve(profile: Profile, detached: bool) -> Result<()> {
     };
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (stop, closing) = watch::channel(false);
-    let hub = Arc::new(Mutex::new(Hub::open(&profile, stop.clone()).await?));
+    let provider = Provider::load(&profile.dir, detached)?;
+    let hub = Arc::new(Mutex::new(
+        Hub::open(&profile, stop.clone(), provider).await?,
+    ));
     let listener = UnixListener::bind(&owner.socket).context("cannot bind xh socket")?;
     let mut connections = JoinSet::new();
     let mut tick = interval(Duration::from_secs(1));

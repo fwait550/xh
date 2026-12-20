@@ -160,7 +160,12 @@ impl State {
             lines.push(Line::new(Tone::Rule, "─".repeat(width)));
         }
         if has_footer {
-            lines.push(footer(width, running, session.turns.len()));
+            lines.push(footer(
+                width,
+                running,
+                session.turns.len(),
+                self.model.as_deref(),
+            ));
         }
         debug_assert!(lines.len() <= height);
         lines.resize_with(height, Line::default);
@@ -201,8 +206,9 @@ fn top_rule(
     line
 }
 
-fn footer(width: usize, running: bool, turns: usize) -> Line {
-    let mut line = Line::new(Tone::Muted, truncate_line("  Simulated", width));
+fn footer(width: usize, running: bool, turns: usize, model: Option<&str>) -> Line {
+    let label = sanitize_inline(model.unwrap_or("Simulated"));
+    let mut line = Line::new(Tone::Muted, truncate_line(&format!("  {label}"), width));
     let hints: &[&str] = if running {
         &[
             "Enter queue   Ctrl+C cancel   Ctrl+D detach",

@@ -21,6 +21,7 @@ pub(crate) async fn submit(
     prompt: String,
 ) -> Result<Turn> {
     let request = Request::Submit {
+        route: crate::provider::expected_route(&profile.dir)?,
         session: session.into(),
         id: id.into(),
         prompt,
@@ -211,6 +212,12 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
     };
     let mut terminal = Terminal::enter()?;
     let mut connected = 0;
+    // A snapshot may be followed by replay events after reconnect. Wait for
+    // the authoritative model and presence before drawing the first frame.
+    while connected == 0 {
+        let frame = rx.recv().await.context("session closed before ready")??;
+        apply_frame(&mut state, &mut connected, &mut terminal, frame)?;
+    }
     let mut notice = String::new();
     // A failed acknowledgement keeps the request ID with the draft. Enter
     // on the same text is idempotent even if the service already accepted it.
@@ -222,7 +229,7 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
             count = rx.recv_many(&mut frames, 32) => {
                 if count == 0 { break; }
                 for frame in frames.drain(..) {
-                    apply_frame(&mut state, &mut connected, frame?)?;
+                    apply_frame(&mut state, &mut connected, &mut terminal, frame?)?;
                 }
                 continue;
             }
@@ -241,7 +248,9 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
                     Err(error) => {
                         terminal.restore_draft(prompt.clone());
                         pending = Some((id, prompt));
-                        notice = format!("{error:#}");
+                        // The CLI needs the request ID for manual retries. The
+                        // editor keeps it with the draft, so lead with the cause.
+                        notice = error.root_cause().to_string();
                     }
                 }
             }
@@ -271,14 +280,24 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
     Ok(())
 }
 
-fn apply_frame(state: &mut Snapshot, connected: &mut usize, frame: Reply) -> Result<()> {
+fn apply_frame(
+    state: &mut Snapshot,
+    connected: &mut usize,
+    terminal: &mut Terminal,
+    frame: Reply,
+) -> Result<()> {
     match frame {
         Reply::Snapshot { session } => *state = session,
         Reply::Event { event, .. } => state.apply(&event)?,
         Reply::Ready {
-            connected: count, ..
+            connected: count,
+            model,
+            ..
+        } => {
+            *connected = count;
+            terminal.set_model(model);
         }
-        | Reply::Presence {
+        Reply::Presence {
             connected: count, ..
         } => *connected = count,
         _ => bail!("unexpected live event"),

@@ -1,6 +1,6 @@
 //! The turn projection and replay log advance in the same SQLite transaction.
 //! Only the service holding the profile lock may open this store.
-use crate::protocol::{Change, Event, MAX_TURNS, Snapshot, Status, Summary, Turn};
+use crate::protocol::{Change, Event, MAX_TURNS, Route, Snapshot, Status, Summary, Turn};
 use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{
@@ -16,6 +16,10 @@ PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
     activity INTEGER NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS session_models (
+    session TEXT PRIMARY KEY REFERENCES sessions(id),
+    endpoint TEXT NOT NULL, model TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS turns (
     session TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL,
@@ -77,10 +81,12 @@ impl Store {
         .await?
     }
 
-    pub async fn create(&self, id: &str, title: &str) -> Result<()> {
+    pub async fn create(&self, id: &str, title: &str, route: Option<&Route>) -> Result<()> {
+        let route = route.cloned();
         let (id, title) = (id.to_owned(), title.to_owned());
         self.run(move |db| {
-            let created = db.execute(
+            let tx = db.transaction()?;
+            let created = tx.execute(
                 "INSERT INTO sessions(id,title,activity)
                  VALUES (?1,?2,(SELECT coalesce(max(activity),0)+1 FROM sessions))
                  ON CONFLICT(id) DO NOTHING",
@@ -88,13 +94,24 @@ impl Store {
             )?;
             if created == 0 {
                 ensure!(
-                    header(db, &id)?.0 == title,
-                    "session already exists with a different title"
+                    header(&tx, &id)?.0 == title && read_route(&tx, &id)? == route,
+                    "session already exists with a different title or provider"
                 );
+            } else if let Some(route) = route {
+                tx.execute(
+                    "INSERT INTO session_models(session,endpoint,model) VALUES (?1,?2,?3)",
+                    params![id, route.endpoint, route.model],
+                )?;
             }
+            tx.commit()?;
             Ok(())
         })
         .await
+    }
+
+    pub async fn route(&self, id: &str) -> Result<Option<Route>> {
+        let id = id.to_owned();
+        self.run(move |db| read_route(db, &id)).await
     }
 
     pub async fn list(&self) -> Result<Vec<Summary>> {
@@ -198,6 +215,21 @@ impl Store {
     }
 }
 
+fn read_route(db: &Connection, session: &str) -> Result<Option<Route>> {
+    Ok(db
+        .query_row(
+            "SELECT endpoint,model FROM session_models WHERE session=?",
+            [session],
+            |row| {
+                Ok(Route {
+                    endpoint: row.get(0)?,
+                    model: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 fn header(db: &Connection, session: &str) -> Result<(String, u64)> {
     db.query_row(
         "SELECT title,seq FROM sessions WHERE id=?",
@@ -295,9 +327,9 @@ mod tests {
     #[tokio::test]
     async fn failed_transition_rolls_back_projection_and_sequence() -> Result<()> {
         let db = Store::open(":memory:".into()).await?;
-        db.create("s", "shared").await?;
-        db.create("s", "shared").await?;
-        assert!(db.create("s", "different").await.is_err());
+        db.create("s", "shared", None).await?;
+        db.create("s", "shared", None).await?;
+        assert!(db.create("s", "different", None).await.is_err());
         let event = |seq, change| Event { seq, change };
         let queue = |id: &str| Change::Queued {
             id: id.into(),
@@ -326,7 +358,7 @@ mod tests {
     #[tokio::test]
     async fn replay_cursor_expiry_is_independent_of_history_pagination() -> Result<()> {
         let db = Store::open(":memory:".into()).await?;
-        db.create("s", "shared").await?;
+        db.create("s", "shared", None).await?;
         let total = RETAIN_EVENTS + 2;
         for i in 0..total / 2 {
             let id = format!("turn-{i}");

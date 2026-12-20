@@ -1,0 +1,298 @@
+//! A profile selects one OpenAI-compatible endpoint. Only the daemon owns the
+//! HTTP client. The persisted route and socket messages contain no credentials.
+mod chat;
+mod sse;
+
+use crate::protocol::{Route, Turn};
+use anyhow::{Context, Result, ensure};
+use reqwest::{Client, Url, header::HeaderValue};
+use serde::Deserialize;
+use std::{env, fs, io, path::Path, sync::Arc, time::Duration};
+use tokio::{process::Command, sync::mpsc};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    provider: Config,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    base_url: String,
+    model: String,
+    api_key_env: Option<String>,
+}
+
+impl Config {
+    fn route(&self) -> Result<Route> {
+        let base = self.base_url.trim_end_matches('/');
+        ensure!(
+            base.len() <= 2048 && !base.chars().any(char::is_whitespace),
+            "invalid provider.base_url"
+        );
+        let url = Url::parse(base).map_err(|_| anyhow::anyhow!("invalid provider.base_url"))?;
+        ensure!(
+            url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "provider.base_url must not contain credentials, a query or a fragment"
+        );
+        let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        ensure!(
+            url.scheme() == "https" || (url.scheme() == "http" && local),
+            "use HTTPS for providers outside localhost"
+        );
+        ensure!(
+            !self.model.is_empty()
+                && self.model.len() <= 256
+                && !self
+                    .model
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace()),
+            "provider.model must be a model ID of 1 to 256 bytes"
+        );
+        if let Some(name) = &self.api_key_env {
+            ensure!(
+                !name.is_empty()
+                    && name.len() <= 128
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && !name.as_bytes()[0].is_ascii_digit(),
+                "provider.api_key_env must name an environment variable"
+            );
+        }
+        Ok(Route {
+            endpoint: format!("{}/chat/completions", url.as_str().trim_end_matches('/')),
+            model: self.model.clone(),
+        })
+    }
+}
+
+fn settings(dir: &Path) -> Result<Option<Settings>> {
+    let path = dir.join("settings.json");
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("cannot read xh settings.json"),
+    };
+    // Do not include a malformed field's contents in startup diagnostics.
+    serde_json::from_slice(&data).map(Some).map_err(|_| anyhow::anyhow!("invalid settings.json, expected provider.base_url, provider.model and optional provider.api_key_env"))
+}
+
+pub(crate) fn expected_route(dir: &Path) -> Result<Option<Route>> {
+    settings(dir)?.map(|s| s.provider.route()).transpose()
+}
+
+// Never copy the shell environment wholesale or use a configured name as
+// a process control variable. Freeze the URL and key together before spawn.
+const CHILD_ROUTE: &str = "XH_SERVER_ROUTE";
+const CHILD_KEY: &str = "XH_SERVER_CREDENTIAL";
+
+fn resolve(dir: &Path) -> Result<Option<(Route, Option<String>)>> {
+    let Some(settings) = settings(dir)? else {
+        return Ok(None);
+    };
+    let route = settings.provider.route()?;
+    let key = settings
+        .provider
+        .api_key_env
+        .map(|name| {
+            let value = env::var(&name)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .with_context(|| format!("set {name} before starting xh"))?;
+            ensure!(
+                value.bytes().all(|b| b.is_ascii_graphic()),
+                "invalid API key in {name}"
+            );
+            Ok::<_, anyhow::Error>(value)
+        })
+        .transpose()?;
+    Ok(Some((route, key)))
+}
+
+pub(crate) fn configure_child(dir: &Path, cmd: &mut Command) -> Result<()> {
+    if let Some((route, key)) = resolve(dir)? {
+        cmd.env(CHILD_ROUTE, serde_json::to_string(&route)?);
+        if let Some(key) = key {
+            cmd.env(CHILD_KEY, key);
+        }
+    }
+    Ok(())
+}
+
+struct Remote {
+    client: Client,
+    route: Route,
+    auth: Option<HeaderValue>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Provider(Option<Arc<Remote>>);
+
+impl Provider {
+    pub fn load(dir: &Path, detached: bool) -> Result<Self> {
+        let config = if detached {
+            env::var(CHILD_ROUTE)
+                .ok()
+                .map(|json| serde_json::from_str::<Route>(&json))
+                .transpose()?
+                .map(|route| (route, env::var(CHILD_KEY).ok()))
+        } else {
+            resolve(dir)?
+        };
+        let Some((route, key)) = config else {
+            return Ok(Self::default());
+        };
+        let auth = key
+            .map(|key| {
+                let mut header =
+                    HeaderValue::from_str(&format!("Bearer {key}")).context("invalid API key")?;
+                header.set_sensitive(true);
+                Ok::<_, anyhow::Error>(header)
+            })
+            .transpose()?;
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(600))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .context("failed to initialize model client")?;
+        Ok(Self(Some(Arc::new(Remote {
+            client,
+            route,
+            auth,
+        }))))
+    }
+
+    pub fn route(&self) -> Option<&Route> {
+        self.0.as_ref().map(|p| &p.route)
+    }
+
+    pub fn check(&self, expected: Option<&Route>) -> Result<()> {
+        ensure!(
+            self.route() == expected,
+            "provider settings changed, run 'xh server stop' before using the new settings"
+        );
+        Ok(())
+    }
+
+    /// Snapshot the context at the start of execution, after the previous
+    /// turn has committed and before any future queued prompts are eligible.
+    pub fn start(&self, saved: Option<&Route>, previous: &[Turn], current: &Turn) -> Stream {
+        let id = current.id.clone();
+        let (tx, rx) = mpsc::channel(8);
+        let task = if saved != self.route() {
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Err(
+                        "Session provider changed. Restore its settings or start a new session"
+                            .into(),
+                    ))
+                    .await;
+            })
+        } else if let Some(remote) = self.0.clone() {
+            let input = chat::messages(previous, current);
+            tokio::spawn(async move {
+                let result = remote.complete(input, &tx).await;
+                let _ = tx.send(result.map(|()| None)).await;
+            })
+        } else {
+            let prompt = current.prompt.clone();
+            tokio::spawn(async move {
+                simulate(&prompt, &tx).await;
+                let _ = tx.send(Ok(None)).await;
+            })
+        };
+        Stream { id, rx, task }
+    }
+}
+
+type Output = Result<Option<String>, String>;
+
+pub(crate) struct Stream {
+    id: String,
+    rx: mpsc::Receiver<Output>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Stream {
+    pub async fn next(active: &mut Option<Self>) -> (String, Output) {
+        let Some(stream) = active else {
+            return std::future::pending().await;
+        };
+        let output = stream
+            .rx
+            .recv()
+            .await
+            .unwrap_or_else(|| Err("Model worker stopped".into()));
+        (stream.id.clone(), output)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // Cancel the HTTP read even when the upstream has stopped sending.
+        self.task.abort();
+    }
+}
+
+async fn simulate(prompt: &str, tx: &mpsc::Sender<Output>) {
+    let mut rest = prompt;
+    let size = rest.len().div_ceil(12);
+    let mut chunks = Vec::with_capacity(12);
+    while !rest.is_empty() {
+        let (head, tail) = rest.split_at(rest.ceil_char_boundary(size));
+        chunks.push(head);
+        rest = tail;
+    }
+    let step = Duration::from_millis(1200) / (chunks.len() as u32 + 1);
+    for text in chunks {
+        tokio::time::sleep(step).await;
+        if tx.send(Ok(Some(text.to_owned()))).await.is_err() {
+            break;
+        }
+    }
+    tokio::time::sleep(step).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_allow_http_on_loopback_and_reject_secrets_in_urls() {
+        let route = |url: &str| {
+            Config {
+                base_url: url.into(),
+                model: "example".into(),
+                api_key_env: None,
+            }
+            .route()
+        };
+        for url in [
+            "http://localhost:8080/v1/",
+            "http://[::1]/v1",
+            "https://example.org/v1",
+        ] {
+            assert!(
+                route(url)
+                    .unwrap()
+                    .endpoint
+                    .ends_with("/v1/chat/completions")
+            );
+        }
+        for url in [
+            "https://name:secret@example.org",
+            "https://example.org?a=secret",
+            "http://example.org",
+            "file:///etc",
+            "http://localhost.example.org",
+        ] {
+            assert!(route(url).is_err());
+        }
+    }
+}

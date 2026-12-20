@@ -80,6 +80,10 @@ impl Terminal {
         }
     }
 
+    pub(crate) fn set_model(&mut self, model: Option<String>) {
+        self.state.model = model;
+    }
+
     pub(crate) fn restore_draft(&mut self, text: String) {
         self.state.editor.restore(text);
     }
@@ -90,6 +94,7 @@ struct State {
     editor: Editor,
     transcript: chat::Transcript,
     show_status: bool,
+    model: Option<String>,
     scroll_back: usize,
     max_scroll: usize,
     page: usize,
@@ -101,6 +106,7 @@ impl Default for State {
             editor: Editor::default(),
             transcript: chat::Transcript::default(),
             show_status: false,
+            model: None,
             scroll_back: 0,
             max_scroll: 0,
             page: 1,

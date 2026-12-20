@@ -3,6 +3,14 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// A session is bound to a destination, never to credentials.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Route {
+    pub endpoint: String,
+    pub model: String,
+}
+
 pub(crate) const MAX_PROMPT_BYTES: usize = 8192;
 // Large enough to always include the running turn and the entire queue.
 pub(crate) const MAX_TURNS: usize = 64;
@@ -176,6 +184,8 @@ pub(crate) enum Request {
     Status,
     Stop,
     Create {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<Route>,
         session: String,
         title: String,
     },
@@ -189,6 +199,8 @@ pub(crate) enum Request {
         id: String,
     },
     Submit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<Route>,
         session: String,
         id: String,
         prompt: String,
@@ -227,7 +239,7 @@ impl Request {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Status | Self::Stop | Self::List => Ok(()),
-            Self::Create { session, title } => {
+            Self::Create { session, title, .. } => {
                 ensure!(
                     !title.trim().is_empty()
                         && title.len() <= 256
@@ -260,6 +272,8 @@ impl Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Reply {
     Server {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         running: bool,
         pid: Option<u32>,
         connected: usize,
@@ -287,6 +301,8 @@ pub(crate) enum Reply {
         event: Event,
     },
     Ready {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         session: String,
         seq: u64,
         connected: usize,
@@ -304,6 +320,7 @@ pub(crate) enum Reply {
 impl Reply {
     pub fn stopped() -> Self {
         Self::Server {
+            model: None,
             running: false,
             pid: None,
             connected: 0,

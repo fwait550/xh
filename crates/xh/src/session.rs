@@ -1,6 +1,7 @@
 //! One mailbox orders every change to a session. No network writer runs here.
 use crate::{
-    protocol::{Change, Event, MAX_TURNS, Snapshot, Status, Turn, validate_prompt},
+    protocol::{Change, Event, MAX_TURNS, Route, Snapshot, Status, Turn, validate_prompt},
+    provider::{Provider, Stream},
     store::Store,
 };
 use anyhow::{Context, Result, ensure};
@@ -8,15 +9,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::{
-    sync::{broadcast, mpsc, oneshot},
-    time::{Duration, Instant, sleep_until},
-};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 const MAX_QUEUED: usize = 32;
 const LIVE_BUFFER: usize = 64;
-const STREAM_CHUNKS: usize = 12;
-const STREAM_TOTAL: Duration = Duration::from_millis(1200);
 
 pub(crate) struct Subscription {
     pub snapshot: Option<Snapshot>,
@@ -35,16 +31,21 @@ enum Command {
 
 #[derive(Clone)]
 pub(crate) struct Session {
+    pub model: Option<String>,
     tx: mpsc::Sender<Command>,
     busy: Arc<AtomicBool>,
 }
 
 impl Session {
-    pub async fn start(store: Store, id: String) -> Result<Self> {
+    pub async fn start(store: Store, id: String, provider: Provider) -> Result<Self> {
+        let route = store.route(&id).await?;
+        let model = route.as_ref().map(|r| r.model.clone());
         let state = store.load(&id).await?;
         let (tx, rx) = mpsc::channel(32);
         let busy = Arc::new(AtomicBool::new(has_work(&state)));
         let mut actor = Actor {
+            route,
+            provider,
             store,
             state,
             busy: busy.clone(),
@@ -62,7 +63,7 @@ impl Session {
                 eprintln!("session {id} stopped: {error}");
             }
         });
-        Ok(Self { tx, busy })
+        Ok(Self { tx, busy, model })
     }
 
     async fn call<T>(&self, make: impl FnOnce(Answer<T>) -> Command) -> Result<T> {
@@ -106,6 +107,8 @@ impl Session {
 }
 
 struct Actor {
+    provider: Provider,
+    route: Option<Route>,
     store: Store,
     state: Snapshot,
     busy: Arc<AtomicBool>,
@@ -139,6 +142,10 @@ impl Actor {
             );
             return Ok(existing);
         }
+        ensure!(
+            self.provider.route() == self.route.as_ref(),
+            "session belongs to another provider, restore its settings or use 'xh new'"
+        );
         let turns = &self.state.turns;
         ensure!(
             turns.iter().filter(|t| t.status == Status::Queued).count() < MAX_QUEUED,
@@ -201,26 +208,37 @@ impl Actor {
     }
 
     async fn run(mut self, mut rx: mpsc::Receiver<Command>) -> Result<()> {
-        let mut active: Option<Simulation> = None;
+        let mut active: Option<Stream> = None;
         let mut stop = None;
         loop {
             if active.is_none()
-                && let Some(next) = self.state.turns.iter().find(|t| t.status == Status::Queued)
+                && let Some(index) = self
+                    .state
+                    .turns
+                    .iter()
+                    .position(|t| t.status == Status::Queued)
             {
-                let job = Simulation::new(next);
-                self.publish(Change::Started { id: job.id.clone() }).await?;
-                active = Some(job);
+                self.publish(Change::Started {
+                    id: self.state.turns[index].id.clone(),
+                })
+                .await?;
+                // Only send a request after its start is durable. A replacement
+                // actor interrupts running work instead of reissuing the POST.
+                let (previous, pending) = self.state.turns.split_at(index);
+                active = Some(
+                    self.provider
+                        .start(self.route.as_ref(), previous, &pending[0]),
+                );
             }
-            let deadline = active.as_ref().map_or_else(Instant::now, |job| job.next);
             tokio::select! {
-                _ = sleep_until(deadline), if active.is_some() => {
-                    let job = active.as_mut().expect("timer armed only for active turn");
-                    let id = job.id.clone();
-                    let change = match job.chunk() {
-                        Some(text) => Change::Delta { id:id.clone(), text },
-                        None => {
+                (id, output) = Stream::next(&mut active) => {
+                    let change = match output {
+                        Ok(Some(text)) => Change::Delta { id: id.clone(), text },
+                        result => {
                             active = None;
-                            Change::Finished { id:id.clone(), status:Status::Completed, error:None }
+                            let error = result.err();
+                            let status = if error.is_some() { Status::Interrupted } else { Status::Completed };
+                            Change::Finished { id: id.clone(), status, error }
                         }
                     };
                     if let Err(error) = self.publish(change).await {
@@ -228,7 +246,7 @@ impl Actor {
                         // If even the interruption cannot be saved, stop this
                         // actor. Its next owner will recover from the database.
                         eprintln!("session {}: cannot save output: {error}",self.state.id);
-                        self.interrupt(id,"Could not save the response").await?;
+                        self.interrupt(id, "Could not save the response").await?;
                         active = None;
                     }
                 }
@@ -245,6 +263,7 @@ impl Actor {
                 }
             }
         }
+        drop(active);
         drop(rx);
         if let Some(reply) = stop {
             let _ = reply.send(());
@@ -253,51 +272,21 @@ impl Actor {
     }
 }
 
-/// Deterministic local stand-in. No network, file or command side effects.
-struct Simulation {
-    id: String,
-    chunks: std::vec::IntoIter<String>,
-    next: Instant,
-    step: Duration,
-}
-
-impl Simulation {
-    fn new(turn: &Turn) -> Self {
-        let mut remaining = turn.prompt.as_str();
-        let size = remaining.len().div_ceil(STREAM_CHUNKS);
-        let mut chunks = Vec::with_capacity(STREAM_CHUNKS);
-        while !remaining.is_empty() {
-            let (head, tail) = remaining.split_at(remaining.ceil_char_boundary(size));
-            chunks.push(head.to_owned());
-            remaining = tail;
-        }
-        let step = STREAM_TOTAL / (chunks.len() as u32 + 1);
-        Self {
-            id: turn.id.clone(),
-            chunks: chunks.into_iter(),
-            next: Instant::now() + step,
-            step,
-        }
-    }
-
-    fn chunk(&mut self) -> Option<String> {
-        self.next = Instant::now() + self.step;
-        self.chunks.next()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{Change, Status};
+    use std::time::Duration;
 
     async fn setup(id: &str) -> (tempfile::TempDir, Store, Session) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("sessions.sqlite3"))
             .await
             .unwrap();
-        store.create(id, "test").await.unwrap();
-        let session = Session::start(store.clone(), id.to_owned()).await.unwrap();
+        store.create(id, "test", None).await.unwrap();
+        let session = Session::start(store.clone(), id.to_owned(), Provider::default())
+            .await
+            .unwrap();
         (dir, store, session)
     }
 

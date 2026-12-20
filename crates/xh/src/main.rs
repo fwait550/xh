@@ -1,5 +1,6 @@
 mod client;
 mod protocol;
+mod provider;
 mod server;
 mod session;
 mod store;
@@ -20,8 +21,8 @@ use uuid::Uuid;
 #[command(
     name = "xh",
     version,
-    about = "X Harness — shared terminal sessions with a simulated agent",
-    after_help = "Run xh in a terminal to begin a new session. The simulator echoes text locally.\nSet XH_HOME to an absolute private directory to isolate another profile."
+    about = "X Harness — shared terminal sessions",
+    after_help = "Run xh in a terminal to begin a new session. Configure an OpenAI-compatible model in ~/.xh/settings.json. Without this file xh echoes input locally.\nSet XH_HOME to an absolute private directory to isolate another profile."
 )]
 struct Cli {
     /// Print JSON. Watch commands emit one JSON object per line.
@@ -51,7 +52,7 @@ enum Command {
     },
     /// List sessions, including live connections and queued work.
     Sessions,
-    /// Submit a prompt to the local simulator and wait for its answer.
+    /// Submit a prompt and wait for the answer.
     Ask {
         prompt: String,
         /// Add work to a session. Omit to create a session.
@@ -152,6 +153,7 @@ fn new_id() -> String {
 
 async fn create(profile: &Profile, title: String) -> Result<String> {
     let request = Request::Create {
+        route: provider::expected_route(&profile.dir)?,
         session: new_id(),
         title,
     };
@@ -296,10 +298,12 @@ fn print_reply(reply: &Reply, json: bool) -> Result<()> {
                 pid: Some(pid),
                 connected,
                 busy,
+                model,
                 ..
             } => writeln!(
                 out,
-                "running · pid {pid} · {connected} connected · {busy} busy"
+                "running · pid {pid} · {connected} connected · {busy} busy · {}",
+                safe_text(model.as_deref().unwrap_or("Simulated"))
             )?,
             Reply::Server { .. } => writeln!(out, "stopped")?,
             Reply::Created { session } => writeln!(out, "{session}")?,

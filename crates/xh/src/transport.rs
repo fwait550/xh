@@ -112,10 +112,13 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<UnixStream>> 
     #[cfg(not(target_os = "linux"))]
     let executable = env::current_exe()?;
     // A single lock held inside the child decides simultaneous first launches.
-    let mut child = Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .arg("__serve")
         .env_clear()
-        .env("XH_HOME", &profile.dir)
+        .env("XH_HOME", &profile.dir);
+    crate::provider::configure_child(&profile.dir, &mut command)?;
+    let mut child = command
         .current_dir(&profile.dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
