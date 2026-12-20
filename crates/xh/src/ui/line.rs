@@ -6,6 +6,8 @@ use unicode_width::UnicodeWidthStr;
 pub(super) enum Tone {
     Text,
     Bold,
+    Italic,
+    Strike,
     Prompt,
     Selected,
     SelectedText,
@@ -84,6 +86,8 @@ impl Palette {
         let (basic, dark, light) = match tone {
             Text => return "",
             Bold => ("1", "1", "1"),
+            Italic => ("3", "3", "3"),
+            Strike => ("9", "9", "9"),
             Prompt => ("1", "1;38;5;255;48;5;235", "1;38;5;235;48;5;254"),
             Selected => ("1;36", "1;38;5;80;48;5;236", "1;38;5;30;48;5;254"),
             SelectedText => ("1", "1;38;5;255;48;5;236", "1;38;5;235;48;5;254"),

@@ -209,6 +209,7 @@ impl Transcript {
 enum Row {
     Prompt,
     Answer(Markdown),
+    Table(Tone),
     Thinking(Anchor),
     Space,
     Tool(Tone),
@@ -371,9 +372,34 @@ impl Block {
             self.spacer();
         }
         let mut md = Markdown::default();
-        for row in wrap_plain(&safe_text(s), width) {
-            self.push(&row, Row::Answer(md));
-            md.advance(&row);
+        let text = safe_text(s);
+        let source: Vec<_> = text.split('\n').collect();
+        let mut lines = source.as_slice();
+        while let Some((&raw, rest)) = lines.split_first() {
+            // Parse block structure before soft wrapping can split a delimiter.
+            if !md.in_code()
+                && let Some((used, table)) = Markdown::table(lines, width)
+            {
+                let mut header = true;
+                for row in table {
+                    if row.starts_with('├') {
+                        header = false;
+                    }
+                    let tone = if row.starts_with('│') {
+                        if header { Tone::Bold } else { Tone::Text }
+                    } else {
+                        Tone::Rule
+                    };
+                    self.push(&row, Row::Table(tone));
+                }
+                lines = &lines[used..];
+                continue;
+            }
+            for row in wrap_plain(raw, width) {
+                self.push(&row, Row::Answer(md));
+            }
+            md.advance(raw);
+            lines = rest;
         }
     }
     fn len(&self) -> usize {
@@ -395,6 +421,7 @@ impl Block {
             }
             Row::Status(tone) => line.push(tone, &truncate_line(text, width)),
             Row::Answer(md) => md.push(&mut line, text, width),
+            Row::Table(tone) => line.push(tone, text),
             Row::Tool(tone) => {
                 line.push(tone, text);
                 line.fill(Tone::ToolResult, width);

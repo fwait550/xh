@@ -1,5 +1,6 @@
 //! A small state snapshot per wrapped answer row lets the viewport start inside a fence.
 use super::{Line, Tone};
+mod table;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Markdown {
@@ -20,6 +21,12 @@ fn fence(text: &str) -> Option<(u8, u16, &str)> {
 }
 
 impl Markdown {
+    pub(super) fn table(lines: &[&str], width: usize) -> Option<(usize, Vec<String>)> {
+        table::render(lines, width)
+    }
+    pub(super) fn in_code(self) -> bool {
+        self.fence.is_some()
+    }
     pub(super) fn advance(&mut self, text: &str) {
         if let Some((mark, n, tail)) = fence(text) {
             match self.fence {
@@ -52,50 +59,72 @@ impl Markdown {
             let indent = text.len() - trimmed.len();
             let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
             if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
-                line.push(Tone::Accent, &trimmed[hashes + 1..]);
+                inline(line, &trimmed[hashes + 1..], Tone::Accent);
             } else if trimmed.starts_with(['-', '*', '+']) && trimmed[1..].starts_with(' ') {
                 line.push(Tone::Text, &text[..indent]);
                 line.push(Tone::Accent, "• ");
-                inline(line, &trimmed[2..]);
+                inline(line, &trimmed[2..], Tone::Text);
+            } else if let Some(quote) = trimmed.strip_prefix("> ") {
+                line.push(Tone::Rule, "│ ");
+                inline(line, quote, Tone::Muted);
             } else {
-                inline(line, text);
+                inline(line, text, Tone::Text);
             }
         }
     }
 }
 
 // Hide only matched delimiters. A partial stream or a split span stays readable.
-fn inline(line: &mut Line, text: &str) {
+fn inline(line: &mut Line, text: &str, base: Tone) {
     let mut start = 0;
     let mut i = 0;
     let bytes = text.as_bytes();
     while i < bytes.len() {
-        let (marker, tone) = match bytes[i] {
-            b'\\' => {
+        let (len, end, tone) = match bytes[i] {
+            b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => {
+                line.push(base, &text[start..i]);
+                line.push(base, &text[i + 1..i + 2]);
                 i += 2;
+                start = i;
                 continue;
             }
-            b'`' => ("`", Tone::Violet),
-            b'*' if bytes.get(i + 1) == Some(&b'*') => ("**", Tone::Bold),
+            b'`' => {
+                let n = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+                (n, table::find_backticks(bytes, i + n, n), Tone::Violet)
+            }
+            b'*' | b'~' => {
+                let double = bytes.get(i + 1) == Some(&bytes[i]);
+                let (marker, tone) = match (bytes[i], double) {
+                    (b'*', true) => ("**", Tone::Bold),
+                    (b'*', false) => ("*", Tone::Italic),
+                    (b'~', true) => ("~~", Tone::Strike),
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                };
+                let from = i + marker.len();
+                let end = text[from..].find(marker).map(|n| from + n).filter(|&to| {
+                    let part = &text[from..to];
+                    !part.is_empty() && part.trim() == part && !part.ends_with('\\')
+                });
+                (marker.len(), end, tone)
+            }
             _ => {
                 i += 1;
                 continue;
             }
         };
-        let from = i + marker.len();
-        if let Some(len) = text[from..].find(marker)
-            && len > 0
-        {
-            let end = from + len;
-            line.push(Tone::Text, &text[start..i]);
-            line.push(tone, &text[from..end]);
-            i = end + marker.len();
+        if let Some(end) = end {
+            line.push(base, &text[start..i]);
+            line.push(tone, &text[i + len..end]);
+            i = end + len;
             start = i;
         } else {
-            i = from;
+            i += len;
         }
     }
-    line.push(Tone::Text, &text[start..]);
+    line.push(base, &text[start..]);
 }
 
 #[cfg(test)]
@@ -114,7 +143,10 @@ mod tests {
             ("```", "╰──"),
             ("__init__ **open", "__init__ **open"),
             ("`未完成", "`未完成"),
-            ("目录\\**file", "目录\\**file"),
+            ("目录\\**file", "目录**file"),
+            ("## **Title**", "Title"),
+            ("> *quote* and ~~old~~", "│ quote and old"),
+            ("a * b * c", "a * b * c"),
         ] {
             let mut row = Line::default();
             md.push(&mut row, raw, raw.width());
