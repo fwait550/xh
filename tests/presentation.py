@@ -2,6 +2,7 @@
 import json
 import tempfile
 
+from images import png_bytes
 from terminal import Terminal
 from tools import Harness, PRIVATE
 
@@ -81,7 +82,7 @@ def other_tools(h):
     skill.mkdir(parents=True)
     (skill / 'SKILL.md').write_text('---\ndescription: demo description\n---\nprivate-skill-body')
     (h.root / 'looks-like-list').write_text('file-looking.txt\nfolder/\n')
-    (h.root / 'icon.png').write_bytes(b'\x89PNG\r\n\x1a\nabc')
+    (h.root / 'icon.png').write_bytes(png_bytes((1, 2, 3)))
     h.script = [[('read', {'skill': 'demo'}), ('read', {'path': 'looks-like-list'}),
                  ('read', {'path': 'icon.png'}),
                  ('edit', {'path': 'log', 'content': 'hide-this\nsecond'}),

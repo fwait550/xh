@@ -640,7 +640,7 @@ mod tests {
 
     #[test]
     fn messages_attach_images_only_to_the_current_user_turn() {
-        let image = ImageData::from_bytes(b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        let image = ImageData::from_bytes(&crate::raster::test_png()).unwrap();
         let previous = vec![turn("old", "[Image #1] old", "answer", Status::Completed)];
         let current = turn("new", "[Image #1] new", "", Status::Running);
         let details = crate::detail::Details::default();

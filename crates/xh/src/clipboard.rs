@@ -1,12 +1,15 @@
 //! Read a local clipboard image without exposing command output or paths.
-use crate::tools::{Group, image_mime};
+use crate::{
+    protocol::ImageData,
+    raster::{MAX_SOURCE_BYTES, Raster},
+    tools::{Group, image_mime},
+};
 use anyhow::{Result, anyhow, bail, ensure};
 use rustix::fs::{Mode, OFlags, open};
 use std::{ffi::OsStr, fs::File, io::Read, path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
-const MAX_BYTES: usize = 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(2);
+const TIMEOUT: Duration = Duration::from_secs(8);
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,8 +34,44 @@ enum Error {
     Invalid,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Source {
+    Clipboard,
+    File(std::path::PathBuf),
+    Terminal(Vec<u8>),
+    DataUrl(String),
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Image source")
+    }
+}
+
+impl Source {
+    /// Prepare the model payload and the thumbnail off the terminal thread.
+    pub async fn prepare(self) -> Result<(ImageData, Option<Raster>)> {
+        let source = match self {
+            Self::Clipboard => Self::Terminal(read().await?),
+            other => other,
+        };
+        tokio::task::spawn_blocking(move || {
+            let image = match source {
+                Self::File(path) => ImageData::from_bytes(&read_path(&path)?)?,
+                Self::Terminal(bytes) => ImageData::from_bytes(&bytes)?,
+                Self::DataUrl(url) => ImageData::from_data_url(&url)?,
+                Self::Clipboard => bail!("clipboard not read"),
+            };
+            let (_, raw) = image.decode()?;
+            Ok((image, Raster::decode(&raw)))
+        })
+        .await
+        .map_err(|_| anyhow!("Could not prepare image"))?
+    }
+}
+
 /// Read a PNG, JPEG, GIF, or WebP image from the local clipboard.
-pub(crate) async fn read() -> Result<Vec<u8>> {
+async fn read() -> Result<Vec<u8>> {
     let path = std::env::var_os("PATH");
     let wayland = env_set("WAYLAND_DISPLAY");
     let display = env_set("DISPLAY");
@@ -45,7 +84,7 @@ pub(crate) async fn read() -> Result<Vec<u8>> {
 }
 
 /// Read an explicit local image path without opening devices or pipes.
-pub(crate) fn read_path(path: &Path) -> Result<Vec<u8>> {
+fn read_path(path: &Path) -> Result<Vec<u8>> {
     let fd = open(
         path,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
@@ -57,12 +96,15 @@ pub(crate) fn read_path(path: &Path) -> Result<Vec<u8>> {
         .metadata()
         .map_err(|_| anyhow!("cannot read image path"))?;
     ensure!(meta.is_file(), "image path is not a regular file");
-    ensure!(meta.len() <= MAX_BYTES as u64, "image exceeds 1 MiB");
+    ensure!(
+        meta.len() <= MAX_SOURCE_BYTES as u64,
+        "image exceeds 64 MiB"
+    );
     let mut data = Vec::new();
-    file.take(MAX_BYTES as u64 + 1)
+    file.take(MAX_SOURCE_BYTES as u64 + 1)
         .read_to_end(&mut data)
         .map_err(|_| anyhow!("cannot read image path"))?;
-    ensure!(data.len() <= MAX_BYTES, "image exceeds 1 MiB");
+    ensure!(data.len() <= MAX_SOURCE_BYTES, "image exceeds 64 MiB");
     ensure!(image_mime(&data).is_some(), "unsupported image format");
     Ok(data)
 }
@@ -93,12 +135,12 @@ async fn read_with(
         match read_backend(backend, path).await {
             Ok(bytes) => return Ok(bytes),
             Err(Error::Timeout) => bail!("clipboard command timed out"),
-            Err(Error::TooLarge) => bail!("clipboard image exceeds 1 MiB"),
+            Err(Error::TooLarge) => bail!("Image exceeds 64 MiB · use a smaller image"),
             Err(Error::Invalid) => bail!("clipboard does not contain a supported image"),
             Err(Error::Unavailable | Error::Exit) => {}
         }
     }
-    bail!("clipboard image unavailable")
+    bail!("Clipboard image unavailable · use /image PATH")
 }
 
 async fn read_backend(backend: Backend, path: Option<&OsStr>) -> Result<Vec<u8>, Error> {
@@ -156,7 +198,7 @@ async fn run(
             if count == 0 {
                 break;
             }
-            if bytes.len() + count > MAX_BYTES {
+            if bytes.len() + count > MAX_SOURCE_BYTES {
                 return Err(Error::TooLarge);
             }
             bytes.extend_from_slice(&chunk[..count]);
@@ -360,9 +402,13 @@ mod tests {
         assert!(format!("{error:#}").contains("supported image"));
 
         let large = tempfile::tempdir().unwrap();
-        let mut data = PNG.to_vec();
-        data.resize(MAX_BYTES + 1, b'x');
-        let file = fixture(large.path(), &data);
+        let file = fixture(large.path(), PNG);
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(MAX_SOURCE_BYTES as u64 + 1)
+            .unwrap();
         fake(
             large.path(),
             "wl-paste",
@@ -371,7 +417,7 @@ mod tests {
         let error = read_with(Platform::Linux, path(large.path()), true, false)
             .await
             .unwrap_err();
-        assert!(format!("{error:#}").contains("1 MiB"));
+        assert!(format!("{error:#}").contains("64 MiB"));
 
         let slow = tempfile::tempdir().unwrap();
         fake(slow.path(), "wl-paste", "/bin/sleep 30");
@@ -403,16 +449,12 @@ mod tests {
         }
 
         let exact = tmp.path().join("exact.png");
-        let mut bytes = PNG.to_vec();
-        bytes.resize(MAX_BYTES, 0);
-        fs::write(&exact, &bytes).unwrap();
-        assert_eq!(read_path(&exact).unwrap().len(), MAX_BYTES);
-
-        let big = tmp.path().join("big.png");
-        let mut bytes = PNG.to_vec();
-        bytes.resize(MAX_BYTES + 1, 0);
-        fs::write(&big, bytes).unwrap();
-        assert!(read_path(&big).is_err());
+        fs::write(&exact, PNG).unwrap();
+        let file = File::options().write(true).open(&exact).unwrap();
+        file.set_len(MAX_SOURCE_BYTES as u64).unwrap();
+        assert_eq!(read_path(&exact).unwrap().len(), MAX_SOURCE_BYTES);
+        file.set_len(MAX_SOURCE_BYTES as u64 + 1).unwrap();
+        assert!(read_path(&exact).is_err());
 
         let text = tmp.path().join("text");
         fs::write(&text, b"not an image").unwrap();

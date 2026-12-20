@@ -775,7 +775,7 @@ mod tests {
     async fn pending_images_stay_out_of_events_and_clear_at_lifecycle() -> Result<()> {
         let db = Store::open(":memory:".into()).await?;
         db.create("s", "test", None, None, None).await?;
-        let image = ImageData::from_bytes(b"\x89PNG\r\n\x1a\nfixture")?;
+        let image = ImageData::from_bytes(&crate::raster::test_png())?;
         let (mime, bytes) = image.decode()?;
         db.append_images(
             "s",

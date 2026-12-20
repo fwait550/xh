@@ -258,7 +258,7 @@ impl State {
             effort: Some(levels[index].clone()),
         })
     }
-    fn attach_image(&mut self, arg: &str) -> Result<(), String> {
+    fn image_path(&self, arg: &str) -> Result<std::path::PathBuf, String> {
         if self.focus.is_some() {
             return Err("Images are not supported in agent view".into());
         }
@@ -277,9 +277,7 @@ impl State {
                 .ok_or_else(|| "Session directory unavailable".to_string())?;
             base.join(path)
         };
-        let bytes = crate::clipboard::read_path(&path).map_err(|error| error.to_string())?;
-        self.add_image_bytes(bytes)
-            .map_err(|error| error.to_string())
+        Ok(path)
     }
     pub fn hint(&mut self, text: &str) -> Action {
         self.menu.hint = text.to_owned();
@@ -301,13 +299,13 @@ impl State {
                 self.hint("Use /new without arguments")
             }
             "/resume" => Action::Resume,
-            "/image" => match self.attach_image(arg) {
-                Ok(()) => Action::Redraw,
-                Err(message) => {
-                    self.editor.restore(format!("/image {arg}"));
-                    self.hint(&message)
+            "/image" => {
+                self.editor.restore(text.clone());
+                match self.image_path(arg) {
+                    Ok(path) => Action::PasteImage(crate::clipboard::Source::File(path)),
+                    Err(message) => self.hint(&message),
                 }
-            },
+            }
             "/queue" => self.open_queue(),
             "/status" => {
                 self.show_status = true;

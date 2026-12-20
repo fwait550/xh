@@ -22,15 +22,22 @@ use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use crate::protocol::MAX_IMAGE_BYTES;
+use crate::raster::MAX_SOURCE_BYTES;
 const ESCAPE_TIMEOUT: Duration = Duration::from_millis(50);
 const PASTE_END: &[u8] = b"\x1b[201~";
-const MAX_PASTE_BYTES: usize = 2 * MAX_IMAGE_BYTES;
+/// Ordinary text pastes keep the previous 2 MiB per-event buffer cap. Larger
+/// text pastes continue as ordered paste events instead of losing bytes.
+const MAX_TEXT_PASTE_BYTES: usize = 2 * 1024 * 1024;
+/// Base64 encoding overhead of a full source image, plus data-URL prefix and
+/// whitespace slack. Only data:image/ pastes may grow past the text limit.
+const MAX_IMAGE_DATA_URL_BYTES: usize = MAX_SOURCE_BYTES.div_ceil(3) * 4 + 256;
+const MAX_LEADING_WHITESPACE: usize = 256;
 const MAX_CSI_BYTES: usize = 64;
 
 pub(super) enum InputEvent {
     Event(Event),
     Image(Vec<u8>),
+    ImageTooLarge,
     ImagePasteFailed,
 }
 
@@ -100,7 +107,7 @@ impl RawInput {
             started: Instant::now(),
             decoder: Decoder::default(),
             paste: PasteReader::new(Config {
-                max_image_bytes: MAX_IMAGE_BYTES,
+                max_image_bytes: MAX_SOURCE_BYTES,
                 ..Config::default()
             }),
             queue: VecDeque::new(),
@@ -203,8 +210,8 @@ impl RawInput {
         }
     }
 
-    fn push_events(&mut self, events: Vec<Event>) {
-        self.queue.extend(events.into_iter().map(InputEvent::Event));
+    fn push_events(&mut self, events: Vec<InputEvent>) {
+        self.queue.extend(events);
     }
 }
 
@@ -237,9 +244,14 @@ fn open_terminal() -> io::Result<File> {
         .unwrap_or_else(|| io::Error::other("no terminal input")))
 }
 
+fn image_accepts_len(len: usize) -> bool {
+    len <= MAX_SOURCE_BYTES
+}
+
 fn image_event(outcome: Outcome) -> InputEvent {
     match outcome {
-        Outcome::Image(bytes) if bytes.len() <= MAX_IMAGE_BYTES => InputEvent::Image(bytes),
+        Outcome::Image(bytes) if image_accepts_len(bytes.len()) => InputEvent::Image(bytes),
+        Outcome::Image(_) | Outcome::TooLarge => InputEvent::ImageTooLarge,
         _ => InputEvent::ImagePasteFailed,
     }
 }
@@ -261,7 +273,7 @@ impl Decoder {
         !self.buf.is_empty()
     }
 
-    fn feed(&mut self, bytes: &[u8], out: &mut Vec<Event>) {
+    fn feed(&mut self, bytes: &[u8], out: &mut Vec<InputEvent>) {
         let mut rest = bytes;
         if let Some(paste) = &mut self.paste {
             let (used, done) = paste.consume(rest, out);
@@ -298,7 +310,7 @@ impl Decoder {
         }
     }
 
-    fn flush_timeout(&mut self, out: &mut Vec<Event>) {
+    fn flush_timeout(&mut self, out: &mut Vec<InputEvent>) {
         if self.paste.is_some() {
             return;
         }
@@ -308,14 +320,14 @@ impl Decoder {
             }
             let byte = self.buf.pop_front().expect("non-empty");
             if byte == ESC {
-                out.push(key(KeyCode::Esc, KeyModifiers::NONE));
+                push_event(out, key(KeyCode::Esc, KeyModifiers::NONE));
             } else {
-                out.push(key(KeyCode::Char('\u{FFFD}'), KeyModifiers::NONE));
+                push_event(out, key(KeyCode::Char('\u{FFFD}'), KeyModifiers::NONE));
             }
         }
     }
 
-    fn parse_one(&mut self, out: &mut Vec<Event>) -> Step {
+    fn parse_one(&mut self, out: &mut Vec<InputEvent>) -> Step {
         let Some(&byte) = self.buf.front() else {
             return Step::NeedMore;
         };
@@ -330,18 +342,18 @@ impl Decoder {
             Simple::NeedMore => Step::NeedMore,
             Simple::Invalid => {
                 self.buf.pop_front();
-                out.push(key(KeyCode::Char('\u{FFFD}'), KeyModifiers::NONE));
+                push_event(out, key(KeyCode::Char('\u{FFFD}'), KeyModifiers::NONE));
                 Step::Progress
             }
             Simple::Key { len, event } => {
                 self.buf.drain(..len);
-                out.push(Event::Key(event));
+                push_event(out, Event::Key(event));
                 Step::Progress
             }
         }
     }
 
-    fn parse_escape(&mut self, out: &mut Vec<Event>) -> Step {
+    fn parse_escape(&mut self, out: &mut Vec<InputEvent>) -> Step {
         if self.buf.len() == 1 {
             return Step::NeedMore;
         }
@@ -364,17 +376,17 @@ impl Decoder {
                     b'S' => KeyCode::F(4),
                     _ => {
                         self.buf.pop_front();
-                        out.push(key(KeyCode::Esc, KeyModifiers::NONE));
+                        push_event(out, key(KeyCode::Esc, KeyModifiers::NONE));
                         return Step::Progress;
                     }
                 };
                 self.buf.drain(..3);
-                out.push(key(code, KeyModifiers::NONE));
+                push_event(out, key(code, KeyModifiers::NONE));
                 Step::Progress
             }
             ESC => {
                 self.buf.pop_front();
-                out.push(key(KeyCode::Esc, KeyModifiers::NONE));
+                push_event(out, key(KeyCode::Esc, KeyModifiers::NONE));
                 Step::Progress
             }
             _ => {
@@ -386,13 +398,13 @@ impl Decoder {
                     Simple::NeedMore => Step::NeedMore,
                     Simple::Invalid => {
                         self.buf.pop_front();
-                        out.push(key(KeyCode::Esc, KeyModifiers::NONE));
+                        push_event(out, key(KeyCode::Esc, KeyModifiers::NONE));
                         Step::Progress
                     }
                     Simple::Key { len, mut event } => {
                         self.buf.drain(..1 + len);
                         event.modifiers |= KeyModifiers::ALT;
-                        out.push(Event::Key(event));
+                        push_event(out, Event::Key(event));
                         Step::Progress
                     }
                 }
@@ -400,7 +412,7 @@ impl Decoder {
         }
     }
 
-    fn parse_csi(&mut self, out: &mut Vec<Event>) -> Step {
+    fn parse_csi(&mut self, out: &mut Vec<InputEvent>) -> Step {
         let (end, malformed) = {
             let bytes = self.buf.make_contiguous();
             let mut end = None;
@@ -419,7 +431,7 @@ impl Decoder {
         };
         if malformed {
             self.buf.pop_front();
-            out.push(key(KeyCode::Esc, KeyModifiers::NONE));
+            push_event(out, key(KeyCode::Esc, KeyModifiers::NONE));
             return Step::Progress;
         }
         let Some(end) = end else {
@@ -437,7 +449,7 @@ impl Decoder {
             return Step::Progress;
         }
         if let Some(event) = parse_csi_event(params, final_byte) {
-            out.push(event);
+            push_event(out, event);
         }
         Step::Progress
     }
@@ -498,6 +510,10 @@ fn decode_simple(bytes: &[u8]) -> Simple {
 
 fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
     Event::Key(KeyEvent::new(code, modifiers))
+}
+
+fn push_event(out: &mut Vec<InputEvent>, event: Event) {
+    out.push(InputEvent::Event(event));
 }
 
 fn parse_csi_event(params: &[u8], final_byte: u8) -> Option<Event> {
@@ -685,58 +701,177 @@ fn parse_sgr_mouse(params: &[u8], final_byte: u8) -> Option<Event> {
 
 const ESC: u8 = 0x1b;
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasteKind {
+    Unknown,
+    Text,
+    Image,
+}
+
 struct Paste {
     data: Vec<u8>,
+    kind: PasteKind,
+    overflow: bool,
     mark: [u8; 6],
     mark_len: usize,
+    text_limit: usize,
+    image_limit: usize,
+}
+
+impl Default for Paste {
+    fn default() -> Self {
+        Self {
+            data: Vec::new(),
+            kind: PasteKind::Unknown,
+            overflow: false,
+            mark: [0; 6],
+            mark_len: 0,
+            text_limit: MAX_TEXT_PASTE_BYTES,
+            image_limit: MAX_IMAGE_DATA_URL_BYTES,
+        }
+    }
 }
 
 impl Paste {
-    fn consume(&mut self, bytes: &[u8], out: &mut Vec<Event>) -> (usize, bool) {
+    fn consume(&mut self, bytes: &[u8], out: &mut Vec<InputEvent>) -> (usize, bool) {
         for (index, &byte) in bytes.iter().enumerate() {
             if byte == PASTE_END[self.mark_len] {
                 self.mark[self.mark_len] = byte;
                 self.mark_len += 1;
                 if self.mark_len == PASTE_END.len() {
-                    out.push(Event::Paste(
-                        String::from_utf8_lossy(&self.data).into_owned(),
-                    ));
+                    self.finish(out);
                     return (index + 1, true);
                 }
             } else {
                 let mark = self.mark;
                 let len = self.mark_len;
                 self.mark_len = 0;
-                self.append(&mark[..len]);
+                for &held in &mark[..len] {
+                    self.push(held, out);
+                }
                 if byte == PASTE_END[0] {
                     self.mark[0] = byte;
                     self.mark_len = 1;
                 } else {
-                    self.append(&[byte]);
+                    self.push(byte, out);
                 }
             }
         }
         (bytes.len(), false)
     }
 
-    fn append(&mut self, bytes: &[u8]) {
-        let room = MAX_PASTE_BYTES.saturating_sub(self.data.len());
-        let take = room.min(bytes.len());
-        self.data.extend_from_slice(&bytes[..take]);
+    fn push(&mut self, byte: u8, out: &mut Vec<InputEvent>) {
+        if self.overflow {
+            return;
+        }
+        match self.kind {
+            PasteKind::Unknown => {
+                self.data.push(byte);
+                self.classify();
+                match self.kind {
+                    PasteKind::Text if self.data.len() > self.text_limit => self.flush_text(out),
+                    PasteKind::Image if self.data.len() > self.image_limit => self.overflow_image(),
+                    _ => {}
+                }
+            }
+            PasteKind::Text => {
+                if self.data.len() >= self.text_limit {
+                    self.flush_text(out);
+                }
+                self.data.push(byte);
+            }
+            PasteKind::Image => {
+                if self.data.len() < self.image_limit {
+                    self.data.push(byte);
+                } else {
+                    self.overflow_image();
+                }
+            }
+        }
     }
+
+    /// Classify as soon as the non-whitespace prefix rules out/confirms a
+    /// `data:image/` URL. Leading whitespace is bounded so classification
+    /// cannot be used to allocate the larger image buffer.
+    fn classify(&mut self) {
+        let Some(start) = self.data.iter().position(|b| !b.is_ascii_whitespace()) else {
+            if self.data.len() > MAX_LEADING_WHITESPACE {
+                self.kind = PasteKind::Text;
+            }
+            return;
+        };
+        let tail = &self.data[start..];
+        const PREFIX: &[u8] = b"data:image/";
+        let n = tail.len().min(PREFIX.len());
+        if !tail[..n].eq_ignore_ascii_case(&PREFIX[..n]) {
+            self.kind = PasteKind::Text;
+        } else if tail.len() >= PREFIX.len() {
+            self.kind = PasteKind::Image;
+        }
+    }
+
+    fn overflow_image(&mut self) {
+        self.overflow = true;
+        // Release the partial image before consuming the rest of the paste.
+        self.data = Vec::new();
+    }
+
+    /// Emit ordinary text in bounded, UTF-8-safe ordered chunks. Bytes of an
+    /// incomplete trailing UTF-8 sequence stay for the next chunk.
+    fn flush_text(&mut self, out: &mut Vec<InputEvent>) {
+        if self.data.is_empty() {
+            return;
+        }
+        let mut bytes = std::mem::take(&mut self.data);
+        let cut = match std::str::from_utf8(&bytes) {
+            Ok(_) => bytes.len(),
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(_) => bytes.len(),
+        };
+        let carry = bytes.split_off(cut);
+        if !bytes.is_empty() {
+            push_event(out, Event::Paste(string_from_utf8(bytes)));
+        }
+        self.data = carry;
+    }
+
+    fn finish(&mut self, out: &mut Vec<InputEvent>) {
+        if self.kind == PasteKind::Image && self.overflow {
+            out.push(InputEvent::ImageTooLarge);
+            return;
+        }
+        let bytes = std::mem::take(&mut self.data);
+        push_event(out, Event::Paste(string_from_utf8(bytes)));
+    }
+}
+
+fn string_from_utf8(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use crossterm::event::MouseButton;
 
-    fn decode(bytes: &[u8]) -> Vec<Event> {
+    fn decode_raw(bytes: &[u8]) -> Vec<InputEvent> {
         let mut decoder = Decoder::default();
         let mut events = Vec::new();
         decoder.feed(bytes, &mut events);
         events
+    }
+
+    fn event(event: InputEvent) -> Event {
+        match event {
+            InputEvent::Event(event) => event,
+            _ => panic!("unexpected non-key input event"),
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Vec<Event> {
+        decode_raw(bytes).into_iter().map(event).collect()
     }
 
     fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
@@ -770,7 +905,7 @@ mod tests {
         }
         assert!(!decoder.has_pending());
         assert_eq!(
-            events,
+            events.into_iter().map(event).collect::<Vec<_>>(),
             vec![
                 press(KeyCode::Char('a'), KeyModifiers::NONE),
                 press(KeyCode::Char('你'), KeyModifiers::NONE),
@@ -848,17 +983,24 @@ mod tests {
         decoder.feed(b"\x1b", &mut events);
         assert!(events.is_empty() && decoder.has_pending());
         decoder.flush_timeout(&mut events);
-        assert_eq!(events, vec![press(KeyCode::Esc, KeyModifiers::NONE)]);
+        let decoded_events = events.drain(..).map(event).collect::<Vec<_>>();
+        assert_eq!(
+            decoded_events,
+            vec![press(KeyCode::Esc, KeyModifiers::NONE)]
+        );
         assert!(!decoder.has_pending());
 
-        events.clear();
         decoder.feed(b"a\x1b[1;", &mut events);
-        assert_eq!(events, vec![press(KeyCode::Char('a'), KeyModifiers::NONE)]);
+        let decoded_events = events.drain(..).map(event).collect::<Vec<_>>();
+        assert_eq!(
+            decoded_events,
+            vec![press(KeyCode::Char('a'), KeyModifiers::NONE)]
+        );
         assert!(decoder.has_pending());
         decoder.flush_timeout(&mut events);
-        assert_eq!(events[0], press(KeyCode::Char('a'), KeyModifiers::NONE));
-        assert_eq!(events[1], press(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(collect_chars(&events[1..]), "[1;");
+        let decoded_events = events.drain(..).map(event).collect::<Vec<_>>();
+        assert_eq!(decoded_events[0], press(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(collect_chars(&decoded_events), "[1;");
         assert!(!decoder.has_pending());
     }
 
@@ -905,8 +1047,9 @@ mod tests {
         decoder.feed(b"\xa0\x1b[20", &mut events);
         assert!(events.is_empty());
         decoder.feed(b"1~tail", &mut events);
-        assert_eq!(events[0], Event::Paste("hello 你".to_string()));
-        assert_eq!(collect_chars(&events[1..]), "tail");
+        let decoded_events = events.drain(..).map(event).collect::<Vec<_>>();
+        assert_eq!(decoded_events[0], Event::Paste("hello 你".to_string()));
+        assert_eq!(collect_chars(&decoded_events[1..]), "tail");
 
         let events = decode(b"\x1b[200~a\x1b[20xb\x1b[201~");
         assert_eq!(events, vec![Event::Paste("a\x1b[20xb".to_string())]);
@@ -945,28 +1088,125 @@ mod tests {
     }
 
     #[test]
-    fn image_outcomes_synthesize_paste_or_failure_and_enforce_the_limit() {
+    fn image_outcomes_distinguish_too_large_from_failure_and_accept_large_pngs() {
         let png = b"\x89PNG\r\n\x1a\nsynthetic";
         let InputEvent::Image(bytes) = image_event(Outcome::Image(png.to_vec())) else {
             panic!("expected image")
         };
         assert_eq!(bytes, png);
+        assert!(image_accepts_len(1536 * 1024));
+        assert!(image_accepts_len(MAX_SOURCE_BYTES));
+        assert!(!image_accepts_len(MAX_SOURCE_BYTES + 1));
+        let InputEvent::Image(bytes) = image_event(Outcome::Image(vec![7; 1536 * 1024])) else {
+            panic!("expected 1.5 MiB image");
+        };
+        assert_eq!(bytes.len(), 1536 * 1024);
         assert!(matches!(
-            image_event(Outcome::Image(vec![0; MAX_IMAGE_BYTES + 1])),
-            InputEvent::ImagePasteFailed
+            image_event(Outcome::TooLarge),
+            InputEvent::ImageTooLarge
         ));
         for outcome in [
             Outcome::NoImage,
             Outcome::Unsupported,
             Outcome::Denied,
             Outcome::Busy,
-            Outcome::TooLarge,
             Outcome::Malformed,
             Outcome::TimedOut,
             Outcome::Cancelled,
         ] {
             assert!(matches!(image_event(outcome), InputEvent::ImagePasteFailed));
         }
-        assert_eq!(MAX_IMAGE_BYTES, 1024 * 1024);
+        assert_eq!(MAX_SOURCE_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MAX_TEXT_PASTE_BYTES, 2 * 1024 * 1024);
+        assert!(MAX_IMAGE_DATA_URL_BYTES >= MAX_SOURCE_BYTES.div_ceil(3) * 4 + 22);
+    }
+
+    #[test]
+    fn data_url_paste_larger_than_text_limit_keeps_whole_image_and_order() {
+        let png = vec![0_u8; 1536 * 1024];
+        let uri = format!(
+            "data:image/png;base64,{}",
+            base64::prelude::BASE64_STANDARD.encode(&png)
+        );
+        assert!(uri.len() > MAX_TEXT_PASTE_BYTES);
+        assert!(uri.len() <= MAX_IMAGE_DATA_URL_BYTES);
+        let mut bytes = b"\x1b[200~".to_vec();
+        bytes.extend_from_slice(uri.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~z");
+        let events = decode_raw(&bytes);
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            InputEvent::Event(Event::Paste(text)) => assert_eq!(text, &uri),
+            _ => panic!("unexpected first event"),
+        }
+        assert_eq!(
+            event(events.into_iter().nth(1).unwrap()),
+            press(KeyCode::Char('z'), KeyModifiers::NONE)
+        );
+    }
+
+    #[test]
+    fn data_url_paste_with_leading_whitespace_uses_image_limit() {
+        let uri = "  \n\tdata:image/png;base64,AAAA";
+        let mut bytes = b"\x1b[200~".to_vec();
+        bytes.extend_from_slice(uri.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        let events = decode_raw(&bytes);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            InputEvent::Event(Event::Paste(text)) if text == uri
+        ));
+    }
+
+    #[test]
+    fn oversized_image_data_url_emits_too_large_and_preserves_following_input() {
+        let mut decoder = Decoder::default();
+        let mut events = Vec::new();
+        decoder.feed(b"\x1b[200~", &mut events);
+        decoder.paste.as_mut().unwrap().image_limit = 32;
+        decoder.feed(
+            b"data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\x1b[201~Z",
+            &mut events,
+        );
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], InputEvent::ImageTooLarge));
+        assert_eq!(
+            event(events.into_iter().nth(1).unwrap()),
+            press(KeyCode::Char('Z'), KeyModifiers::NONE)
+        );
+        assert!(decoder.paste.is_none());
+    }
+
+    #[test]
+    fn ordinary_text_paste_keeps_limit_without_silent_loss_or_split_utf8() {
+        let text = "ab你cd好ef你的文本";
+        let mut decoder = Decoder::default();
+        let mut events = Vec::new();
+        decoder.feed(b"\x1b[200~", &mut events);
+        decoder.paste.as_mut().unwrap().text_limit = 8;
+        decoder.feed(text.as_bytes(), &mut events);
+        decoder.feed(b"\x1b[201~Q", &mut events);
+        let mut pasted = String::new();
+        let mut chunks = 0;
+        let mut tail = None;
+        for decoded in events {
+            match decoded {
+                InputEvent::Event(Event::Paste(chunk)) => {
+                    assert!(chunk.len() <= 8, "chunk too long: {chunk:?}");
+                    pasted.push_str(&chunk);
+                    chunks += 1;
+                }
+                InputEvent::Event(Event::Key(key)) => {
+                    assert_eq!(key.code, KeyCode::Char('Q'));
+                    assert!(tail.is_none());
+                    tail = Some(());
+                }
+                _ => panic!("unexpected non-paste input event"),
+            }
+        }
+        assert!(chunks > 1);
+        assert_eq!(pasted, text, "text paste lost or reordered bytes");
+        assert!(tail.is_some(), "key after paste must follow it");
     }
 }

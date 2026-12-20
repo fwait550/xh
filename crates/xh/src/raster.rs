@@ -1,6 +1,8 @@
 //! Bounded image thumbnails for terminal previews.
+mod prepare;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits, imageops::FilterType};
+pub(crate) use prepare::{MAX_ENCODED_BYTES, check_prepared, prepare};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, Visitor},
@@ -13,8 +15,8 @@ const MAX_RGB_BYTES: usize = MAX_THUMB_WIDTH * MAX_THUMB_HEIGHT * 3;
 const MAX_B64_LEN: usize = MAX_RGB_BYTES.div_ceil(3) * 4;
 const MAX_SOURCE_WIDTH: usize = 8192;
 const MAX_SOURCE_HEIGHT: usize = 8192;
-const MAX_SOURCE_PIXELS: usize = 4096 * 4096;
-const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SOURCE_PIXELS: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
 const CHECKER_SIZE: usize = 8;
 const CHECKER: [u8; 2] = [204, 153];
@@ -201,7 +203,7 @@ fn thumbnail(image: DynamicImage, tw: usize, th: usize) -> Option<Vec<u8>> {
 
 impl Raster {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.is_empty() || bytes.len() > MAX_INPUT_BYTES {
+        if bytes.is_empty() || bytes.len() > MAX_SOURCE_BYTES {
             return None;
         }
         let mut reader = ImageReader::new(Cursor::new(bytes));
@@ -291,6 +293,19 @@ impl Raster {
         };
         (pixel(sy_top), pixel(sy_bottom))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_png() -> Vec<u8> {
+    let mut cursor = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        2,
+        1,
+        image::Rgba([3, 14, 107, 128]),
+    ))
+    .write_to(&mut cursor, ImageFormat::Png)
+    .unwrap();
+    cursor.into_inner()
 }
 
 #[cfg(test)]
@@ -423,7 +438,7 @@ mod tests {
             serde_json::json!({"width":2,"height":2,"thumb_width":2,"thumb_height":2,"rgb":format!("{valid}AAAA")}),
             serde_json::json!({"width":2,"height":2,"thumb_width":2,"thumb_height":2,"rgb":12}),
             serde_json::json!({"width":0,"height":2,"thumb_width":2,"thumb_height":2,"rgb":valid}),
-            serde_json::json!({"width":4096,"height":4097,"thumb_width":2,"thumb_height":2,"rgb":valid}),
+            serde_json::json!({"width":8192,"height":4097,"thumb_width":2,"thumb_height":2,"rgb":valid}),
             serde_json::json!({"width":8193,"height":2,"thumb_width":2,"thumb_height":2,"rgb":valid}),
             serde_json::json!({"width":2,"height":2,"thumb_width":0,"thumb_height":2,"rgb":valid}),
             serde_json::json!({"width":2,"height":2,"thumb_width":193,"thumb_height":2,"rgb":valid}),
@@ -451,7 +466,7 @@ mod tests {
         let valid = png(&RgbaImage::from_pixel(8, 8, Rgba([1, 2, 3, 255])));
         assert!(Raster::decode(&valid[..valid.len() / 2]).is_none());
         assert!(Raster::decode(&png_header(9000, 100)).is_none());
-        assert!(Raster::decode(&png_header(4096, 4097)).is_none());
+        assert!(Raster::decode(&png_header(8192, 4097)).is_none());
     }
 
     #[test]

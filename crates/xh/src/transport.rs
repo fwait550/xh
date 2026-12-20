@@ -18,9 +18,10 @@ use tokio::{
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_REQUEST: usize = 2 * 1024 * 1024;
-// A 64-turn snapshot may include 256 recent tool records per turn.
-const MAX_REPLY: usize = 16 * 1024 * 1024;
+// Both submit and withdrawal carry the prepared images. Source bytes never
+// cross the socket. Leave room for the envelope, escaped prompt and route.
+const IMAGE_FRAME: usize =
+    crate::protocol::MAX_IMAGES * crate::raster::MAX_ENCODED_BYTES + 128 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Profile {
@@ -187,7 +188,7 @@ async fn send_frame(
 }
 
 pub(crate) async fn read_request(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Request> {
-    let request: Request = timeout(RPC_TIMEOUT, read_frame(reader, MAX_REQUEST))
+    let request: Request = timeout(RPC_TIMEOUT, read_frame(reader, IMAGE_FRAME))
         .await
         .context("xh request timed out")??;
     request.validate()?;
@@ -198,7 +199,7 @@ pub(crate) async fn send_reply(
     stream: &mut (impl AsyncWrite + Unpin),
     reply: &Reply,
 ) -> Result<()> {
-    send_frame(stream, reply, MAX_REPLY).await
+    send_frame(stream, reply, IMAGE_FRAME).await
 }
 
 pub(crate) type Connection = BufReader<UnixStream>;
@@ -215,12 +216,12 @@ pub(crate) async fn open(
     else {
         return Ok(None);
     };
-    send_frame(&mut stream, request, MAX_REQUEST).await?;
+    send_frame(&mut stream, request, IMAGE_FRAME).await?;
     Ok(Some(BufReader::new(stream)))
 }
 
 pub(crate) async fn read_reply(conn: &mut Connection) -> Result<Reply> {
-    read_frame(conn, MAX_REPLY).await
+    read_frame(conn, IMAGE_FRAME).await
 }
 
 pub(crate) async fn rpc(profile: &Profile, request: Request, launch: bool) -> Result<Reply> {
@@ -249,7 +250,7 @@ mod tests {
         let _duplicate = reader.try_clone().unwrap();
         reader.shutdown(std::net::Shutdown::Both).unwrap();
         drop(reader);
-        let error = send_frame(&mut writer, &Request::List, MAX_REQUEST)
+        let error = send_frame(&mut writer, &Request::List, IMAGE_FRAME)
             .await
             .unwrap_err();
         assert!(!crate::closed_stdout(&error));

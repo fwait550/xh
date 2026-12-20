@@ -36,6 +36,7 @@
 //! a status or the terminal-provided PNG bytes; debugging an image outcome
 //! reports its length, never its contents.
 
+use crate::raster::MAX_SOURCE_BYTES;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use std::fmt;
 
@@ -46,6 +47,17 @@ const MODE_PREFIX: &[u8] = b"\x1b[?5522;";
 const PNG_MIME_BASE64: &[u8] = b"aW1hZ2UvcG5n";
 const MODE_PREFIX_BYTES: usize = MODE_PREFIX.len();
 const MAX_PREFIX_BYTES: usize = MODE_PREFIX_BYTES + 3;
+/// Protocol maximum is 4096 decoded bytes per DATA packet, but terminals
+/// commonly send 2-3 KiB chunks; budget conservatively for 1 KiB chunks.
+const KITTY_CHUNK_ESTIMATE_BYTES: usize = 1024;
+/// OK, DONE, and a little slack for empty/duplicate protocol packets.
+const PACKET_COUNT_SLACK: usize = 8;
+// Base64 of a maximum-size source image, about 85.3 MiB for a 64 MiB PNG.
+const MAX_BASE64_BYTES: usize = MAX_SOURCE_BYTES.div_ceil(3) * 4;
+// Worst-case encoded transfer at 256 KiB/s, plus the 60 s permission wait,
+// mode query, and margin. The total deadline stays strictly bounded.
+const MAX_TOTAL_TIMEOUT_MS: u64 =
+    60_000 + ((MAX_BASE64_BYTES as u64 * 1000) / (256 * 1024)) + 30_000;
 
 const _: () = assert!(MODE_PREFIX_BYTES + 3 == MAX_PREFIX_BYTES);
 const _: () = assert!(PACKET_PREFIX.len() < MAX_PREFIX_BYTES);
@@ -80,13 +92,15 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             max_packet_bytes: 8 * 1024,
-            max_image_bytes: 16 * 1024 * 1024,
-            max_packets: 8 * 1024,
+            max_image_bytes: MAX_SOURCE_BYTES,
+            max_packets: MAX_SOURCE_BYTES
+                .div_ceil(KITTY_CHUNK_ESTIMATE_BYTES)
+                .saturating_add(PACKET_COUNT_SLACK),
             mode_timeout_ms: 2_000,
             reply_timeout_ms: 60_000,
             transfer_idle_timeout_ms: 5_000,
             packet_idle_timeout_ms: 1_000,
-            total_timeout_ms: 120_000,
+            total_timeout_ms: MAX_TOTAL_TIMEOUT_MS,
             prefix_timeout_ms: 100,
         }
     }
@@ -889,6 +903,49 @@ mod tests {
         input: &mut Vec<u8>,
     ) -> Option<Outcome> {
         reader.feed(now, bytes, input)
+    }
+
+    #[test]
+    fn default_limits_cover_the_shared_64_mib_source_limit() {
+        let config = Config::default();
+        assert_eq!(MAX_SOURCE_BYTES, 64 * 1024 * 1024);
+        assert_eq!(config.max_image_bytes, MAX_SOURCE_BYTES);
+        let conservative_packets = MAX_SOURCE_BYTES.div_ceil(1024) + PACKET_COUNT_SLACK;
+        assert_eq!(config.max_packets, conservative_packets);
+        assert!(config.max_packets >= MAX_SOURCE_BYTES.div_ceil(4096) + 4);
+        assert!(config.total_timeout_ms > 120_000);
+        assert!(config.total_timeout_ms >= 60_000 + 180_000);
+        assert!(MAX_BASE64_BYTES > config.max_image_bytes);
+    }
+
+    #[test]
+    fn default_reader_accepts_a_one_and_a_half_mib_image_in_4096_byte_chunks() {
+        let mut reader = PasteReader::new(Config::default());
+        let mut input = Vec::new();
+        let image = vec![0x5a; 1536 * 1024];
+        reader.begin(0).unwrap();
+        feed_all(&mut reader, 1, &mode_report(2), &mut input);
+        assert_eq!(feed_all(&mut reader, 2, &ok_packet(), &mut input), None);
+        for (index, chunk) in image.chunks(4096).enumerate() {
+            let packet = data_packet(chunk, index % 2 == 0);
+            assert_eq!(
+                feed_all(&mut reader, 3 + index as u64, &packet, &mut input),
+                None
+            );
+        }
+        let mut done = done_packet();
+        done.push(b'x');
+        let outcome = feed_all(
+            &mut reader,
+            3 + image.len().div_ceil(4096) as u64,
+            &done,
+            &mut input,
+        );
+        match outcome.unwrap() {
+            Outcome::Image(bytes) => assert_eq!(bytes, image),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(input, b"x");
     }
 
     #[test]

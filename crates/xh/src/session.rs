@@ -3,8 +3,8 @@ use crate::{
     compaction::{self, Plan, SummaryRecord},
     detail::{Detail, Details},
     protocol::{
-        Change, Choice, CompactionPhase, CompactionState, Event, ImageData, MAX_IMAGE_BYTES,
-        MAX_TURNS, Model, Route, Snapshot, Status, Turn, Workspace, validate_prompt_with_images,
+        Change, Choice, CompactionPhase, CompactionState, Event, ImageData, MAX_TURNS, Model,
+        Route, Snapshot, Status, Turn, Workspace, validate_prompt_with_images,
     },
     provider::{CompactOutput, CompactStream, Output, Provider, Stream, TurnInput},
     store::{Store, roster::Roster},
@@ -322,17 +322,11 @@ impl Actor {
     }
 
     async fn submit(&mut self, id: String, prompt: String, images: Vec<ImageData>) -> Result<Turn> {
-        let mut decoded = Vec::with_capacity(images.len());
-        let mut total = 0usize;
-        for image in &images {
-            let (mime, bytes) = image.decode()?;
-            total = total
-                .checked_add(bytes.len())
-                .context("image size overflow")?;
-            ensure!(total <= MAX_IMAGE_BYTES, "images exceed 1 MiB total");
-            decoded.push((mime, bytes));
-        }
-        let prompt = validate_prompt_with_images(&prompt, decoded.len())?;
+        let prompt = validate_prompt_with_images(&prompt, images.len())?;
+        let decoded = images
+            .iter()
+            .map(ImageData::decode)
+            .collect::<Result<Vec<_>>>()?;
         if let Some(existing) = self.store.turn(&self.state.id, &id).await? {
             ensure!(
                 existing.prompt == prompt,
@@ -1093,7 +1087,7 @@ mod tests {
     #[tokio::test]
     async fn image_turns_clear_pending_and_reject_oversize() {
         let (_dir, store, session) = setup("img").await;
-        let image = ImageData::from_bytes(b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        let image = ImageData::from_bytes(&crate::raster::test_png()).unwrap();
         let mut sub = session.subscribe(None, false).await.unwrap();
         let turn = session
             .submit_images("a".into(), "look".into(), vec![image])
@@ -1154,15 +1148,13 @@ mod tests {
             "[Image #1] literal"
         );
 
-        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
-        big.resize(600 * 1024, 0);
-        let big = ImageData::from_bytes(&big).unwrap();
-        assert!(
-            session
-                .submit_images("big".into(), "x".into(), vec![big.clone(), big])
-                .await
-                .is_err()
-        );
+        let mut big = ImageData::from_bytes(&crate::raster::test_png()).unwrap();
+        big.data = "A".repeat(crate::raster::MAX_ENCODED_BYTES + 4);
+        let err = session
+            .submit_images("big".into(), "x".into(), vec![big])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("5 MiB"));
         assert!(store.turn("img", "big").await.unwrap().is_none());
         session.shutdown().await;
     }
@@ -1173,7 +1165,7 @@ mod tests {
         let path = dir.path().join("sessions.sqlite3");
         let store = Store::open(path.clone()).await?;
         store.create("s", "test", None, None, None).await?;
-        let image = ImageData::from_bytes(b"\x89PNG\r\n\x1a\nfixture")?;
+        let image = ImageData::from_bytes(&crate::raster::test_png())?;
         let (mime, bytes) = image.decode()?;
         store
             .append_images(

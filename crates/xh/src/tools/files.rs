@@ -154,15 +154,28 @@ pub(super) fn open(parent: &File, name: &str, directory: bool) -> Result<File> {
     Ok(f)
 }
 
-fn bytes(file: &File) -> Result<Vec<u8>> {
+fn bytes(mut file: &File) -> Result<Vec<u8>> {
     let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && meta.len() <= MAX_FILE,
-        "expected a regular file up to 1 MiB"
-    );
+    ensure!(meta.is_file(), "expected a regular file");
+    // Read the signature from the verified descriptor. A .png suffix alone
+    // must not expand the text file budget or authorize a second open.
     let mut data = Vec::new();
-    file.take(MAX_FILE + 1).read_to_end(&mut data)?;
-    ensure!(data.len() as u64 <= MAX_FILE, "file exceeds 1 MiB");
+    Read::by_ref(&mut file).take(12).read_to_end(&mut data)?;
+    let image = image_mime(&data).is_some();
+    let limit = if image {
+        crate::raster::MAX_SOURCE_BYTES as u64
+    } else {
+        MAX_FILE
+    };
+    let error = if image {
+        "image exceeds 64 MiB"
+    } else {
+        "file exceeds 1 MiB"
+    };
+    ensure!(meta.len() <= limit, error);
+    file.take(limit + 1 - data.len() as u64)
+        .read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= limit, error);
     Ok(data)
 }
 
@@ -238,6 +251,10 @@ fn read(file: &File, directory: bool, start: usize, end: usize) -> Result<Output
     }
     let data = bytes(file)?;
     if let Some(mime) = image_mime(&data) {
+        let data = match crate::raster::prepare(&data)? {
+            std::borrow::Cow::Borrowed(_) => data,
+            std::borrow::Cow::Owned(prepared) => prepared,
+        };
         return Ok(Output::Image {
             mime,
             raster: crate::raster::Raster::decode(&data),
@@ -534,15 +551,20 @@ mod tests {
     fn read_recognizes_images_and_rejects_binary_or_oversized_files() -> Result<()> {
         let (_tmp, ws) = setup(ToolMode::Read)?;
         let root = &ws.root;
-        let cases: [(&str, &[u8], &str); 5] = [
-            ("a.png", b"\x89PNG\r\n\x1a\n\x00\x01", "image/png"),
-            ("b.jpg", b"\xff\xd8\xffrest", "image/jpeg"),
-            ("c.gif", b"GIF87arest", "image/gif"),
-            ("d.gif", b"GIF89arest", "image/gif"),
-            ("e.webp", b"RIFF\x00\x00\x00\x00WEBPrest", "image/webp"),
-        ];
-        for (name, data, mime) in cases {
-            std::fs::write(root.join(name), data)?;
+        for (name, format, mime) in [
+            ("a.png", image::ImageFormat::Png, "image/png"),
+            ("b.jpg", image::ImageFormat::Jpeg, "image/jpeg"),
+            ("c.gif", image::ImageFormat::Gif, "image/gif"),
+            ("d.gif", image::ImageFormat::Gif, "image/gif"),
+            ("e.webp", image::ImageFormat::WebP, "image/webp"),
+        ] {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(2, 2).write_to(&mut buf, format)?;
+            let mut data = buf.into_inner();
+            if name == "c.gif" {
+                data[..6].copy_from_slice(b"GIF87a");
+            }
+            std::fs::write(root.join(name), &data)?;
             match run(&ws, "read", json!({"path":name}))? {
                 Output::Image {
                     mime: got, bytes, ..
@@ -553,10 +575,20 @@ mod tests {
                 other => panic!("expected image, got {other:?}"),
             }
         }
-        let mut big = vec![b'x'; MAX_FILE as usize + 1];
-        big[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-        std::fs::write(root.join("big.png"), big)?;
+        let big = root.join("big.png");
+        std::fs::write(&big, vec![b'x'; MAX_FILE as usize + 1])?;
         assert!(run(&ws, "read", json!({"path":"big.png"})).is_err());
+        std::fs::write(&big, b"\x89PNG\r\n\x1a\n")?;
+        File::options()
+            .write(true)
+            .open(&big)?
+            .set_len(crate::raster::MAX_SOURCE_BYTES as u64 + 1)?;
+        assert!(
+            run(&ws, "read", json!({"path":"big.png"}))
+                .unwrap_err()
+                .to_string()
+                .contains("64 MiB")
+        );
         std::fs::write(root.join("binary"), [0u8, 1, 2])?;
         assert!(run(&ws, "read", json!({"path":"binary"})).is_err());
         std::fs::write(root.join("latin1"), [0xff, 0xfe])?;

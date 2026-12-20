@@ -252,7 +252,7 @@ def test_failure_hint_timeout_and_late_data_isolation(h):
         term.close()
 
 
-def test_one_mib_image_limit(h):
+def test_large_image_retains_dimensions_and_input_order(h):
     sid = new_session(h)
     term = Terminal(h.env, "attach", sid, size=(30, 120))
     try:
@@ -261,16 +261,26 @@ def test_one_mib_image_limit(h):
         send(term, b"\x16")
         pump(term, lambda: REQUEST in term.seen)
         send(term, MODE_SUPPORTED + packet("OK"))
-        oversized = b"x" * (1024 * 1024 + 1)
-        for offset in range(0, len(oversized), 4096):
-            chunk = oversized[offset:offset + 4096]
-            send(term, data_packet(chunk))
-        send(term, packet("DONE"))
-        term.wait("use /image")
-        assert IMAGE_URI not in term.screen.text()
+        from large_images import padded_png
+        original = padded_png(1_700_000, 'SSH')
+        for offset in range(0, len(original), 3072):
+            send(term, data_packet(original[offset:offset + 3072]))
+        send(term, packet("DONE") + b"after")
+        term.wait("[Image #1]after", "1×1")
         assert_no_protocol_text(term.screen.text(), IMAGE_URI)
-        term.send("limitok")
-        term.wait("  limitok")
+        h.script = ['large-received']
+        term.send('\r')
+        term.wait('large-received', absent=('Working',))
+        content = h.requests[-1]['messages'][-1]['content']
+        assert content[0]['text'] == '[Image #1]after'
+        assert content[1]['image_url']['url'] == IMAGE_URI + base64.b64encode(original).decode()
+        # Malformed image data must not become a paste or a command.
+        before = term.seen.count(REQUEST)
+        send(term, b"\x16")
+        pump(term, lambda: term.seen.count(REQUEST) > before)
+        send(term, full_reply(b"not a png") + b"limitok")
+        term.wait("  limitok", absent=("[Image #2]",))
+        assert_no_protocol_text(term.screen.text(), IMAGE_URI)
         term.detach()
     finally:
         term.close()
@@ -281,7 +291,7 @@ def main():
         test_raw_owner_keys_paste_resize_and_no_auto_query,
         test_ctrl_v_main_chat_only_and_success_synthesis,
         test_failure_hint_timeout_and_late_data_isolation,
-        test_one_mib_image_limit,
+        test_large_image_retains_dimensions_and_input_order,
     ]
     for test in tests:
         with tempfile.TemporaryDirectory(prefix="xh-ssh-") as tmp, harness(tmp) as h:

@@ -610,17 +610,27 @@ async fn conversation(
                     }
                 }
             }
-            Action::PasteImage => {
-                let result = match crate::clipboard::read().await {
-                    Ok(bytes) => terminal.paste_image(bytes),
-                    Err(error) => Err(error),
-                };
-                match result {
-                    Ok(()) => notice.clear(),
-                    Err(error) => {
-                        notice = format!("Clipboard image unavailable · {error} · use /image PATH")
+            Action::PasteImage(source) => {
+                let file = matches!(source, crate::clipboard::Source::File(_));
+                let mut work = std::pin::pin!(source.prepare());
+                // Apply the paste before later keys (including Enter) without
+                // blocking live updates from another terminal or the model.
+                let result = loop {
+                    terminal.draw(state, connected, "Preparing image…")?;
+                    tokio::select! {
+                        result = &mut work => break result,
+                        count = rx.recv_many(&mut frames,32) => {
+                            if count == 0 {return Ok(None);}
+                            for frame in frames.drain(..) {apply_frame(state,&mut connected,terminal,frame?)?;}
+                        }
                     }
-                }
+                };
+                notice = match result
+                    .and_then(|(image, thumb)| terminal.paste_image(file, image, thumb))
+                {
+                    Ok(()) => String::new(),
+                    Err(error) => error.to_string(),
+                };
             }
             Action::Compact => {
                 match rpc(

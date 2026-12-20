@@ -36,9 +36,7 @@ use text::{
     wrap_plain,
 };
 
-use crate::protocol::{
-    ImageData, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_PROMPT_BYTES, Snapshot, Status, image_label,
-};
+use crate::protocol::{ImageData, MAX_IMAGES, MAX_PROMPT_BYTES, Snapshot, Status, image_label};
 use crate::provider::{DisplaySettings, ThinkingDisplay};
 
 const NO_THINKING: &str = "Thinking enabled · no provider thinking text available yet";
@@ -52,7 +50,7 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Submit(String),
-    PasteImage,
+    PasteImage(crate::clipboard::Source),
     SubmitWithImages {
         prompt: String,
         images: Vec<ImageData>,
@@ -128,10 +126,15 @@ impl Terminal {
                     {
                         continue;
                     }
-                    return Ok(match self.paste_image(bytes) {
-                        Ok(()) => Action::Redraw,
-                        Err(e) => self.state.hint(&e.to_string()),
-                    });
+                    return Ok(Action::PasteImage(crate::clipboard::Source::Terminal(
+                        bytes,
+                    )));
+                }
+                input::InputEvent::ImageTooLarge => {
+                    self.expecting_image = false;
+                    return Ok(self
+                        .state
+                        .hint("Image exceeds 64 MiB · use a smaller image"));
                 }
                 input::InputEvent::ImagePasteFailed => {
                     if !std::mem::take(&mut self.expecting_image) {
@@ -161,7 +164,7 @@ impl Terminal {
                     self.expecting_image |= self.screen.begin_image_paste()?;
                     continue;
                 }
-                return Ok(Action::PasteImage);
+                return Ok(Action::PasteImage(crate::clipboard::Source::Clipboard));
             }
             if let Some(action) = self.state.handle_event(event) {
                 if !matches!(action, Action::Redraw)
@@ -312,8 +315,16 @@ impl Terminal {
     pub(crate) fn workspace(&self) -> Option<&crate::protocol::Workspace> {
         self.state.workspace.as_ref()
     }
-    pub(crate) fn paste_image(&mut self, bytes: Vec<u8>) -> Result<()> {
-        self.state.add_image_bytes(bytes)
+    pub(crate) fn paste_image(
+        &mut self,
+        file: bool,
+        image: ImageData,
+        thumbnail: Option<crate::raster::Raster>,
+    ) -> Result<()> {
+        if file {
+            self.state.editor.clear();
+        }
+        self.state.add_image(image, thumbnail)
     }
     pub(crate) fn recall_check(&self, prompt: &str) -> Result<()> {
         let editor = &self.state.editor;
@@ -507,15 +518,7 @@ impl State {
                     if self.focus.is_some() {
                         return Some(self.hint("Images are not supported in agent view"));
                     }
-                    return match ImageData::from_data_url(trimmed)
-                        .and_then(|image| self.add_image(image))
-                    {
-                        Ok(()) => {
-                            self.show_status = false;
-                            Some(Action::Redraw)
-                        }
-                        Err(error) => Some(self.hint(&error.to_string())),
-                    };
+                    return Some(Action::PasteImage(crate::clipboard::Source::DataUrl(text)));
                 }
                 if self.editor.insert_text(&text) {
                     self.show_status = false;
@@ -672,26 +675,15 @@ impl State {
             Action::Agents(crate::protocol::AgentOp::Stop(name.clone()))
         })
     }
-    fn add_image_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
+    fn add_image(
+        &mut self,
+        image: ImageData,
+        thumbnail: Option<crate::raster::Raster>,
+    ) -> Result<()> {
         anyhow::ensure!(
             self.focus.is_none(),
             "Images are not supported in agent view"
         );
-        let image = ImageData::from_bytes(&bytes)?;
-        self.add_image(image)
-    }
-    fn add_image(&mut self, image: ImageData) -> Result<()> {
-        anyhow::ensure!(
-            self.focus.is_none(),
-            "Images are not supported in agent view"
-        );
-        let total = self
-            .images
-            .iter()
-            .map(ImageData::byte_len)
-            .sum::<usize>()
-            .saturating_add(image.byte_len());
-        anyhow::ensure!(total <= MAX_IMAGE_BYTES, "images exceed 1 MiB total");
         anyhow::ensure!(
             self.images.len() < MAX_IMAGES,
             "Too many images (limit {MAX_IMAGES})"
@@ -706,6 +698,9 @@ impl State {
             "No room for the image placeholder"
         );
         self.editor.insert_text(&label);
+        if self.editor.thumbnails.len() == self.images.len() {
+            self.editor.thumbnails.push(thumbnail);
+        }
         self.images.push(image);
         self.show_status = false;
         self.menu.reset();
@@ -2081,11 +2076,15 @@ mod tests {
 
     #[test]
     fn attachments_show_numbered_labels_and_submit_with_text() {
-        const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
+        let png = &crate::raster::test_png();
         let mut state = State::new(0, ThinkingDisplay::default());
         let snap = snapshot(vec![]);
-        state.add_image_bytes(PNG.to_vec()).unwrap();
-        state.add_image_bytes(PNG.to_vec()).unwrap();
+        state
+            .add_image(ImageData::from_bytes(png).unwrap(), None)
+            .unwrap();
+        state
+            .add_image(ImageData::from_bytes(png).unwrap(), None)
+            .unwrap();
         state.editor.insert_text("look");
         let frame = state.frame(&snap, 0, "", 40, 16);
         let text = frame
@@ -2107,15 +2106,16 @@ mod tests {
         assert!(state.editor.text.is_empty());
     }
 
-    #[test]
-    fn attachments_clear_data_url_limits_and_agent_view() {
-        const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
+    #[tokio::test]
+    async fn attachments_clear_data_url_limits_and_agent_view() {
+        let png = &crate::raster::test_png();
         let mut state = State::new(0, ThinkingDisplay::default());
-        let url = ImageData::from_bytes(PNG).unwrap().data_url();
-        assert_eq!(
-            state.handle_event(Event::Paste(url.clone())),
-            Some(Action::Redraw)
-        );
+        let url = ImageData::from_bytes(png).unwrap().data_url();
+        let Some(Action::PasteImage(source)) = state.handle_event(Event::Paste(url.clone())) else {
+            panic!("missing paste action")
+        };
+        let (image, thumb) = source.prepare().await.unwrap();
+        state.add_image(image, thumb).unwrap();
         assert_eq!(state.images.len(), 1);
         assert_eq!(state.editor.text, "[Image #1]");
         assert_eq!(
@@ -2130,16 +2130,19 @@ mod tests {
             Some(Action::Redraw)
         );
         assert!(state.images.is_empty());
-        state.add_image_bytes(PNG.to_vec()).unwrap();
+        state
+            .add_image(ImageData::from_bytes(png).unwrap(), None)
+            .unwrap();
         state.editor.restore("draft".into());
         assert_eq!(state.handle_event(ctrl('u')), Some(Action::Redraw));
         assert!(state.editor.text.is_empty() && state.images.is_empty());
 
-        let mut big = PNG.to_vec();
-        big.resize(MAX_IMAGE_BYTES, 0);
-        state.add_image_bytes(big.clone()).unwrap();
-        assert!(state.add_image_bytes(big).is_err());
-        assert_eq!(state.images.len(), 1);
+        let image = ImageData::from_bytes(png).unwrap();
+        for _ in 0..MAX_IMAGES {
+            state.add_image(image.clone(), None).unwrap();
+        }
+        assert!(state.add_image(image, None).is_err());
+        assert_eq!(state.images.len(), MAX_IMAGES);
 
         state.images.clear();
         state.editor.clear();
@@ -2150,17 +2153,31 @@ mod tests {
         assert!(state.editor.text.is_empty());
     }
 
-    #[test]
-    fn image_command_loads_relative_path_and_restores_failures() {
-        const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
+    #[tokio::test]
+    async fn image_command_loads_relative_path_and_restores_failures() {
+        let png = &crate::raster::test_png();
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("pic.png"), PNG).unwrap();
+        std::fs::write(tmp.path().join("pic.png"), png).unwrap();
         let mut state = State::new(0, ThinkingDisplay::default());
         state.directory = Some(tmp.path().to_path_buf());
-        assert_eq!(state.slash("/image pic.png".into()), Action::Redraw);
+        let Action::PasteImage(source) = state.slash("/image pic.png".into()) else {
+            panic!("missing file action")
+        };
+        let (image, thumb) = source.prepare().await.unwrap();
+        state.editor.clear();
+        state.add_image(image, thumb).unwrap();
         assert_eq!(state.images.len(), 1);
-        assert_eq!(state.slash("/image missing.png".into()), Action::Redraw);
-        assert!(state.menu.hint.contains("cannot open image path"));
+        let Action::PasteImage(source) = state.slash("/image missing.png".into()) else {
+            panic!("missing file action")
+        };
+        assert!(
+            source
+                .prepare()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("cannot open image path")
+        );
         assert_eq!(state.editor.text, "/image missing.png");
         state.editor.restore("[Image #1]".into());
         match state.submit().unwrap() {

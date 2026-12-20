@@ -1,4 +1,5 @@
 //! Shared by the service, the terminal and the line-oriented CLI.
+use crate::raster::{MAX_ENCODED_BYTES, MAX_SOURCE_BYTES};
 use crate::tools::image_mime;
 use anyhow::{Context, Result, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -115,7 +116,6 @@ impl Workspace {
 
 pub(crate) const DEFAULT_TITLE: &str = "New session";
 pub(crate) const MAX_PROMPT_BYTES: usize = 8192;
-pub(crate) const MAX_IMAGE_BYTES: usize = 1024 * 1024;
 // Large enough to always include the running turn and the entire queue.
 pub(crate) const MAX_TURNS: usize = 64;
 
@@ -137,12 +137,9 @@ impl fmt::Debug for ImageData {
 
 impl ImageData {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        ensure!(bytes.len() <= MAX_IMAGE_BYTES, "image exceeds 1 MiB");
-        let mime = image_mime(bytes).context("unsupported image format")?;
-        Ok(Self {
-            mime: mime.into(),
-            data: BASE64_STANDARD.encode(bytes),
-        })
+        let bytes = crate::raster::prepare(bytes)?;
+        let mime = image_mime(&bytes).context("unsupported image format")?;
+        Ok(Self::from_parts(mime.into(), &bytes))
     }
 
     pub fn from_parts(mime: String, bytes: &[u8]) -> Self {
@@ -153,8 +150,10 @@ impl ImageData {
     }
 
     pub fn from_data_url(text: &str) -> Result<Self> {
-        let rest = text
-            .strip_prefix("data:")
+        let (_, rest) = text
+            .trim()
+            .split_at_checked(5)
+            .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("data:"))
             .context("invalid image data URL")?;
         let (meta, data) = rest.split_once(',').context("invalid image data URL")?;
         let (mime, encoding) = meta.split_once(';').unwrap_or((meta, ""));
@@ -162,34 +161,41 @@ impl ImageData {
             encoding.eq_ignore_ascii_case("base64"),
             "invalid image data URL"
         );
-        ensure!(data.len() <= MAX_IMAGE_BYTES * 2, "image exceeds 1 MiB");
-        let clean: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let max = MAX_SOURCE_BYTES.div_ceil(3) * 4;
+        ensure!(data.len() <= max + max / 16, "Image exceeds 64 MiB");
+        let clean;
+        let data = if data.bytes().any(|b| b.is_ascii_whitespace()) {
+            clean = data
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect::<String>();
+            clean.as_str()
+        } else {
+            data
+        };
+        ensure!(data.len() <= max, "Image exceeds 64 MiB");
         let bytes = BASE64_STANDARD
-            .decode(clean)
+            .decode(data)
             .context("invalid image data URL")?;
-        ensure!(bytes.len() <= MAX_IMAGE_BYTES, "image exceeds 1 MiB");
         let detected = image_mime(&bytes).context("unsupported image format")?;
         ensure!(
             mime_matches(mime.trim(), detected),
             "invalid image data URL"
         );
-        Ok(Self {
-            mime: detected.into(),
-            data: BASE64_STANDARD.encode(bytes),
-        })
+        Self::from_bytes(&bytes)
     }
 
     pub fn decode(&self) -> Result<(String, Vec<u8>)> {
         ensure!(
-            self.data.len() <= MAX_IMAGE_BYTES * 2,
-            "image exceeds 1 MiB"
+            self.data.len() <= MAX_ENCODED_BYTES,
+            "Encoded image exceeds 5 MiB"
         );
         let bytes = BASE64_STANDARD
             .decode(&self.data)
             .context("invalid image data")?;
-        ensure!(bytes.len() <= MAX_IMAGE_BYTES, "image exceeds 1 MiB");
         let detected = image_mime(&bytes).context("unsupported image format")?;
         ensure!(mime_matches(&self.mime, detected), "image type mismatch");
+        crate::raster::check_prepared(&bytes)?;
         Ok((detected.into(), bytes))
     }
 
@@ -952,6 +958,10 @@ impl Request {
                 ..
             } => {
                 validate_prompt_with_images(prompt, images.len())?;
+                ensure!(
+                    images.iter().all(|i| i.data.len() <= MAX_ENCODED_BYTES),
+                    "Encoded image exceeds 5 MiB"
+                );
                 validate_id(session)?;
                 validate_id(id)
             }
@@ -1171,10 +1181,10 @@ mod tests {
 
     #[test]
     fn image_data_validates_and_redacts_wire_payloads() {
-        const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
-        let image = ImageData::from_bytes(PNG).unwrap();
+        let png = &crate::raster::test_png();
+        let image = ImageData::from_bytes(png).unwrap();
         assert_eq!(image.mime, "image/png");
-        assert_eq!(image.byte_len(), PNG.len());
+        assert_eq!(image.byte_len(), png.len());
         let url = image.data_url();
         assert_eq!(url, format!("data:image/png;base64,{}", image.data));
         assert_eq!(ImageData::from_data_url(&url).unwrap(), image);
