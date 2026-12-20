@@ -119,7 +119,22 @@ def check(h):
         v.detach()
     finally:
         v.close()
-    print('PASS: Markdown table borders, wide cell alignment, escaped pipes, raw code and source preservation')
+    # Generated tables sometimes have one heading for two data cells.
+    # A saved response must also be readable after upgrading the renderer.
+    source = '| 文件和内容 |\n| --- |\n| `note.txt` | `tree-86` |\n\n- **`usql`** 测试'
+    h.script = [source]
+    sid = h.run('ask', 'files')['session']
+    h.run('server', 'stop')
+    v = Terminal(h.env, 'attach', sid)
+    try:
+        v.wait('note.txt', 'tree-86', 'usql', '┘', absent=('`', '**'))
+        row = next(line for line in v.screen.text().splitlines() if 'note.txt' in line)
+        assert row.count('│') == 3 and 'tree-86' in row
+        assert h.run('history', sid)['turns'][0]['output'] == source
+        v.detach()
+    finally:
+        v.close()
+    print('PASS: Markdown styles, wide cell alignment, extra cells, wrapping and original saved text')
 
 
 if __name__ == '__main__':

@@ -30,7 +30,7 @@ pub(super) fn render(lines: &[&str], width: usize) -> Option<(usize, Vec<Line>)>
     {
         return None;
     }
-    let aligns = delim_cells
+    let mut aligns = delim_cells
         .iter()
         .map(|cell| alignment(cell))
         .collect::<Option<Vec<_>>>()?;
@@ -39,7 +39,7 @@ pub(super) fn render(lines: &[&str], width: usize) -> Option<(usize, Vec<Line>)>
     if cols * 2 + 1 > width {
         return None;
     }
-    let header: Vec<Line> = header_cells
+    let mut header: Vec<Line> = header_cells
         .iter()
         .map(|cell| render_cell(cell, Tone::Bold))
         .collect();
@@ -54,10 +54,18 @@ pub(super) fn render(lines: &[&str], width: usize) -> Option<(usize, Vec<Line>)>
         if !had_pipe {
             break;
         }
+        // Model output can contain a wider row than its header. Preserve its
+        // values with unnamed columns, or use text when the grid cannot fit.
+        if cells.len() > header.len() {
+            if cells.len() * 2 + 1 > width {
+                return None;
+            }
+            header.resize_with(cells.len(), Line::default);
+            aligns.resize(cells.len(), Align::Left);
+        }
         rows.push(
             cells
                 .into_iter()
-                .take(cols)
                 .map(|cell| render_cell(cell, Tone::Text))
                 .collect::<Vec<_>>(),
         );
@@ -172,7 +180,7 @@ fn layout(
     let mut natural = vec![1usize; cols];
     let mut min = vec![1usize; cols];
     for row in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)) {
-        for (j, cell) in row.iter().enumerate().take(cols) {
+        for (j, cell) in row.iter().enumerate() {
             natural[j] = natural[j].max(cell.width());
             min[j] = min[j].max(max_grapheme(&cell.text));
         }
@@ -489,6 +497,17 @@ mod tests {
     }
 
     #[test]
+    fn short_headers_never_hide_extra_cells_in_generated_tables() {
+        let lines = ["| 文件和内容 |", "| --- |", "| `note.txt` | `tree-86` |"];
+        let (_, out) = Markdown::table(&lines, 64).unwrap();
+        assert_safe(&out, 64);
+        assert_eq!(tone_at(&out[3], "note.txt"), Some(Tone::Violet));
+        assert_eq!(tone_at(&out[3], "tree-86"), Some(Tone::Violet));
+        assert_eq!(out[1].text.matches('│').count(), 3);
+        assert!(Markdown::table(&lines, 4).is_none());
+    }
+
+    #[test]
     fn stops_before_blocks_and_handles_optional_pipes_and_cell_counts() {
         let lines = [
             "a | b",
@@ -506,10 +525,8 @@ mod tests {
             out.iter()
                 .any(|line| line.text.contains('2') && line.text.contains('3'))
         );
-        assert!(
-            !out.iter()
-                .any(|line| line.text.contains('4') || line.text.contains('5'))
-        );
+        assert!(out.iter().any(|line| line.text.contains('4')));
+        assert!(!out.iter().any(|line| line.text.contains('5')));
 
         let (used, out) = Markdown::table(&["| a | b |", "| - | - |"], 40).unwrap();
         assert_eq!(used, 2);
