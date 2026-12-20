@@ -36,7 +36,7 @@ def reuse(h):
         viewer.send('\x1b')
         viewer.wait(absent=('idle · default',))
         viewer.send('/close a\r')
-        viewer.wait('Type a message', absent=('idle · default',))
+        viewer.wait('────', absent=('idle · default',))
         viewer.detach()
     finally:
         viewer.close()

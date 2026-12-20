@@ -14,7 +14,7 @@ def check(h):
     a, b = (Terminal(h.env, 'attach', sid) for _ in range(2))
     try:
         for view in a, b:
-            view.wait(MODEL, 'persistent', 'Type a message')
+            view.wait(MODEL, 'persistent', '────')
         a.send('/')
         a.wait('/status', '/help', 'Tab complete')
         a.send('sta\t')

@@ -80,7 +80,7 @@ def check(home):
     try:
         a = terminal('new', '--title', 'shared-demo')
         version = 'v' + subprocess.check_output([BINARY, '--version'], env=env, text=True).split()[1]
-        a.wait(version, 'Type a message', absent=('connected', 'shared-demo', 'X Harness', '▄'))
+        a.wait(version, '────', absent=('connected', 'shared-demo', 'X Harness', '▄'))
         assert a.screen.text().splitlines()[0].strip() == version
         a.send('/status\r')
         a.wait('1 connected', 'shared-demo')
@@ -93,7 +93,7 @@ def check(home):
         b.send('\x15SHARED')
         b.wait('shared-demo', 'SHARED', absent=('No matches',))
         b.send('\r')
-        b.wait(version, 'Type a message', absent=('connected', 'shared-demo'))
+        b.wait(version, '────', absent=('connected', 'shared-demo'))
         a.wait('2 connected')
         a.send('\x1b')
         a.wait(version, absent=('connected',))
@@ -104,10 +104,10 @@ def check(home):
         b.wait('  local-draft', absent=('connected',))
         a.send('first-task-streaming\r')
         for view in [a, b]:
-            view.wait('  first-task-streaming\n  fir', 'Working')
+            view.wait('  first-task-streaming\n\n\n  fir', 'Working')
         assert b'local-draft' not in a.seen
         assert '  local-draft' in b.screen.text()
-        assert b'\x1b[1;38;5;' in b.seen
+        assert b'\x1b[48;5;' in b.seen
         b.send('\x15second-task\r')
         a.wait('  second-task', '○ Queued', '1 queued')
         b.send('\x03')
@@ -131,7 +131,7 @@ def check(home):
         assert [t['status'] for t in rows] == ['cancelled', 'completed']
         assert rows[1]['output'] == 'second-task'
         c = terminal('attach', sid)
-        c.wait('  second-task\n  second-task', absent=('Working', '2 turns'))
+        c.wait('  second-task\n\n\n  second-task', absent=('Working', '2 turns'))
         # Queue input alongside each resize. Each draft must appear without
         # a later key waking the terminal reader.
         for width in range(65, 49, -1):
@@ -141,7 +141,7 @@ def check(home):
             c.send(f'\x15你好{width}')
             c.wait(f'  你好{width}')
         c.send('\x15你好\r')
-        c.wait('  你好\n  你好', absent=('Working', 'Running'))
+        c.wait('  你好\n\n\n  你好', absent=('Working', 'Running'))
         c.detach()
         assert len(run('history', sid)['turns']) == 3
         run('server', 'stop')
@@ -150,9 +150,13 @@ def check(home):
         binary = Path(home) / 'xh'
         shutil.copy2(BINARY, binary)
         d = terminal('resume', sid, binary=binary)
-        d.wait(version, 'Type a message', absent=('connected',))
+        d.wait('  你好\n\n\n  你好', '────', absent=('connected',))
+        d.send('\x1b[5~')
+        d.wait(version, 'first-task-streaming')
+        d.send('\x1b[6~')
+        d.wait('  你好\n\n\n  你好', absent=(version,))
         d.send('interrupted-work\r')
-        d.wait('Working', '  interrupted-work\n  inter')
+        d.wait('Working', '  interrupted-work\n\n\n  inter')
         d.send('private-text')
         d.wait('  private-text')
         replacement = Path(home) / 'next'
@@ -164,7 +168,7 @@ def check(home):
         d.send('-kept')
         d.wait('  private-text-kept')
         d.send('\r')
-        d.wait('  private-text-kept\n  private-text-kept', absent=('Working',))
+        d.wait('  private-text-kept\n\n\n  private-text-kept', absent=('Working',))
         assert run('server', 'status')['pid'] != old_pid
         if sys.platform.startswith('linux'):
             assert not Path(f'/proc/{old_pid}').exists(), 'client did not reap old daemon'

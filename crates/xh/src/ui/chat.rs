@@ -49,7 +49,16 @@ impl State {
         let draft = layout_draft(&editor.text, editor.cursor, width);
         let has_rules = available >= 6;
         let has_footer = available >= 3;
-        let space = available - usize::from(has_footer) - 2 * usize::from(has_rules);
+        let directory = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.root.as_path())
+            .or(self.directory.as_deref())
+            .filter(|_| available >= 10);
+        let space = available
+            - usize::from(has_footer)
+            - 2 * usize::from(has_rules)
+            - usize::from(directory.is_some());
         let composer_h = draft
             .lines
             .len()
@@ -65,7 +74,9 @@ impl State {
         } else {
             self.menu_lines(width, max_menu)
         };
-        let page = space - composer_h - menu.len();
+        let body = space - composer_h - menu.len();
+        // Retain a row between the last message and the top rule when space permits.
+        let page = body - usize::from(body >= 6 && !session.turns.is_empty());
         let border = Tone::level(self.display_effort());
         let transcript = if self.focus.is_some() {
             &mut self.child_view
@@ -86,11 +97,11 @@ impl State {
         self.max_scroll = max_scroll;
         self.page = page.max(1);
         let start = max_scroll - self.scroll_back;
-        let mut lines = transcript.visible(start, page);
-        transcript.set_viewport(start, page, padding);
+        let mut lines = transcript.page(start, page, padding);
         if self.just_created && self.focus.is_none() && page >= 3 {
+            lines.resize_with((page - 2).max(2), Line::default);
             lines.push(Line::new(
-                Tone::Accent,
+                Tone::High,
                 truncate_line("✓ New session started", width),
             ));
         } else if self.focus.is_none() && session.turns.is_empty() && page >= 5 && width >= 44 {
@@ -110,7 +121,7 @@ impl State {
                 ));
             }
         }
-        lines.resize_with(page, Line::default);
+        lines.resize_with(body, Line::default);
         if show_status {
             let presence = if connected == 0 {
                 "Connecting…".to_owned()
@@ -122,11 +133,15 @@ impl State {
                 .workspace
                 .as_ref()
                 .map(|ws| {
-                    format!(
-                        "  ·  {}  ·  {}",
-                        ws.mode.label(),
-                        sanitize_inline(&ws.root.to_string_lossy())
-                    )
+                    if directory.is_some() {
+                        format!("  ·  {}", ws.mode.label())
+                    } else {
+                        format!(
+                            "  ·  {}  ·  {}",
+                            ws.mode.label(),
+                            sanitize_inline(&ws.root.to_string_lossy())
+                        )
+                    }
                 })
                 .unwrap_or_default();
             let details = format!(
@@ -165,26 +180,19 @@ impl State {
             (lines.len() + draft.cursor_line - window) as u16,
         );
         for text in draft.lines.iter().skip(window).take(composer_h) {
-            let mut line = Line::default();
-            if editor.text.is_empty() && width >= 22 {
-                line.push(
-                    Tone::Muted,
-                    if running {
-                        "Queue a message…"
-                    } else {
-                        "Type a message…"
-                    },
-                );
-            } else {
-                line.push(Tone::Text, text);
-            }
-            lines.push(line);
+            lines.push(Line::new(Tone::Text, text.as_str()));
         }
         if has_rules {
             lines.push(Line::new(border, "─".repeat(width)));
         }
         let has_menu = !menu.is_empty() && !self.switcher.is_open();
         lines.extend(menu);
+        if let Some(directory) = directory {
+            lines.push(Line::new(
+                Tone::Footer,
+                super::text::path_tail(&directory.to_string_lossy(), width),
+            ));
+        }
         if has_footer {
             lines.push(self.footer(session, width, has_menu));
         }
@@ -316,30 +324,26 @@ impl State {
         let context = self
             .context_label(session)
             .filter(|label| !menu && label.width() + level_width + 12 <= width);
-        let left = width - context.as_ref().map_or(0, |label| label.width() + 2);
-        let name_width = if left > level_width + 9 {
-            left - level_width
-        } else {
-            width
-        };
-        let mut line = Line::new(Tone::Muted, truncate_line(&label, name_width));
-        if level_width != 0 && line.width() + level_width <= width {
-            line.push(Tone::Muted, " · ");
-            line.push(Tone::level(self.display_effort()), effort);
-        }
-        if !menu && let Some(ws) = &self.workspace {
-            let name = ws
-                .root
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            let place = format!(" · {}", sanitize_inline(name));
-            if line.width() + place.width() < left {
-                line.push(Tone::Muted, &place);
-            }
-        }
+        let mut line = Line::default();
         if let Some(context) = context {
-            line.right(Tone::Muted, &context, width);
+            line.push(Tone::Footer, &context);
+        }
+        let gap = if line.text.is_empty() { 0 } else { 2 };
+        let available = width - line.width() - gap;
+        let level_width = if available >= level_width + 10 {
+            level_width
+        } else {
+            0
+        };
+        let name = truncate_line(&label, available - level_width);
+        if menu {
+            line.push(Tone::Footer, &name);
+        } else {
+            line.right(Tone::Footer, &name, width - level_width);
+        }
+        if level_width != 0 {
+            line.push(Tone::Footer, " · ");
+            line.push(Tone::level(self.display_effort()), effort);
         }
         if menu {
             let room = width.saturating_sub(line.width() + 4);

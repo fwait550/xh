@@ -62,7 +62,7 @@ impl Markdown {
                 inline(line, &trimmed[hashes + 1..], Tone::Accent);
             } else if trimmed.starts_with(['-', '*', '+']) && trimmed[1..].starts_with(' ') {
                 line.push(Tone::Text, &text[..indent]);
-                line.push(Tone::Accent, "• ");
+                line.push(Tone::Code, "- ");
                 inline(line, &trimmed[2..], Tone::Text);
             } else if let Some(quote) = trimmed.strip_prefix("> ") {
                 line.push(Tone::Rule, "│ ");
@@ -137,7 +137,7 @@ mod tests {
         let mut md = Markdown::default();
         for (raw, expected) in [
             ("## 标题", "标题"),
-            ("- **粗体** 和 `a  b`", "• 粗体 和 a  b"),
+            ("- **粗体** 和 `a  b`", "- 粗体 和 a  b"),
             ("```rust", "╭─ rust"),
             ("  let x = `a` + **n**;", "  let x = `a` + **n**;"),
             ("```", "╰──"),

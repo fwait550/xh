@@ -43,7 +43,7 @@ def check(h):
     sid = h.run('new', '--tools', 'full')['session']
     view = Terminal(h.env, 'attach', sid)
     try:
-        view.wait('Type a message')
+        view.wait('────')
         view.send('inspect\r')
         view.wait('after-call', absent=('Working',))
         view.send('\x14\x0f')

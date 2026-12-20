@@ -143,7 +143,7 @@ def check(h):
         a.send('\r')
         a.wait('Current folder', '[current] Beta running')
         a.send('\tOmega\r')
-        a.wait('Type a message', absent=('Resume session', 'beta-reply'))
+        a.wait('────', absent=('Resume session', 'beta-reply'))
         a.send('/status\r')
         a.wait('Omega other', '1 connected')
         b.wait('1 connected')

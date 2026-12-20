@@ -1,5 +1,6 @@
 """Pseudo-terminal regression for padding, block spacing, mouse folds and tables."""
 import json
+import re
 import tempfile
 
 from terminal import Terminal
@@ -60,7 +61,8 @@ def check_padding(term, padding):
     cols = term.screen.cols
     assert '┃' not in text and '›' not in text, text
     assert rule_bounds(term) == (padding, cols - 1 - padding), (padding, text)
-    assert col_of(term, 'Type a message') == padding, text
+    assert 'Type a message' not in text and 'Queue a message' not in text, text
+    assert term.screen.col == padding and not text.splitlines()[term.screen.row].strip(), text
 
 
 def click_thinking(term, which, label):
@@ -77,7 +79,7 @@ def check(h):
     sid = h.run('new', '--tools', 'read')['session']
     view = Terminal(h.env, 'attach', sid)
     try:
-        view.wait('Type a message')
+        view.wait(MODEL, '────')
         check_padding(view, 2)
         view.send('draft')
         view.wait('draft')
@@ -127,11 +129,12 @@ def check(h):
     # A top-level padding value moves both margins to the terminal edges.
     h.run('server', 'stop')
     h.config['padding'] = 0
+    h.config['provider']['context_window'] = 10000
     h.save()
     sid = h.run('new', '--tools', 'read')['session']
     view = Terminal(h.env, 'attach', sid)
     try:
-        view.wait('Type a message')
+        view.wait(MODEL, '────')
         check_padding(view, 0)
         view.send('zero-draft')
         view.wait('zero-draft')
@@ -140,6 +143,19 @@ def check(h):
         view.wait('zero-answer', absent=('Working', 'Running'))
         assert '┃' not in view.screen.text() and '›' not in view.screen.text()
         assert col_of(view, 'zero') == col_of(view, 'zero-answer') == 0
+        lines = view.screen.text().splitlines()
+        message = lines.index('zero')
+        reply = lines.index('zero-answer')
+        assert re.match(r'^v\d+\.', lines[0])
+        assert reply == message + 3 and lines[message - 1:message + 3] == ['', 'zero', '', '']
+        assert lines[reply + 1] == '' and lines[reply + 2].startswith('────')
+        assert lines[-2] == str(h.root.resolve())
+        assert lines[-1].startswith('— / 10,000') and lines[-1].endswith(MODEL)
+        # The three full-width rows share the same background, with no bold prompt.
+        runs = re.findall(rb'\x1b\[([0-9;]*48;5;[0-9]+)m(.*?)\x1b\[0m', view.seen)
+        style = next(style for style, row in runs if row.strip() == b'zero')
+        assert not style.startswith(b'1;')
+        assert sum(row == b' ' * view.screen.cols and color == style for color, row in runs) >= 2
         view.detach()
     finally:
         view.close()

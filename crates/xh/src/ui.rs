@@ -1082,7 +1082,10 @@ mod tests {
 
         let mut small = snapshot(vec![turn("t1", "q", "short", Status::Completed)]);
         small.seq = snap.seq + 1;
+        // A 10-row terminal can still scroll past the version and separator.
         state.frame(&small, 2, "", 40, 10);
+        assert_eq!(state.scroll_back, 2);
+        state.frame(&small, 2, "", 40, 12);
         assert_eq!(state.scroll_back, 0);
     }
 
@@ -1169,7 +1172,13 @@ mod tests {
         let top = state.frame(&history, 1, "", 80, 12);
         assert_eq!(top.lines[0].text.trim(), version);
         assert!(text.contains("Simulated"));
-        assert!(text.contains("Type a message"));
+        assert!(!text.contains("Type a message"));
+        assert!(
+            frame.lines[frame.cursor.unwrap().1 as usize]
+                .text
+                .trim()
+                .is_empty()
+        );
         assert!(!text.contains(&snap.id));
         assert!(!text.contains("seq 0") && !text.contains("queued 0"));
         assert!(
@@ -1215,8 +1224,8 @@ mod tests {
         };
         let mut state = State::default();
         state.editor.restore("abc".to_string());
-        let frame = state.frame(&snap, 3, "notice here", 80, 16);
-        assert_frame_safe(&frame, 80, 16);
+        let frame = state.frame(&snap, 3, "notice here", 80, 26);
+        assert_frame_safe(&frame, 80, 26);
         let joined = frame.text();
         assert!(!joined.contains("sess-42"));
         assert!(!joined.contains("connected"));
@@ -1291,6 +1300,28 @@ mod tests {
         assert!(!joined.contains('\x1b'));
         assert!(!joined.contains('\x07'));
         assert!(!joined.contains('\r'));
+    }
+
+    #[test]
+    fn short_chats_end_one_row_above_the_composer_and_keep_the_version_first() {
+        let mut state = State::default();
+        let snap = snapshot(vec![turn("a", "hi", "hello", Status::Completed)]);
+        for height in [12, 25, 42] {
+            let frame = state.frame(&snap, 1, "", 80, height);
+            let input = frame.cursor.unwrap().1 as usize;
+            assert_eq!(
+                frame.lines[0].text.trim(),
+                concat!("v", env!("CARGO_PKG_VERSION"))
+            );
+            assert_eq!(frame.lines[input - 3].text.trim(), "hello");
+            assert_eq!(frame.lines[input - 6].text.trim(), "hi");
+            assert!(frame.lines[input - 2].text.is_empty());
+            for index in [input - 7, input - 6, input - 5] {
+                let mut bytes = Vec::new();
+                frame.lines[index].write(&mut bytes, Palette::Dark);
+                assert!(String::from_utf8(bytes).unwrap().contains("[48;5;239m"));
+            }
+        }
     }
 
     #[test]
@@ -1458,13 +1489,13 @@ mod tests {
         let bottom_text = bottom.text();
         assert!(bottom_text.contains("prompt 4"));
         assert!(!bottom_text.contains("prompt 0"));
-        assert_eq!(state.max_scroll, 10);
+        assert_eq!(state.max_scroll, 26);
 
         state.scroll_back = state.max_scroll;
         let top = state.frame(&snap, 0, "", 50, 10);
         let top_text = top.text();
         assert!(top_text.contains("prompt 0"));
-        assert!(top_text.contains("↑ 10/10"));
+        assert!(top_text.contains("↑ 26/26"));
 
         let mut newer = snap.clone();
         newer.seq += 1;

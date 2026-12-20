@@ -42,12 +42,12 @@ def check(h):
         v.send('/tree\r')
         v.wait('Session tree', 'branch question', 'last reply', 'read', '├', '└')
         v.send('last reply\r')
-        v.wait('last reply', 'Type a message', absent=('different reply', 'Session tree'))
+        v.wait('last reply', '────', absent=('different reply', 'Session tree'))
         assert len(h.requests) == 5
         v.send('/tree\rbeta question\r')
         v.wait('  beta question', 'first reply', absent=('last reply', 'Session tree'))
         v.send('\x15/tree\rread\r')
-        v.wait('read · done', 'Type a message', absent=('Session tree', 'last reply'))
+        v.wait('read · done', '────', absent=('Session tree', 'last reply'))
         v.detach()
     finally:
         v.close()
@@ -68,7 +68,7 @@ def multiple_tools(h):
     h.script = [[('read', {'path': name}) for name in ('first', 'second')], 'old-answer', 'new-answer']
     v = Terminal(h.env, 'attach', sid)
     try:
-        v.wait('Type a message')
+        v.wait('────')
         v.send('inspect\r')
         v.wait('old-answer', absent=('Working',))
         v.send('\x0f')

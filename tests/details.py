@@ -10,8 +10,8 @@ def check(h):
     sid = h.run('new', '--tools', 'read')['session']
     a, b = (Terminal(h.env, 'attach', sid) for _ in range(2))
     try:
-        a.wait('Type a message')
-        b.wait('Type a message')
+        a.wait('────')
+        b.wait('────')
         h.script = [[('read', {'path': 'notes.txt'})], 'final-answer']
         a.send('inspect\r')
         hidden = (PRIVATE, 'notes.txt', 'tool-output-marker')

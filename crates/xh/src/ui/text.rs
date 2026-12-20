@@ -50,6 +50,27 @@ fn append_ellipsis(text: &str, width: usize) -> String {
     result
 }
 
+// Retain the project name even for long paths. Never split a wide grapheme.
+pub(super) fn path_tail(raw: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let path: String = raw.chars().filter(|c| !c.is_control()).collect();
+    if path.width() <= width {
+        return path;
+    }
+    let mut start = path.len();
+    let mut cells = 1;
+    for (i, g) in path.grapheme_indices(true).rev() {
+        cells += g.width();
+        if cells > width {
+            break;
+        }
+        start = i;
+    }
+    format!("…{}", &path[start..])
+}
+
 pub(super) fn truncate_line(text: &str, width: usize) -> String {
     if text.width() > width {
         return append_ellipsis(text, width);
@@ -155,6 +176,17 @@ fn layout(text: &str, cursor: Option<usize>, width: usize) -> DraftLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_tail_is_cell_bounded_and_never_splits_a_grapheme() {
+        let raw = format!("/{}\u{1b}\n/项目/e\u{301}", "long".repeat(80));
+        assert_eq!(path_tail(&raw, 7), "…项目/e\u{301}");
+        for width in 0..=raw.len() {
+            let tail = path_tail(&raw, width);
+            assert!(tail.width() <= width);
+            assert!(!tail.chars().any(char::is_control));
+        }
+    }
 
     #[test]
     fn a_space_at_the_right_edge_cannot_join_two_words() {

@@ -18,7 +18,15 @@ pub(super) struct Transcript {
     dirty: bool,
     changed: std::collections::HashSet<String>,
     overrides: std::collections::BTreeMap<String, std::collections::BTreeSet<Anchor>>,
-    viewport: (usize, usize, usize),
+    viewport: Viewport,
+}
+
+#[derive(Debug, Default)]
+struct Viewport {
+    start: usize,
+    height: usize,
+    padding: usize,
+    leading: usize,
 }
 
 impl Transcript {
@@ -136,15 +144,37 @@ impl Transcript {
         self.height
     }
 
-    pub(super) fn set_viewport(&mut self, start: usize, height: usize, padding: usize) {
-        self.viewport = (start, height, padding);
+    // The version stays on the first row until it scrolls away. Insert spare
+    // rows after it, keeping the most recent reply close to the editor.
+    pub(super) fn page(&mut self, start: usize, height: usize, padding: usize) -> Vec<Line> {
+        let mut lines = self.visible(start, height);
+        let leading = if self.turns.is_empty() {
+            0
+        } else {
+            height - lines.len()
+        };
+        if leading != 0 {
+            lines.splice(2..2, std::iter::repeat_with(Line::default).take(leading));
+        }
+        self.viewport = Viewport {
+            start,
+            height,
+            padding,
+            leading,
+        };
+        lines
     }
     pub(super) fn click(&mut self, column: usize, row: usize) -> bool {
-        let (start, height, padding) = self.viewport;
+        let Viewport {
+            start,
+            height,
+            padding,
+            leading,
+        } = self.viewport;
         if row >= height || column < padding || column >= padding + self.width {
             return false;
         }
-        let Some(mut offset) = (start + row).checked_sub(2) else {
+        let Some(mut offset) = (start + row).checked_sub(2 + leading) else {
             return false;
         };
         for block in &self.turns {
@@ -243,7 +273,9 @@ impl Block {
             text: String::new(),
             rows: Vec::new(),
         };
+        block.push("", Row::Prompt);
         block.wrap(turn.prompt.trim_end_matches('\n'), inner, Row::Prompt);
+        block.push("", Row::Prompt);
         // Tools are durable and previews are volatile. Anchor both against the
         // same assistant byte stream, even when the two sockets deliver out of order.
         let mut parts = Vec::new();
@@ -328,6 +360,10 @@ impl Block {
             }
         }
         block.answer(&turn.output[start..], inner);
+        // The viewport and turn separator already provide the final blank row.
+        if matches!(block.rows.last(), Some((_, Row::Space))) {
+            block.rows.pop();
+        }
         let label = match turn.status {
             Status::Queued => Some((Tone::Muted, " ○ Queued")),
             Status::Cancelled => Some((Tone::Muted, " × Cancelled")),
@@ -362,7 +398,7 @@ impl Block {
         if s.is_empty() {
             return;
         }
-        if matches!(self.rows.last(), Some((_, Row::Tool(_)))) {
+        if matches!(self.rows.last(), Some((_, Row::Prompt | Row::Tool(_)))) {
             self.spacer();
         }
         let mut md = Markdown::default();

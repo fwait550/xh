@@ -16,7 +16,7 @@ def check(h):
     h.script = [source]
     v = Terminal(h.env, 'attach', sid)
     try:
-        v.wait('Type a message')
+        v.wait('────')
         v.send('report\r')
         v.wait('Table complete', absent=('Working',))
         text = v.screen.text()

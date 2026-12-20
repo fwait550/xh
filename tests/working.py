@@ -17,6 +17,7 @@ def check_spinner(view):
     lines = view.screen.text().splitlines()
     match = SPIN.search(lines[view.screen.row - 1])
     assert match and view.screen.text().count('Working') == 1, lines
+    assert 'Queue a message' not in view.screen.text()
     assert set(lines[view.screen.row + 1].strip()) == {'─'}
     cursor = view.screen.row, view.screen.col
     # Only the spinner cell needs a repaint while the model is silent.

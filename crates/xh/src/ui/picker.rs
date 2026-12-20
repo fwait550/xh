@@ -340,20 +340,7 @@ fn short_path(path: Option<&Path>, width: usize) -> String {
     } else {
         path.to_string_lossy().into_owned()
     };
-    let path = sanitize_inline(&path);
-    if path.width() <= width {
-        return path;
-    }
-    let mut start = path.len();
-    let mut cells = 1;
-    for (i, ch) in path.char_indices().rev() {
-        cells += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if cells > width {
-            break;
-        }
-        start = i;
-    }
-    format!("…{}", &path[start..])
+    super::text::path_tail(&path, width)
 }
 fn session_row(s: &Summary, selected: bool, current: bool, global: bool, width: usize) -> Line {
     let marker = match (selected, width >= 6) {

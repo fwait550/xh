@@ -194,7 +194,7 @@ def check(home, binary):
         assert status['model'] == MODEL
         viewer = Terminal(env, 'attach', session, binary=binary)
         try:
-            viewer.wait(MODEL, 'Type a message')
+            viewer.wait(MODEL, '────')
             assert b'Simulated' not in viewer.seen, 'first frame used the wrong model label'
             viewer.send('/status\r')
             viewer.wait('1 connected', MODEL)
