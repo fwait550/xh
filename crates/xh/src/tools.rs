@@ -1,5 +1,7 @@
 //! One registry defines what the model sees and what it can actually run.
 mod files;
+mod process;
+mod shell;
 
 use crate::protocol::{ToolMode, Workspace};
 use anyhow::{Context, Result, ensure};
@@ -20,6 +22,9 @@ impl Toolbox {
         if let Some(ws) = &workspace {
             ws.verify()?;
             definitions = files::definitions(matches!(ws.mode, ToolMode::Write | ToolMode::Full));
+            if ws.mode == ToolMode::Full {
+                definitions.push(shell::definition());
+            }
         }
         Ok(Self {
             definitions,
@@ -40,6 +45,9 @@ impl Toolbox {
         );
         let ws = self.workspace.as_ref().context("tools disabled")?;
         ws.verify()?;
+        if name == "shell" {
+            return shell::execute(&ws.root, args).await;
+        }
         let ws = ws.clone();
         let name = name.to_string();
         tokio::task::spawn_blocking(move || files::execute(&ws, &name, args))

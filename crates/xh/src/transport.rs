@@ -117,6 +117,9 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<UnixStream>> 
         .arg("__serve")
         .env_clear()
         .env("XH_HOME", &profile.dir);
+    if let Some(path) = env::var_os("PATH") {
+        command.env("PATH", path);
+    }
     crate::provider::configure_child(&profile.dir, &mut command)?;
     let mut child = command
         .current_dir(&profile.dir)

@@ -268,7 +268,7 @@ impl Actor {
                         // actor. Its next owner will recover from the database.
                         eprintln!("session {}: cannot save output: {error}",self.state.id);
                         self.interrupt(id, "Could not save the response").await?;
-                        active = None;
+                        Stream::stop(&mut active).await;
                     } else if let Some(ack) = ack {
                         let _ = ack.send(());
                     }
@@ -277,7 +277,7 @@ impl Actor {
                     Some(Command::Submit(id, prompt, reply)) => { let _ = reply.send(self.submit(id, prompt).await); }
                     Some(Command::Cancel(id, reply)) => {
                         let result = self.cancel(id).await;
-                        if self.state.running().is_none() { active = None; }
+                        if self.state.running().is_none() { Stream::stop(&mut active).await; }
                         let _ = reply.send(result);
                     }
                     Some(Command::Watch(after, reply)) => { let _ = reply.send(self.watch(after).await); }
@@ -286,7 +286,7 @@ impl Actor {
                 }
             }
         }
-        drop(active);
+        Stream::stop(&mut active).await;
         drop(rx);
         if let Some(reply) = stop {
             let _ = reply.send(());

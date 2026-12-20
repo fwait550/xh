@@ -290,6 +290,13 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
+    pub async fn stop(active: &mut Option<Self>) {
+        if let Some(mut stream) = active.take() {
+            stream.task.abort();
+            let _ = (&mut stream.task).await;
+        }
+    }
+
     pub async fn next(active: &mut Option<Self>) -> (String, Output) {
         let Some(stream) = active else {
             return std::future::pending().await;
