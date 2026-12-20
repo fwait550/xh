@@ -1,5 +1,6 @@
 //! Reflow changed turns only. Store byte offsets for off-screen rows so a
 //! long answer does not allocate padding and styles for the entire history.
+use super::markdown::Markdown;
 use super::{Line, Tone, sanitize_inline, truncate_line, wrap_plain};
 use crate::detail::{Detail, Details, Kind};
 use crate::protocol::{Snapshot, Status, ToolStatus, ToolStep, Turn, safe_text};
@@ -131,6 +132,7 @@ struct Block {
     text: String,
     ends: Vec<u32>,
     prompt_rows: usize,
+    markdown: Vec<Markdown>,
     label: Option<(Tone, String)>,
 }
 
@@ -160,7 +162,7 @@ impl Block {
                 ToolStatus::Done => Tone::Success,
                 _ => Tone::Warning,
             };
-            let mut label = Line::new(tone, "↳ ");
+            let mut label = Line::new(tone, "╰─ ");
             label.push(Tone::Muted, &step.to_string());
             activity.push(label);
             if let Some(rows) = sections.get(&step.index) {
@@ -178,17 +180,23 @@ impl Block {
         let output = turn.output.trim_end_matches('\n');
         let mut text = String::new();
         let mut ends = Vec::new();
-        let mut append = |source: &str| {
+        let mut markdown = Vec::new();
+        let mut state = Markdown::default();
+        let mut append = |source: &str, assistant: bool| {
             for row in wrap_plain(&safe_text(source), inner) {
+                if assistant {
+                    markdown.push(state);
+                    state.advance(&row);
+                }
                 text.push_str(&row);
                 // Even a maximally expanded turn fits in the bounded socket frame.
                 ends.push(text.len() as u32);
             }
             ends.len()
         };
-        let prompt_rows = append(turn.prompt.trim_end_matches('\n'));
+        let prompt_rows = append(turn.prompt.trim_end_matches('\n'), false);
         if !output.is_empty() {
-            append(output);
+            append(output, true);
         }
         let label = match turn.status {
             Status::Queued => Some((Tone::Muted, " ○ Queued")),
@@ -213,6 +221,7 @@ impl Block {
             text,
             ends,
             prompt_rows,
+            markdown,
             label,
         }
     }
@@ -246,7 +255,7 @@ impl Block {
         let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
         let part = &self.text[start..self.ends[i] as usize];
         if i < self.prompt_rows {
-            let mut line = Line::new(Tone::Accent, if width >= 8 { " ┃ " } else { "" });
+            let mut line = Line::new(Tone::Rail, if width >= 8 { " ┃ " } else { "" });
             line.push(Tone::Prompt, part);
             line.fill(Tone::Prompt, width);
             line
@@ -259,7 +268,8 @@ impl Block {
                 "   "
             };
             let mut line = Line::new(Tone::Violet, prefix);
-            line.push(Tone::Text, part);
+            let md = self.markdown[i - self.prompt_rows];
+            md.push(&mut line, part, width);
             line
         }
     }

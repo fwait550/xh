@@ -5,8 +5,8 @@ use crate::protocol::{AgentOp, Choice, Model};
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keyboard shortcuts"),
     ("/status", "Session, workspace and connections"),
-    ("/model", "Choose a model"),
-    ("/effort", "Set thinking level"),
+    ("/model", "Choose a model · Ctrl+P cycles"),
+    ("/effort", "Set thinking level · Shift+Tab cycles"),
     ("/agent", "Send a task to a named agent"),
     ("/agents", "Show open agents and available profiles"),
     ("/stop", "Stop an agent and discard queued messages"),
@@ -131,25 +131,32 @@ impl State {
         for (i, (name, desc)) in items.iter().enumerate().skip(start).take(page) {
             let active = i == selected;
             let mut row = Line::new(
-                if active { Tone::Accent } else { Tone::Muted },
+                if active { Tone::Selected } else { Tone::Muted },
                 truncate_line(&format!(" {} ", if active { "›" } else { " " }), width),
             );
             row.push(
-                if active { Tone::Bold } else { Tone::Text },
+                if active {
+                    Tone::SelectedText
+                } else {
+                    Tone::Text
+                },
                 &truncate_line(name, width.saturating_sub(row.width())),
             );
             if !desc.is_empty() {
                 let pad = 16usize.saturating_sub(row.width()).max(2);
                 if width > row.width() + pad + 3 {
-                    row.push(Tone::Text, &" ".repeat(pad));
                     row.push(
-                        if active { Tone::Accent } else { Tone::Muted },
+                        if active { Tone::Selected } else { Tone::Text },
+                        &" ".repeat(pad),
+                    );
+                    row.push(
+                        if active { Tone::Selected } else { Tone::Muted },
                         &truncate_line(&sanitize_inline(desc), width - row.width()),
                     );
                 }
             }
             if active {
-                row.fill(Tone::Muted, width);
+                row.fill(Tone::Selected, width);
             }
             lines.push(row);
         }

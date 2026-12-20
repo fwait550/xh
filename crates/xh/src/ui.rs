@@ -1,5 +1,6 @@
 mod chat;
 mod line;
+mod markdown;
 mod menu;
 mod picker;
 mod text;
