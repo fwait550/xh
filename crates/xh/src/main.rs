@@ -86,6 +86,11 @@ enum Command {
     Skills,
     /// List named subagent profiles in this directory and the user profile.
     Agents,
+    /// Inspect the configured MCP servers and their tools.
+    Mcp {
+        #[command(subcommand)]
+        action: McpCommand,
+    },
     /// Manage the local session service. It normally starts automatically.
     Server {
         #[command(subcommand)]
@@ -93,6 +98,14 @@ enum Command {
     },
     #[command(name = "__serve", hide = true)]
     Serve,
+}
+
+#[derive(Subcommand)]
+enum McpCommand {
+    /// List configured server names without connecting.
+    List,
+    /// Start configured servers and discover their tools.
+    Tools,
 }
 
 #[derive(Subcommand)]
@@ -188,6 +201,35 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
         "--tools only applies when creating a session"
     );
     let reply = match command {
+        Command::Mcp { action } => {
+            profile.prepare(false)?;
+            let servers = provider::mcp_servers(&profile.dir)?;
+            let names: Vec<String> = match action {
+                McpCommand::List => servers.into_keys().collect(),
+                McpCommand::Tools => {
+                    let mut definitions = Vec::new();
+                    let _pool = tools::mcp::Pool::connect(
+                        &servers,
+                        &std::env::current_dir()?,
+                        &mut definitions,
+                    )
+                    .await?;
+                    definitions
+                        .into_iter()
+                        .filter_map(|v| v["function"]["name"].as_str().map(str::to_owned))
+                        .collect()
+                }
+            };
+            let mut out = io::stdout().lock();
+            if json {
+                writeln!(out, "{}", serde_json::to_string(&names)?)?;
+            } else {
+                for name in names {
+                    writeln!(out, "{}", safe_text(&name))?;
+                }
+            }
+            return Ok(());
+        }
         Command::Skills | Command::Agents => {
             profile.prepare(false)?;
             let workspace =

@@ -3,7 +3,7 @@
 mod agent;
 mod chat;
 mod magpie;
-mod sse;
+pub(crate) mod sse;
 mod wire;
 
 use crate::protocol::{Route, ToolMode, ToolStep, Turn, Workspace};
@@ -19,6 +19,8 @@ struct Settings {
     provider: Source,
     #[serde(default)]
     tools: ToolMode,
+    #[serde(default)]
+    mcp_servers: crate::tools::mcp::Servers,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +123,10 @@ pub(crate) fn session_settings(dir: &Path) -> Result<(Option<Route>, ToolMode)> 
         return Ok((None, ToolMode::Off));
     };
     Ok((Some(settings.provider.config()?.route()?), settings.tools))
+}
+
+pub(crate) fn mcp_servers(dir: &Path) -> Result<crate::tools::mcp::Servers> {
+    Ok(settings(dir)?.map(|s| s.mcp_servers).unwrap_or_default())
 }
 
 pub(crate) fn expected_route(dir: &Path) -> Result<Option<Route>> {

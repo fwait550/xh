@@ -2,6 +2,7 @@
 mod context;
 mod files;
 pub(crate) use context::Catalog;
+pub(crate) mod mcp;
 mod process;
 mod shell;
 
@@ -14,6 +15,7 @@ pub(crate) struct Toolbox {
     pub definitions: Vec<Value>,
     workspace: Option<Workspace>,
     pub catalog: Arc<Catalog>,
+    mcp: mcp::Pool,
 }
 
 fn function(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -28,12 +30,13 @@ impl Toolbox {
     ) -> Result<Self> {
         let mut definitions = Vec::new();
         let mut catalog = Catalog::default();
+        let mut mcp = mcp::Pool::default();
         if let Some(ws) = &workspace {
             ws.verify()?;
-            let profile = profile.to_owned();
+            let profile_dir = profile.to_owned();
             let scope = ws.clone();
             catalog =
-                tokio::task::spawn_blocking(move || Catalog::load(&scope, &profile)).await??;
+                tokio::task::spawn_blocking(move || Catalog::load(&scope, &profile_dir)).await??;
             definitions = files::definitions(matches!(ws.mode, ToolMode::Write | ToolMode::Full));
             if !catalog.skills.is_empty() {
                 definitions.push(function("load_skill","Load the full instructions for a skill listed in the catalog.",json!({"name":{"type":"string","enum":catalog.skills.keys().collect::<Vec<_>>()}}),&["name"]));
@@ -43,12 +46,15 @@ impl Toolbox {
             }
             if ws.mode == ToolMode::Full {
                 definitions.push(shell::definition());
+                let servers = crate::provider::mcp_servers(profile)?;
+                mcp = mcp::Pool::connect(&servers, &ws.root, &mut definitions).await?;
             }
         }
         Ok(Self {
             definitions,
             workspace,
             catalog: Arc::new(catalog),
+            mcp,
         })
     }
 
@@ -75,6 +81,7 @@ impl Toolbox {
         Ok(Self {
             workspace: Some(scope),
             catalog: self.catalog.clone(),
+            mcp: mcp::Pool::default(),
             definitions,
         })
     }
@@ -97,6 +104,9 @@ impl Toolbox {
                 .get(key)
                 .map(|doc| doc.body.clone())
                 .context("unknown skill");
+        }
+        if name.starts_with("mcp__") {
+            return self.mcp.call(name, args).await;
         }
         if name == "shell" {
             return shell::execute(&ws.root, args).await;

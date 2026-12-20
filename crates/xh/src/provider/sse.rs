@@ -3,7 +3,7 @@
 const LIMIT: usize = 256 * 1024;
 
 #[derive(Default)]
-pub(super) struct Decoder {
+pub(crate) struct Decoder {
     line: Vec<u8>,
     data: Vec<u8>,
     skip_lf: bool,
@@ -11,7 +11,7 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub(super) fn feed(
+    pub(crate) fn feed(
         &mut self,
         bytes: &[u8],
         mut on_event: impl FnMut(&[u8]) -> Result<(), &'static str>,
