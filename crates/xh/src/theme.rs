@@ -54,6 +54,18 @@ enum Slot {
     EffortMax,
     EffortUltra,
     EffortPersistent,
+    #[serde(rename = "agent_1")]
+    Agent1,
+    #[serde(rename = "agent_2")]
+    Agent2,
+    #[serde(rename = "agent_3")]
+    Agent3,
+    #[serde(rename = "agent_4")]
+    Agent4,
+    #[serde(rename = "agent_5")]
+    Agent5,
+    #[serde(rename = "agent_6")]
+    Agent6,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -140,6 +152,7 @@ pub(crate) enum Tone {
     Working,
     Border(Level),
     Label(Level),
+    Agent(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -323,6 +336,17 @@ impl Palette {
             set(Border(level), ansi, "", Some(rgb), None);
             set(Label(level), ansi, "", Some(rgb.subdued(light)), None);
         }
+        for (index, key, ansi, dark, bright) in [
+            (0, S::Agent1, "34", 0x8fb8e8, 0x2f5f96),
+            (1, S::Agent2, "32", 0x8fc9a8, 0x2e6e4f),
+            (2, S::Agent3, "33", 0xd8b98a, 0x7a5a1f),
+            (3, S::Agent4, "35", 0xb5a8e0, 0x5d4a8c),
+            (4, S::Agent5, "36", 0x83c9c9, 0x1f6b6b),
+            (5, S::Agent6, "31", 0xd9a0ae, 0x8c4355),
+        ] {
+            let rgb = color(key, dark, bright);
+            set(Tone::Agent(index), ansi, "", Some(rgb), None);
+        }
         Self(styles)
     }
 }
@@ -375,5 +399,26 @@ mod tests {
         assert_eq!(p.style(Tone::Label(Level::High)), "38;2;40;120;200");
         assert!(p.style(Tone::Jump).ends_with("48;2;16;32;48"));
         assert_eq!(p.style(Tone::Working), "38;2;170;187;204");
+    }
+
+    #[test]
+    fn agent_colors_are_distinct_soft_and_customizable() {
+        let theme = Theme::default();
+        let p = Palette::choose(&theme, "xterm", "24bit", "", false);
+        let colors: Vec<_> = (0..6).map(|i| p.style(Tone::Agent(i))).collect();
+        assert!(
+            colors
+                .iter()
+                .all(|style| style.starts_with("38;2;") && !style.starts_with("1;"))
+        );
+        let unique: std::collections::BTreeSet<_> = colors.iter().collect();
+        assert_eq!(unique.len(), 6);
+        let basic = Palette::choose(&theme, "xterm", "", "", false);
+        let basic_colors: std::collections::BTreeSet<_> =
+            (0..6).map(|i| basic.style(Tone::Agent(i))).collect();
+        assert_eq!(basic_colors.len(), 6);
+        let custom: Theme = serde_json::from_str(r##"{"colors":{"agent_3":"#123456"}}"##).unwrap();
+        let p = Palette::choose(&custom, "xterm", "truecolor", "", false);
+        assert_eq!(p.style(Tone::Agent(2)), "38;2;18;52;86");
     }
 }

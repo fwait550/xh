@@ -95,7 +95,13 @@ impl Terminal {
 
     pub(crate) async fn next_action(&mut self) -> Result<Action> {
         loop {
-            let Some(event) = self.screen.next_event().await? else {
+            let ticking = self.state.switcher.is_open()
+                && self.state.roster.iter().any(|agent| agent.running);
+            let next = tokio::select! {
+                result=self.screen.next_event()=>result?,
+                _=tokio::time::sleep(std::time::Duration::from_secs(1)), if ticking=>return Ok(Action::Redraw),
+            };
+            let Some(event) = next else {
                 return Ok(Action::Detach);
             };
             if let Some(tree) = &mut self.tree {
@@ -192,22 +198,21 @@ impl Terminal {
         self.state.child = Some(snapshot);
     }
     pub(crate) fn agents(&mut self, agents: Vec<crate::protocol::AgentInfo>) {
-        self.state.roster = agents.clone();
         self.state.switcher.refresh(&agents);
-        self.state.change_focus();
+        let now = agents::now_ms();
         self.state.menu.live = agents
-            .into_iter()
+            .iter()
             .map(|a| {
-                let status = if a.queued != 0 {
-                    format!("running · {} queued", a.queued)
-                } else if a.running {
-                    "running".into()
-                } else {
-                    "idle".into()
-                };
-                (a.name, format!("{status} · {}", a.profile))
+                let mut label = agents::state_text(a, now);
+                if !a.profile.is_empty() && a.profile != "default" {
+                    label.push_str(" · ");
+                    label.push_str(&sanitize_inline(&a.profile));
+                }
+                (a.name.clone(), label)
             })
             .collect();
+        self.state.roster = agents;
+        self.state.change_focus();
     }
     pub(crate) fn set_catalog(&mut self, catalog: crate::tools::Catalog) {
         let menu = &mut self.state.menu;
@@ -1696,6 +1701,96 @@ mod tests {
         assert_eq!(layout.lines, vec!["ab".to_string(), "cd".to_string()]);
         assert_eq!(layout.cursor_line, 1);
         assert_eq!(layout.cursor_col, 0);
+    }
+
+    #[test]
+    fn agents_menu_shows_main_snapshot_model_and_keeps_the_local_draft() {
+        let now = agents::now_ms();
+        let reviewer = crate::protocol::AgentInfo {
+            name: "reviewer".into(),
+            profile: "review".into(),
+            running: true,
+            queued: 0,
+            task: Some("Review parser".into()),
+            started_at_ms: Some(now.saturating_sub(39_000)),
+            progress: Some(crate::protocol::AgentProgress::default()),
+        };
+        let mut state = State {
+            model: Some("group/example-2".into()),
+            effort: Some("low".into()),
+            ..State::default()
+        };
+        state.roster = vec![reviewer];
+        let snap = snapshot(vec![
+            turn("done", "older question", "answer", Status::Completed),
+            turn("run", "current main task", "", Status::Running),
+        ]);
+        state.editor.restore("draft".into());
+        assert_eq!(state.handle_event(ctrl('x')), Some(Action::Redraw));
+        assert!(state.switcher.is_open());
+        let frame = state.frame(&snap, 1, "", 120, 32);
+        assert_frame_safe(&frame, 120, 32);
+        let start = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains("Agents 2"))
+            .unwrap();
+        let menu = &frame.lines[start..start + 5];
+        assert_eq!(menu[0].text.trim(), "Agents 2");
+        assert!(menu[1].text.is_empty());
+        for expected in ["main", "current main task", "example-2 low"] {
+            assert!(menu[2].text.contains(expected), "{:?}", menu[2].text);
+        }
+        for expected in [
+            "reviewer",
+            "Review parser",
+            "working",
+            "deepseek-flash",
+            "review",
+        ] {
+            assert!(menu[3].text.contains(expected), "{:?}", menu[3].text);
+        }
+        assert!(
+            menu[4]
+                .text
+                .contains("↑↓ preview   Enter switch   Esc back")
+        );
+        assert!(!menu[2].text.contains("older question"));
+
+        assert_eq!(state.handle_event(key(KeyCode::Down)), Some(Action::Redraw));
+        assert_eq!(state.focus.as_deref(), Some("reviewer"));
+        let frame = state.frame(&snap, 1, "", 120, 32);
+        assert_frame_safe(&frame, 120, 32);
+        assert_eq!(state.handle_event(key(KeyCode::Esc)), Some(Action::Redraw));
+        assert_eq!(state.focus, None);
+        assert_eq!(state.editor.text, "draft");
+        assert!(!state.switcher.is_open());
+
+        let mut idle = snapshot(vec![turn(
+            "latest",
+            "latest main prompt",
+            "done",
+            Status::Completed,
+        )]);
+        idle.seq += 1;
+        state.editor.restore("draft".into());
+        state.handle_event(ctrl('x'));
+        let frame = state.frame(&idle, 1, "", 120, 32);
+        let start = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains("Agents 2"))
+            .unwrap();
+        let menu = &frame.lines[start..start + 5];
+        assert!(menu[2].text.contains("main"));
+        assert!(
+            menu[2].text.contains("latest main prompt"),
+            "{:?}",
+            menu[2].text
+        );
+        assert!(!menu[2].text.contains("older question"));
+        state.handle_event(key(KeyCode::Esc));
+        assert_eq!(state.editor.text, "draft");
     }
 
     #[test]

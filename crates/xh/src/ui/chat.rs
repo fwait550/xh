@@ -1,4 +1,5 @@
 //! Chat viewport, transient session details and local composer.
+use super::agents;
 use super::{
     Frame, Line, MAX_COMPOSER_LINES, MAX_PROMPT_BYTES, SPINNER, Snapshot, State, Status, Tone,
     layout_draft, sanitize_inline, truncate_line,
@@ -31,6 +32,7 @@ impl State {
         self.just_created &= session.turns.is_empty();
         self.jump_hit = None;
         self.queue.refresh(session);
+        let main_session = session;
         let session = if self.focus.is_some() {
             self.child.as_ref().unwrap_or(&empty)
         } else {
@@ -73,11 +75,22 @@ impl State {
         let menu = if self.queue.is_open() {
             self.queue.lines(width, max_menu)
         } else if self.switcher.is_open() {
-            self.switcher.page(
-                &self.roster,
-                width,
-                max_menu.min(9).min(self.roster.len() + 3),
-            )
+            let main = agents::Main {
+                task: agents::main_task(main_session),
+                running: main_session.running().is_some(),
+                queued: main_session
+                    .turns
+                    .iter()
+                    .filter(|turn| turn.status == Status::Queued)
+                    .count(),
+                model: Some(self.model.as_deref().unwrap_or("Simulated")),
+                effort: self.effort.as_deref(),
+            };
+            let height = max_menu
+                .min(agents::MAX_MENU_HEIGHT)
+                .min(self.roster.len() + 4);
+            self.switcher
+                .page(&self.roster, main, width, height, agents::now_ms())
         } else {
             self.menu_lines(width, max_menu)
         };

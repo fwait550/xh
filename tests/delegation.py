@@ -32,11 +32,11 @@ def reuse(h):
     try:
         viewer.wait('rose again')
         viewer.send('/agents\r')
-        viewer.wait('idle · default')
+        viewer.wait('Agents 3', 'idle')
         viewer.send('\x1b')
-        viewer.wait(absent=('idle · default',))
+        viewer.wait(absent=('Agents 3',))
         viewer.send('/close a\r')
-        viewer.wait('────', absent=('idle · default',))
+        viewer.wait('────', absent=('Agents 3',))
         viewer.detach()
     finally:
         viewer.close()

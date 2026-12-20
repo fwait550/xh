@@ -4,12 +4,66 @@
 //! the first row closes, Enter keeps, Ctrl+X/Ctrl+C/Esc return to origin,
 //! Esc clears a search first, and `close()` keeps the selection.
 use super::{Line, Tone, sanitize_inline, truncate_line};
-use crate::protocol::AgentInfo;
+use crate::protocol::{AgentInfo, Snapshot};
+use crate::provider::{AGENT_EFFORT, AGENT_MODEL};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
 use unicode_width::UnicodeWidthStr;
+
+const AGENT_COLORS: u8 = 6;
+const COLUMN_GAP: usize = 2;
+const BRANCH_WIDTH: usize = 3;
+const MAX_NAME_WIDTH: usize = 22;
+const MAX_STATE_WIDTH: usize = 24;
+const MAX_MODEL_WIDTH: usize = 26;
+const MAX_PROFILE_WIDTH: usize = 16;
+const MIN_TITLE_WIDTH: usize = 14;
+const PAGE_STEP: usize = 10;
+pub(super) const MAX_MENU_HEIGHT: usize = 13;
+
+const HINTS: [&str; 5] = [
+    "↑↓ preview   Enter switch   Esc back",
+    "↑↓ preview  Enter switch  Esc back",
+    "↑↓ preview  Enter  Esc back",
+    "Enter switch  Esc back",
+    "Esc back",
+];
+const SEARCH_HINTS: [&str; 5] = [
+    "↑↓ preview   Enter switch   Esc clear",
+    "↑↓ preview  Enter switch  Esc clear",
+    "↑↓ preview  Enter  Esc clear",
+    "Enter switch  Esc clear",
+    "Esc clear",
+];
+
+/// Main conversation facts shown above the subagent rows.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Main<'a> {
+    pub task: Option<&'a str>,
+    pub running: bool,
+    pub queued: usize,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+}
+
+pub(super) fn now_ms() -> u64 {
+    crate::store::feed::now_ms().unwrap_or_default()
+}
+
+/// The main row's task: the turn currently running, else the latest prompt.
+pub(super) fn main_task(session: &Snapshot) -> Option<&str> {
+    session
+        .running()
+        .or_else(|| session.turns.last())
+        .and_then(|turn| turn.prompt.lines().next())
+        .map(str::trim)
+        .filter(|task| !task.is_empty())
+}
+
 fn alive(t: &Option<String>, all: &[AgentInfo]) -> bool {
     t.is_none() || all.iter().any(|a| t.as_ref() == Some(&a.name))
 }
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Agents {
     open: bool,
@@ -17,6 +71,7 @@ pub(super) struct Agents {
     origin: Option<Option<String>>,
     query: String,
 }
+
 impl Agents {
     pub(super) fn is_open(&self) -> bool {
         self.open
@@ -56,6 +111,9 @@ impl Agents {
             KeyCode::Up | KeyCode::Down if !ctrl && !alt => {
                 self.step(key.code == KeyCode::Down, all)
             }
+            KeyCode::PageUp | KeyCode::PageDown if !ctrl && !alt => {
+                self.page_step(key.code == KeyCode::PageDown, all)
+            }
             KeyCode::Enter if !ctrl && !alt => self.close(),
             KeyCode::Esc if self.query.is_empty() => self.back(all),
             KeyCode::Esc => self.edit(all, String::clear),
@@ -84,6 +142,20 @@ impl Agents {
         let to = if down { at + 1 } else { at - 1 }.min(rows.len() - 1);
         self.current = rows[to].map(|a| a.name.clone());
     }
+    fn page_step(&mut self, down: bool, all: &[AgentInfo]) {
+        let rows = self.rows(all);
+        let Some(at) = self.position(&rows) else {
+            return;
+        };
+        let to = if down {
+            (at + PAGE_STEP).min(rows.len().saturating_sub(1))
+        } else {
+            at.saturating_sub(PAGE_STEP)
+        };
+        if to != at {
+            self.current = rows[to].map(|a| a.name.clone());
+        }
+    }
     fn back(&mut self, all: &[AgentInfo]) {
         let origin = self.origin.take().filter(|origin| alive(origin, all));
         self.close();
@@ -93,8 +165,12 @@ impl Agents {
         let q = self.query.to_lowercase();
         let hit = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
         std::iter::once(None)
-            .chain(all.iter().map(Some))
-            .filter(|r| r.map_or_else(|| hit("main"), |a| hit(&a.name) || hit(&a.profile)))
+            .chain(all.iter().filter(|a| a.running).map(Some))
+            .chain(all.iter().filter(|a| !a.running).map(Some))
+            .filter(|r| match r {
+                None => hit("main"),
+                Some(a) => hit(&a.name) || hit(&a.profile) || a.task.as_deref().is_some_and(&hit),
+            })
             .collect()
     }
     fn position(&self, rows: &[Option<&AgentInfo>]) -> Option<usize> {
@@ -102,92 +178,491 @@ impl Agents {
         rows.iter()
             .position(|r| r.map_or(name.is_none(), |a| name == Some(a.name.as_str())))
     }
-    pub(super) fn page(&mut self, all: &[AgentInfo], width: usize, height: usize) -> Vec<Line> {
+    pub(super) fn page(
+        &mut self,
+        all: &[AgentInfo],
+        main: Main<'_>,
+        width: usize,
+        height: usize,
+        now_ms: u64,
+    ) -> Vec<Line> {
         if !self.open || width == 0 || height == 0 {
             return Vec::new();
         }
         self.refresh(all);
         let rows = self.rows(all);
-        let (head, hint) = (height >= 3, height >= 2);
-        let body = height - usize::from(head) - usize::from(hint);
+        let heading = height >= 3;
+        let blank = height >= 4;
+        let hint = height >= 2;
+        let chrome = usize::from(heading) + usize::from(blank) + usize::from(hint);
+        let body = height - chrome;
         let mut lines = Vec::with_capacity(height);
-        if head {
-            let q = self.query.as_str();
-            let q = if q.is_empty() { "Search…" } else { q };
-            let title = format!(" Agents {}  / {q}", rows.len());
-            let title = truncate_line(&title, width);
-            lines.push(Line::new(Tone::Bold, title));
+        if heading {
+            let mut head = Line::new(
+                Tone::Bold,
+                truncate_line(&format!("Agents {}", rows.len()), width),
+            );
+            if !self.query.is_empty() && head.width() < width {
+                let query = sanitize_inline(&self.query);
+                let remaining = width - head.width();
+                let suffix = truncate_line(&format!("  / {query}"), remaining);
+                head.push(Tone::Muted, &suffix);
+            }
+            lines.push(head);
+            if blank {
+                lines.push(Line::default());
+            }
         }
-        let sel = self.position(&rows);
-        let max = rows.len().saturating_sub(body);
-        let start = sel.map_or(0, |at| at.saturating_sub(body / 2).min(max));
+        let selected = self.position(&rows);
+        let data: Vec<RowData> = rows
+            .iter()
+            .map(|row| RowData::new(*row, &main, now_ms))
+            .collect();
         if rows.is_empty() {
-            let msg = truncate_line("  No matching agents", width);
-            lines.push(Line::new(Tone::Muted, msg));
+            lines.push(Line::new(
+                Tone::Muted,
+                truncate_line("No matching agents", width),
+            ));
+        } else {
+            let start = selected.map_or(0, |at| {
+                at.saturating_sub(body / 2)
+                    .min(rows.len().saturating_sub(body))
+            });
+            let columns = Columns::of(&data, width);
+            for (at, row) in data.iter().enumerate().skip(start).take(body) {
+                lines.push(render_row(
+                    row,
+                    at,
+                    &data,
+                    selected == Some(at),
+                    columns,
+                    width,
+                ));
+            }
         }
-        for (at, r) in rows.iter().enumerate().skip(start).take(body) {
-            let text = row_line(*r, Some(at) == sel, at + 1 == rows.len(), width);
-            lines.push(text);
-        }
+        lines.resize_with(height.saturating_sub(usize::from(hint)), Line::default);
         if hint {
-            let tail = ["back", "clear"][usize::from(!self.query.is_empty())];
-            let text = format!(" ↑↓ preview  Enter  Esc {tail}");
-            lines.push(Line::new(Tone::Muted, truncate_line(&text, width)));
+            let variants = if self.query.is_empty() {
+                &HINTS
+            } else {
+                &SEARCH_HINTS
+            };
+            let hint = variants
+                .iter()
+                .copied()
+                .find(|hint| hint.width() <= width)
+                .unwrap_or(variants[variants.len() - 1]);
+            lines.push(Line::new(Tone::Muted, truncate_line(hint, width)));
         }
-        lines.resize_with(height, Line::default);
+        debug_assert_eq!(lines.len(), height);
         lines
     }
 }
-fn row_line(row: Option<&AgentInfo>, selected: bool, last: bool, width: usize) -> Line {
-    let marker = match (width >= 6, selected) {
-        (true, true) => " › ",
-        (true, false) => "   ",
-        (false, true) => "›",
-        (false, false) => " ",
-    };
-    let left = width - marker.width();
-    let rest = match row {
-        None => "main".to_owned(),
-        Some(a) => {
-            let branch = if last { "└─ " } else { "├─ " };
-            let status = match (a.queued, a.running) {
-                (q, _) if q != 0 => format!("running · {q} queued"),
-                (_, true) => "running".into(),
-                _ => "idle".into(),
-            };
-            let name = sanitize_inline(&a.name);
-            let profile = sanitize_inline(&a.profile);
-            format!("{branch}{name}  {status} · {profile}")
+
+struct RowData {
+    child: bool,
+    name: String,
+    task: String,
+    state: String,
+    state_tone: Tone,
+    model: String,
+    profile: String,
+}
+
+impl RowData {
+    fn new(agent: Option<&AgentInfo>, main: &Main<'_>, now_ms: u64) -> Self {
+        match agent {
+            None => Self {
+                child: false,
+                name: "main".into(),
+                task: main.task.map(sanitize_inline).unwrap_or_default(),
+                state: state_label(main.running, main.queued, None, now_ms),
+                state_tone: state_tone(main.running, main.queued),
+                model: model_label(main.model, main.effort),
+                profile: String::new(),
+            },
+            Some(agent) => {
+                let profile = if agent.profile.is_empty() || agent.profile == "default" {
+                    String::new()
+                } else {
+                    sanitize_inline(&agent.profile)
+                };
+                Self {
+                    child: true,
+                    name: sanitize_inline(&agent.name),
+                    task: agent
+                        .task
+                        .as_deref()
+                        .map(sanitize_inline)
+                        .unwrap_or_default(),
+                    state: state_text(agent, now_ms),
+                    state_tone: state_tone(agent.running, agent.queued),
+                    model: model_label(Some(AGENT_MODEL), Some(AGENT_EFFORT)),
+                    profile,
+                }
+            }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Columns {
+    marker: usize,
+    name: usize,
+    task: usize,
+    state: usize,
+    model: usize,
+    profile: usize,
+}
+
+impl Columns {
+    fn of(rows: &[RowData], width: usize) -> Self {
+        let (mut name, mut task, mut state, mut model, mut profile) = (0, 0, 0, 0, 0);
+        for row in rows {
+            let branch = if row.child { BRANCH_WIDTH } else { 0 };
+            name = name.max(branch + row.name.width());
+            task = task.max(row.task.width());
+            state = state.max(row.state.width());
+            model = model.max(row.model.width());
+            profile = profile.max(row.profile.width());
+        }
+        name = name.min(MAX_NAME_WIDTH);
+        state = state.min(MAX_STATE_WIDTH);
+        model = model.min(MAX_MODEL_WIDTH);
+        profile = profile.min(MAX_PROFILE_WIDTH);
+        let marker = if width >= 2 { 2 } else { 1 };
+        let gap = COLUMN_GAP;
+        let fixed = name + gap + gap + state;
+        let room = width.saturating_sub(1).saturating_sub(marker + fixed);
+        let title_floor = task.min(MIN_TITLE_WIDTH);
+        let mut profile_room = if profile > 0 { gap + profile } else { 0 };
+        let mut model_room = if model > 0 { gap + model } else { 0 };
+        if room < title_floor + profile_room + model_room {
+            profile = 0;
+            profile_room = 0;
+        }
+        if room < title_floor + profile_room + model_room {
+            model = 0;
+            model_room = 0;
+        }
+        let task = if task == 0 {
+            0
+        } else {
+            room.saturating_sub(profile_room + model_room)
+        };
+        Self {
+            marker,
+            name,
+            task,
+            state,
+            model,
+            profile,
+        }
+    }
+    fn title_start(self) -> usize {
+        self.marker + self.name + COLUMN_GAP
+    }
+    fn state_start(self) -> usize {
+        self.title_start()
+            + if self.task > 0 {
+                COLUMN_GAP + self.task
+            } else {
+                0
+            }
+    }
+    fn model_start(self) -> usize {
+        self.state_start() + self.state + COLUMN_GAP
+    }
+    fn profile_start(self) -> usize {
+        self.model_start()
+            + if self.model > 0 {
+                COLUMN_GAP + self.model
+            } else {
+                0
+            }
+    }
+}
+
+fn push_cell(line: &mut Line, start: usize, tone: Tone, text: &str, width: usize, pad: Tone) {
+    if width == 0 {
+        return;
+    }
+    if line.width() < start {
+        line.push(pad, &" ".repeat(start - line.width()));
+    }
+    if !text.is_empty() && line.width() <= start {
+        line.push(tone, &truncate_line(text, width));
+    }
+}
+
+fn render_row(
+    row: &RowData,
+    index: usize,
+    rows: &[RowData],
+    selected: bool,
+    columns: Columns,
+    width: usize,
+) -> Line {
+    let pad = if selected {
+        Tone::SelectedText
+    } else {
+        Tone::Text
     };
-    let tone = [Tone::Text, Tone::SelectedText][usize::from(selected)];
-    let text = format!("{marker}{}", truncate_line(&rest, left));
-    let mut line = Line::new(tone, text);
+    let mut line = Line::default();
+    let marker = match (selected, columns.marker) {
+        (true, 2) => "› ",
+        (false, 2) => "  ",
+        (true, _) => "›",
+        (false, _) => " ",
+    };
+    line.push(
+        if selected {
+            Tone::SelectedText
+        } else {
+            Tone::Text
+        },
+        marker,
+    );
+    let name_tone = if selected {
+        Tone::SelectedText
+    } else {
+        agent_tone(&row.name)
+    };
+    if row.child {
+        let last = !rows[index + 1..].iter().any(|row| row.child);
+        let branch = if last { "└─ " } else { "├─ " };
+        let branch_tone = if selected {
+            Tone::SelectedText
+        } else {
+            Tone::Muted
+        };
+        if columns.name >= BRANCH_WIDTH {
+            line.push(branch_tone, branch);
+            push_cell(
+                &mut line,
+                columns.marker + BRANCH_WIDTH,
+                name_tone,
+                &row.name,
+                columns.name - BRANCH_WIDTH,
+                pad,
+            );
+        } else {
+            line.push(branch_tone, &truncate_line(branch, columns.name));
+        }
+    } else {
+        push_cell(
+            &mut line,
+            columns.marker,
+            name_tone,
+            &row.name,
+            columns.name,
+            pad,
+        );
+    }
+    let muted = if selected {
+        Tone::SelectedText
+    } else {
+        Tone::Muted
+    };
+    push_cell(
+        &mut line,
+        columns.title_start(),
+        muted,
+        &row.task,
+        columns.task,
+        pad,
+    );
+    let state_tone = if selected {
+        Tone::SelectedText
+    } else {
+        row.state_tone
+    };
+    push_cell(
+        &mut line,
+        columns.state_start(),
+        state_tone,
+        &row.state,
+        columns.state,
+        pad,
+    );
+    if columns.model > 0 {
+        push_cell(
+            &mut line,
+            columns.model_start(),
+            muted,
+            &row.model,
+            columns.model,
+            pad,
+        );
+    }
+    if columns.profile > 0 {
+        push_cell(
+            &mut line,
+            columns.profile_start(),
+            muted,
+            &row.profile,
+            columns.profile,
+            pad,
+        );
+    }
+    if line.width() > width {
+        let marker = match (selected, width >= 2) {
+            (true, true) => "› ",
+            (true, false) => "›",
+            (false, true) => "  ",
+            (false, false) => " ",
+        };
+        let rest = line.text.strip_prefix(marker).unwrap_or(&line.text);
+        let clipped = format!("{marker}{}", truncate_line(rest, width - marker.width()));
+        line = Line::new(
+            if selected {
+                Tone::SelectedText
+            } else {
+                Tone::Text
+            },
+            clipped,
+        );
+    }
     if selected {
         line.fill(Tone::Selected, width);
     }
     line
 }
+
+fn agent_tone(name: &str) -> Tone {
+    if name.is_empty() {
+        return Tone::Text;
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    Tone::Agent((hash % u32::from(AGENT_COLORS)) as u8)
+}
+
+fn compact_model(model: &str) -> String {
+    let bare = model.rsplit('/').next().unwrap_or(model);
+    sanitize_inline(bare)
+}
+
+fn model_label(model: Option<&str>, effort: Option<&str>) -> String {
+    let mut label = model
+        .filter(|model| !model.is_empty())
+        .map(compact_model)
+        .unwrap_or_default();
+    if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
+        if !label.is_empty() {
+            label.push(' ');
+        }
+        label.push_str(&sanitize_inline(effort));
+    }
+    label
+}
+
+fn elapsed_label(started_at_ms: u64, now_ms: u64) -> String {
+    let seconds = now_ms.saturating_sub(started_at_ms) / 1000;
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m{}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h{}m", seconds / 3600, seconds % 3600 / 60)
+    }
+}
+
+fn state_label(running: bool, queued: usize, started_at_ms: Option<u64>, now_ms: u64) -> String {
+    if running {
+        let mut label = String::from("working");
+        if let Some(started) = started_at_ms.filter(|&started| started <= now_ms) {
+            label.push(' ');
+            label.push_str(&elapsed_label(started, now_ms));
+        }
+        if queued > 0 {
+            label.push_str(&format!(" · {queued} waiting"));
+        }
+        label
+    } else if queued > 0 {
+        format!("waiting · {queued}")
+    } else {
+        "idle".into()
+    }
+}
+
+pub(super) fn state_text(agent: &AgentInfo, now_ms: u64) -> String {
+    if agent.running
+        && agent
+            .progress
+            .as_ref()
+            .is_some_and(|p| p.phase == crate::protocol::AgentPhase::WaitingForReply)
+    {
+        return "needs reply".into();
+    }
+    state_label(agent.running, agent.queued, agent.started_at_ms, now_ms)
+}
+
+fn state_tone(running: bool, queued: usize) -> Tone {
+    if running {
+        Tone::Working
+    } else if queued > 0 {
+        Tone::Warning
+    } else {
+        Tone::Muted
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::AgentProgress;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    const NOW: u64 = 1_000_000;
+
     fn agent(name: &str, running: bool, queued: usize) -> AgentInfo {
         AgentInfo {
             name: name.into(),
-            profile: name.into(),
+            profile: "default".into(),
             running,
             queued,
-            ..Default::default()
+            ..AgentInfo::default()
+        }
+    }
+    fn main() -> Main<'static> {
+        Main {
+            task: Some("Fix the login bug"),
+            running: false,
+            queued: 0,
+            model: Some("group/example-2"),
+            effort: Some("low"),
         }
     }
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
-    fn text(list: &mut Agents, all: &[AgentInfo]) -> String {
-        let lines = list.page(all, 80, 10);
-        lines.iter().map(|line| line.text.as_str()).collect()
+    fn text(
+        list: &mut Agents,
+        all: &[AgentInfo],
+        main: Main<'_>,
+        width: usize,
+        height: usize,
+    ) -> String {
+        list.page(all, main, width, height, NOW)
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
+    fn page(
+        list: &mut Agents,
+        all: &[AgentInfo],
+        main: Main<'_>,
+        width: usize,
+        height: usize,
+    ) -> Vec<Line> {
+        list.page(all, main, width, height, NOW)
+    }
+
     #[test]
     fn navigates_searches_and_falls_back() {
         let mut all = vec![agent("reviewer", true, 1), agent("tester", false, 0)];
@@ -220,13 +695,13 @@ mod tests {
             list.key(key(KeyCode::Char(c)), &all);
         }
         assert_eq!(list.selected().as_deref(), Some("tester"));
-        let page = text(&mut list, &all);
+        let page = text(&mut list, &all, main(), 80, 10);
         assert!(page.contains("Agents 1") && page.contains("tester") && page.contains("Esc clear"));
         assert!(!page.contains("reviewer"));
         for c in "zzz".chars() {
             list.key(key(KeyCode::Char(c)), &all);
         }
-        assert!(text(&mut list, &all).contains("No matching agents"));
+        assert!(text(&mut list, &all, main(), 80, 10).contains("No matching agents"));
         list.key(key(KeyCode::Esc), &all);
         assert!(list.is_open());
         list.key(key(KeyCode::Esc), &all);
@@ -243,37 +718,218 @@ mod tests {
         list.refresh(&all);
         assert_eq!(list.selected(), None);
     }
+
     #[test]
-    fn pages_fit_narrow_windows_and_sanitize_text() {
-        let all = vec![
-            agent("reviewer\x1b[31m", true, 2),
-            agent("tester", false, 0),
-        ];
+    fn columns_align_colors_are_stable_and_states_use_progress() {
+        let now = NOW;
+        let mut reviewer = agent("reviewer", true, 1);
+        reviewer.task = Some("Review the parser".into());
+        reviewer.profile = "critic".into();
+        reviewer.started_at_ms = Some(now - 5_000);
+        reviewer.progress = Some(AgentProgress::default());
+        let mut tester = agent("tester", true, 0);
+        tester.task = Some("Run the auth tests".into());
+        tester.profile = "test-runner".into();
+        tester.started_at_ms = Some(now - 39_000);
+        let docs = agent("docs", false, 0);
+        let all = vec![tester, reviewer, docs];
+        let main = Main {
+            task: Some("Fix the login bug"),
+            running: true,
+            queued: 1,
+            model: Some("group/example-2"),
+            effort: Some("low"),
+        };
         let mut list = Agents::default();
-        list.open(&all, Some("reviewer\x1b[31m"));
-        for width in 1..=40 {
+        list.open(&all, Some("tester"));
+        let mut mixed = all.clone();
+        mixed.rotate_right(1);
+        let lines = page(&mut list, &mixed, main, 120, 10);
+        assert!(lines[3].text.contains("tester") && lines[5].text.contains("docs"));
+        assert_eq!(lines.len(), 10);
+        assert_eq!(lines[0].text, "Agents 4");
+        assert!(lines[1].text.is_empty());
+        assert!(lines.iter().any(|line| line.text.starts_with("› ")));
+        assert_eq!(lines[9].text, "↑↓ preview   Enter switch   Esc back");
+        let joined = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "main",
+            "Fix the login bug",
+            "working · 1 waiting",
+            "example-2 low",
+            "├─ tester",
+            "Run the auth tests",
+            "working 39s",
+            "deepseek-flash persistent",
+            "test-runner",
+            "├─ reviewer",
+            "Review the parser",
+            "working 5s · 1 waiting",
+            "critic",
+            "└─ docs",
+            "idle",
+        ] {
+            assert!(joined.contains(expected), "missing {expected:?}:\n{joined}");
+        }
+        let test_line = lines
+            .iter()
+            .find(|line| line.text.contains("tester"))
+            .unwrap();
+        let reviewer_line = lines
+            .iter()
+            .find(|line| line.text.contains("reviewer"))
+            .unwrap();
+        assert!(
+            test_line
+                .runs()
+                .iter()
+                .any(|(_, tone)| *tone == Tone::Selected || *tone == Tone::SelectedText)
+        );
+        assert!(
+            !test_line
+                .runs()
+                .iter()
+                .any(|(_, tone)| matches!(tone, Tone::Agent(_)))
+        );
+        assert!(
+            reviewer_line
+                .runs()
+                .iter()
+                .any(|(_, tone)| *tone == agent_tone("reviewer"))
+        );
+        assert_eq!(agent_tone("reviewer"), agent_tone("reviewer"));
+        assert_ne!(agent_tone("reviewer"), agent_tone("tester"));
+
+        // Columns are aligned across main and subagent rows.
+        let main_line = lines
+            .iter()
+            .find(|line| line.text.contains("main"))
+            .unwrap();
+        let column = |line: &Line, needle: &str| {
+            let byte = line.text.find(needle).unwrap();
+            line.text[..byte].width()
+        };
+        let task_col = column(test_line, "Run the auth tests");
+        assert_eq!(column(main_line, "Fix the login bug"), task_col);
+        let state_col = column(test_line, "working 39s");
+        assert_eq!(column(reviewer_line, "working 5s"), state_col);
+        let model_col = column(test_line, "deepseek-flash");
+        assert_eq!(column(main_line, "example-2 low"), model_col);
+        let profile_col = column(test_line, "test-runner");
+        assert_eq!(column(reviewer_line, "critic"), profile_col);
+        assert!(!joined.contains("default"));
+    }
+
+    #[test]
+    fn narrow_widths_degrade_and_clip_without_losing_the_selection() {
+        let mut hostile = agent("reviewer\x1b[31m", true, 2);
+        hostile.task = Some("中文任务\nsecond line\x1b[0m".into());
+        hostile.profile = "review-profile".into();
+        let mut tester = agent("tester", false, 0);
+        tester.task = Some("Run the auth tests".into());
+        tester.profile = "tester-profile".into();
+        let all = vec![hostile, tester];
+        let main = Main {
+            task: Some("Fix the login bug 中文"),
+            running: false,
+            queued: 0,
+            model: Some("group/deepseek-flash"),
+            effort: Some("persistent"),
+        };
+        let mut list = Agents::default();
+        list.open(&all, Some("tester"));
+        for width in 1..=45 {
             for height in 1..=8 {
-                let lines = list.page(&all, width, height);
+                let lines = page(&mut list, &all, main, width, height);
                 assert_eq!(lines.len(), height);
                 assert!(
                     lines
                         .iter()
-                        .all(|l| l.width() <= width && !l.text.chars().any(char::is_control))
+                        .all(|line| line.width() <= width
+                            && !line.text.chars().any(char::is_control)),
+                    "width {width} height {height}: {:?}",
+                    lines.iter().map(|line| &line.text).collect::<Vec<_>>()
                 );
-                assert!(lines.iter().any(|l| l.text.contains('›')));
+                assert!(lines.iter().any(|line| line.text.contains('›')));
             }
         }
-        let page = text(&mut list, &all);
-        for label in [
-            "Agents 3",
-            "main",
-            "├─ reviewer[31m",
-            "└─ tester",
-            "running · 2 queued",
-            "Search",
-        ] {
-            assert!(page.contains(label), "{label}: {page}");
+        let wide = text(&mut list, &all, main, 120, 12);
+        assert!(wide.contains("review-profile"));
+        let narrow = text(&mut list, &all, main, 40, 8);
+        assert!(!narrow.contains("deepseek-flash"));
+        assert!(!narrow.contains("review-profile"));
+        assert!(!narrow.contains("tester-profile"));
+        assert!(narrow.contains("main"));
+    }
+
+    #[test]
+    fn pages_scroll_with_selection_and_search_matches_tasks() {
+        let all: Vec<_> = (0..14)
+            .map(|i| {
+                let mut item = agent(&format!("worker{i:02}"), false, 0);
+                item.task = Some(format!("task number {i}"));
+                item
+            })
+            .collect();
+        let mut list = Agents::default();
+        list.open(&all, None);
+        let lines = page(&mut list, &all, main(), 80, 8);
+        assert!(lines[0].text.starts_with("Agents 15"));
+        assert!(lines.iter().any(|line| line.text.contains("main")));
+        for _ in 0..14 {
+            list.key(key(KeyCode::Down), &all);
         }
-        assert!(!page.contains('\x1b'));
+        assert_eq!(list.selected().as_deref(), Some("worker13"));
+        let lines = page(&mut list, &all, main(), 80, 8);
+        let selected = lines.iter().find(|line| line.text.contains('›')).unwrap();
+        assert!(selected.text.contains("worker13"), "{selected:?}");
+        assert_eq!(
+            lines.last().unwrap().text,
+            "↑↓ preview   Enter switch   Esc back"
+        );
+        list.key(key(KeyCode::PageUp), &all);
+        assert_eq!(list.selected().as_deref(), Some("worker03"));
+        list.key(key(KeyCode::PageDown), &all);
+        assert_eq!(list.selected().as_deref(), Some("worker13"));
+        for c in "NUMBER 7".chars() {
+            list.key(key(KeyCode::Char(c)), &all);
+        }
+        assert_eq!(list.selected().as_deref(), Some("worker07"));
+        let searched = text(&mut list, &all, main(), 80, 8);
+        assert!(searched.contains("Agents 1") && searched.contains("Esc clear"));
+        assert!(searched.contains("/ NUMBER 7"));
+        assert!(!searched.contains("worker06"));
+    }
+
+    #[test]
+    fn state_and_model_labels_are_compact() {
+        assert_eq!(elapsed_label(0, 0), "0s");
+        assert_eq!(elapsed_label(0, 39_000), "39s");
+        assert_eq!(elapsed_label(0, 123_000), "2m3s");
+        assert_eq!(elapsed_label(0, 3_723_000), "1h2m");
+        let mut running = agent("reader", true, 0);
+        running.started_at_ms = Some(39_000);
+        assert_eq!(state_text(&running, 78_000), "working 39s");
+        running.started_at_ms = None;
+        assert_eq!(state_text(&running, NOW), "working");
+        running.queued = 2;
+        assert_eq!(state_text(&running, NOW), "working · 2 waiting");
+        let mut idle = agent("reader", false, 0);
+        assert_eq!(state_text(&idle, NOW), "idle");
+        idle.queued = 1;
+        assert_eq!(state_text(&idle, NOW), "waiting · 1");
+        assert_eq!(compact_model("group/deepseek-flash"), "deepseek-flash");
+        assert_eq!(
+            model_label(Some("group/example-2"), Some("low")),
+            "example-2 low"
+        );
+        assert_eq!(
+            model_label(Some("group/deepseek-flash"), Some("persistent")),
+            "deepseek-flash persistent"
+        );
     }
 }
