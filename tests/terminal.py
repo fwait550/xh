@@ -78,20 +78,29 @@ def check(home):
 
     try:
         a = terminal('new', '--title', 'shared-demo')
-        a.wait('1 connected')
+        version = 'v' + subprocess.check_output([BINARY, '--version'], env=env, text=True).split()[1]
+        a.wait(version, 'Type a message', absent=('connected', 'shared-demo', 'X Harness', '▄'))
+        assert a.screen.text().splitlines()[0].strip() == version
+        a.send('/status\r')
+        a.wait('1 connected', 'shared-demo')
         session, = run('sessions')['sessions']
         sid = session['id']
         b = terminal('resume')
-        b.wait('Resume session', 'shared-demo', '1 connected')
+        b.wait('Resume session', 'shared-demo', absent=('connected',))
         b.send('no-such-session')
         b.wait('No matches')
         b.send('\x15SHARED')
         b.wait('shared-demo', 'SHARED', absent=('No matches',))
         b.send('\r')
-        b.wait('2 connected')
+        b.wait(version, 'Type a message', absent=('connected', 'shared-demo'))
         a.wait('2 connected')
+        a.send('\x1b')
+        a.wait(version, absent=('connected',))
+        b.send('/status\r')
+        b.wait('2 connected')
+        assert not run('history', sid)['turns']
         b.send('local-draft')
-        b.wait('› local-draft')
+        b.wait('› local-draft', absent=('connected',))
         a.send('first-task-streaming\r')
         for view in [a, b]:
             view.wait('┃ first-task-streaming', 'Running', '● fir')
@@ -103,6 +112,8 @@ def check(home):
         b.send('\x03')
         for view in [a, b]:
             view.wait('┃ first-task-streaming', '× Cancelled', '┃ second-task', 'Running', absent=('○ Queued',))
+        b.send('/status\r')
+        b.wait('2 connected')
         a.detach()
         b.wait('1 connected')
         b.detach()
@@ -138,7 +149,7 @@ def check(home):
         binary = Path(home) / 'xh'
         shutil.copy2(BINARY, binary)
         d = terminal('resume', sid, binary=binary)
-        d.wait('1 connected')
+        d.wait(version, 'Type a message', absent=('connected',))
         d.send('interrupted-work\r')
         d.wait('Running', '● inter')
         d.send('private-text')

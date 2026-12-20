@@ -46,14 +46,15 @@ impl State {
             sanitize_inline(notice)
         };
         let show_notice = !notice.is_empty() && height >= 2;
-        let available = height - usize::from(show_notice);
+        let show_status = self.show_status && height > 1 + usize::from(show_notice);
+        let available = height - usize::from(show_notice) - usize::from(show_status);
         let prefix = if width >= 8 { " › " } else { "" };
         let indent = prefix.width();
         let draft = layout_draft(&editor.text, editor.cursor, width - indent);
         let has_rules = available >= 6;
         let has_footer = available >= 3;
-        let mut lines = header(session, connected, width, available);
-        let space = available - lines.len() - usize::from(has_footer) - 2 * usize::from(has_rules);
+        let mut lines = Vec::with_capacity(height);
+        let space = available - usize::from(has_footer) - 2 * usize::from(has_rules);
         let composer_h = draft
             .lines
             .len()
@@ -73,28 +74,34 @@ impl State {
         }
         self.max_scroll = max_scroll;
         self.page = page.max(1);
-        let gap = page >= body.len() + 2;
-        if gap {
-            lines.push(Line::default());
-        }
+        let start = max_scroll - self.scroll_back;
+        lines.extend(body.iter().skip(start).take(page).cloned());
         if session.turns.is_empty() && page >= 4 && width >= 30 {
-            let tip = if connected > 1 {
-                "  Messages are shared. Your draft stays in this terminal."
-            } else {
-                "  Join from a second terminal with xh resume."
-            };
-            let tip = if tip.width() <= width {
-                tip
-            } else {
-                "  Join with xh resume."
-            };
-            lines.push(Line::new(Tone::Muted, tip));
-        } else {
-            let start = max_scroll - self.scroll_back;
-            lines.extend(body.iter().skip(start).take(page).cloned());
+            lines.push(Line::new(
+                Tone::Muted,
+                truncate_line("  Join from another terminal with xh resume.", width),
+            ));
         }
-        if gap {
+        if lines.len() < page {
             lines.push(Line::default());
+        }
+        if show_status {
+            let presence = if connected == 0 {
+                "Connecting…".to_owned()
+            } else {
+                format!("{connected} connected")
+            };
+            let mut line = Line::new(Tone::Accent, truncate_line(&format!("  {presence}"), width));
+            let details = format!(
+                "  ·  {}  ·  {}",
+                sanitize_inline(&session.title),
+                sanitize_inline(&session.id)
+            );
+            line.push(
+                Tone::Muted,
+                &truncate_line(&details, width.saturating_sub(line.width())),
+            );
+            lines.push(line);
         }
         let running = session.running().is_some();
         let queued = session
@@ -162,55 +169,6 @@ impl State {
             cursor: Some(cursor),
         }
     }
-}
-
-fn header(session: &Snapshot, connected: usize, width: usize, height: usize) -> Vec<Line> {
-    if height < 4 {
-        return Vec::new();
-    }
-    let name = sanitize_inline(&session.title);
-    let short_id: String = sanitize_inline(&session.id).chars().take(8).collect();
-    let presence = if connected == 0 {
-        "Connecting…".to_owned()
-    } else {
-        format!("{connected} connected")
-    };
-    let mut lines = Vec::new();
-    if height >= 14 && width >= 48 {
-        let mut top = Line::new(Tone::Accent, " ▄ ▄ ");
-        top.push(Tone::Violet, "█  ");
-        top.push(Tone::Bold, "  X Harness");
-        let version = concat!("  v", env!("CARGO_PKG_VERSION"))
-            .split('+')
-            .next()
-            .unwrap_or_default();
-        if top.width() + version.width() + presence.width() + 6 <= width {
-            top.push(Tone::Muted, version);
-        }
-        top.right(Tone::Accent, &presence, width - 1);
-        lines.push(top);
-        let mut title = Line::new(Tone::Accent, " ▄▀▄ ");
-        title.push(Tone::Violet, "█▀█  ");
-        title.push(Tone::Text, &truncate_line(&name, width - title.width() - 1));
-        let id = format!("  ·  {short_id}");
-        if title.width() + id.width() < width {
-            title.push(Tone::Muted, &id);
-        }
-        lines.push(title);
-    } else {
-        let mut line = Line::new(Tone::Accent, truncate_line(" xh  ", width));
-        let show_count = width >= presence.width() + 17;
-        let right = if show_count { presence.width() + 3 } else { 0 };
-        line.push(
-            Tone::Bold,
-            &truncate_line(&name, width.saturating_sub(line.width() + right)),
-        );
-        if show_count {
-            line.right(Tone::Accent, &presence, width - 1);
-        }
-        lines.push(line);
-    }
-    lines
 }
 
 fn top_rule(

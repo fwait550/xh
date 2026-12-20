@@ -89,6 +89,7 @@ impl Terminal {
 struct State {
     editor: Editor,
     transcript: chat::Transcript,
+    show_status: bool,
     scroll_back: usize,
     max_scroll: usize,
     page: usize,
@@ -99,6 +100,7 @@ impl Default for State {
         Self {
             editor: Editor::default(),
             transcript: chat::Transcript::default(),
+            show_status: false,
             scroll_back: 0,
             max_scroll: 0,
             page: 1,
@@ -115,7 +117,14 @@ impl State {
                 MouseEventKind::ScrollDown => self.scroll_down(SCROLL_STEP),
                 _ => None,
             },
-            Event::Paste(text) => self.editor.insert_text(&text).then_some(Action::Redraw),
+            Event::Paste(text) => {
+                if self.editor.insert_text(&text) {
+                    self.show_status = false;
+                    Some(Action::Redraw)
+                } else {
+                    None
+                }
+            }
             Event::Resize(_, _) => Some(Action::Redraw),
             _ => None,
         }
@@ -125,6 +134,10 @@ impl State {
         if key.kind == KeyEventKind::Release {
             return None;
         }
+        if self.show_status && key.code == KeyCode::Esc {
+            self.show_status = false;
+            return Some(Action::Redraw);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && !alt {
@@ -132,6 +145,7 @@ impl State {
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') => return Some(Action::Cancel),
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') => return Some(Action::Detach),
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'u') => {
+                    self.show_status = false;
                     self.editor.clear();
                     return Some(Action::Redraw);
                 }
@@ -145,8 +159,8 @@ impl State {
             }
         }
         match key.code {
-            KeyCode::Enter => self.editor.submit(),
-            KeyCode::Char('\r' | '\n') if !ctrl && !alt => self.editor.submit(),
+            KeyCode::Enter => self.submit(),
+            KeyCode::Char('\r' | '\n') if !ctrl && !alt => self.submit(),
             KeyCode::Backspace => self.editor.backspace().then_some(Action::Redraw),
             KeyCode::Delete => self.editor.delete().then_some(Action::Redraw),
             KeyCode::Left => self.editor.move_left().then_some(Action::Redraw),
@@ -164,9 +178,20 @@ impl State {
                 self.scroll_down(page)
             }
             KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+                self.show_status = false;
                 self.editor.insert_char(c).then_some(Action::Redraw)
             }
             _ => None,
+        }
+    }
+
+    fn submit(&mut self) -> Option<Action> {
+        match self.editor.submit()? {
+            Action::Submit(text) if text.trim() == "/status" => {
+                self.show_status = true;
+                Some(Action::Redraw)
+            }
+            action => Some(action),
         }
     }
 
@@ -426,11 +451,17 @@ struct Frame {
 }
 
 fn transcript_lines(snapshot: &Snapshot, width: usize) -> Vec<Line> {
-    let mut lines = Vec::new();
+    let mut lines = vec![
+        Line::new(
+            Tone::Muted,
+            truncate_line(concat!("  v", env!("CARGO_PKG_VERSION")), width),
+        ),
+        Line::default(),
+    ];
     let gutter = if width >= 8 { 3 } else { 0 };
     let inner = width - gutter;
-    for turn in &snapshot.turns {
-        if !lines.is_empty() {
+    for (index, turn) in snapshot.turns.iter().enumerate() {
+        if index > 0 {
             lines.push(Line::default());
         }
         let prompt = safe_text(&take_head_chars(&turn.prompt, MAX_PROMPT_CHARS));
@@ -760,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_session_gives_the_title_priority_over_diagnostics() {
+    fn version_scrolls_away_and_status_is_local_and_temporary() {
         let snap = Snapshot {
             id: "0123456789abcdef0123456789abcdef".into(),
             title: "Review the parser".into(),
@@ -771,15 +802,61 @@ mod tests {
         let frame = state.frame(&snap, 2, "", 80, 24);
         assert_frame_safe(&frame, 80, 24);
         let text = frame.text();
-        assert!(text.contains("Review the parser"));
-        assert!(text.contains("2 connected"));
+        let version = concat!("v", env!("CARGO_PKG_VERSION"));
+        assert_eq!(frame.lines[0].text.trim(), version);
+        for hidden in [
+            "X Harness",
+            "▄",
+            "Review the parser",
+            "connected",
+            "Connecting",
+            "01234567",
+        ] {
+            assert!(!text.contains(hidden), "{hidden} was visible");
+        }
+        assert_eq!(state.frame(&snap, 3, "", 80, 24).lines, frame.lines);
+        state.editor.restore("/status".to_owned());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert!(state.editor.text.is_empty());
+        let status = state.frame(&snap, 2, "", 80, 24).text();
+        assert!(status.contains("2 connected") && status.contains("Review the parser"));
+        assert!(
+            state
+                .frame(&snap, 1, "", 80, 24)
+                .text()
+                .contains("1 connected")
+        );
+        assert_eq!(state.handle_event(key(KeyCode::Esc)), Some(Action::Redraw));
+        assert_eq!(state.frame(&snap, 1, "", 80, 24).lines, frame.lines);
+        state.editor.restore("/status".into());
+        state.handle_event(key(KeyCode::Enter));
+        state.handle_event(key(KeyCode::Char('a')));
+        let draft = state.frame(&snap, 1, "", 80, 24).text();
+        assert!(draft.contains("› a") && !draft.contains("connected"));
+        let history = snapshot(
+            (0..10)
+                .map(|i| turn(&i.to_string(), "question", "answer", Status::Completed))
+                .collect(),
+        );
+        assert!(
+            !state
+                .frame(&history, 1, "", 80, 12)
+                .text()
+                .contains(version)
+        );
+        state.scroll_up(usize::MAX);
+        let top = state.frame(&history, 1, "", 80, 12);
+        assert_eq!(top.lines[0].text.trim(), version);
         assert!(text.contains("Simulated"));
         assert!(text.contains("Type a message"));
         assert!(!text.contains(&snap.id));
         assert!(!text.contains("seq 0") && !text.contains("queued 0"));
         assert!(
             frame.cursor.unwrap().1 < 12,
-            "keep the first prompt near the title"
+            "keep the first prompt near the version"
         );
     }
 
@@ -796,7 +873,7 @@ mod tests {
                     assert_frame_safe(&frame, width, height);
                     assert!(frame.cursor.is_some());
                     if width >= 32 && height >= 6 {
-                        assert!(frame.text().contains("12 connected"));
+                        assert!(!frame.text().contains("connected"));
                         assert!(frame.text().contains("second line"));
                         assert!(frame.text().contains(notice));
                     }
@@ -822,10 +899,10 @@ mod tests {
         let frame = state.frame(&snap, 3, "notice here", 80, 16);
         assert_frame_safe(&frame, 80, 16);
         let joined = frame.text();
-        assert!(joined.contains("sess-42"));
-        assert!(joined.contains("3 connected"));
+        assert!(!joined.contains("sess-42"));
+        assert!(!joined.contains("connected"));
         assert!(joined.contains("Simulated"));
-        assert!(joined.contains("demo"));
+        assert!(!joined.contains("demo"));
         assert!(joined.contains("3 turns"));
         assert!(joined.contains("Running · 1 queued"));
         assert!(!joined.contains("cancelled 0"));
@@ -857,7 +934,7 @@ mod tests {
         let frame = state.frame(&sim, 0, "", 80, 6);
         let joined = frame.text();
         assert!(joined.contains("Simulated"));
-        assert!(joined.contains("模拟模式"));
+        assert!(!joined.contains("模拟模式"));
 
         let live = Snapshot {
             id: "abc".to_string(),
@@ -962,7 +1039,7 @@ mod tests {
         state.editor.restore("local draft".to_string());
         let typed = state.frame(&snap, 2, "", 80, 20);
         assert_eq!(cached, state.transcript.rows.as_ptr());
-        assert!(typed.text().contains("local draft") && typed.text().contains("2 connected"));
+        assert!(typed.text().contains("local draft") && !typed.text().contains("connected"));
         assert!(wide.text().contains("first output"));
         snap.turns[0].output.push_str(" continues");
         snap.seq += 1;
@@ -1001,13 +1078,13 @@ mod tests {
         let bottom_text = bottom.text();
         assert!(bottom_text.contains("prompt 4"));
         assert!(!bottom_text.contains("prompt 0"));
-        assert_eq!(state.max_scroll, 9);
+        assert_eq!(state.max_scroll, 10);
 
         state.scroll_back = state.max_scroll;
         let top = state.frame(&snap, 0, "", 50, 10);
         let top_text = top.text();
         assert!(top_text.contains("prompt 0"));
-        assert!(top_text.contains("↑ 9/9"));
+        assert!(top_text.contains("↑ 10/10"));
 
         let mut newer = snap.clone();
         newer.seq += 1;

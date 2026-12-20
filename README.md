@@ -24,7 +24,7 @@ cargo build --release --locked
    ./target/release/xh resume
    ```
 
-3. 两个终端的标题栏都会显示 `2 connected`。先在 B 输入草稿，暂时不要发送。回到 A 输入一段文字并按 Enter。两边都能看到 `Running` 和逐步出现的回复，B 的草稿仍在本地。
+3. 在 A 输入 `/status` 并按 Enter，可以看到 `2 connected`。按 Esc 或继续输入即可收起。B 看不到这个本地命令。先在 B 输入草稿，暂时不要发送。回到 A 输入一段文字并按 Enter。两边都能看到 `Running` 和逐步出现的回复，B 的草稿仍在本地。
 4. 在任何一端按 Ctrl+D 断开。另一个终端仍可操作会话。再次执行 `resume` 即可查看结果。
 
 | 操作 | 效果 |

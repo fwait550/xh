@@ -119,11 +119,7 @@ impl<'a> Picker<'a> {
         let mut lines = Vec::with_capacity(height);
         let count = self.matches.len();
         if height >= 2 {
-            let mut header = Line::new(Tone::Accent, truncate_line(" xh  ", width));
-            header.push(
-                Tone::Bold,
-                &truncate_line("Resume session", width.saturating_sub(header.width())),
-            );
+            let mut header = Line::new(Tone::Bold, truncate_line("  Resume session", width));
             let counter = format!(
                 "  {} / {count}",
                 if count == 0 { 0 } else { self.selected + 1 }
@@ -205,9 +201,6 @@ fn session_row(s: &Summary, selected: bool, width: usize) -> Line {
     if s.queued > 0 {
         details.push(format!("{} queued", s.queued));
     }
-    if s.connected > 0 {
-        details.push(format!("{} connected", s.connected));
-    }
     if details.is_empty() {
         details.push("Idle".into());
     }
@@ -233,8 +226,6 @@ fn session_row(s: &Summary, selected: bool, width: usize) -> Line {
     if status_space != 0 {
         let tone = if running || s.queued > 0 {
             Tone::Violet
-        } else if s.connected > 0 {
-            Tone::Accent
         } else {
             Tone::Muted
         };
@@ -324,7 +315,7 @@ mod tests {
             "2 / 2",
             "Design session",
             "› 第二个[31m",
-            "1 connected",
+            "Idle",
             "Running · 2 queued",
             "98765432",
             "Enter open",
@@ -334,7 +325,7 @@ mod tests {
         for noise in [
             "private_turn_id",
             "9876543210abcdef",
-            "0 connected",
+            "connected",
             "0 queued",
         ] {
             assert!(!text.contains(noise));
