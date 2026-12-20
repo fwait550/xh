@@ -37,7 +37,9 @@ cargo build --release --locked
 | `/` | 显示命令建议。继续输入可过滤，用 ↑ ↓ 选择，Tab 补全，Enter 使用，Esc 收起 |
 | Ctrl+P | 按顺序切到下一个模型，末尾回到第一个。输入 `/model` 并按 Enter 才会打开模型列表 |
 | Shift+Tab | 循环切换当前模型支持的思考等级。输入框上下两条线和底栏等级使用同一种颜色。可用 `/effort` 直接选择 |
-| Ctrl+T 或 `/thinking` | 在当前终端展开或收起服务商返回的思考文本 |
+| Ctrl+T 或 `/thinking` | 一次展开或收起当前视图的所有思考块 |
+| 鼠标左键单击 `Thinking…` 或展开的思考内容 | 只切换这一段的显示状态 |
+| `/resume` | 浏览当前目录的历史会话。按 Tab 切换到全部项目 |
 | Ctrl+O 或 `/tools` | 在当前终端展开或收起工具参数和结果 |
 | Ctrl+X、空输入框按 ↓ 或 `/agents` | 打开代理列表，预览主代理和子代理的工作 |
 | `/stop NAME`、`/close NAME` | 停止指定代理，或关闭并清除该代理的独立历史 |
@@ -49,11 +51,27 @@ cargo build --release --locked
 
 回复、思考和工具按实际发生的顺序穿插显示。展开状态、草稿和滚动位置只属于当前终端。思考文本取决于服务商是否返回 `reasoning_content`。思考文本、工具参数及结果只在活动会话内存中保留有限预览，最多 512 KiB。服务释放空闲会话或重启后，仍能查看工具名和状态，无法再展开原始内容。
 
+### 查找、切换和删除会话
+
+在对话中输入 `/resume`，或在终端运行 `xh resume`。两者使用同一个列表。前者默认显示当前会话所在目录的会话，后者使用启动命令时的目录。按 Tab 在当前目录和全部项目之间切换。没有目录信息的旧会话可在全部项目中找到。`xh resume ID` 和 `xh attach ID` 仍可直接进入指定会话。
+
+- 列表按最近活动排序。未命名的会话使用第一条消息作为摘要。`[current]` 表示当前会话，`Running`、`queued`、`Idle` 和 `connected` 会随任务及连接变化自动更新。
+- 输入标题、摘要或 ID 可搜索，全部项目视图还可以按路径搜索。按 ↑ ↓ 移动，Enter 打开，Esc 取消。切换只影响本终端，原来的任务继续运行。新会话沿用创建时的目录和工具权限。
+- 搜索框有文字时，Backspace 删除一个字符，Ctrl+U 清空搜索。搜索框为空时，Backspace 显示删除确认。按 Esc 取消，按 Enter 永久删除所选会话及其分支和子代理历史。项目文件不受影响。当前会话、仍有客户端连接的会话和有未完成任务的会话都不能删除。
+
+`xh sessions --json` 和 `xh resume --json` 返回全部会话的快照。`directory` 为已知的项目路径，即使会话关闭了工具也会记录创建目录。仅记录目录不会授予文件访问权限。
+
+### 对话布局和上下文
+
+在 `~/.xh/settings.json` 顶层设置 `"padding": 2` 控制对话和输入区每侧留出的字符数，默认值为 2。设为 0 可以贴边显示。新开的终端读取该设置，窄屏会自动减少留白。思考块上下各留一行，连续工具调用之间留一行。常见 Markdown 管道表格支持列对齐和中文换行。窗口过窄时保留原始文本，代码围栏内的表格按代码显示。
+
+底栏右侧显示最近一次模型请求的 token 用量、当前模型的上下文窗口及占比，例如 `2,500 / 10,000 (25%)`。用量来自服务商返回的 `usage`，各轮请求独立计算。主代理和子代理分别显示。服务商未返回计数或切换模型后尚未收到新数据时，用 `—` 表示未知。没有窗口信息或终端空间不足时隐藏此项。Magpie 从模型目录读取 `context_window`。直连服务可在 `provider` 内设置该字段，单位为 token。模型窗口与下文的会话历史发送上限分别生效。
+
 ### 查看子代理
 
 按 Ctrl+X，或在空输入框按 ↓。列表中 `main` 是主代理，下面按名称显示子代理、运行状态、等待消息数和角色。用 ↑ ↓ 预览任务、回复和工具调用。输入名称或角色可以过滤列表。按 Enter 留在所选对话，按 Esc 清除搜索后再按一次返回原对话。没有搜索词时按一次 Esc 即可返回。
 
-切换视图只影响当前终端，每个代理都保留独立草稿。在子代理视图发送普通消息相当于 `/agent NAME 消息`，新消息会进入会话队列。子代理固定使用 DeepSeek Flash 的 `persistent` 等级。切回 `main` 后可以调整主模型和思考等级。
+主对话显示委派和汇报。子代理内部的工具步骤、参数和结果只在其工作视图中展示。切换视图只影响当前终端，每个代理都保留独立草稿。在子代理视图发送普通消息相当于 `/agent NAME 消息`，新消息会进入会话队列。子代理固定使用 DeepSeek Flash 的 `persistent` 等级。切回 `main` 后可以调整主模型和思考等级。
 
 ### 从会话树继续
 
@@ -77,7 +95,8 @@ cargo build --release --locked
     "source": "fx",
     "model": "group/deepseek-flash"
   },
-  "tools": "read"
+  "tools": "read",
+  "padding": 2
 }
 ```
 
@@ -243,6 +262,11 @@ python3 -B tests/files.py target/release/xh
 python3 -B tests/timeline.py target/release/xh
 python3 -B tests/views.py target/release/xh
 python3 -B tests/tree.py target/release/xh
+python3 -B tests/session_list.py target/release/xh
+python3 -B tests/resume.py target/release/xh
+python3 -B tests/layout.py target/release/xh
+python3 -B tests/markdown.py target/release/xh
+python3 -B tests/context.py target/release/xh
 ```
 
-这些测试使用临时目录和本地模拟网关，覆盖模型流式响应、工具顺序、图片读取、并行委派、代理视图、会话树、MCP、断流和跨终端取消。测试不会调用真实模型。
+这些测试使用临时目录和本地模拟网关，覆盖模型流式响应、工具顺序、图片读取、并行委派、代理视图、会话切换和删除、会话树、Markdown 表格、思考块单击、上下文统计、MCP、断流和跨终端取消。测试不会调用真实模型。
