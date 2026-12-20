@@ -1,3 +1,5 @@
+pub mod protocol;
+
 use clap::{CommandFactory, Parser};
 
 #[derive(Parser)]

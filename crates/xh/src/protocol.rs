@@ -1,0 +1,344 @@
+//! Shared by the service, the terminal and the line-oriented CLI.
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+pub const MAX_PROMPT_BYTES: usize = 8192;
+// Large enough to always include the running turn and the entire queue.
+pub const MAX_TURNS: usize = 64;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Interrupted,
+}
+
+impl Status {
+    pub fn is_finished(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled | Self::Interrupted)
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    pub id: String,
+    pub prompt: String,
+    pub output: String,
+    pub status: Status,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    pub id: String,
+    pub title: String,
+    pub seq: u64,
+    pub running: Option<String>,
+    pub queued: usize,
+    pub connected: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub id: String,
+    pub title: String,
+    pub seq: u64,
+    pub turns: Vec<Turn>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: u64,
+    #[serde(flatten)]
+    pub change: Change,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Change {
+    Queued { id: String, prompt: String },
+    Started { id: String },
+    Delta { id: String, text: String },
+    Finished { id: String, status: Status },
+}
+
+impl Snapshot {
+    pub fn running(&self) -> Option<&Turn> {
+        self.turns.iter().find(|t| t.status == Status::Running)
+    }
+
+    fn turn_mut(&mut self, id: &str) -> Result<&mut Turn> {
+        self.turns
+            .iter_mut()
+            .find(|t| t.id == id)
+            .context("unknown turn")
+    }
+
+    pub fn apply(&mut self, event: &Event) -> Result<()> {
+        ensure!(
+            self.seq.checked_add(1) == Some(event.seq),
+            "event gap after {}",
+            self.seq
+        );
+        match &event.change {
+            Change::Queued { id, prompt } => {
+                ensure!(!self.turns.iter().any(|t| &t.id == id), "duplicate turn");
+                if self.turns.len() == MAX_TURNS {
+                    ensure!(self.turns[0].status.is_finished(), "session window full");
+                    self.turns.remove(0);
+                }
+                self.turns.push(Turn {
+                    id: id.clone(),
+                    prompt: prompt.clone(),
+                    output: String::new(),
+                    status: Status::Queued,
+                });
+            }
+            Change::Started { id } => {
+                ensure!(self.running().is_none(), "a turn is already running");
+                let first = self
+                    .turns
+                    .iter_mut()
+                    .find(|t| t.status == Status::Queued)
+                    .context("no queued turn")?;
+                ensure!(&first.id == id, "turn is out of order");
+                first.status = Status::Running;
+            }
+            Change::Delta { id, text } => {
+                let turn = self.turn_mut(id)?;
+                ensure!(turn.status == Status::Running, "output for inactive turn");
+                turn.output.push_str(text);
+            }
+            Change::Finished { id, status } => {
+                let turn = self.turn_mut(id)?;
+                ensure!(
+                    status.is_finished()
+                        && (turn.status == Status::Running
+                            || (turn.status == Status::Queued && *status == Status::Cancelled)),
+                    "invalid completion"
+                );
+                turn.status = *status;
+            }
+        }
+        self.seq = event.seq;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Status,
+    Stop,
+    Create {
+        session: String,
+        title: String,
+    },
+    List,
+    History {
+        session: String,
+        before: Option<String>,
+    },
+    Get {
+        session: String,
+        id: String,
+    },
+    Submit {
+        session: String,
+        id: String,
+        prompt: String,
+    },
+    Cancel {
+        session: String,
+        id: String,
+    },
+    Watch {
+        session: String,
+        after: Option<u64>,
+    },
+}
+
+pub fn validate_id(id: &str) -> Result<()> {
+    ensure!(
+        (1..=64).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "IDs must contain 1 to 64 ASCII letters, digits, '-' or '_'"
+    );
+    Ok(())
+}
+
+pub fn validate_prompt(prompt: &str) -> Result<()> {
+    ensure!(!prompt.trim().is_empty(), "prompt cannot be empty");
+    ensure!(
+        prompt.len() <= MAX_PROMPT_BYTES,
+        "prompt exceeds {MAX_PROMPT_BYTES} bytes"
+    );
+    Ok(())
+}
+
+impl Request {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Status | Self::Stop | Self::List => Ok(()),
+            Self::Create { session, title } => {
+                ensure!(
+                    !title.trim().is_empty()
+                        && title.len() <= 256
+                        && !title.chars().any(char::is_control),
+                    "title must be one line of 1 to 256 bytes"
+                );
+                validate_id(session)
+            }
+            Self::History { session, before } => {
+                if let Some(cursor) = before {
+                    validate_id(cursor)?;
+                }
+                validate_id(session)
+            }
+            Self::Watch { session, .. } => validate_id(session),
+            Self::Get { session, id }
+            | Self::Cancel { session, id }
+            | Self::Submit { session, id, .. } => {
+                if let Self::Submit { prompt, .. } = self {
+                    validate_prompt(prompt)?;
+                }
+                validate_id(session)?;
+                validate_id(id)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Reply {
+    Server {
+        running: bool,
+        pid: Option<u32>,
+        connected: usize,
+        busy: usize,
+    },
+    Created {
+        session: String,
+    },
+    Sessions {
+        sessions: Vec<Summary>,
+    },
+    History {
+        session: String,
+        turns: Vec<Turn>,
+    },
+    Turn {
+        session: String,
+        turn: Turn,
+    },
+    Snapshot {
+        session: Snapshot,
+    },
+    Event {
+        session: String,
+        event: Event,
+    },
+    Ready {
+        session: String,
+        seq: u64,
+        connected: usize,
+    },
+    Presence {
+        session: String,
+        connected: usize,
+    },
+    Closing,
+    Error {
+        message: String,
+    },
+}
+
+impl Reply {
+    pub fn stopped() -> Self {
+        Self::Server {
+            running: false,
+            pid: None,
+            connected: 0,
+            busy: 0,
+        }
+    }
+}
+
+/// Preserve data on the wire. Never write user or model escape sequences to a terminal.
+pub fn safe_text(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_transitions_leave_snapshot_unchanged() {
+        let mut model = Snapshot {
+            id: "s".into(),
+            title: "test".into(),
+            seq: 0,
+            turns: vec![],
+        };
+        let first = Event {
+            seq: 1,
+            change: Change::Queued {
+                id: "a".into(),
+                prompt: "你好".into(),
+            },
+        };
+        model.apply(&first).unwrap();
+        let expected = model.clone();
+        assert!(model.apply(&first).is_err());
+        assert!(
+            model
+                .apply(&Event {
+                    seq: 3,
+                    change: Change::Started { id: "a".into() }
+                })
+                .is_err()
+        );
+        assert!(
+            model
+                .apply(&Event {
+                    seq: 2,
+                    change: Change::Delta {
+                        id: "a".into(),
+                        text: "early".into()
+                    }
+                })
+                .is_err()
+        );
+        assert_eq!(model, expected);
+    }
+
+    #[test]
+    fn display_replaces_terminal_controls() {
+        assert_eq!(safe_text("a\x1b[2J\r\u{9b}\n中"), "a�[2J��\n中");
+    }
+}
