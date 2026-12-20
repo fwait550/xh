@@ -1,3 +1,4 @@
+mod client;
 mod protocol;
 mod server;
 mod session;
@@ -22,7 +23,7 @@ use uuid::Uuid;
     after_help = "Set XH_HOME to an absolute private directory to isolate another profile."
 )]
 struct Cli {
-    /// Print JSON.
+    /// Print JSON. Watch commands emit one JSON object per line.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -35,6 +36,15 @@ enum Command {
     New {
         #[arg(long, default_value = "New session")]
         title: String,
+    },
+    /// List saved sessions, or attach to a specific ID.
+    Resume { session: Option<String> },
+    /// Join a session. With --json, follow events without taking input.
+    Attach {
+        session: String,
+        /// Replay changes after this sequence. An expired cursor gets a snapshot.
+        #[arg(long, requires = "json")]
+        after: Option<u64>,
     },
     /// List sessions, including live connections and queued work.
     Sessions,
@@ -150,6 +160,15 @@ async fn execute(cli: Cli, profile: Profile) -> Result<()> {
         Command::History { session, before } => {
             rpc(&profile, Request::History { session, before }, true).await?
         }
+        Command::Attach { session, after } => {
+            return client::attach(&profile, session, after, json).await;
+        }
+        Command::Resume {
+            session: Some(session),
+        } => {
+            return client::attach(&profile, session, None, json).await;
+        }
+        Command::Resume { session: None } => rpc(&profile, Request::List, true).await?,
     };
     print_reply(&reply, json)
 }
