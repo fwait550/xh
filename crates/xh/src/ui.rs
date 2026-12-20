@@ -88,6 +88,7 @@ impl Terminal {
 #[derive(Debug)]
 struct State {
     editor: Editor,
+    transcript: chat::Transcript,
     scroll_back: usize,
     max_scroll: usize,
     page: usize,
@@ -97,6 +98,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             editor: Editor::default(),
+            transcript: chat::Transcript::default(),
             scroll_back: 0,
             max_scroll: 0,
             page: 1,
@@ -751,7 +753,8 @@ mod tests {
         assert_eq!(state.scroll_back, state.max_scroll);
         assert_eq!(state.handle_event(key(KeyCode::PageUp)), None);
 
-        let small = snapshot(vec![turn("t1", "q", "short", Status::Completed)]);
+        let mut small = snapshot(vec![turn("t1", "q", "short", Status::Completed)]);
+        small.seq = snap.seq + 1;
         state.frame(&small, 2, "", 40, 10);
         assert_eq!(state.scroll_back, 0);
     }
@@ -946,6 +949,41 @@ mod tests {
     }
 
     #[test]
+    fn typing_and_presence_changes_reuse_layout_until_a_revision_or_resize() {
+        let mut state = State::default();
+        let mut snap = snapshot(vec![turn(
+            "a",
+            "first message",
+            "first output",
+            Status::Running,
+        )]);
+        let wide = state.frame(&snap, 1, "", 80, 20);
+        let cached = state.transcript.rows.as_ptr();
+        state.editor.restore("local draft".to_string());
+        let typed = state.frame(&snap, 2, "", 80, 20);
+        assert_eq!(cached, state.transcript.rows.as_ptr());
+        assert!(typed.text().contains("local draft") && typed.text().contains("2 connected"));
+        assert!(wide.text().contains("first output"));
+        snap.turns[0].output.push_str(" continues");
+        snap.seq += 1;
+        let delta = state.frame(&snap, 2, "", 80, 20);
+        assert!(delta.text().contains("first output continues"));
+        let narrow = state.frame(&snap, 2, "", 16, 20);
+        assert_frame_safe(&narrow, 16, 20);
+        assert!(narrow.text().contains("continues"));
+        let restored = state.frame(&snap, 2, "", 80, 20);
+        assert_eq!(delta.lines, restored.lines);
+        snap.id = "different".to_owned();
+        snap.turns.clear();
+        assert!(
+            !state
+                .frame(&snap, 2, "", 80, 20)
+                .text()
+                .contains("first output")
+        );
+    }
+
+    #[test]
     fn scrolling_reveals_older_lines_and_clamps() {
         let turns = (0..5)
             .map(|i| {
@@ -972,6 +1010,7 @@ mod tests {
         assert!(top_text.contains("↑ 9/9"));
 
         let mut newer = snap.clone();
+        newer.seq += 1;
         newer
             .turns
             .push(turn("5", "new task", "new reply", Status::Completed));

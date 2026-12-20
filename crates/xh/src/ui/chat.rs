@@ -5,6 +5,28 @@ use super::{
 };
 use unicode_width::UnicodeWidthStr;
 
+// A session sequence advances on every transcript mutation. Drafts, presence,
+// scroll position and viewport height only affect the visible slice.
+#[derive(Debug, Default)]
+pub(super) struct Transcript {
+    session: String,
+    seq: u64,
+    width: usize,
+    pub(super) rows: Vec<Line>,
+}
+
+impl Transcript {
+    fn layout(&mut self, session: &Snapshot, width: usize) -> &[Line] {
+        if self.width != width || self.seq != session.seq || self.session != session.id {
+            self.width = width;
+            self.seq = session.seq;
+            self.session.clone_from(&session.id);
+            self.rows = transcript_lines(session, width);
+        }
+        &self.rows
+    }
+}
+
 impl State {
     pub(super) fn frame(
         &mut self,
@@ -38,7 +60,7 @@ impl State {
             .clamp(1, MAX_COMPOSER_LINES)
             .min(space.saturating_sub(1).max(1));
         let page = space - composer_h;
-        let body = transcript_lines(session, width);
+        let body = self.transcript.layout(session, width);
         let max_scroll = if page == 0 {
             0
         } else {
@@ -69,7 +91,7 @@ impl State {
             lines.push(Line::new(Tone::Muted, tip));
         } else {
             let start = max_scroll - self.scroll_back;
-            lines.extend(body.into_iter().skip(start).take(page));
+            lines.extend(body.iter().skip(start).take(page).cloned());
         }
         if gap {
             lines.push(Line::default());
