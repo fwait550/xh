@@ -6,6 +6,8 @@ use super::{
 use crate::provider::{AGENT_EFFORT, AGENT_MODEL};
 use unicode_width::UnicodeWidthStr;
 
+pub(super) const JUMP_HINT: &str = " ↓ Jump to latest message · Ctrl+End ";
+
 impl State {
     pub(super) fn frame(
         &mut self,
@@ -26,6 +28,7 @@ impl State {
             turns: vec![],
         };
         self.just_created &= session.turns.is_empty();
+        self.jump_hit = None;
         let session = if self.focus.is_some() {
             self.child.as_ref().unwrap_or(&empty)
         } else {
@@ -75,8 +78,6 @@ impl State {
             self.menu_lines(width, max_menu)
         };
         let body = space - composer_h - menu.len();
-        // Retain a row between the last message and the top rule when space permits.
-        let page = body - usize::from(body >= 6 && !session.turns.is_empty());
         let border = Tone::level(self.display_effort());
         let transcript = if self.focus.is_some() {
             &mut self.child_view
@@ -84,6 +85,15 @@ impl State {
             &mut self.transcript
         };
         let body_height = transcript.layout(session, width);
+        // A compact window borrows one transcript row for the jump control.
+        // PageUp must use this smaller step even on the first jump from the end.
+        let gap = usize::from(body >= 6 && !session.turns.is_empty());
+        let page = body - gap;
+        let step = if gap == 0 && body >= 2 {
+            body - 1
+        } else {
+            page
+        };
         let max_scroll = if page == 0 {
             0
         } else {
@@ -95,7 +105,8 @@ impl State {
                 max_scroll.saturating_sub(self.max_scroll.saturating_sub(self.scroll_back));
         }
         self.max_scroll = max_scroll;
-        self.page = page.max(1);
+        self.page = step.max(1);
+        let page = if self.scroll_back > 0 { step } else { page };
         let start = max_scroll - self.scroll_back;
         let mut lines = transcript.page(start, page, padding);
         if self.just_created && self.focus.is_none() && page >= 3 {
@@ -122,6 +133,24 @@ impl State {
             }
         }
         lines.resize_with(body, Line::default);
+        if page < body && self.scroll_back > 0 && !self.switcher.is_open() {
+            let label = [
+                JUMP_HINT,
+                " ↓ Jump to latest · Ctrl+End ",
+                " ↓ Latest · Ctrl+End ",
+                " ↓ Latest ",
+                "↓",
+            ]
+            .into_iter()
+            .find(|label| label.width() <= width)
+            .unwrap_or("↓");
+            let offset = (width - label.width()) / 2;
+            let mut line = Line::new(Tone::Selected, label);
+            line.inset(offset);
+            let start = padding + offset;
+            self.jump_hit = Some((body - 1, start..start + label.width()));
+            lines[body - 1] = line;
+        }
         if show_status {
             let presence = if connected == 0 {
                 "Connecting…".to_owned()
@@ -167,8 +196,7 @@ impl State {
         }
         let mut spinner = None;
         if has_rules {
-            let (rule, column) =
-                top_rule(width, border, running, queued, self.scroll_back, max_scroll);
+            let (rule, column) = top_rule(width, border, running, queued);
             spinner = column.map(|x| ((padding + x) as u16, lines.len() as u16));
             lines.push(rule);
         }
@@ -210,15 +238,8 @@ impl State {
     }
 }
 
-fn top_rule(
-    width: usize,
-    border: Tone,
-    running: bool,
-    queued: usize,
-    scroll: usize,
-    max_scroll: usize,
-) -> (Line, Option<usize>) {
-    if !running && queued == 0 && scroll == 0 {
+fn top_rule(width: usize, border: Tone, running: bool, queued: usize) -> (Line, Option<usize>) {
+    if !running && queued == 0 {
         return (Line::new(border, "─".repeat(width)), None);
     }
     let mut line = Line::default();
@@ -236,18 +257,11 @@ fn top_rule(
         line.push(Tone::Warning, SPINNER[0]);
         line.push(Tone::Warning, " Working");
     }
-    let mut detail = Vec::new();
-    if queued != 0 {
-        detail.push(format!("{queued} queued"));
-    }
-    if scroll != 0 {
-        detail.push(format!("↑ {scroll}/{max_scroll}"));
-    }
-    if !detail.is_empty() && width >= line.width() + 10 {
+    if queued != 0 && width >= line.width() + 10 {
         line.push(border, if running { " · " } else { "── " });
         line.push(
             Tone::Muted,
-            &truncate_line(&detail.join(" · "), width - line.width() - 2),
+            &truncate_line(&format!("{queued} queued"), width - line.width() - 2),
         );
     }
     if !line.text.is_empty() {

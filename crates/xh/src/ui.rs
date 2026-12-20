@@ -272,6 +272,7 @@ struct State {
     workspace: Option<crate::protocol::Workspace>,
     scroll_back: usize,
     max_scroll: usize,
+    jump_hit: Option<(usize, std::ops::Range<usize>)>,
     page: usize,
 }
 
@@ -304,6 +305,7 @@ impl State {
             workspace: None,
             scroll_back: 0,
             max_scroll: 0,
+            jump_hit: None,
             page: 1,
         }
     }
@@ -351,13 +353,20 @@ impl State {
                 MouseEventKind::Down(crossterm::event::MouseButton::Left)
                     if !self.switcher.is_open() =>
                 {
+                    let (column, row) = (usize::from(mouse.column), usize::from(mouse.row));
+                    if self
+                        .jump_hit
+                        .as_ref()
+                        .is_some_and(|(y, cols)| *y == row && cols.contains(&column))
+                    {
+                        return self.scroll_down(usize::MAX);
+                    }
                     let view = if self.focus.is_some() {
                         &mut self.child_view
                     } else {
                         &mut self.transcript
                     };
-                    view.click(usize::from(mouse.column), usize::from(mouse.row))
-                        .then_some(Action::Redraw)
+                    view.click(column, row).then_some(Action::Redraw)
                 }
                 MouseEventKind::ScrollUp => self.scroll_up(SCROLL_STEP),
                 MouseEventKind::ScrollDown => self.scroll_down(SCROLL_STEP),
@@ -432,6 +441,7 @@ impl State {
         }
         if ctrl && !alt {
             match key.code {
+                KeyCode::End => return self.scroll_down(usize::MAX),
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'t') => {
                     return Some(self.toggle_detail(true));
                 }
@@ -1501,7 +1511,8 @@ mod tests {
         let top = state.frame(&snap, 0, "", 50, 10);
         let top_text = top.text();
         assert!(top_text.contains("prompt 0"));
-        assert!(top_text.contains("↑ 26/26"));
+        assert!(top_text.contains(chat::JUMP_HINT));
+        assert!(!top_text.contains('↑'));
 
         let mut newer = snap.clone();
         newer.seq += 1;
@@ -1513,6 +1524,53 @@ mod tests {
         let mut other = State::default();
         let bottom = other.frame(&newer, 2, "", 50, 10);
         assert!(bottom.text().contains("new reply"));
+    }
+
+    #[test]
+    fn jump_hit_tracks_the_visible_label_and_keeps_menu_and_caret() {
+        let snap = snapshot(vec![turn(
+            "id",
+            "q",
+            &"long answer\n".repeat(50),
+            Status::Completed,
+        )]);
+        for width in [1, 5, 10, 20, 36, 80] {
+            for height in [2, 3, 5, 8, 12, 25] {
+                let mut state = State::default();
+                state.editor.restore("/st".into());
+                state.frame(&snap, 1, "", width, height);
+                state.scroll_up(usize::MAX);
+                let frame = state.frame(&snap, 1, "", width, height);
+                assert_frame_safe(&frame, width, height);
+                if let Some((row, span)) = &state.jump_hit {
+                    assert!(*row < height && !span.is_empty() && span.end <= width);
+                    assert!(frame.lines[*row].text.contains('↓'));
+                }
+                if width == 80 && height >= 12 {
+                    assert!(frame.text().contains(chat::JUMP_HINT));
+                    let (row, span) = state.jump_hit.clone().unwrap();
+                    let outside = Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                        column: span.end as u16,
+                        row: row as u16,
+                        modifiers: KeyModifiers::NONE,
+                    });
+                    assert_eq!(state.handle_event(outside), None);
+                    assert_eq!(
+                        state.handle_event(Event::Key(KeyEvent::new(
+                            KeyCode::End,
+                            KeyModifiers::CONTROL
+                        ))),
+                        Some(Action::Redraw)
+                    );
+                    let bottom = state.frame(&snap, 1, "", width, height);
+                    assert!(!bottom.text().contains(chat::JUMP_HINT));
+                    assert!(bottom.text().contains("/status"));
+                    assert_eq!(state.editor.cursor, 3);
+                    assert_eq!(state.editor.text, "/st");
+                }
+            }
+        }
     }
 
     #[test]
