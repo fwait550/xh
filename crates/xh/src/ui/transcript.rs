@@ -174,6 +174,7 @@ enum Row {
     Prompt,
     Answer(Markdown),
     Note(Tone),
+    Tool(Tone),
     Status(Tone),
 }
 
@@ -229,10 +230,10 @@ impl Block {
                 Part::Step(step) => {
                     let tone = match step.status {
                         ToolStatus::Running => Tone::Accent,
-                        ToolStatus::Done => Tone::Success,
+                        ToolStatus::Done => Tone::Tool,
                         _ => Tone::Warning,
                     };
-                    block.push(&truncate_line(&step.to_string(), inner), Row::Note(tone));
+                    block.push(&truncate_line(&step.to_string(), inner), Row::Tool(tone));
                 }
                 Part::Detail(detail) => match detail.kind {
                     Kind::Thinking => {
@@ -247,17 +248,21 @@ impl Block {
                         last_thought = Some(at);
                     }
                     Kind::Call(_) | Kind::Result(_) => {
-                        let tag = if matches!(detail.kind, Kind::Call(_)) {
-                            "Input"
+                        if matches!(detail.kind, Kind::Call(_)) {
+                            block.wrap(
+                                &format!("Input   {}", detail.text.trim_end_matches('\n')),
+                                inner,
+                                Row::Tool(Tone::ToolDetail),
+                            );
                         } else {
-                            "Result"
-                        };
-                        block.push(&truncate_line(tag, inner), Row::Note(Tone::Code));
-                        block.wrap(
-                            detail.text.trim_end_matches('\n'),
-                            inner,
-                            Row::Note(Tone::Muted),
-                        );
+                            block
+                                .push(&truncate_line("Result", inner), Row::Tool(Tone::ToolDetail));
+                            block.wrap(
+                                detail.text.trim_end_matches('\n'),
+                                inner,
+                                Row::Tool(Tone::ToolResult),
+                            );
+                        }
                     }
                 },
             }
@@ -330,6 +335,13 @@ impl Block {
                     line.push(Tone::Text, "   ");
                 }
                 md.push(&mut line, text, width);
+            }
+            Row::Tool(tone) => {
+                if width >= 8 {
+                    line.push(Tone::ToolResult, "   ");
+                }
+                line.push(tone, text);
+                line.fill(Tone::ToolResult, width);
             }
             Row::Note(tone) => {
                 if width >= 8 {

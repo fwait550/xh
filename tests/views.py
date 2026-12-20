@@ -1,4 +1,5 @@
 """A terminal can follow a named worker without switching another viewer."""
+import re
 import tempfile
 import threading
 from terminal import Terminal
@@ -39,10 +40,17 @@ def check(h):
             v.wait('main-only', MODEL, absent=('worker-history',))
         a.send('/agent reader inspect\r')
         assert started.wait(5)
+        b.send('\x1b[Z')
+        a.wait(' · low')
+        b.wait(' · low')
         a.send('main-draft\x18')
         a.wait('Agents', 'main', 'reader', 'running')
+        before = len(a.seen)
         a.send('\x1b[B')
         a.wait('worker-history', 'inspect', 'read · done', absent=('main-only', 'main-draft'))
+        update = a.seen[before:]
+        code = re.findall(rb'\x1b\[([0-9;]+)mpersistent', update)[-1]
+        assert update.count(b'\x1b[' + code + b'm' + '─'.encode()) >= 2
         a.send('\x1b')
         a.wait('main-draft', 'main-only', absent=('worker-history',))
         a.send('\x18\x1b[B\rworker-draft')
@@ -52,7 +60,7 @@ def check(h):
         a.send('\x10\x1b[Z')
         a.wait('Select main', 'worker-draft', 'persistent')
         b.send('local-draft')
-        b.wait('main-only', 'local-draft', MODEL, 'persistent', absent=('worker-history', 'unique-preview-marker', 'example-2'))
+        b.wait('main-only', 'local-draft', MODEL, ' · low', absent=('worker-history', 'unique-preview-marker', 'example-2'))
         a.send('\x18\x1b[A\r')
         a.wait('› main-draft', 'main-only', absent=('worker-draft',))
         a.send('\x15\x1b[B')

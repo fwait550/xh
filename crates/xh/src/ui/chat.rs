@@ -266,7 +266,7 @@ impl State {
         );
         if level_width != 0 && line.width() + level_width <= width {
             line.push(Tone::Muted, " · ");
-            line.push(Tone::level(self.effort.as_deref()), effort);
+            line.push(Tone::level(self.display_effort()), effort);
         }
         if !menu && let Some(ws) = &self.workspace {
             let name = ws

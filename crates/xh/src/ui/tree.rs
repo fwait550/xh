@@ -43,10 +43,21 @@ impl Tree {
         let mut entries: Vec<_> = nodes
             .into_iter()
             .enumerate()
-            .map(|(index, node)| {
+            .map(|(index, mut node)| {
                 let parent = node.parent.as_ref().and_then(|id| ids.get(id)).copied();
                 ids.insert(node.id.clone(), index);
                 let search = format!("{} {}", node.kind, node.label).to_lowercase();
+                if node.kind == "assistant" {
+                    let mut line = Line::default();
+                    let summary = node
+                        .label
+                        .split_once("```")
+                        .map(|(text, _)| text.trim())
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or(&node.label);
+                    super::markdown::Markdown::default().push(&mut line, summary, usize::MAX);
+                    node.label = line.text;
+                }
                 Entry {
                     node,
                     parent,
