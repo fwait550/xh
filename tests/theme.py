@@ -14,9 +14,15 @@ def render(h, sid, **overrides):
     try:
         v.wait('sample-code', 'Thinking…', 'persistent', 'read item', 'failed', 'check-prompt')
         text = v.screen.text()
+        # Compact successful rows keep the terminal background. Only the
+        # expanded result uses the tool panel color.
+        compact = v.seen
+        v.send('\x0f')
+        v.wait('private body', 'read item', 'failed')
         raw = v.seen
         styles = {token: next(style for style, body in reversed(list(styled_runs(raw))) if token in body)
                   for token in ['sample-code', 'Thinking…', 'persistent', 'check-prompt', '────', 'failed']}
+        assert b'48;2;11;22;34m' not in compact
         v.detach()
         return text, styles, raw
     finally:
@@ -33,7 +39,7 @@ def check(h):
     text, dark, raw = render(h, sid, COLORTERM='truecolor')
     assert dark['check-prompt'] == '48;2;71;83;99', dark
     assert '38;2;143;203;201' in dark['sample-code'] and '38;2;137;153;181' in dark['Thinking…']
-    assert b'48;2;11;22;34m' in raw and b'38;2;154;184;232;' in raw
+    assert b'48;2;11;22;34m' in raw and b'38;2;154;184;232m' in raw
     assert dark['persistent'] != dark['────'] and '38;2;226;141;145' in dark['failed']
     light = render(h, sid, TERM='xterm-direct', COLORFGBG='0;15')[1]
     assert light['check-prompt'].startswith('48;2;') and light['check-prompt'] != dark['check-prompt']

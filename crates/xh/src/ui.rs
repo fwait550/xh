@@ -1,6 +1,7 @@
 mod agents;
 mod chat;
 mod compaction;
+mod highlight;
 mod input;
 mod line;
 mod markdown;
@@ -106,7 +107,13 @@ impl Terminal {
 
     pub(crate) async fn next_action(&mut self) -> Result<Action> {
         loop {
+            let transcript = if self.state.focus.is_some() {
+                &self.state.child_view
+            } else {
+                &self.state.transcript
+            };
             let ticking = self.state.compaction.is_active()
+                || transcript.ticking()
                 || self.state.switcher.is_open()
                     && self.state.roster.iter().any(|agent| agent.running);
             let next = tokio::select! {

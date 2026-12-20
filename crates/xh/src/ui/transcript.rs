@@ -1,12 +1,13 @@
 //! Reflow changed turns only. Store byte offsets for off-screen rows so a
 //! long answer does not allocate padding and styles for the entire history.
+mod activity;
 use super::markdown::Markdown;
 use super::{Line, Tone, sanitize_inline, truncate_line, wrap_plain};
 use super::{ThinkingDisplay, tool_card::ToolDetails};
 use crate::detail::{Detail, Details, Kind};
-use crate::protocol::{AgentStep, Anchor, Snapshot, Status, ToolStatus, ToolStep, Turn, safe_text};
+use crate::protocol::{Anchor, Snapshot, Status, ToolStatus, ToolStep, Turn, safe_text};
+use activity::{Clock, Item, Target};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Default)]
 pub(super) struct Transcript {
@@ -23,6 +24,7 @@ pub(super) struct Transcript {
     changed: std::collections::HashSet<String>,
     overrides: BTreeMap<String, BTreeSet<Anchor>>,
     tool_overrides: BTreeMap<String, BTreeSet<usize>>,
+    folded: BTreeMap<String, BTreeSet<usize>>,
     viewport: Viewport,
     pub(super) clicked_start: Option<usize>,
 }
@@ -120,14 +122,25 @@ impl Transcript {
             &mut self.expanded
         };
         *visible = !*visible;
+        if *visible {
+            self.folded.clear();
+        }
         *visible
     }
+    pub(super) fn ticking(&self) -> bool {
+        self.width >= 48
+            && self.turns.iter().any(|b| {
+                b.status == Status::Running && b.clocks.values().any(|clock| clock.running())
+            })
+    }
+
     pub(super) fn layout(&mut self, session: &Snapshot, width: usize) -> usize {
         if self.width != width || self.session != session.id {
             self.width = width;
             if self.session != session.id {
                 self.overrides.clear();
                 self.tool_overrides.clear();
+                self.folded.clear();
             }
             self.session.clone_from(&session.id);
             self.turns.clear();
@@ -147,6 +160,8 @@ impl Transcript {
         self.overrides
             .retain(|id, _| session.turns.iter().any(|turn| &turn.id == id));
         self.tool_overrides
+            .retain(|id, _| session.turns.iter().any(|turn| &turn.id == id));
+        self.folded
             .retain(|id, _| session.turns.iter().any(|turn| &turn.id == id));
         self.height = 2; // The version and one blank line scroll with the turns.
         for (index, turn) in session.turns.iter().enumerate() {
@@ -205,44 +220,15 @@ impl Transcript {
         };
         for block in &self.turns {
             if let Some((_, role)) = block.rows.get(offset) {
-                let preceding = match *role {
-                    Row::Thinking(at) => {
-                        toggle_one(&mut self.overrides, &block.id, at);
-                        block.rows[..offset]
-                            .iter()
-                            .rev()
-                            .take_while(|(_, prior)| {
-                                matches!(*prior, Row::Thinking(previous) if previous == at)
-                            })
-                            .count()
-                    }
-                    Row::Group { index, .. } => {
-                        toggle_one(&mut self.tool_overrides, &block.id, index);
-                        block.rows[..offset]
-                            .iter()
-                            .rev()
-                            .take_while(|(_, prior)| {
-                                matches!(*prior, Row::Group { index: previous, .. } if previous == index)
-                            })
-                            .count()
-                    }
-                    Row::GroupHeader { group, .. } => {
-                        let indices = &block.groups[group];
-                        let set = self.tool_overrides.entry(block.id.clone()).or_default();
-                        let open = !indices
-                            .iter()
-                            .all(|&index| self.expanded ^ set.contains(&index));
-                        for &index in indices {
-                            if open != self.expanded {
-                                set.insert(index);
-                            } else {
-                                set.remove(&index);
-                            }
-                        }
-                        0
-                    }
-                    _ => return false,
+                let Row::Activity { target, .. } = *role else {
+                    return false;
                 };
+                match target {
+                    Target::Thought(at) => toggle_one(&mut self.overrides, &block.id, at),
+                    Target::Tool(index) => toggle_one(&mut self.tool_overrides, &block.id, index),
+                    Target::Group(index) => toggle_one(&mut self.folded, &block.id, index),
+                }
+                let preceding = block.rows[..offset].iter().rev().take_while(|(_,prior)|matches!(*prior,Row::Activity{target:previous,..} if previous==target)).count();
                 // The clicked block may grow taller than the viewport. Its first
                 // row stays at the same transcript offset across this reflow.
                 self.clicked_start = Some(start + row - leading - preceding);
@@ -311,19 +297,11 @@ enum Row {
     Styled {
         runs: (u32, u32),
     },
-    Thinking(Anchor),
     Space,
-    GroupHeader {
-        group: usize,
+    Activity {
+        target: Target,
         runs: (u32, u32),
-    },
-    Group {
-        index: usize,
-        runs: (u32, u32),
-        fill: Tone,
-    },
-    GroupPad {
-        fill: Tone,
+        fill: Option<Tone>,
     },
     Status(Tone),
 }
@@ -338,25 +316,19 @@ struct Block {
     text: String,
     rows: Vec<(u32, Row)>,
     runs: Vec<(u32, Tone)>,
-    groups: Vec<Vec<usize>>,
+    clocks: BTreeMap<usize, Clock>,
 }
 
 enum Part<'a> {
     Step(&'a ToolStep),
-    Thinking(&'a str),
+    Thinking(&'a Detail),
     User(&'a str),
-}
-
-struct GroupTool<'a> {
-    step: &'a ToolStep,
-    details: ToolDetails<'a>,
-    open: bool,
 }
 
 impl Block {
     fn new(turn: &Turn, inner: usize, view: &Transcript) -> Self {
         let details = &view.details;
-        let mut calls: BTreeMap<usize, ToolDetails<'_>> = BTreeMap::new();
+        let mut calls: BTreeMap<usize, (Option<&Detail>, Option<&Detail>)> = BTreeMap::new();
         let mut block = Self {
             id: turn.id.clone(),
             status: turn.status,
@@ -366,7 +338,7 @@ impl Block {
             text: String::new(),
             rows: Vec::new(),
             runs: Vec::new(),
-            groups: Vec::new(),
+            clocks: BTreeMap::new(),
         };
         block.push("", Row::Prompt);
         block.wrap(turn.prompt.trim_end_matches('\n'), inner, Row::Prompt);
@@ -382,89 +354,74 @@ impl Block {
         }
         for detail in details.rows.iter().filter(|d| d.turn == turn.id) {
             match detail.kind {
-                Kind::Call(index) => calls.entry(index).or_default().input = Some(&detail.text),
-                Kind::Result(index) => calls.entry(index).or_default().result = Some(detail),
+                Kind::Call(index) => calls.entry(index).or_default().0 = Some(detail),
+                Kind::Result(index) => calls.entry(index).or_default().1 = Some(detail),
                 Kind::Thinking if view.thinking || !view.hide_label => {
-                    parts.push((detail.at, 0, Part::Thinking(&detail.text)))
+                    parts.push((detail.at, 0, Part::Thinking(detail)))
                 }
                 Kind::Thinking => (),
             }
         }
         parts.sort_by_key(|(at, rank, _)| (*at, *rank));
         let mut start = 0;
-        let mut last_thought = None;
-        let mut pending: Vec<GroupTool<'_>> = Vec::new();
+        let mut pending = Vec::new();
         for (at, _, part) in parts {
             if at.offset > turn.output.len() || !turn.output.is_char_boundary(at.offset) {
                 continue;
             }
             if at.offset > start {
-                block.flush_tools(&mut pending, inner);
+                block.flush_activity(&mut pending, inner, view);
                 block.answer(&turn.output[start..at.offset], inner);
                 start = at.offset;
             }
             match part {
                 Part::User(text) => {
-                    block.flush_tools(&mut pending, inner);
+                    block.flush_activity(&mut pending, inner, view);
                     block.spacer();
                     block.push("", Row::Prompt);
                     block.wrap(text.trim_end_matches('\n'), inner, Row::Prompt);
                     block.push("", Row::Prompt);
-                    last_thought = None;
                 }
                 Part::Step(step) => {
-                    if pending
-                        .first()
-                        .is_some_and(|group| group.step.at.offset != step.at.offset)
-                    {
-                        block.flush_tools(&mut pending, inner);
-                    }
-                    let open = view.expanded
-                        ^ view
-                            .tool_overrides
-                            .get(&turn.id)
-                            .is_some_and(|s| s.contains(&step.index));
-                    pending.push(GroupTool {
+                    let (call, result) = calls.remove(&step.index).unwrap_or_default();
+                    let live = step.status == ToolStatus::Running;
+                    let clock = result
+                        .filter(|r| !matches!(r.preview, Some(crate::detail::Preview::Background)))
+                        .or(call)
+                        .and_then(|detail| Clock::of(detail, live));
+                    pending.push(Item::Tool {
                         step,
-                        details: calls.remove(&step.index).unwrap_or_default(),
-                        open,
+                        details: ToolDetails {
+                            input: call.map(|d| d.text.as_str()),
+                            result,
+                        },
+                        clock,
                     });
-                    last_thought = None;
                 }
-                Part::Thinking(text) => {
-                    if text.trim().is_empty() {
-                        continue;
+                Part::Thinking(detail) => {
+                    let clock = Clock::of(
+                        detail,
+                        turn.status == Status::Running && detail.elapsed_ms.is_none(),
+                    );
+                    if let Some(Item::Thought {
+                        text, clock: prior, ..
+                    }) = pending.last_mut()
+                    {
+                        text.to_mut().push_str(&detail.text);
+                        if let Some(next) = clock {
+                            *prior = Some(prior.map_or(next, |prev| prev.combine(next)));
+                        }
+                    } else if !detail.text.trim().is_empty() {
+                        pending.push(Item::Thought {
+                            at,
+                            text: std::borrow::Cow::Borrowed(&detail.text),
+                            clock,
+                        });
                     }
-                    block.flush_tools(&mut pending, inner);
-                    let continued =
-                        last_thought.is_some_and(|prev: Anchor| prev.offset == at.offset);
-                    let key = last_thought
-                        .filter(|prev| prev.offset == at.offset)
-                        .unwrap_or(at);
-                    let open = view.thinking
-                        ^ view
-                            .overrides
-                            .get(&turn.id)
-                            .is_some_and(|a| a.contains(&key));
-                    if !open && (view.hide_label || continued) {
-                        continue;
-                    }
-                    if continued && matches!(block.rows.last(), Some((_, Row::Space))) {
-                        block.rows.pop();
-                    } else {
-                        block.spacer();
-                    }
-                    if open {
-                        block.wrap(text.trim(), inner, Row::Thinking(key));
-                    } else {
-                        block.push(&truncate_line("Thinking…", inner), Row::Thinking(key));
-                    }
-                    block.spacer();
-                    last_thought = Some(key);
                 }
             }
         }
-        block.flush_tools(&mut pending, inner);
+        block.flush_activity(&mut pending, inner, view);
         block.answer(&turn.output[start..], inner);
         // The viewport and turn separator already provide the final blank row.
         if matches!(block.rows.last(), Some((_, Row::Space))) {
@@ -485,159 +442,11 @@ impl Block {
         }
         block
     }
-    fn flush_tools(&mut self, pending: &mut Vec<GroupTool<'_>>, width: usize) {
-        if pending.is_empty() {
-            return;
-        }
-        self.spacer();
-        let grouped = pending.len() > 1;
-        if grouped {
-            self.push_group_pad(Tone::ToolResult);
-            self.tool_header(pending, width);
-        }
-        for (i, tool) in pending.iter().enumerate() {
-            let last = i + 1 == pending.len();
-            let (branch, cont) = match (grouped, last, width) {
-                (false, _, _) | (_, _, 0) => ("", ""),
-                (_, false, 1) => ("├", "│"),
-                (_, true, 1) => ("└", " "),
-                (_, false, 2..=3) => ("├ ", "│ "),
-                (_, true, 2..=3) => ("└ ", "  "),
-                (_, false, _) => ("├─ ", "│  "),
-                (_, true, _) => ("└─ ", "   "),
-            };
-            self.tool_item(tool, width, branch, cont);
-        }
-        if grouped {
-            self.push_group_pad(Tone::ToolResult);
-        }
-        pending.clear();
-    }
-    fn tool_header(&mut self, tools: &[GroupTool<'_>], width: usize) {
-        let group = self.groups.len();
-        self.groups
-            .push(tools.iter().map(|tool| tool.step.index).collect());
-        let header = truncate_line(&group_summary(tools), width);
-        let mut line = Line::default();
-        if let Some((total, rest)) = header.split_once(" · ") {
-            line.push(Tone::Tool, total);
-            line.push(Tone::ToolDetail, " · ");
-            line.push(Tone::ToolDetail, rest);
-        } else {
-            line.push(Tone::Tool, &header);
-        }
-        self.push_group_header(&line, group);
-    }
-    fn tool_item(&mut self, tool: &GroupTool<'_>, width: usize, branch: &str, cont: &str) {
-        let tone = |preferred: Tone| match tool.step.status {
-            ToolStatus::Done => preferred,
-            ToolStatus::Running => Tone::ToolPending,
-            ToolStatus::Failed | ToolStatus::Stopped => Tone::ToolError,
-        };
-        let fill = tone(Tone::ToolResult);
-        let name = if matches!(tool.step.agent, Some(AgentStep::Delegate)) {
-            "delegate"
-        } else {
-            &tool.step.name
-        };
-        let available = width.saturating_sub(branch.width());
-        let (heading, split) = tool.details.heading(name, tool.step.status, available);
-        let split = split.min(heading.len());
-        let mut title = Line::default();
-        title.push(tone(Tone::ToolDetail), branch);
-        if split > 0 {
-            title.push(tone(Tone::Tool), &heading[..split]);
-            title.push(tone(Tone::ToolDetail), &heading[split..]);
-        } else {
-            title.push(tone(Tone::ToolDetail), &heading);
-        }
-        let single = branch.is_empty();
-        let index = tool.step.index;
-        if single {
-            self.push_group_item(&Line::default(), index, fill);
-        }
-        self.push_group_item(&title, index, fill);
-        let mut push = |part: Line| {
-            let mut line = Line::new(tone(Tone::ToolDetail), cont);
-            line.append(&part);
-            self.push_group_item(&line, index, fill);
-        };
-        if tool.open {
-            if single {
-                push(Line::default());
-            }
-            let wrap = |text: &str| {
-                if available == 0 {
-                    vec![]
-                } else {
-                    wrap_plain(&safe_text(text), available)
-                }
-            };
-            if let Some(input) = tool.details.input {
-                for row in wrap(&format!("Input   {}", input.trim_end_matches('\n'))) {
-                    push(Line::new(tone(Tone::ToolDetail), row));
-                }
-            }
-            if let Some(result) = tool.details.result {
-                if let Some(crate::detail::Preview::Image {
-                    raster: Some(pic),
-                    mime,
-                    ..
-                }) = &result.preview
-                {
-                    let (x, y) = pic.size();
-                    push(Line::new(
-                        tone(Tone::ToolDetail),
-                        truncate_line(&format!("{mime} · {x}×{y}"), available),
-                    ));
-                    let (cols, rows) = pic.fit(available.min(120), 22);
-                    for y in 0..rows {
-                        push(super::pictures::row(pic, cols, rows, y));
-                    }
-                } else {
-                    push(Line::new(
-                        tone(Tone::ToolDetail),
-                        truncate_line("Result", available),
-                    ));
-                    for row in wrap(result.text.trim_end_matches('\n')) {
-                        push(Line::new(fill, row));
-                    }
-                }
-            } else if tool.details.input.is_none() && tool.step.status != ToolStatus::Running {
-                push(Line::new(
-                    fill,
-                    truncate_line("Details unavailable", available),
-                ));
-            }
-        } else {
-            let preview = tool.details.summary(name, tool.step.status);
-            if single && !preview.is_empty() {
-                push(Line::default());
-            }
-            for line in preview {
-                push(Line::new(fill, truncate_line(&line, available)));
-            }
-        }
-        if single {
-            push(Line::default());
-        }
-    }
     fn add_runs(&mut self, line: &Line) -> (u32, u32) {
         let start = self.runs.len() as u32;
         self.runs
             .extend(line.runs().iter().map(|&(end, tone)| (end as u32, tone)));
         (start, self.runs.len() as u32)
-    }
-    fn push_group_header(&mut self, line: &Line, group: usize) {
-        let runs = self.add_runs(line);
-        self.push(&line.text, Row::GroupHeader { group, runs });
-    }
-    fn push_group_item(&mut self, line: &Line, index: usize, fill: Tone) {
-        let runs = self.add_runs(line);
-        self.push(&line.text, Row::Group { index, runs, fill });
-    }
-    fn push_group_pad(&mut self, fill: Tone) {
-        self.push("", Row::GroupPad { fill });
     }
     fn spacer(&mut self) {
         if !matches!(self.rows.last(), Some((_, Row::Space))) {
@@ -660,7 +469,7 @@ impl Block {
         }
         if matches!(
             self.rows.last(),
-            Some((_, Row::Prompt | Row::Group { .. } | Row::GroupPad { .. }))
+            Some((_, Row::Prompt | Row::Activity { .. }))
         ) {
             self.spacer();
         }
@@ -725,16 +534,20 @@ impl Block {
                 }
                 line.push(Tone::Text, &text[previous..]);
             }
-            Row::Thinking(_) => line.push(Tone::Thinking, text),
-            Row::GroupHeader { runs, .. } => {
-                self.apply_group_runs(&mut line, text, runs, Tone::ToolResult);
-                line.fill(Tone::ToolResult, width);
+            Row::Activity { runs, fill, .. } => {
+                self.apply_group_runs(&mut line, text, runs, fill.unwrap_or(Tone::Text));
+                if let Some(tone) = fill {
+                    line.fill(tone, width);
+                }
+                if width >= 48
+                    && let Some(clock) = self.clocks.get(&i)
+                {
+                    let duration = clock.display();
+                    if line.width() + duration.len() + 2 <= width {
+                        line.right(Tone::Muted, &duration, width);
+                    }
+                }
             }
-            Row::Group { runs, fill, .. } => {
-                self.apply_group_runs(&mut line, text, runs, fill);
-                line.fill(fill, width);
-            }
-            Row::GroupPad { fill } => line.fill(fill, width),
             Row::Space => (),
         }
         line
@@ -752,39 +565,12 @@ impl Block {
     }
 }
 
-fn group_summary(tools: &[GroupTool<'_>]) -> String {
-    let mut counts: Vec<(&str, usize)> = Vec::new();
-    for tool in tools {
-        let name = if matches!(tool.step.agent, Some(AgentStep::Delegate)) {
-            "delegate"
-        } else {
-            &tool.step.name
-        };
-        let category = tool.details.category(name);
-        if let Some((_, count)) = counts.iter_mut().find(|(label, _)| *label == category) {
-            *count += 1;
-        } else {
-            counts.push((category, 1));
-        }
-    }
-    counts.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-    let mut summary = format!("{} tools", tools.len());
-    if counts.len() == 1 {
-        summary.push_str(" · ");
-        summary.push_str(counts[0].0);
-    } else {
-        for (label, count) in counts {
-            summary.push_str(&format!(" · {count} {label}"));
-        }
-    }
-    summary
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::Guidance;
     use crate::provider::ThinkingDisplay;
+    use unicode_width::UnicodeWidthStr;
 
     fn step(index: usize, name: &str, offset: usize, seq: u64, status: ToolStatus) -> ToolStep {
         ToolStep {
@@ -841,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn guidance_and_thinking_break_tool_groups() {
+    fn guidance_breaks_a_run_and_thinking_keeps_its_place() {
         let mut guided = Transcript::new(ThinkingDisplay::Collapsed);
         let details = vec![
             call(0, "a.txt"),
@@ -866,7 +652,7 @@ mod tests {
         );
         let lines = screen(&mut guided, &snap, 60);
         let text = lines.join("\n");
-        assert_eq!(text.matches("2 tools · read").count(), 2, "{text}");
+        assert_eq!(text.matches("Read 2 files").count(), 2, "{text}");
         let first = text.find("a.txt").unwrap();
         let steer = text.find("steer").unwrap();
         let second = text.find("c.txt").unwrap();
@@ -890,7 +676,7 @@ mod tests {
         );
         let lines = screen(&mut thought, &snap, 60);
         let text = lines.join("\n");
-        assert_eq!(text.matches("2 tools · read").count(), 2, "{text}");
+        assert_eq!(text.matches("Read 2 files").count(), 2, "{text}");
         let first = text.find("b.txt").unwrap();
         let pause = text.find("Thinking…").unwrap();
         let second = text.find("c.txt").unwrap();
@@ -920,7 +706,7 @@ mod tests {
             vec![],
         );
         let text = screen(&mut view, &snap, 60).join("\n");
-        assert_eq!(text.matches("2 tools · read").count(), 2, "{text}");
+        assert_eq!(text.matches("Read 2 files").count(), 2, "{text}");
         let first = text.find("b.txt").unwrap();
         let answer = text.find("between").unwrap();
         let second = text.find("c.txt").unwrap();

@@ -1,7 +1,8 @@
 //! Compact live summaries. A missing detail never authorizes another file read.
-use super::{sanitize_inline, truncate_line};
+use super::{Line, Tone, sanitize_inline, truncate_line, wrap_plain};
 use crate::detail::{Detail, Preview};
 use crate::protocol::ToolStatus;
+use crate::protocol::safe_text;
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
@@ -122,63 +123,256 @@ impl ToolDetails<'_> {
         (title, split)
     }
 
-    pub fn summary(&self, name: &str, status: ToolStatus) -> Vec<String> {
-        let Some(result) = self.result else {
-            return vec![];
+    pub fn append_summary(&self, title: &mut Line, name: &str, status: ToolStatus, width: usize) {
+        let Some(result) = self.result.filter(|_| status == ToolStatus::Done) else {
+            return;
         };
-        let text = result.text.trim_end();
-        if matches!(result.preview, Some(Preview::Background)) {
-            return vec![];
+        if let Some(Preview::Write {
+            diff: Some(diff), ..
+        }) = &result.preview
+        {
+            let plus = if diff.added == 0 {
+                String::new()
+            } else {
+                format!("+{}", diff.added)
+            };
+            let minus = if diff.removed == 0 {
+                String::new()
+            } else {
+                format!("-{}", diff.removed)
+            };
+            if plus.is_empty() && minus.is_empty() {
+                title.push(
+                    Tone::Muted,
+                    &format!("  {}", truncate_line("No changes", width)),
+                );
+            } else if plus.len() + minus.len() < width {
+                if !plus.is_empty() {
+                    title.push(Tone::Success, &format!("  {plus}"));
+                }
+                if !minus.is_empty() {
+                    title.push(
+                        Tone::Error,
+                        &format!("{}{minus}", if plus.is_empty() { "  " } else { " " }),
+                    );
+                }
+            }
+            return;
         }
-        if name == "shell" {
-            return shell_preview(text);
-        }
-        if status == ToolStatus::Failed {
-            return text.lines().take(3).map(sanitize_inline).collect();
-        }
-        match &result.preview {
+        let text = result.text.trim_end_matches('\n');
+        let mut tone = Tone::Muted;
+        let summary = match &result.preview {
             Some(Preview::Directory) => {
-                let mut entries = text.lines().map(|s| match s.split_once('\t') {
-                    Some((number, file)) if number.parse::<usize>().is_ok() => file,
-                    _ => s,
-                });
-                let mut rows: Vec<_> = entries.by_ref().take(20).map(sanitize_inline).collect();
-                if entries.next().is_some() {
-                    rows.push("…".into());
+                let mut dirs = 0;
+                let mut files = 0;
+                let mut more = false;
+                for line in text.lines() {
+                    if let Some((_, path)) = line.split_once('\t') {
+                        if path.ends_with('/') {
+                            dirs += 1;
+                        } else {
+                            files += 1;
+                        }
+                    } else {
+                        more = true;
+                    }
                 }
-                if rows.is_empty() {
-                    rows.push("No entries in this range".into());
+                let mut parts = Vec::new();
+                if dirs > 0 {
+                    parts.push(format!(
+                        "{dirs} {}",
+                        if dirs == 1 {
+                            "directory"
+                        } else {
+                            "directories"
+                        }
+                    ));
                 }
-                rows
+                if files > 0 {
+                    parts.push(format!(
+                        "{files} {}",
+                        if files == 1 { "file" } else { "files" }
+                    ));
+                }
+                if more {
+                    parts.push("…".into());
+                }
+                if parts.is_empty() {
+                    "No entries in this range".into()
+                } else {
+                    parts.join(", ")
+                }
             }
             Some(Preview::Write {
                 created,
                 lines,
                 bytes,
                 ..
-            }) => {
-                let verb = if *created { "Created" } else { "Updated" };
-                let unit = if *lines == 1 { "line" } else { "lines" };
-                vec![format!("{verb} · {lines} {unit} · {bytes} bytes")]
-            }
+            }) => format!(
+                "{} · {lines} {} · {bytes} bytes",
+                if *created { "Created" } else { "Updated" },
+                if *lines == 1 { "line" } else { "lines" }
+            ),
             Some(Preview::Image {
                 mime,
                 bytes,
                 raster,
             }) => {
-                let dims = raster
+                let dimensions = raster
                     .as_ref()
                     .map(|pic| {
                         let (x, y) = pic.size();
                         format!(" · {x}×{y}")
                     })
                     .unwrap_or_default();
-                vec![format!("{}{dims} · {bytes} bytes", sanitize_inline(mime))]
+                format!("{}{dimensions} · {bytes} bytes", sanitize_inline(mime))
             }
-            Some(Preview::Skill { description }) if !description.is_empty() => {
-                vec![sanitize_inline(description)]
+            Some(Preview::Skill { description }) => sanitize_inline(description),
+            _ if name == "read" && !self.is_skill() => {
+                let count = text.lines().filter(|line| line.contains('\t')).count();
+                let more = if text.ends_with("[more lines available]")
+                    || text.ends_with("[line truncated]")
+                {
+                    "+"
+                } else {
+                    ""
+                };
+                format!(
+                    "{count}{more} {}",
+                    if count == 1 { "line" } else { "lines" }
+                )
             }
-            _ => vec![],
+            _ if name == "shell" => {
+                tone = Tone::Success;
+                let tail = shell_preview(text);
+                tail.into_iter()
+                    .next_back()
+                    .unwrap_or_else(|| "exit 0".into())
+            }
+            _ => String::new(),
+        };
+        if !summary.is_empty() {
+            title.push(tone, &format!("  {}", truncate_line(&summary, width)));
+        }
+    }
+
+    pub fn failure(&self, name: &str) -> Vec<String> {
+        let Some(result) = self.result else {
+            return vec![];
+        };
+        if name == "shell" {
+            return shell_preview(&result.text);
+        }
+        result.text.lines().take(2).map(sanitize_inline).collect()
+    }
+
+    pub fn expanded(
+        &self,
+        name: &str,
+        status: ToolStatus,
+        width: usize,
+        mut push: impl FnMut(Line),
+    ) {
+        let meta = self.result.and_then(|r| r.preview.as_ref());
+        if let Some(Preview::Write {
+            diff: Some(diff), ..
+        }) = meta
+        {
+            for (i, hunk) in diff.hunks.iter().enumerate() {
+                if i > 0 {
+                    push(Line::new(Tone::ToolResult, truncate_line("…", width)));
+                }
+                for line in &hunk.lines {
+                    use crate::detail::EditLineKind::*;
+                    let (sign, tone) = match line.kind {
+                        Added => ("+", Tone::ToolAdded),
+                        Removed => ("-", Tone::ToolRemoved),
+                        Context => (" ", Tone::ToolCode),
+                    };
+                    let no = line.new_line.or(line.old_line).unwrap_or_default();
+                    let text = format!("{sign} {no:>3}  {}", safe_text(&line.text));
+                    for row in wrap_plain(&text, width) {
+                        push(Line::new(tone, row));
+                    }
+                }
+            }
+            if diff.truncated {
+                push(Line::new(
+                    Tone::ToolResult,
+                    truncate_line("… Diff preview truncated", width),
+                ));
+            }
+            if let Some(result) = self.result
+                && diff.hunks.is_empty()
+            {
+                push(Line::new(
+                    Tone::ToolResult,
+                    truncate_line(&result.text, width),
+                ));
+            }
+            return;
+        }
+        let mut lines = |text: &str, tone| {
+            for row in wrap_plain(&safe_text(text.trim_end_matches('\n')), width) {
+                push(Line::new(tone, row));
+            }
+        };
+        if let Some(input) = self.input {
+            lines(&format!("Input   {input}"), Tone::ToolCode);
+        }
+        let Some(result) = self.result else {
+            if status != ToolStatus::Running {
+                lines("Details unavailable", Tone::ToolResult);
+            }
+            return;
+        };
+        if let Some(Preview::Image {
+            raster: Some(pic),
+            mime,
+            ..
+        }) = meta
+        {
+            let (x, y) = pic.size();
+            lines(&format!("{mime} · {x}×{y}"), Tone::ToolResult);
+            let (cols, rows) = pic.fit(width.min(120), 22);
+            for y in 0..rows {
+                push(super::pictures::row(pic, cols, rows, y));
+            }
+            return;
+        }
+        lines("Result", Tone::ToolResult);
+        if name == "read" && status == ToolStatus::Done && meta.is_none() && !self.is_skill() {
+            let args = self
+                .input
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or_default();
+            let path = args["path"].as_str().unwrap_or_default();
+            for source in super::highlight::source_lines(path, &result.text, width) {
+                let mut row = Line::default();
+                let mut start = 0;
+                for &(end, tone) in source.runs() {
+                    let tone = match tone {
+                        Tone::Muted => Tone::ToolResult,
+                        Tone::Success => Tone::ToolAdded,
+                        Tone::Warning => Tone::ToolNumber,
+                        Tone::InlineCode => Tone::ToolType,
+                        Tone::Accent => Tone::ToolKeyword,
+                        _ => Tone::ToolCode,
+                    };
+                    row.push(tone, &source.text[start..end]);
+                    start = end;
+                }
+                push(row);
+            }
+        } else {
+            lines(
+                &result.text,
+                if status == ToolStatus::Failed {
+                    Tone::ToolError
+                } else {
+                    Tone::ToolCode
+                },
+            );
         }
     }
 }
@@ -300,10 +494,9 @@ mod tests {
                 result: Some(&detail),
             };
             assert_eq!(card.heading(tool, ToolStatus::Done, 60).0, expected);
-            assert_eq!(
-                card.summary(tool, ToolStatus::Done),
-                ["Created · 2 lines · 9 bytes"]
-            );
+            let mut line = Line::default();
+            card.append_summary(&mut line, tool, ToolStatus::Done, 100);
+            assert_eq!(line.text.trim(), "Created · 2 lines · 9 bytes");
             assert!(
                 !card
                     .heading(tool, ToolStatus::Done, 60)

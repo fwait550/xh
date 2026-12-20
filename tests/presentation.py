@@ -33,22 +33,22 @@ def check(h):
             view.wait('finished-reply', absent=('Working',))
             text = view.screen.text()
             assert 'read notes.txt:2-4' in text and 'read docs/' in text, text
-            assert 'entry-00' in text and 'entry-19' in text, text
+            assert '22 files' in text and 'entry-00' not in text, text
             assert not any(word in text for word in hidden), text
         click(a, 'notes.txt')
-        a.wait('secret-body-marker', 'Input', 'entry-19', absent=('entry-20', 'line-one'))
+        a.wait('secret-body-marker', 'Input', '22 files', absent=('entry-20', 'line-one'))
         b.send('still-collapsed')
-        b.wait('still-collapsed', 'entry-19', absent=hidden)
+        b.wait('still-collapsed', '22 files', absent=hidden)
         click(a, 'secret-body-marker')
-        a.wait('entry-19', absent=hidden)
-        click(a, 'entry-04')
+        a.wait('22 files', absent=hidden)
+        click(a, 'read docs/')
         a.wait('entry-21', 'Input', absent=('secret-body-marker',))
         a.send('\x0f')
         a.wait('secret-body-marker', 'entry-21')
         click(a, 'docs/')
         a.wait('secret-body-marker', absent=('entry-20',))
         a.send('\x0f')
-        a.wait('entry-19', absent=hidden)
+        a.wait('22 files', absent=hidden)
         a.send('\x14')
         a.wait(PRIVATE, absent=hidden[:-1])
         a.send('/tree\r')
@@ -74,7 +74,7 @@ def check(h):
         view.detach()
     finally:
         view.close()
-    print('PASS: file ranges, directory preview limit, independent folds, viewers, tree and restart')
+    print('PASS: file ranges, compact directory count and expanded entries, independent folds, viewers, tree and restart')
 
 
 def other_tools(h):
@@ -94,11 +94,11 @@ def other_tools(h):
     view = Terminal(h.env, 'attach', sid, size=(66, 96))
     try:
         view.wait('all-finished', 'skill demo', 'demo description', 'read looks-like-list',
-                  'read icon.png', 'image/png', 'edit log', 'Created · 2 lines', 'Updated · 1 line',
+                  'read icon.png', 'image/png', 'edit log', '+2', '+1 -2',
                   'shell seq 101 112', 'exit code: 7', 'failed',
                   absent=('file-looking.txt', 'hide-this', 'replacement', 'private-skill-body', '· done'))
         lines = [s.strip().removeprefix('│  ') for s in view.screen.text().splitlines()]
-        assert '112' in lines and '101' not in lines and 'oops' in lines, lines
+        assert any('seq 101 112  112' in line for line in lines) and '101' not in lines and 'oops' in lines, lines
         click(view, 'seq 101')
         view.wait('stdout:', '101', absent=('hide-this', 'replacement', 'private-skill-body'))
         view.detach()

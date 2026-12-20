@@ -1,4 +1,4 @@
-"""Grouped tool blocks: shared margins, tree rows, per-item folds and details."""
+"""Activity trees preserve chronological rows and per-terminal folds."""
 import json
 import tempfile
 
@@ -38,71 +38,54 @@ def grouped_card(h):
     try:
         view.wait('────')
         view.send('inspect\r')
-        view.wait('finished-reply', '5 tools · 2 read · 2 shell · 1 edit',
-                  'read notes.txt:2-4', 'read docs/', 'entry-00', 'entry-19',
-                  'Created · 2 lines', 'shell seq 101 112', 'failed', 'oops',
-                  absent=('entry-20', 'line-one', 'secret-body-marker', '· done'))
+        view.wait('finished-reply', '▾ Read 1 file', 'List 1 directory', 'Edit 1 file',
+                  'Run 2 commands', '1 failed', 'read notes.txt:2-4', 'read docs/',
+                  '22 files', '+2', 'shell seq 101 112', 'failed', 'oops',
+                  absent=('entry-00', 'line-one', 'secret-body-marker', '· done'))
         raw = [line.rstrip() for line in view.screen.text().splitlines()]
-        find = lambda needle: next(i for i, line in enumerate(raw) if needle in line)
-        header = find('5 tools · 2 read · 2 shell · 1 edit')
-        notes = find('read notes.txt:2-4')
-        docs_row = find('read docs/')
-        assert notes == header + 1 and docs_row == notes + 1, raw
-        assert '├─ read notes.txt:2-4' in raw[notes], raw
-        assert '├─ read docs/' in raw[docs_row], raw
-        assert '│  entry-00' in raw[docs_row + 1], raw
-        assert '│  entry-19' in raw[docs_row + 20], raw
-        assert '│  …' in raw[docs_row + 21], raw
-        edit = docs_row + 22
-        assert '├─ edit log' in raw[edit], raw
-        assert '│  Created · 2 lines' in raw[edit + 1], raw
-        shell = find('shell seq 101 112')
-        assert shell == edit + 2, raw
-        assert any(line.strip().removeprefix('│  ') == '112' for line in raw), raw
-        assert not any(line.strip().removeprefix('│  ') == '101' for line in raw), raw
-        failed = find('└─ shell printf oops')
-        assert 'failed' in raw[failed], raw
-        assert '   exit code: 7' in raw[failed + 1], raw
-        assert '   oops' in raw[failed + 2], raw
-        # One shared block: no blank rows between the header and the last preview.
-        assert all(line.strip() for line in raw[header:failed + 3]), raw
-        assert not raw[header - 1].strip() and not raw[failed + 3].strip(), raw
+        header = next(i for i, line in enumerate(raw) if '▾ Read 1 file' in line)
+        expected = ['├─ Thinking…', '├─ read notes.txt:2-4  3 lines',
+                    '├─ read docs/  22 files', '├─ edit log  +2',
+                    '├─ shell seq 101 112  112', '└─ shell printf oops', '   exit code: 7', '   oops']
+        for i, marker in enumerate(expected, 1):
+            assert marker in raw[header + i], raw
+        assert 'failed' in raw[header + 6], raw
+        assert not raw[header - 1].strip() and not raw[header + len(expected) + 1].strip(), raw
 
-        # A title or preview flips only its own item; expanded detail stays in place.
         click(view, 'read notes.txt')
         view.wait('secret-body-marker', 'Input', '│  Result', absent=('line-one', 'entry-20', 'entry-21'))
         assert any(line.lstrip().startswith('│  Input') for line in view.screen.text().splitlines())
-        click(view, 'entry-04')
-        view.wait('entry-21', 'entry-20', 'secret-body-marker')
         click(view, 'read docs/')
-        view.wait('secret-body-marker', 'entry-19', absent=('entry-20', 'entry-21'))
+        view.wait('entry-21', 'entry-20', 'secret-body-marker')
+        click(view, 'entry-04')
+        view.wait('secret-body-marker', '22 files', absent=('entry-00', 'entry-21'))
+        click(view, '▾ Read 1 file')
+        view.wait('▸ Read 1 file', '1 failed', absent=('secret-body-marker', 'read docs/', 'oops'))
+        click(view, '▸ Read 1 file')
+        view.wait('secret-body-marker', '22 files', absent=('entry-00', 'stdout:'))
         click(view, 'read notes.txt')
-        view.wait('entry-19', absent=('secret-body-marker', 'Input'))
-        click(view, '5 tools ·')
-        view.wait('secret-body-marker', 'entry-21', 'stdout:', 'stderr:')
-        click(view, '5 tools ·')
-        view.wait('entry-19', absent=('secret-body-marker', 'entry-20', 'stdout:', 'stderr:'))
-        click(view, '│  112')
+        view.wait('22 files', absent=('secret-body-marker', 'Input'))
+        click(view, 'shell seq')
         view.wait('stdout:', '│  101', absent=('secret-body-marker', 'entry-20'))
         click(view, '│  101')
-        view.wait('entry-19', absent=('stdout:', '│  101'))
+        view.wait('22 files', absent=('stdout:', '│  101'))
         click(view, '└─ shell printf oops')
         view.wait('stderr:', absent=('secret-body-marker', 'entry-20'))
         click(view, '└─ shell printf oops')
-        view.wait('entry-19', absent=('stderr:',))
+        view.wait('22 files', absent=('stderr:',))
         view.send('\x0f')
         view.wait('secret-body-marker', 'entry-21', 'stdout:', 'stderr:')
         view.send('\x0f')
-        view.wait('entry-19', absent=('secret-body-marker', 'entry-20', 'stdout:', 'stderr:'))
+        view.wait('22 files', absent=('secret-body-marker', 'entry-20', 'stdout:', 'stderr:'))
 
         # Viewer-local folds stay independent.
         other = Terminal(h.env, 'attach', sid, size=(78, 110))
         try:
-            other.wait('finished-reply', 'entry-19', absent=('secret-body-marker',))
+            other.wait('finished-reply', '22 files', absent=('secret-body-marker',))
             click(view, 'read notes.txt')
             view.wait('secret-body-marker')
             other.send('local-draft')
-            other.wait('local-draft', 'finished-reply', 'entry-19', absent=('secret-body-marker',))
+            other.wait('local-draft', 'finished-reply', '22 files', absent=('secret-body-marker',))
             other.send('\x0f')
             other.wait('secret-body-marker', 'entry-21')
             other.detach()
@@ -148,7 +131,7 @@ def single_card_and_long(h):
     h.run('ask', '--session', sid, 'inspect')
     view = Terminal(h.env, 'attach', sid)
     try:
-        view.wait('read long', 'long-done', '2 tools · read')
+        view.wait('read long', 'long-done', '▾ Read 2 files')
         click(view, 'read long')
         view.wait('file-line-000', 'read long', 'Jump to latest')
         view.send('\x1b[1;5F')
@@ -158,7 +141,7 @@ def single_card_and_long(h):
         view.detach()
     finally:
         view.close()
-    print('PASS: single pi card, grouped long detail start/end positioning')
+    print('PASS: compact single row, grouped long detail start/end positioning')
 
 
 def narrow_group(h):
@@ -169,7 +152,7 @@ def narrow_group(h):
     h.run('ask', '--session', sid, 'inspect')
     view = Terminal(h.env, 'attach', sid, size=(50, 24))
     try:
-        view.wait('narrow-done', '中文.txt', 'shell printf', '2 tools')
+        view.wait('narrow-done', '中文.txt', 'shell printf', '▾ 2 tools')
         click(view, 'shell printf')
         view.wait('Input', 'Result', '你好')
         rows = view.screen.text().splitlines()
@@ -232,13 +215,13 @@ def boundaries(h):
     try:
         view.wait('boundaries-done')
         text = view.screen.text()
-        assert text.count('2 tools · read') == 3, text
+        assert text.count('▾ Read 2 files') == 3, text
         ordered(text, 'first-text', 'a.txt', 'b.txt', 'middle-text', 'c.txt', 'd.txt',
                 'Thinking…', 'after-thought', 'e.txt', 'f.txt', 'boundaries-done')
         view.detach()
     finally:
         view.close()
-    print('PASS: text and thinking interrupt consecutive tool groups')
+    print('PASS: assistant prose separates trees while thinking keeps its actual position')
 
 
 def check(h):

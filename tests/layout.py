@@ -95,19 +95,16 @@ def check(h):
 
         thinking = [i for i, line in enumerate(lines) if 'Thinking' in line]
         tools = [i for i, line in enumerate(lines) if 'read ' in line and '.txt' in line]
-        headers = [i for i, line in enumerate(lines) if '2 tools' in line]
+        headers = [i for i, line in enumerate(lines) if '▾ Read 2 files' in line]
         assert len(thinking) == 2 and len(tools) == 2 and len(headers) == 1, (thinking, tools, headers, lines)
-        assert thinking[0] < headers[0] < tools[0] < tools[1] < thinking[1], (thinking, tools, headers, lines)
-        for index in thinking:
-            assert index > 0 and index + 1 < len(lines), (index, lines)
-            assert not lines[index - 1].strip(), (index, lines)
-            assert not lines[index + 1].strip(), (index, lines)
-        # One shared block: header, adjacent tree rows, and one background margin.
-        assert tools[0] == headers[0] + 1 and tools[1] == tools[0] + 1, (headers, tools, lines)
-        assert '2 tools · read' in lines[headers[0]], lines
+        # Both thoughts stay in order in one tree, adjacent to the calls.
+        start = headers[0]
+        assert [*thinking[:1], *tools, thinking[1]] == list(range(start+1, start+5)), lines
+        assert lines[thinking[0]].lstrip().startswith('├─ Thinking…'), lines
         assert lines[tools[0]].lstrip().startswith('├─ read notes.txt'), lines
-        assert lines[tools[1]].lstrip().startswith('└─ read other.txt'), lines
-        assert not lines[headers[0] - 1].strip() and not lines[tools[1] + 1].strip(), lines
+        assert lines[tools[1]].lstrip().startswith('├─ read other.txt'), lines
+        assert lines[thinking[1]].lstrip().startswith('└─ Thinking…'), lines
+        assert not lines[start - 1].strip() and not lines[thinking[1] + 1].strip(), lines
 
         # One click folds one Thinking section; the other stays unchanged.
         click_thinking(view, 0, 'thought-one')
@@ -115,7 +112,7 @@ def check(h):
         assert 'thought-two' not in view.screen.text()
         expanded = view.screen.text().splitlines()
         idx = next(i for i, line in enumerate(expanded) if 'thought-one' in line)
-        assert not expanded[idx - 1].strip() and not expanded[idx + 1].strip()
+        assert '▾ Read 2 files' in expanded[idx - 1] and '├─ read notes.txt' in expanded[idx + 1], expanded
         click_thinking(view, 0, 'thought-one')
         view.wait(absent=('thought-one',))
         assert 'thought-two' not in view.screen.text()

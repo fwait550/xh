@@ -141,6 +141,12 @@ pub(crate) enum Tone {
     Tool,
     ToolDetail,
     ToolResult,
+    ToolCode,
+    ToolKeyword,
+    ToolType,
+    ToolNumber,
+    ToolAdded,
+    ToolRemoved,
     ToolPending,
     ToolError,
     Rule,
@@ -321,13 +327,13 @@ impl Palette {
             Some(color(S::ScrollHintFg, 0xb9cbe5, 0x1e507e)),
             Some(color(S::ScrollHintBg, 0x2b384f, 0xe0ebf7)),
         );
-        set(Tool, "1;36", "1", Some(title), tool);
+        set(Tool, "1;36", "1", Some(title), None);
         set(
             ToolDetail,
             "36",
             "",
             Some(color(S::ToolArgument, 0xb4c5e5, 0x34516c)),
-            tool,
+            None,
         );
         set(
             ToolResult,
@@ -336,6 +342,36 @@ impl Palette {
             Some(color(S::ToolOutput, 0x8295b3, 0x51677a)),
             tool,
         );
+        set(
+            ToolCode,
+            "",
+            "",
+            Some(color(S::Code, 0xc5d6ee, 0x345976)),
+            tool,
+        );
+        set(ToolKeyword, "1;36", "1", Some(accent), tool);
+        set(
+            ToolType,
+            "36",
+            "",
+            Some(color(S::InlineCode, 0x8fcbc9, 0x176561)),
+            tool,
+        );
+        set(
+            ToolNumber,
+            "33",
+            "",
+            Some(color(S::Warning, 0xddb485, 0x8b521d)),
+            tool,
+        );
+        set(
+            ToolAdded,
+            "32",
+            "",
+            Some(color(S::Success, 0x85d4bb, 0x276454)),
+            tool,
+        );
+        set(ToolRemoved, "31", "", Some(error), tool);
         set(
             ToolPending,
             "36",
