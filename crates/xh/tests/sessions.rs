@@ -6,7 +6,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct Profile(tempfile::TempDir);
@@ -151,4 +151,151 @@ fn two_subscribers_share_order_and_resume_exactly_after_a_cursor() {
     assert_eq!(history["turns"][0]["status"], "completed");
     drop(again);
     drop(a);
+}
+
+#[test]
+fn a_failed_start_keeps_the_queue_busy_and_recovers_without_a_viewer() {
+    let profile = Profile::new();
+    let created = profile.run(&["new"]);
+    let id = created["session"].as_str().unwrap();
+    let db = rusqlite::Connection::open(profile.0.path().join("sessions.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_start BEFORE UPDATE OF status ON turns WHEN NEW.status='running'
+                      BEGIN SELECT raise(FAIL, 'injected start failure'); END;",
+    )
+    .unwrap();
+    let mut observer = profile.watch(id, Some(0));
+    assert_eq!(observer.read()["type"], "ready");
+    profile.submit(id, "first", "unattended");
+    assert_eq!(observer.event()["kind"], "queued");
+    // The failed actor drops its stream before the service replaces it.
+    assert_eq!(observer.0.read_line(&mut String::new()).unwrap(), 0);
+    assert_eq!(profile.run(&["server", "status"])["busy"], 1);
+    db.execute_batch("DROP TRIGGER fail_start").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let status: String = db
+            .query_row("SELECT status FROM turns WHERE id='first'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        if status == "completed" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "stuck in {status}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let history = profile.run(&["history", id]);
+    assert_eq!(history["turns"][0]["output"], "unattended");
+}
+
+#[test]
+fn failed_delta_is_interrupted_without_stranding_other_work() {
+    let profile = Profile::new();
+    let created = profile.run(&["new"]);
+    let id = created["session"].as_str().unwrap();
+    // A trigger in this disposable database fails exactly the first job's output.
+    let db = rusqlite::Connection::open(profile.0.path().join("sessions.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_output BEFORE UPDATE OF output ON turns WHEN OLD.id='bad'
+                      BEGIN SELECT raise(FAIL, 'injected write failure'); END;",
+    )
+    .unwrap();
+    let mut view = profile.watch(id, Some(0));
+    assert_eq!(view.read()["type"], "ready");
+    profile.submit(id, "bad", "failed output");
+    profile.submit(id, "next", "safe queue");
+    let mut done = Vec::new();
+    while done.len() < 2 {
+        let event = view.event();
+        if event["kind"] == "finished" {
+            done.push(event);
+        }
+    }
+    assert_eq!(done[0]["status"], "interrupted");
+    assert_eq!(done[1]["status"], "completed");
+    let history = profile.run(&["history", id]);
+    assert_eq!(history["turns"][0]["output"], "");
+    assert_eq!(history["turns"][1]["output"], "safe queue");
+}
+
+#[test]
+fn crash_preserves_partial_output_and_restarts_only_the_queue() {
+    let profile = Profile::new();
+    let mut child = profile
+        .command()
+        .args(["server", "start", "--foreground"])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !profile.0.path().join("xh.sock").exists() {
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let created = profile.run(&["new"]);
+    let id = created["session"].as_str().unwrap();
+    let mut reader = profile.watch(id, Some(0));
+    assert_eq!(reader.read()["type"], "ready");
+    profile.submit(id, "a", "important unfinished work");
+    profile.submit(id, "b", "durable queue");
+    let partial = loop {
+        let event = reader.event();
+        if event["kind"] == "delta" {
+            break event;
+        }
+    };
+    assert!(
+        !profile
+            .command()
+            .args(["server", "stop"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(reader);
+    let status = profile.run(&["server", "start"]);
+    assert!(status["running"].as_bool().unwrap());
+    let mut resumed = profile.watch(id, Some(partial["seq"].as_u64().unwrap()));
+    let mut completed = vec![];
+    while completed.len() < 2 {
+        let frame = resumed.read();
+        if frame["type"] == "ready" {
+            continue;
+        }
+        let event = &frame["event"];
+        assert_ne!(
+            (&event["id"], &event["kind"]),
+            (&json!("a"), &json!("started"))
+        );
+        if event["kind"] == "finished" {
+            completed.push((event["id"].clone(), event["status"].clone()));
+        }
+    }
+    assert_eq!(
+        completed,
+        vec![
+            (json!("a"), json!("interrupted")),
+            (json!("b"), json!("completed"))
+        ]
+    );
+    let history = profile.run(&["history", id]);
+    let rows = history["turns"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows[0]["output"]
+            .as_str()
+            .unwrap()
+            .starts_with(partial["text"].as_str().unwrap())
+    );
+    assert_eq!(rows[1]["output"], "durable queue");
+    assert_eq!(
+        profile.submit(id, "a", "important unfinished work")["turn"]["status"],
+        "interrupted"
+    );
+    assert_eq!(profile.run(&["server", "stop"])["running"], false);
+    assert_eq!(resumed.read()["type"], "closing");
 }
