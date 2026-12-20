@@ -48,7 +48,7 @@ enum Command {
         #[arg(long)]
         detach: bool,
     },
-    /// Choose a saved session, or attach to a specific ID.
+    /// Browse this folder’s sessions (Tab for all projects), or attach by ID.
     Resume { session: Option<String> },
     /// Join a session. With --json, follow events without taking input.
     Attach {
@@ -278,7 +278,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
         Command::New { title, detach } => {
             let session = create(&profile, title, cli.tools).await?;
             if interactive && !detach {
-                return client::interactive(&profile, session).await;
+                return client::interactive(&profile, Some(session)).await;
             }
             Reply::Created { session }
         }
@@ -294,20 +294,10 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
         } => {
             return client::attach(&profile, session, None, interactive, json).await;
         }
-        Command::Resume { session: None } => {
-            let list = rpc(&profile, Request::List, true).await?;
-            if interactive && let Reply::Sessions { sessions } = &list {
-                ensure!(
-                    !sessions.is_empty(),
-                    "no saved sessions yet. Run 'xh new' to start one"
-                );
-                if let Some(id) = ui::pick(sessions).await? {
-                    client::interactive(&profile, id).await?;
-                }
-                return Ok(());
-            }
-            list
+        Command::Resume { session: None } if interactive => {
+            return client::interactive(&profile, None).await;
         }
+        Command::Resume { session: None } => rpc(&profile, Request::List, true).await?,
         Command::Ask {
             session,
             prompt,

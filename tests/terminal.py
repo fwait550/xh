@@ -86,7 +86,7 @@ def check(home):
         session, = run('sessions')['sessions']
         sid = session['id']
         b = terminal('resume')
-        b.wait('Resume session', 'shared-demo', absent=('connected',))
+        b.wait('Resume session', 'Current folder', 'shared-demo', '1 connected')
         b.send('no-such-session')
         b.wait('No matches')
         b.send('\x15SHARED')

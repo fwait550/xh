@@ -1,3 +1,4 @@
+mod resume;
 use crate::{
     new_id,
     protocol::{Change, Reply, Request, Snapshot, Turn, safe_text},
@@ -5,6 +6,7 @@ use crate::{
     ui::{Action, Terminal},
 };
 use anyhow::{Context, Result, bail, ensure};
+use resume::Selection;
 use std::{
     io::{self, Write},
     time::Duration,
@@ -184,7 +186,7 @@ pub(crate) async fn attach(
     json: bool,
 ) -> Result<()> {
     if terminal {
-        return interactive(profile, session).await;
+        return interactive(profile, Some(session)).await;
     }
     let mut rx = watch(profile, &session, after, false);
     while let Some(frame) = rx.recv().await {
@@ -236,16 +238,12 @@ pub(crate) async fn attach(
     Ok(())
 }
 
-fn observe(profile: &Profile, session: &str, name: String) -> mpsc::Receiver<Result<Reply>> {
+fn subscribe(profile: &Profile, request: Request, launch: bool) -> mpsc::Receiver<Result<Reply>> {
     let (tx, rx) = mpsc::channel(1);
     let profile = profile.clone();
-    let request = Request::Observe {
-        session: session.into(),
-        name,
-    };
     tokio::spawn(async move {
         let follow = async {
-            let mut conn = transport::open(&profile, &request, false)
+            let mut conn = transport::open(&profile, &request, launch)
                 .await?
                 .context("service unavailable")?;
             loop {
@@ -260,21 +258,52 @@ fn observe(profile: &Profile, session: &str, name: String) -> mpsc::Receiver<Res
     rx
 }
 
-pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()> {
-    let mut rx = watch(profile, &session, None, true);
-    let Some(frame) = rx.recv().await else {
-        bail!("session closed")
-    };
-    let Reply::Snapshot { session: mut state } = frame? else {
-        bail!("missing initial snapshot")
-    };
+pub(crate) async fn interactive(profile: &Profile, session: Option<String>) -> Result<()> {
     let mut terminal = Terminal::enter()?;
+    let mut attached = if let Some(id) = session {
+        resume::Attached::open(profile, &id).await?
+    } else if let Selection::Open(next) = resume::choose(profile, &mut terminal, None).await? {
+        next
+    } else {
+        return Ok(());
+    };
+    // Keep the request ID with its own session if a submission loses its acknowledgement.
+    let mut retries = std::collections::HashMap::new();
+    let last = loop {
+        let session = attached.state.id.clone();
+        let mut pending = retries.remove(&session);
+        let Some(next) = conversation(profile, &mut terminal, attached, &mut pending).await? else {
+            break session;
+        };
+        if let Some(retry) = pending {
+            retries.insert(session.clone(), retry);
+        }
+        terminal.switch(&session, &next.state.id);
+        attached = next;
+    };
+    drop(terminal);
+    writeln!(
+        io::stdout().lock(),
+        "Detached. Rejoin with xh attach {last}"
+    )?;
+    Ok(())
+}
+
+async fn conversation(
+    profile: &Profile,
+    terminal: &mut Terminal,
+    attached: resume::Attached,
+    pending: &mut Option<(String, String)>,
+) -> Result<Option<resume::Attached>> {
+    let resume::Attached {
+        mut state,
+        mut rx,
+        initial,
+    } = attached;
+    let session = state.id.clone();
     let mut connected = 0;
-    // A snapshot may be followed by replay events after reconnect. Wait for
-    // the authoritative model and presence before drawing the first frame.
-    while connected == 0 {
-        let frame = rx.recv().await.context("session closed before ready")??;
-        apply_frame(&mut state, &mut connected, &mut terminal, frame)?;
+    for frame in initial {
+        apply_frame(&mut state, &mut connected, terminal, frame)?;
     }
     let (catalog_tx, mut catalog_rx) = mpsc::channel(1);
     if let Some(ws) = terminal.workspace().cloned() {
@@ -287,23 +316,29 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
     }
     let mut catalog_pending = true;
     let mut notice = String::new();
-    // A failed acknowledgement keeps the request ID with the draft. Enter
-    // on the same text is idempotent even if the service already accepted it.
-    let mut pending: Option<(String, String)> = None;
     let mut frames = Vec::new();
     let mut focus = None;
     let mut preview = None;
     loop {
         if terminal.focus() != focus {
             focus = terminal.focus();
-            preview = focus.clone().map(|name| observe(profile, &session, name));
+            preview = focus.clone().map(|name| {
+                subscribe(
+                    profile,
+                    Request::Observe {
+                        session: session.clone(),
+                        name,
+                    },
+                    false,
+                )
+            });
         }
         terminal.draw(&state, connected, &notice)?;
         let action = tokio::select! {
             count = rx.recv_many(&mut frames, 32) => {
                 if count == 0 { break; }
                 for frame in frames.drain(..) {
-                    apply_frame(&mut state, &mut connected, &mut terminal, frame?)?;
+                    apply_frame(&mut state, &mut connected, terminal, frame?)?;
                 }
                 continue;
             }
@@ -324,6 +359,12 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
         match action {
             Action::Detach => break,
             Action::Redraw => (),
+            Action::Resume => match resume::choose(profile, terminal, Some(&session)).await {
+                Ok(Selection::Open(next)) => return Ok(Some(next)),
+                Ok(Selection::Exit) => break,
+                Ok(Selection::Cancel) => notice.clear(),
+                Err(error) => notice = error.to_string(),
+            },
             Action::Tree => {
                 match rpc(
                     profile,
@@ -415,7 +456,7 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
                     Ok(_) => notice.clear(),
                     Err(error) => {
                         terminal.restore_draft(prompt.clone());
-                        pending = Some((id, prompt));
+                        *pending = Some((id, prompt));
                         // The CLI needs the request ID for manual retries. The
                         // editor keeps it with the draft, so lead with the cause.
                         notice = error.root_cause().to_string();
@@ -440,12 +481,7 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
             }
         }
     }
-    drop(terminal);
-    writeln!(
-        io::stdout().lock(),
-        "Detached. Rejoin with xh attach {session}"
-    )?;
-    Ok(())
+    Ok(None)
 }
 
 fn apply_frame(

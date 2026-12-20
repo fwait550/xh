@@ -7,6 +7,7 @@ const FIXED_AGENT: &str = "Select main to change models or thinking level";
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keyboard shortcuts"),
     ("/status", "Session, workspace and connections"),
+    ("/resume", "Browse saved sessions"),
     ("/model", "Choose a model · Ctrl+P cycles"),
     ("/effort", "Set thinking level · Shift+Tab cycles"),
     ("/agent", "Send a task to a named agent"),
@@ -266,6 +267,7 @@ impl State {
             "/help" => self.hint(SHORTCUTS),
             "/thinking" => self.toggle_detail(true),
             "/tools" => self.toggle_detail(false),
+            "/resume" => Action::Resume,
             "/status" => {
                 self.show_status = true;
                 Action::Redraw

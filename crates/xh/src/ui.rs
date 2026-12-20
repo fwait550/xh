@@ -8,7 +8,7 @@ mod text;
 mod transcript;
 mod tree;
 
-pub(crate) use picker::pick;
+pub(crate) use picker::{Pick, Picker};
 
 use futures_core::Stream;
 use line::{Line, Palette, Tone};
@@ -42,6 +42,7 @@ const SCROLL_STEP: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Submit(String),
+    Resume,
     Tree,
     Navigate(u64, String),
     Select(crate::protocol::Choice),
@@ -55,6 +56,7 @@ pub(crate) struct Terminal {
     screen: Screen,
     state: State,
     tree: Option<tree::Tree>,
+    saved: std::collections::HashMap<String, Drafts>,
 }
 
 impl Terminal {
@@ -64,6 +66,7 @@ impl Terminal {
             screen,
             state: State::default(),
             tree: None,
+            saved: Default::default(),
         })
     }
 
@@ -103,6 +106,32 @@ impl Terminal {
         }
     }
 
+    pub(crate) fn switch(&mut self, old: &str, new: &str) {
+        // Only local drafts and viewport offsets survive a switch. All model,
+        // catalog, tool, and agent state comes from the destination subscription.
+        let mut state = std::mem::take(&mut self.state);
+        state.drafts.insert(
+            state.focus,
+            (state.editor, state.scroll_back, state.max_scroll),
+        );
+        state
+            .drafts
+            .retain(|_, (editor, back, _)| !editor.text.is_empty() || *back > 0);
+        if !state.drafts.is_empty() {
+            self.saved.insert(old.into(), state.drafts);
+        }
+        if let Some(mut drafts) = self.saved.remove(new) {
+            if let Some((editor, back, max)) = drafts.remove(&None) {
+                self.state.editor = editor;
+                self.state.scroll_back = back;
+                self.state.max_scroll = max;
+            }
+            self.state.drafts = drafts;
+        }
+    }
+    pub(crate) fn forget(&mut self, id: &str) {
+        self.saved.remove(id);
+    }
     pub(crate) fn set_session(
         &mut self,
         model: Option<String>,
@@ -209,6 +238,8 @@ impl Terminal {
     }
 }
 
+type Drafts = std::collections::HashMap<Option<String>, (Editor, usize, usize)>;
+
 #[derive(Debug)]
 struct State {
     editor: Editor,
@@ -216,7 +247,7 @@ struct State {
     switcher: agents::Agents,
     roster: Vec<crate::protocol::AgentInfo>,
     focus: Option<String>,
-    drafts: std::collections::HashMap<Option<String>, (Editor, usize, usize)>,
+    drafts: Drafts,
     child: Option<Snapshot>,
     child_view: transcript::Transcript,
     effort: Option<String>,
