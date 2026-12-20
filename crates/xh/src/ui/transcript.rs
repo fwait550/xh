@@ -39,6 +39,34 @@ impl Transcript {
             self.dirty |= discarded;
         }
     }
+    // Enrich only the local picker. A raw command, a file body and the
+    // provider's tool arguments never belong in the saved tree.
+    pub(super) fn annotate(&self, nodes: &mut [crate::protocol::Node]) {
+        let paths: std::collections::HashMap<_, _> = self
+            .details
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let Kind::Call(index) = row.kind else {
+                    return None;
+                };
+                let args = serde_json::from_str::<serde_json::Value>(&row.text).ok()?;
+                let label = args
+                    .get("path")
+                    .or_else(|| args.get("skill"))
+                    .or_else(|| args.pointer("/agent/name"))?
+                    .as_str()?;
+                Some((format!("{}:t{index}", row.turn), sanitize_inline(label)))
+            })
+            .collect();
+        for node in nodes.iter_mut().filter(|node| node.kind == "tool") {
+            if let Some(path) = paths.get(&node.id) {
+                node.label.push_str("  ");
+                node.label.push_str(path);
+            }
+        }
+    }
+
     pub(super) fn available(&self, thinking: bool) -> bool {
         self.details
             .rows

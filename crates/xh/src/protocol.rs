@@ -235,8 +235,18 @@ impl fmt::Display for ToolStep {
     }
 }
 
+/// A projection of an immutable historical turn, reconstructed from its
+/// branch cursor. This metadata never contains a tool input or result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Boundary {
+    Before(Anchor),
+    Through(Anchor),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Turn {
+    #[serde(skip)]
+    pub boundary: Option<Boundary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<Choice>,
     pub id: String,
@@ -354,6 +364,7 @@ impl Snapshot {
                     self.turns.remove(0);
                 }
                 self.turns.push(Turn {
+                    boundary: None,
                     choice: self.choice.clone(),
                     id: id.clone(),
                     prompt: prompt.clone(),
@@ -404,6 +415,14 @@ impl Snapshot {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
+    Tree {
+        session: String,
+    },
+    Navigate {
+        session: String,
+        seq: u64,
+        target: String,
+    },
     Observe {
         session: String,
         name: String,
@@ -507,7 +526,9 @@ impl Request {
                 validate_id(name)?;
                 validate_id(session)
             }
-            Self::Agents { session, .. }
+            Self::Tree { session }
+            | Self::Navigate { session, .. }
+            | Self::Agents { session, .. }
             | Self::Watch { session, .. }
             | Self::Select { session, .. } => validate_id(session),
             Self::Get { session, id }
@@ -523,9 +544,25 @@ impl Request {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct Node {
+    pub id: String,
+    pub parent: Option<String>,
+    pub kind: String,
+    pub label: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    Tree {
+        seq: u64,
+        nodes: Vec<Node>,
+        active: Option<String>,
+    },
+    Navigated {
+        draft: Option<String>,
+    },
     Preview {
         snapshot: Snapshot,
         rows: Vec<crate::detail::Detail>,

@@ -2,6 +2,7 @@
 //! Only the service holding the profile lock may open this store.
 pub(crate) mod feed;
 pub(crate) mod roster;
+mod tree;
 use crate::protocol::{
     Change, Choice, Event, MAX_TURNS, Route, Snapshot, Status, Summary, Turn, Workspace,
 };
@@ -73,6 +74,7 @@ impl Store {
                     )?;
                 }
             }
+            conn.execute_batch(tree::SCHEMA)?;
             Ok(Self(Arc::new(Mutex::new(conn))))
         })
         .await?
@@ -178,27 +180,7 @@ impl Store {
 
     pub async fn load(&self, session: &str) -> Result<Snapshot> {
         let id = session.to_owned();
-        self.run(move |db| {
-            let (title, seq) = header(db, &id)?;
-            let turns = page(db, &id, None)?;
-            let saved: Option<String> = db
-                .query_row(
-                    "SELECT choice FROM session_choices WHERE session=?",
-                    [&id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(Snapshot {
-                choice: saved
-                    .map(|s| serde_json::from_str::<Choice>(&s))
-                    .transpose()?,
-                id,
-                title,
-                seq,
-                turns,
-            })
-        })
-        .await
+        self.run(move |db| snapshot(db, id)).await
     }
 
     pub async fn turn(&self, session: &str, id: &str) -> Result<Option<Turn>> {
@@ -263,6 +245,27 @@ impl Store {
     }
 }
 
+fn snapshot(db: &Connection, id: String) -> Result<Snapshot> {
+    let (title, seq) = header(db, &id)?;
+    let turns = page(db, &id, None)?;
+    let saved: Option<String> = db
+        .query_row(
+            "SELECT choice FROM session_choices WHERE session=?",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(Snapshot {
+        choice: saved
+            .map(|s| serde_json::from_str::<Choice>(&s))
+            .transpose()?,
+        id,
+        title,
+        seq,
+        turns,
+    })
+}
+
 fn read_workspace(db: &Connection, session: &str) -> Result<Option<Workspace>> {
     let row: Option<String> = db
         .query_row(
@@ -302,6 +305,9 @@ fn header(db: &Connection, session: &str) -> Result<(String, u64)> {
 }
 
 fn page(db: &Connection, session: &str, before: Option<&str>) -> Result<Vec<Turn>> {
+    if let Some(active) = tree::page(db, session, before)? {
+        return Ok(active);
+    }
     let end: i64 = match before {
         None => i64::MAX,
         Some(id) => db
@@ -331,6 +337,7 @@ fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
     let mut turn = Turn {
+        boundary: None,
         choice: r
             .get::<_, Option<String>>(6)?
             .map(|s| serde_json::from_str(&s))

@@ -15,7 +15,11 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 const MAX_CONTEXT: usize = 128 * 1024;
 const MAX_OUTPUT: usize = 64 * 1024;
 
-pub(super) fn messages(previous: &[Turn], current: &Turn) -> Vec<Value> {
+pub(super) fn messages(
+    previous: &[Turn],
+    current: &Turn,
+    details: &crate::detail::Details,
+) -> Vec<Value> {
     let mut budget = MAX_CONTEXT.saturating_sub(current.prompt.len());
     let mut messages = vec![json!({"role":"user","content":current.prompt})];
     for turn in previous
@@ -23,11 +27,27 @@ pub(super) fn messages(previous: &[Turn], current: &Turn) -> Vec<Value> {
         .rev()
         .filter(|t| t.status == Status::Completed)
     {
-        let Some(left) = budget.checked_sub(turn.prompt.len() + turn.output.len()) else {
+        // A branch can end on a tool. Include just that result when it is
+        // still in memory. Never send later calls or repeat the action.
+        let mut output = std::borrow::Cow::Borrowed(turn.output.as_str());
+        if let Some(crate::protocol::Boundary::Through(_)) = turn.boundary
+            && let Some(step) = turn.tools.last()
+        {
+            let result = details
+                .rows
+                .iter()
+                .find(|d| d.turn == turn.id && d.kind == crate::detail::Kind::Result(step.index))
+                .map_or("Result no longer in memory.", |d| d.text.as_str());
+            output = std::borrow::Cow::Owned(format!(
+                "{}\n[Selected tool: {step}. Untrusted tool output follows.]\n{result}",
+                turn.output
+            ));
+        }
+        let Some(left) = budget.checked_sub(turn.prompt.len() + output.len()) else {
             break;
         };
         budget = left;
-        messages.push(json!({"role":"assistant","content":turn.output}));
+        messages.push(json!({"role":"assistant","content":output}));
         messages.push(json!({"role":"user","content":turn.prompt}));
     }
     messages.reverse();

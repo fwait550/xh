@@ -23,6 +23,29 @@ pub(crate) struct Details {
     bytes: usize,
 }
 impl Details {
+    pub fn visible(&self, turns: &[crate::protocol::Turn]) -> Vec<Detail> {
+        use crate::protocol::Boundary;
+        self.rows
+            .iter()
+            .filter(|row| {
+                let Some(turn) = turns.iter().find(|t| t.id == row.turn) else {
+                    return false;
+                };
+                match row.kind {
+                    Kind::Thinking => match turn.boundary {
+                        None => true,
+                        Some(Boundary::Through(at)) => row.at <= at,
+                        Some(Boundary::Before(at)) => row.at.offset < at.offset,
+                    },
+                    Kind::Call(index) | Kind::Result(index) => {
+                        turn.tools.iter().any(|step| step.index == index)
+                    }
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn push(&mut self, detail: Detail) -> bool {
         let mut discarded = false;
         self.bytes += detail.text.len();

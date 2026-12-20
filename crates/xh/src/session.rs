@@ -13,12 +13,13 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 const MAX_QUEUED: usize = 32;
 const LIVE_BUFFER: usize = 64;
 
 pub(crate) struct Subscription {
+    pub reset: watch::Receiver<()>,
     pub choice: Option<Choice>,
     pub snapshot: Option<Snapshot>,
     pub replay: Vec<Event>,
@@ -30,6 +31,7 @@ pub(crate) struct Subscription {
 
 type Answer<T> = oneshot::Sender<Result<T>>;
 enum Command {
+    Navigate(u64, String, Answer<Option<String>>),
     Select(Choice, Answer<()>),
     Submit(String, String, Answer<Turn>),
     Cancel(String, Answer<Turn>),
@@ -65,6 +67,7 @@ impl Session {
         let busy = Arc::new(AtomicBool::new(has_work(&state)));
         let roster = Roster::load(&store, &id).await?;
         let mut actor = Actor {
+            reset: watch::channel(()).0,
             roster: roster.clone(),
             workspace: workspace.clone(),
             route,
@@ -109,6 +112,10 @@ impl Session {
             .context("session stopped before acknowledging the request")?
     }
 
+    pub async fn navigate(&self, seq: u64, target: String) -> Result<Option<String>> {
+        self.call(|reply| Command::Navigate(seq, target, reply))
+            .await
+    }
     pub async fn select(&self, choice: Choice) -> Result<()> {
         self.call(|reply| Command::Select(choice, reply)).await
     }
@@ -145,6 +152,7 @@ impl Session {
 }
 
 struct Actor {
+    reset: watch::Sender<()>,
     roster: Roster,
     workspace: Option<Workspace>,
     provider: Provider,
@@ -175,6 +183,19 @@ impl Actor {
         Ok(())
     }
 
+    async fn navigate(&mut self, seq: u64, target: String) -> Result<Option<String>> {
+        ensure!(
+            !has_work(&self.state),
+            "wait for running and queued tasks before switching branches"
+        );
+        let (state, draft) = self
+            .store
+            .navigate(self.state.id.clone(), seq, target)
+            .await?;
+        self.state = state;
+        self.reset.send_replace(());
+        Ok(draft)
+    }
     async fn select(&mut self, choice: Choice) -> Result<()> {
         self.provider.check(self.route.as_ref())?;
         self.provider.validate_choice(&choice)?;
@@ -246,13 +267,14 @@ impl Actor {
             None => None,
         };
         Ok(Subscription {
+            reset: self.reset.subscribe(),
             choice: self.state.choice.clone(),
             snapshot: replay.is_none().then(|| self.state.clone()),
             replay: replay.unwrap_or_default(),
             seq: self.state.seq,
             events: self.events.subscribe(),
             details: if interactive {
-                self.details.rows.iter().cloned().collect()
+                self.details.visible(&self.state.turns)
             } else {
                 vec![]
             },
@@ -293,6 +315,7 @@ impl Actor {
                     self.roster.clone(),
                     previous,
                     &pending[0],
+                    &self.details,
                 ));
             }
             tokio::select! {
@@ -332,6 +355,7 @@ impl Actor {
                     }
                 }
                 command = rx.recv() => match command {
+                    Some(Command::Navigate(seq,target,reply))=>{let _=reply.send(self.navigate(seq,target).await);}
                     Some(Command::Select(choice,reply))=>{let _=reply.send(self.select(choice).await);}
                     Some(Command::Submit(id, prompt, reply)) => { let _ = reply.send(self.submit(id, prompt).await); }
                     Some(Command::Cancel(id, reply)) => {

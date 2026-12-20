@@ -6,6 +6,7 @@ mod menu;
 mod picker;
 mod text;
 mod transcript;
+mod tree;
 
 pub(crate) use picker::pick;
 
@@ -41,6 +42,8 @@ const SCROLL_STEP: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Submit(String),
+    Tree,
+    Navigate(u64, String),
     Select(crate::protocol::Choice),
     Agents(crate::protocol::AgentOp),
     Cancel,
@@ -51,6 +54,7 @@ pub(crate) enum Action {
 pub(crate) struct Terminal {
     screen: Screen,
     state: State,
+    tree: Option<tree::Tree>,
 }
 
 impl Terminal {
@@ -59,6 +63,7 @@ impl Terminal {
         Ok(Self {
             screen,
             state: State::default(),
+            tree: None,
         })
     }
 
@@ -69,7 +74,11 @@ impl Terminal {
         notice: &str,
     ) -> Result<()> {
         let (width, height) = terminal_size();
-        let frame = self.state.frame(snapshot, connected, notice, width, height);
+        let frame = if let Some(tree) = &mut self.tree {
+            tree.frame(width, height)
+        } else {
+            self.state.frame(snapshot, connected, notice, width, height)
+        };
         self.screen.draw(frame)
     }
 
@@ -78,6 +87,16 @@ impl Terminal {
             let Some(event) = self.screen.next_event().await? else {
                 return Ok(Action::Detach);
             };
+            if let Some(tree) = &mut self.tree {
+                let action = match tree.handle(event) {
+                    None => continue,
+                    Some(tree::Outcome::Redraw) => return Ok(Action::Redraw),
+                    Some(tree::Outcome::Close) => Action::Redraw,
+                    Some(tree::Outcome::Select(seq, target)) => Action::Navigate(seq, target),
+                };
+                self.tree = None;
+                return Ok(action);
+            }
             if let Some(action) = self.state.handle_event(event) {
                 return Ok(action);
             }
@@ -106,6 +125,23 @@ impl Terminal {
         self.state.model = Some(choice.model.clone());
         self.state.effort.clone_from(&choice.effort);
         self.state.menu.reset();
+    }
+    pub(crate) fn open_tree(
+        &mut self,
+        seq: u64,
+        mut nodes: Vec<crate::protocol::Node>,
+        active: Option<String>,
+    ) {
+        self.state.transcript.annotate(&mut nodes);
+        self.tree = Some(tree::Tree::new(seq, nodes, active.as_deref()));
+    }
+    pub(crate) fn navigated(&mut self, draft: Option<String>) {
+        self.state.scroll_back = 0;
+        self.state.menu.reset();
+        if let Some(text) = draft {
+            self.state.editor.restore(text);
+            self.state.menu.dismissed = true;
+        }
     }
     pub(crate) fn focus(&self) -> Option<String> {
         self.state.focus.clone()
@@ -168,6 +204,7 @@ impl Terminal {
 #[derive(Debug)]
 struct State {
     editor: Editor,
+    last_escape: Option<std::time::Instant>,
     switcher: agents::Agents,
     roster: Vec<crate::protocol::AgentInfo>,
     focus: Option<String>,
@@ -189,6 +226,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             editor: Editor::default(),
+            last_escape: None,
             switcher: agents::Agents::default(),
             roster: vec![],
             focus: None,
@@ -252,6 +290,7 @@ impl State {
                 _ => None,
             },
             Event::Paste(text) => {
+                self.last_escape = None;
                 self.switcher.close();
                 self.menu.reset();
                 if self.editor.insert_text(&text) {
@@ -270,6 +309,7 @@ impl State {
         if key.kind == KeyEventKind::Release {
             return None;
         }
+        let last_escape = self.last_escape.take();
         if self.switcher.is_open() {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('d') {
                 return Some(Action::Detach);
@@ -299,6 +339,15 @@ impl State {
             KeyCode::Up if self.move_menu(false) => return Some(Action::Redraw),
             KeyCode::Down if self.move_menu(true) => return Some(Action::Redraw),
             KeyCode::Esc if self.dismiss_menu() => return Some(Action::Redraw),
+            KeyCode::Esc if self.focus.is_none() && self.editor.text.is_empty() => {
+                if last_escape
+                    .is_some_and(|time| time.elapsed() < std::time::Duration::from_millis(500))
+                {
+                    return Some(Action::Tree);
+                }
+                self.last_escape = Some(std::time::Instant::now());
+                return None;
+            }
             KeyCode::Enter if !self.editor.limit_hit => {
                 if let Some(action) = self.accept_menu(true) {
                     return Some(action);
@@ -666,6 +715,7 @@ mod tests {
 
     fn turn(id: &str, prompt: &str, output: &str, status: Status) -> Turn {
         Turn {
+            boundary: None,
             choice: None,
             id: id.to_string(),
             prompt: prompt.to_string(),

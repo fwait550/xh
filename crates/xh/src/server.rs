@@ -165,6 +165,23 @@ impl Hub {
         ensure!(!*self.closing.borrow(), "server is shutting down");
         self.last_active = Instant::now();
         Ok(Response::Single(match req {
+            Request::Tree { session } => {
+                let (seq, nodes, active) = self.store.tree(session).await?;
+                Reply::Tree { seq, nodes, active }
+            }
+            Request::Navigate {
+                session,
+                seq,
+                target,
+            } => {
+                let draft = self
+                    .session(&session)
+                    .await?
+                    .session
+                    .navigate(seq, target)
+                    .await?;
+                Reply::Navigated { draft }
+            }
             Request::Observe { session, name } => {
                 let roster = self.session(&session).await?.session.roster.clone();
                 return Ok(Response::Observe(roster, name));
@@ -381,6 +398,7 @@ impl Viewer {
                     biased;
                     _ = closing.changed() => Reply::Closing,
                     _ = io.read(&mut probe) => return Ok(()),
+                    reset=sub.reset.changed()=>{if reset.is_err(){bail!("session stopped");} break;},
                     result = sub.events.recv() => match result {
                         Ok(event) => Reply::Event { session: self.id.clone(), event },
                         Err(broadcast::error::RecvError::Lagged(_)) => break,

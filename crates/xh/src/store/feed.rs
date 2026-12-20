@@ -16,6 +16,7 @@ pub(crate) struct Feed(watch::Sender<Option<View>>);
 
 fn turn(id: String, prompt: &str, output: &str, status: Status) -> Turn {
     Turn {
+        boundary: None,
         id,
         prompt: prompt.into(),
         output: output.into(),

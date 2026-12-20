@@ -324,6 +324,44 @@ pub(crate) async fn interactive(profile: &Profile, session: String) -> Result<()
         match action {
             Action::Detach => break,
             Action::Redraw => (),
+            Action::Tree => {
+                match rpc(
+                    profile,
+                    Request::Tree {
+                        session: session.clone(),
+                    },
+                    true,
+                )
+                .await
+                {
+                    Ok(Reply::Tree { seq, nodes, active }) => {
+                        terminal.open_tree(seq, nodes, active);
+                        notice.clear();
+                    }
+                    Ok(_) => notice = "Unexpected session tree response".into(),
+                    Err(error) => notice = error.to_string(),
+                }
+            }
+            Action::Navigate(seq, target) => {
+                match rpc(
+                    profile,
+                    Request::Navigate {
+                        session: session.clone(),
+                        seq,
+                        target,
+                    },
+                    true,
+                )
+                .await
+                {
+                    Ok(Reply::Navigated { draft }) => {
+                        terminal.navigated(draft);
+                        notice.clear();
+                    }
+                    Ok(_) => notice = "Unexpected navigation response".into(),
+                    Err(error) => notice = error.to_string(),
+                }
+            }
             Action::Agents(action) => {
                 match rpc(
                     profile,

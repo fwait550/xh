@@ -9,6 +9,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/effort", "Set thinking level · Shift+Tab cycles"),
     ("/agent", "Send a task to a named agent"),
     ("/agents", "Browse agents · Ctrl+X"),
+    ("/tree", "Explore session branches and tools"),
     ("/stop", "Stop an agent and discard queued messages"),
     ("/close", "Close an agent and forget its history"),
     ("/skill", "Use a skill for this task"),
@@ -265,6 +266,8 @@ impl State {
                 AgentOp::Close(arg.to_owned())
             }),
             "/agents" => self.open_agents(),
+            "/tree" if self.focus.is_some() => self.hint("Select main to browse the session tree"),
+            "/tree" => Action::Tree,
             "/skills" | "/effort" | "/model" | "/stop" | "/close" if arg.is_empty() => {
                 let key = match command {
                     "/skills" => "/skill",

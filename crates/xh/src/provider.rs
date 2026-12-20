@@ -295,6 +295,7 @@ impl Provider {
         roster: crate::store::roster::Roster,
         previous: &[Turn],
         current: &Turn,
+        details: &crate::detail::Details,
     ) -> Stream {
         let id = current.id.clone();
         let (tx, rx) = mpsc::channel(8);
@@ -308,7 +309,7 @@ impl Provider {
                     .await;
             })
         } else if let Some(remote) = self.0.clone() {
-            let input = agent::messages(previous, current);
+            let input = agent::messages(previous, current, details);
             let selected = current
                 .choice
                 .as_ref()
