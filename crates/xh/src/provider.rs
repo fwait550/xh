@@ -3,6 +3,7 @@
 mod agent;
 mod chat;
 mod magpie;
+pub(crate) use magpie::{EFFORT as AGENT_EFFORT, MODEL as AGENT_MODEL};
 pub(crate) mod sse;
 mod wire;
 

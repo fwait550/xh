@@ -188,7 +188,10 @@ impl Children {
         let mut synchronous = JoinSet::new();
         let mut responses = Vec::new();
         for (position, call) in batch.into_iter().enumerate() {
-            let step = self.progress.begin("subagent").await?;
+            let step = self
+                .progress
+                .begin("read", Some(super::AgentStep::Delegate))
+                .await?;
             let index = step.index;
             self.progress
                 .detail(crate::detail::Kind::Call(index), &call.arguments)
@@ -264,7 +267,14 @@ impl Remote {
         validate_prompt(task)?;
         let Some(mut ticket) = ticket else {
             return self
-                .delegate(tools, "default", &[], task, progress, index)
+                .delegate(
+                    tools,
+                    "default",
+                    &[],
+                    task,
+                    progress,
+                    &format!("worker-{index}"),
+                )
                 .await;
         };
         if let Some(previous) = ticket.previous.take() {
@@ -277,7 +287,7 @@ impl Remote {
         let result = tokio::select! {
             biased;
             _=ticket.stop.changed()=>return Err(Stopped.into()),
-            answer=self.delegate(tools,&ticket.profile,&history,task,&progress,index)=>answer?,
+            answer=self.delegate(tools,&ticket.profile,&history,task,&progress,&ticket.name)=>answer?,
         };
         history.push((task.into(), result.clone()));
         ticket.save(history).await?;

@@ -123,9 +123,7 @@ impl Run {
                     offset: at.offset,
                     seq: (turn.tools.len() as u64 + 1) * 4,
                 };
-                if let Some((_, name)) = step.name.split_once('/') {
-                    local.name = name.to_owned();
-                }
+                local.agent = None;
                 turn.tools.push(local);
             } else if let Some(s) = turn.tools.iter_mut().find(|s| s.index == step.index) {
                 s.status = step.status;

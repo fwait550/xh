@@ -197,6 +197,14 @@ impl Terminal {
         self.state.workspace.as_ref()
     }
     pub(crate) fn restore_draft(&mut self, text: String) {
+        // The worker prefix is implicit while the worker is focused.
+        let text = if let Some(name) = &self.state.focus
+            && let Some(body) = text.strip_prefix(&format!("/agent {name} "))
+        {
+            body.to_string()
+        } else {
+            text
+        };
         self.state.editor.restore(text);
     }
 }
@@ -366,9 +374,7 @@ impl State {
                 }
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'p') => return Some(self.next_model()),
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') => {
-                    return Some(self.focus.as_ref().map_or(Action::Cancel, |name| {
-                        Action::Agents(crate::protocol::AgentOp::Stop(name.clone()))
-                    }));
+                    return Some(self.cancel_action());
                 }
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') => return Some(Action::Detach),
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'u') => {
@@ -412,8 +418,14 @@ impl State {
         }
     }
 
+    fn cancel_action(&self) -> Action {
+        self.focus.as_ref().map_or(Action::Cancel, |name| {
+            Action::Agents(crate::protocol::AgentOp::Stop(name.clone()))
+        })
+    }
     fn submit(&mut self) -> Option<Action> {
         match self.editor.submit()? {
+            Action::Cancel => Some(self.cancel_action()),
             Action::Submit(text) if text.trim_start().starts_with('/') => {
                 self.menu.reset();
                 Some(self.slash(text))

@@ -3,7 +3,7 @@
 mod children;
 use super::{Output, Remote, chat::Destination, magpie, wire::Call};
 use crate::{
-    protocol::{Status, ToolStatus, ToolStep, Turn, Workspace},
+    protocol::{AgentStep, Status, ToolStatus, ToolStep, Turn, Workspace},
     tools::{ToolOutput, Toolbox},
 };
 use anyhow::{Context, ensure};
@@ -88,9 +88,10 @@ impl Progress {
             .map_err(|_| "Tool step was not committed".to_owned())
     }
 
-    async fn begin(&self, name: &str) -> Result<ToolStep, String> {
+    async fn begin(&self, name: &str, agent: Option<AgentStep>) -> Result<ToolStep, String> {
         let mut next = self.next.lock().await;
         let step = ToolStep {
+            agent,
             at: Default::default(),
             index: *next,
             name: name.into(),
@@ -173,7 +174,7 @@ impl Remote {
                     .skills
                     .get(name)
                     .ok_or("unknown skill, run 'xh skills' and enable tools")?;
-                let step = progress.begin("read").await?;
+                let step = progress.begin("read", None).await?;
                 let body = progress.finish(step, Ok(doc.body.clone())).await?;
                 instructions
                     .get_or_insert_default()
@@ -183,7 +184,7 @@ impl Remote {
                 if name.is_empty() || task.is_empty() {
                     return Err("usage: /agent NAME TASK".into());
                 }
-                let step = progress.begin("subagent").await?;
+                let step = progress.begin("read", Some(AgentStep::Delegate)).await?;
                 progress
                     .detail(
                         crate::detail::Kind::Call(step.index),
@@ -232,7 +233,11 @@ impl Remote {
                     }
                     children.dispatch(&tools, group, &mut history).await?;
                 } else {
-                    history.push(progress.execute(&mut tools, call, "", &mut images).await?);
+                    history.push(
+                        progress
+                            .execute(&mut tools, call, None, &mut images)
+                            .await?,
+                    );
                 }
             }
             attach_images(&mut history, images);
@@ -278,10 +283,15 @@ impl Progress {
         &self,
         tools: &mut Toolbox,
         call: Call,
-        prefix: &str,
+        worker: Option<&str>,
         images: &mut Vec<Value>,
     ) -> Result<Value, String> {
-        let step = self.begin(&format!("{prefix}{}", call.name)).await?;
+        let step = self
+            .begin(
+                &call.name,
+                worker.map(|name| AgentStep::Worker(name.into())),
+            )
+            .await?;
         self.detail(crate::detail::Kind::Call(step.index), &call.arguments)
             .await?;
         let args = serde_json::from_str(&call.arguments).map_err(|_| "Invalid tool arguments")?;
@@ -314,7 +324,7 @@ impl Remote {
         previous: &[(String, String)],
         task: &str,
         progress: &Progress,
-        index: usize,
+        worker: &str,
     ) -> anyhow::Result<String> {
         let role = match name {
             "default" => "Investigate the assigned question and report concise evidence.",
@@ -359,7 +369,7 @@ impl Remote {
             for call in response.calls {
                 ensure!(seen.insert(call.id.clone()), "duplicate subagent call");
                 let msg = progress
-                    .execute(&mut tools, call, &format!("agent{index}/"), &mut images)
+                    .execute(&mut tools, call, Some(worker), &mut images)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 history.push(msg);

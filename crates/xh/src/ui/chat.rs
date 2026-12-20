@@ -3,6 +3,7 @@ use super::{
     Frame, Line, MAX_COMPOSER_LINES, MAX_PROMPT_BYTES, Snapshot, State, Status, Tone, layout_draft,
     sanitize_inline, truncate_line,
 };
+use crate::provider::{AGENT_EFFORT, AGENT_MODEL};
 use unicode_width::UnicodeWidthStr;
 
 impl State {
@@ -64,7 +65,7 @@ impl State {
             self.menu_lines(width, max_menu)
         };
         let page = space - composer_h - menu.len();
-        let border = Tone::level(self.effort.as_deref());
+        let border = Tone::level(self.display_effort());
         let transcript = if self.focus.is_some() {
             &mut self.child_view
         } else {
@@ -235,18 +236,20 @@ fn top_rule(
 }
 
 impl State {
-    fn footer(&self, width: usize, menu: bool) -> Line {
-        if let Some(name) = &self.focus {
-            return Line::new(
-                Tone::Accent,
-                truncate_line(
-                    &format!("  {name} · group/deepseek-flash · persistent"),
-                    width,
-                ),
-            );
+    fn display_effort(&self) -> Option<&str> {
+        if self.focus.is_some() {
+            Some(AGENT_EFFORT)
+        } else {
+            self.effort.as_deref()
         }
-        let label = sanitize_inline(self.model.as_deref().unwrap_or("Simulated"));
-        let effort = self.effort.as_deref().unwrap_or_default();
+    }
+    fn footer(&self, width: usize, menu: bool) -> Line {
+        let label = if let Some(name) = &self.focus {
+            format!("@{} · {AGENT_MODEL}", sanitize_inline(name))
+        } else {
+            sanitize_inline(self.model.as_deref().unwrap_or("Simulated"))
+        };
+        let effort = self.display_effort().unwrap_or_default();
         let level_width = if effort.is_empty() {
             0
         } else {

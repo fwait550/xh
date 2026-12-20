@@ -176,9 +176,18 @@ pub(crate) struct Anchor {
     pub seq: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AgentStep {
+    Delegate,
+    Worker(String),
+}
+
 /// Raw tool inputs and results are not saved with a step.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ToolStep {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentStep>,
     #[serde(default)]
     pub at: Anchor,
     pub index: usize,
@@ -197,6 +206,9 @@ impl ToolStep {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/')),
             "invalid tool step"
         );
+        if let Some(AgentStep::Worker(name)) = &self.agent {
+            validate_id(name)?;
+        }
         if self.status == ToolStatus::Running {
             ensure!(
                 self.index == steps.last().map_or(0, |s| s.index + 1),
@@ -214,7 +226,9 @@ impl ToolStep {
                 .find(|s| s.index == self.index)
                 .context("missing tool start")?;
             ensure!(
-                prior.name == self.name && prior.status == ToolStatus::Running,
+                prior.name == self.name
+                    && prior.agent == self.agent
+                    && prior.status == ToolStatus::Running,
                 "invalid tool completion"
             );
             prior.status = self.status;
@@ -231,7 +245,12 @@ impl fmt::Display for ToolStep {
             ToolStatus::Failed => "failed",
             ToolStatus::Stopped => "stopped",
         };
-        write!(f, "{} · {status}", self.name)
+        write!(f, "{} · {status}", self.name)?;
+        match &self.agent {
+            Some(AgentStep::Delegate) => write!(f, "  ·  delegate"),
+            Some(AgentStep::Worker(name)) => write!(f, "  ·  @{name}"),
+            None => Ok(()),
+        }
     }
 }
 

@@ -431,6 +431,7 @@ mod tests {
         let step = |index, status| Change::Tool {
             id: "a".into(),
             step: ToolStep {
+                agent: None,
                 at: Default::default(),
                 index,
                 name: "read".into(),

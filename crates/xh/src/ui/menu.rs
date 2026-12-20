@@ -2,6 +2,8 @@
 use super::{Action, Line, State, Tone, sanitize_inline, truncate_line};
 use crate::protocol::{AgentOp, Choice, Model};
 
+const FIXED_AGENT: &str = "Select main to change models or thinking level";
+
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keyboard shortcuts"),
     ("/status", "Session, workspace and connections"),
@@ -71,6 +73,7 @@ impl State {
                 .is_some_and(|p| p.eq_ignore_ascii_case(pattern))
         };
         match command {
+            "/model" | "/effort" if self.focus.is_some() => vec![],
             "/model" => self
                 .menu
                 .models
@@ -207,6 +210,9 @@ impl State {
         Some(Action::Redraw)
     }
     pub fn next_model(&mut self) -> Action {
+        if self.focus.is_some() {
+            return self.hint(FIXED_AGENT);
+        }
         if self.menu.models.len() < 2 {
             return self.hint("No other model available");
         }
@@ -230,6 +236,9 @@ impl State {
         })
     }
     pub fn next_level(&mut self) -> Action {
+        if self.focus.is_some() {
+            return self.hint(FIXED_AGENT);
+        }
         let levels = self.levels();
         if levels.len() < 2 {
             return self.hint("No other thinking level available");
@@ -253,6 +262,7 @@ impl State {
         const SHORTCUTS: &str =
             "Ctrl+P model · Shift+Tab level · Ctrl+T thinking · Ctrl+O tools · Ctrl+D detach";
         match command {
+            "/model" | "/effort" if self.focus.is_some() => self.hint(FIXED_AGENT),
             "/help" => self.hint(SHORTCUTS),
             "/thinking" => self.toggle_detail(true),
             "/tools" => self.toggle_detail(false),
