@@ -41,6 +41,21 @@ pub(crate) struct Turn {
     pub prompt: String,
     pub output: String,
     pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Turn {
+    pub fn outcome(&self) -> String {
+        format_outcome(self.status, self.error.as_deref())
+    }
+}
+
+pub fn format_outcome(status: Status, error: Option<&str>) -> String {
+    match error {
+        Some(reason) => format!("{status} · {}", safe_text(reason)),
+        None => status.to_string(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,10 +86,23 @@ pub(crate) struct Event {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Change {
-    Queued { id: String, prompt: String },
-    Started { id: String },
-    Delta { id: String, text: String },
-    Finished { id: String, status: Status },
+    Queued {
+        id: String,
+        prompt: String,
+    },
+    Started {
+        id: String,
+    },
+    Delta {
+        id: String,
+        text: String,
+    },
+    Finished {
+        id: String,
+        status: Status,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 impl Snapshot {
@@ -107,6 +135,7 @@ impl Snapshot {
                     prompt: prompt.clone(),
                     output: String::new(),
                     status: Status::Queued,
+                    error: None,
                 });
             }
             Change::Started { id } => {
@@ -124,7 +153,7 @@ impl Snapshot {
                 ensure!(turn.status == Status::Running, "output for inactive turn");
                 turn.output.push_str(text);
             }
-            Change::Finished { id, status } => {
+            Change::Finished { id, status, error } => {
                 let turn = self.turn_mut(id)?;
                 ensure!(
                     status.is_finished()
@@ -133,6 +162,7 @@ impl Snapshot {
                     "invalid completion"
                 );
                 turn.status = *status;
+                turn.error.clone_from(error);
             }
         }
         self.seq = event.seq;

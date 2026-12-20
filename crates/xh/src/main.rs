@@ -249,17 +249,19 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                 client::wait_for_turn(&profile, &session, &id).await?
             };
             let failed = turn.status != Status::Completed && !detach;
-            let reply = Reply::Turn { session, turn };
-            if !json
-                && !detach
-                && let Reply::Turn { session, turn } = &reply
-            {
+            let summary = || format!("session {session} · turn {} · {}", turn.id, turn.outcome());
+            let failure = failed.then(summary);
+            if !json && !detach {
                 writeln!(io::stdout().lock(), "{}", safe_text(&turn.output))?;
-                eprintln!("session {session} · turn {} · {}", turn.id, turn.status);
+                if !failed {
+                    eprintln!("{}", summary());
+                }
             } else {
-                print_reply(&reply, json)?;
+                print_reply(&Reply::Turn { session, turn }, json)?;
             }
-            ensure!(!failed, "turn did not complete");
+            if let Some(reason) = failure {
+                bail!("{reason}");
+            }
             return Ok(());
         }
         Command::Cancel { session, turn } => {
@@ -326,7 +328,8 @@ fn print_reply(reply: &Reply, json: bool) -> Result<()> {
             Reply::Turn { session, turn } => writeln!(
                 out,
                 "session {session} · turn {} · {}",
-                turn.id, turn.status
+                turn.id,
+                turn.outcome()
             )?,
             Reply::History { turns, .. } => {
                 for t in turns {
@@ -334,7 +337,7 @@ fn print_reply(reply: &Reply, json: bool) -> Result<()> {
                         out,
                         "{} [{}]\n> {}\n{}",
                         t.id,
-                        t.status,
+                        t.outcome(),
                         safe_text(&t.prompt),
                         safe_text(&t.output)
                     )?;

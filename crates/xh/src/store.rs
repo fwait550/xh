@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS turns (
     session TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL,
     ordinal INTEGER NOT NULL, prompt TEXT NOT NULL, output TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK(status IN ('queued','running','completed','cancelled','interrupted')),
-    PRIMARY KEY(session,id), UNIQUE(session,ordinal)
+    error TEXT, PRIMARY KEY(session,id), UNIQUE(session,ordinal)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_running ON turns(session) WHERE status='running';
 CREATE INDEX IF NOT EXISTS queue ON turns(session,ordinal) WHERE status='queued';
@@ -38,6 +38,14 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(path).context("cannot open session database")?;
             conn.execute_batch(SCHEMA)?;
+            // Profiles predating interruption details keep all existing turns.
+            if !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name='error')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                conn.execute("ALTER TABLE turns ADD COLUMN error TEXT", [])?;
+            }
             Ok(Self(Arc::new(Mutex::new(conn))))
         })
         .await?
@@ -133,7 +141,7 @@ impl Store {
         self.run(move |db| {
             Ok(db
                 .query_row(
-                    "SELECT id,prompt,output,status FROM turns WHERE session=?1 AND id=?2",
+                    "SELECT id,prompt,output,status,error FROM turns WHERE session=?1 AND id=?2",
                     params![session, id],
                     read_turn,
                 )
@@ -212,7 +220,7 @@ fn page(db: &Connection, session: &str, before: Option<&str>) -> Result<Vec<Turn
             .optional()?
             .context("unknown history cursor")?,
     };
-    let mut stmt = db.prepare("SELECT id,prompt,output,status FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
+    let mut stmt = db.prepare("SELECT id,prompt,output,status,error FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
     let mut turns: Vec<_> = stmt
         .query_map(params![session, end, MAX_TURNS], read_turn)?
         .collect::<rusqlite::Result<_>>()?;
@@ -234,6 +242,7 @@ fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
         prompt: r.get(1)?,
         output: r.get(2)?,
         status,
+        error: r.get(4)?,
     })
 }
 
@@ -259,10 +268,10 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
             "UPDATE turns SET output=output||?3 WHERE session=?1 AND id=?2 AND status='running'",
             params![session, id, text],
         )?,
-        Change::Finished { id, status } => {
+        Change::Finished { id, status, error } => {
             ensure!(status.is_finished(), "invalid final status");
-            db.execute("UPDATE turns SET status=?3 WHERE session=?1 AND id=?2 AND (status='running' OR (status='queued' AND ?3='cancelled'))",
-                params![session,id,status.to_string()])?
+            db.execute("UPDATE turns SET status=?3,error=?4 WHERE session=?1 AND id=?2 AND (status='running' OR (status='queued' AND ?3='cancelled'))",
+                params![session,id,status.to_string(),error])?
         }
     };
     ensure!(count == 1, "invalid turn transition");
@@ -339,6 +348,7 @@ mod tests {
                     change: Change::Finished {
                         id,
                         status: Status::Cancelled,
+                        error: None,
                     },
                 },
             )

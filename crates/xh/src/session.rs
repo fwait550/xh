@@ -53,7 +53,9 @@ impl Session {
         // The registry grants a single owner. Any running turn predates this
         // owner, whether the daemon crashed or the previous actor failed.
         if let Some(turn) = actor.state.running() {
-            actor.interrupt(turn.id.clone()).await?;
+            actor
+                .interrupt(turn.id.clone(), "Service restarted during this turn")
+                .await?;
         }
         tokio::spawn(async move {
             if let Err(error) = actor.run(rx).await {
@@ -166,6 +168,7 @@ impl Actor {
             self.publish(Change::Finished {
                 id,
                 status: Status::Cancelled,
+                error: None,
             })
             .await?;
             turn.status = Status::Cancelled;
@@ -188,10 +191,11 @@ impl Actor {
         })
     }
 
-    async fn interrupt(&mut self, id: String) -> Result<()> {
+    async fn interrupt(&mut self, id: String, reason: &str) -> Result<()> {
         self.publish(Change::Finished {
             id,
             status: Status::Interrupted,
+            error: Some(reason.to_owned()),
         })
         .await
     }
@@ -216,7 +220,7 @@ impl Actor {
                         Some(text) => Change::Delta { id:id.clone(), text },
                         None => {
                             active = None;
-                            Change::Finished { id:id.clone(), status:Status::Completed }
+                            Change::Finished { id:id.clone(), status:Status::Completed, error:None }
                         }
                     };
                     if let Err(error) = self.publish(change).await {
@@ -224,7 +228,7 @@ impl Actor {
                         // If even the interruption cannot be saved, stop this
                         // actor. Its next owner will recover from the database.
                         eprintln!("session {}: cannot save output: {error}",self.state.id);
-                        self.interrupt(id).await?;
+                        self.interrupt(id,"Could not save the response").await?;
                         active = None;
                     }
                 }
@@ -327,7 +331,8 @@ mod tests {
                         assert_eq!(id, "a");
                         output.push_str(&text);
                     }
-                    Change::Finished { id, status } => {
+                    Change::Finished { id, status, error } => {
+                        assert!(error.is_none());
                         assert_eq!(id, "a");
                         assert_eq!(status, Status::Completed);
                         break;

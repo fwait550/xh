@@ -213,8 +213,15 @@ fn failed_delta_is_interrupted_without_stranding_other_work() {
         }
     }
     assert_eq!(done[0]["status"], "interrupted");
+    assert_eq!(done[0]["error"], "Could not save the response");
     assert_eq!(done[1]["status"], "completed");
+    assert!(done[1].get("error").is_none());
     let history = profile.run(&["history", id]);
+    assert_eq!(history["turns"][0]["error"], done[0]["error"]);
+    assert_eq!(
+        profile.submit(id, "bad", "failed output")["turn"]["error"],
+        done[0]["error"]
+    );
     assert_eq!(history["turns"][0]["output"], "");
     assert_eq!(history["turns"][1]["output"], "safe queue");
 }

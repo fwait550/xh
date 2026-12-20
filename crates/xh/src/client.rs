@@ -175,7 +175,7 @@ pub(crate) async fn attach(
                         writeln!(
                             out,
                             "[{}] > {}\n{}",
-                            turn.status,
+                            turn.outcome(),
                             safe_text(&turn.prompt),
                             safe_text(&turn.output)
                         )?;
@@ -185,7 +185,10 @@ pub(crate) async fn attach(
                     Change::Queued { prompt, .. } => writeln!(out, "\n> {}", safe_text(&prompt))?,
                     Change::Started { id } => writeln!(out, "[{id} running]")?,
                     Change::Delta { text, .. } => write!(out, "{}", safe_text(&text))?,
-                    Change::Finished { id, status } => writeln!(out, "\n[{id} {status}]")?,
+                    Change::Finished { id, status, error } => {
+                        let outcome = crate::protocol::format_outcome(status, error.as_deref());
+                        writeln!(out, "\n[{id} {outcome}]")?;
+                    }
                 },
                 Reply::Ready { connected, .. } | Reply::Presence { connected, .. } => {
                     writeln!(out, "[{connected} connected]")?

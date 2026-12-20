@@ -505,7 +505,17 @@ fn transcript_lines(snapshot: &Snapshot, width: usize) -> Vec<Line> {
             Status::Running | Status::Completed => None,
         };
         if let Some((tone, label)) = label {
-            lines.push(Line::new(tone, truncate_line(label, width)));
+            let mut row = Line::new(tone, truncate_line(label, width));
+            if let Some(reason) = &turn.error {
+                row.push(
+                    tone,
+                    &truncate_line(
+                        &format!(" · {}", sanitize_inline(reason)),
+                        width.saturating_sub(row.width()),
+                    ),
+                );
+            }
+            lines.push(row);
         }
     }
     lines
@@ -544,6 +554,7 @@ mod tests {
             prompt: prompt.to_string(),
             output: output.to_string(),
             status,
+            error: None,
         }
     }
 
