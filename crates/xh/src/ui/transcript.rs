@@ -153,6 +153,7 @@ impl Transcript {
                     || self.changed.contains(&turn.id)
                     || cached.id != turn.id
                     || cached.status != turn.status
+                    || cached.guidance != turn.guidance.len()
                     || cached.bytes != turn.output.len()
                     || cached.tools != turn.tools
                 {
@@ -302,6 +303,7 @@ struct Block {
     status: Status,
     bytes: usize,
     tools: Vec<ToolStep>,
+    guidance: usize,
     text: String,
     rows: Vec<(u32, Row)>,
     runs: Vec<(u32, Tone)>,
@@ -310,6 +312,7 @@ struct Block {
 enum Part<'a> {
     Step(&'a ToolStep),
     Thinking(&'a str),
+    User(&'a str),
 }
 
 impl Block {
@@ -321,6 +324,7 @@ impl Block {
             status: turn.status,
             bytes: turn.output.len(),
             tools: turn.tools.clone(),
+            guidance: turn.guidance.len(),
             text: String::new(),
             rows: Vec::new(),
             runs: Vec::new(),
@@ -331,6 +335,9 @@ impl Block {
         // Tools are durable and previews are volatile. Anchor both against the
         // same assistant byte stream, even when the two sockets deliver out of order.
         let mut parts = Vec::new();
+        for input in &turn.guidance {
+            parts.push((input.at, 1, Part::User(&input.prompt)));
+        }
         for step in turn.visible_tools() {
             parts.push((step.at, 1, Part::Step(step)));
         }
@@ -356,6 +363,13 @@ impl Block {
                 start = at.offset;
             }
             match part {
+                Part::User(text) => {
+                    block.spacer();
+                    block.push("", Row::Prompt);
+                    block.wrap(text.trim_end_matches('\n'), inner, Row::Prompt);
+                    block.push("", Row::Prompt);
+                    last_thought = None;
+                }
                 Part::Step(step) => {
                     let open = view.expanded
                         ^ view

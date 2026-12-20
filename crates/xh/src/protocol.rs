@@ -273,8 +273,19 @@ pub(crate) enum Boundary {
     Through(Anchor),
 }
 
+/// An additional user message accepted at a model/tool boundary. The parent
+/// output remains byte-for-byte model text; offsets preserve its chronology.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Guidance {
+    pub id: String,
+    pub prompt: String,
+    pub at: Anchor,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Turn {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guidance: Vec<Guidance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     #[serde(skip)]
@@ -292,6 +303,21 @@ pub(crate) struct Turn {
 }
 
 impl Turn {
+    pub fn transcript(&self) -> String {
+        let mut text = String::new();
+        let mut start = 0;
+        for input in &self.guidance {
+            if let Some(part) = self.output.get(start..input.at.offset) {
+                text.push_str(part);
+                text.push_str("\n> ");
+                text.push_str(&input.prompt);
+                text.push('\n');
+                start = input.at.offset;
+            }
+        }
+        text.push_str(&self.output[start..]);
+        text
+    }
     pub fn visible_tools(&self) -> impl Iterator<Item = &ToolStep> {
         self.tools.iter().filter(|step| !step.is_worker())
     }
@@ -355,6 +381,10 @@ pub(crate) enum Change {
         id: String,
         prompt: String,
     },
+    Guided {
+        id: String,
+        input: Guidance,
+    },
     Withdrawn {
         id: String,
         operation: String,
@@ -409,6 +439,7 @@ impl Snapshot {
                     self.turns.remove(0);
                 }
                 self.turns.push(Turn {
+                    guidance: Vec::new(),
                     context_tokens: None,
                     boundary: None,
                     choice: self.choice.clone(),
@@ -419,6 +450,22 @@ impl Snapshot {
                     tools: Vec::new(),
                     error: None,
                 });
+            }
+            Change::Guided { id, input } => {
+                ensure!(
+                    self.running()
+                        .is_some_and(|t| t.id == *id && t.output.len() == input.at.offset),
+                    "invalid guidance position"
+                );
+                let pos = self
+                    .turns
+                    .iter()
+                    .position(|t| {
+                        t.id == input.id && t.status == Status::Queued && t.prompt == input.prompt
+                    })
+                    .context("missing queued input")?;
+                self.turns.remove(pos);
+                self.turn_mut(id)?.guidance.push(input.clone());
             }
             Change::Withdrawn { id, .. } => {
                 let pos = self
@@ -531,6 +578,12 @@ pub(crate) enum Request {
         session: String,
         id: String,
     },
+    Steer {
+        route: Option<Route>,
+        session: String,
+        id: String,
+        prompt: String,
+    },
     Submit {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         route: Option<Route>,
@@ -637,8 +690,9 @@ impl Request {
             }
             Self::Get { session, id }
             | Self::Cancel { session, id }
+            | Self::Steer { session, id, .. }
             | Self::Submit { session, id, .. } => {
-                if let Self::Submit { prompt, .. } = self {
+                if let Self::Submit { prompt, .. } | Self::Steer { prompt, .. } = self {
                     validate_prompt(prompt)?;
                 }
                 validate_id(session)?;
@@ -659,6 +713,9 @@ pub(crate) struct Node {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    Accepted {
+        id: String,
+    },
     Tree {
         seq: u64,
         nodes: Vec<Node>,
@@ -718,6 +775,8 @@ pub(crate) enum Reply {
         event: Event,
     },
     Ready {
+        #[serde(default)]
+        steering: bool,
         #[serde(default)]
         views: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

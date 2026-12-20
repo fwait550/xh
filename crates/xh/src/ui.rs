@@ -887,6 +887,7 @@ mod tests {
 
     fn turn(id: &str, prompt: &str, output: &str, status: Status) -> Turn {
         Turn {
+            guidance: vec![],
             boundary: None,
             context_tokens: None,
             choice: None,

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+const ANSWER_FIRST: &str = "The user sent a message. Answer the user in text first, then continue the original task or wait again if needed. The child is still running.";
 const MAX_CONTEXT: usize = 128 * 1024;
 const MAX_OUTPUT: usize = 64 * 1024;
 
@@ -44,11 +45,27 @@ pub(super) fn messages(
                 turn.output
             ));
         }
-        let Some(left) = budget.checked_sub(turn.prompt.len() + output.len()) else {
+        let Some(left) = budget.checked_sub(
+            turn.prompt.len()
+                + output.len()
+                + turn.guidance.iter().map(|g| g.prompt.len()).sum::<usize>(),
+        ) else {
             break;
         };
         budget = left;
-        messages.push(json!({"role":"assistant","content":output}));
+        let mut end = output.len();
+        for input in turn.guidance.iter().rev() {
+            if let Some(part) = output.get(input.at.offset..end) {
+                if !part.is_empty() {
+                    messages.push(json!({"role":"assistant","content":part}));
+                }
+                messages.push(json!({"role":"user","content":input.prompt}));
+                end = input.at.offset;
+            }
+        }
+        if end > 0 {
+            messages.push(json!({"role":"assistant","content":&output[..end]}));
+        }
         messages.push(json!({"role":"user","content":turn.prompt}));
     }
     messages.reverse();
@@ -160,6 +177,7 @@ impl Remote {
         workspace: Option<Workspace>,
         roster: crate::store::roster::Roster,
         tx: &mpsc::Sender<Output>,
+        mut updates: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), String> {
         let prompt = history
             .last()
@@ -192,7 +210,7 @@ impl Remote {
             sink: Sink::Main(tx.clone()),
             next: Arc::default(),
         };
-        let mut children = children::Children::new(roster, self, &progress);
+        let mut children = children::Children::new(roster, self, &progress, updates.clone());
         let mut instructions = tools.instructions();
         match command {
             "/skill" => {
@@ -248,15 +266,57 @@ impl Remote {
         }
         let mut remaining = MAX_OUTPUT;
         let mut seen = HashSet::new();
+        let mut written = 0;
+        let mut answer_first = false;
         loop {
-            let reply = self
-                .request(
+            // A model request can be interrupted safely before any of its
+            // proposed tools are admitted. An executing tool always finishes.
+            let reply = {
+                let request = self.request(
                     &history,
                     &tools.definitions,
                     Destination::Parent(tx),
                     &mut remaining,
-                )
-                .await?;
+                );
+                tokio::pin!(request);
+                loop {
+                    tokio::select! {biased;
+                        _=async {let _=updates.wait_for(|ready|*ready).await;}=>{
+                            let (reply,rx)=oneshot::channel();
+                            tx.send(Output::TakeInput(reply)).await.map_err(|_|"Session closed")?;
+                            let (inputs,output)=rx.await.map_err(|_|"Input handoff interrupted")??;
+                            if !inputs.is_empty(){break Err((inputs,output));}
+                        }
+                        response=&mut request=>break Ok(response?),
+                    }
+                }
+            };
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err((inputs, output)) => {
+                    let partial = output.get(written..).ok_or("invalid output boundary")?;
+                    if !partial.is_empty() {
+                        let used = serde_json::to_vec(partial)
+                            .map_err(|_| "invalid output")?
+                            .len()
+                            - 2;
+                        remaining = remaining
+                            .checked_sub(used)
+                            .ok_or("Model output limit reached")?;
+                        history.push(json!({"role":"assistant","content":partial}));
+                    }
+                    written = output.len();
+                    for input in inputs {
+                        history.push(json!({"role":"user","content":input.prompt}));
+                    }
+                    answer_first = true;
+                    continue;
+                }
+            };
+            let visible = reply.assistant["content"].as_str().unwrap_or_default();
+            written += visible.len();
+            children.answer_first = answer_first && visible.trim().is_empty();
+            answer_first = false;
             tx.send(Output::Usage(reply.context_tokens))
                 .await
                 .map_err(|_| "Session closed")?;
@@ -268,6 +328,13 @@ impl Remote {
             let mut images = vec![];
             let mut calls = reply.calls.into_iter().peekable();
             while let Some(call) = calls.next() {
+                if *updates.borrow() {
+                    history.push(tool_message(
+                        &call.id,
+                        "Not started. The user sent an update. Reconsider after reading it.".into(),
+                    ));
+                    continue;
+                }
                 if tools.delegate && is_delegation(&call) {
                     let mut group = vec![call];
                     while let Some(next) = calls.next_if(is_delegation) {
@@ -284,6 +351,10 @@ impl Remote {
                 if !reports {
                     return Ok(());
                 }
+                if *updates.borrow() {
+                    continue;
+                }
+                written += 1;
                 remaining = remaining
                     .checked_sub(2)
                     .ok_or("Model output limit reached")?;

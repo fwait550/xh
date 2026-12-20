@@ -352,6 +352,7 @@ impl Provider {
     ) -> Stream {
         let id = current.id.clone();
         let (tx, rx) = mpsc::channel(8);
+        let (wake, updates) = tokio::sync::watch::channel(false);
         let task = if saved != self.route() {
             tokio::spawn(async move {
                 let _ = tx
@@ -379,7 +380,7 @@ impl Provider {
                     Ok(choice) => {
                         choice
                             .unwrap_or(remote)
-                            .complete(input, workspace, roster, &tx)
+                            .complete(input, workspace, roster, &tx, updates)
                             .await
                     }
                     Err(error) => Err(error.to_string()),
@@ -393,11 +394,19 @@ impl Provider {
                 let _ = tx.send(Output::Finished(Ok(()))).await;
             })
         };
-        Stream { id, rx, task }
+        Stream {
+            id,
+            rx,
+            task,
+            wake,
+            pending: vec![],
+        }
     }
 }
 
+type Handoff = Result<(Vec<crate::protocol::Guidance>, String), String>;
 pub(crate) enum Output {
+    TakeInput(tokio::sync::oneshot::Sender<Handoff>),
     Usage(Option<u64>),
     Detail(crate::detail::Kind, String, Option<crate::detail::Preview>),
     Text(String),
@@ -409,12 +418,28 @@ pub(crate) enum Output {
 }
 
 pub(crate) struct Stream {
+    wake: tokio::sync::watch::Sender<bool>,
+    pub pending: Vec<String>,
     id: String,
     rx: mpsc::Receiver<Output>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Stream {
+    pub fn offer(&mut self, id: String) {
+        self.pending.push(id);
+        self.wake.send_replace(true);
+    }
+    pub fn forget(&mut self, id: &str) {
+        self.pending.retain(|key| key != id);
+        if self.pending.is_empty() {
+            self.wake.send_replace(false);
+        }
+    }
+    pub fn drain(&mut self) -> Vec<String> {
+        self.wake.send_replace(false);
+        std::mem::take(&mut self.pending)
+    }
     pub async fn stop(active: &mut Option<Self>) {
         if let Some(mut stream) = active.take() {
             stream.task.abort();

@@ -247,7 +247,7 @@ pub(crate) async fn attach(
                             "[{}] > {}\n{}",
                             turn.outcome(),
                             safe_text(&turn.prompt),
-                            safe_text(&turn.output)
+                            safe_text(&turn.transcript())
                         )?;
                     }
                 }
@@ -258,6 +258,7 @@ pub(crate) async fn attach(
                         safe_text(&choice.model),
                         safe_text(choice.effort.as_deref().unwrap_or("default"))
                     )?,
+                    Change::Guided { .. } => (),
                     Change::Queued { prompt, .. } => writeln!(out, "\n> {}", safe_text(&prompt))?,
                     Change::Withdrawn { id, .. } => writeln!(out, "[{id} recalled]")?,
                     Change::Started { id } => writeln!(out, "[{id} running]")?,
@@ -358,6 +359,9 @@ async fn conversation(
     } = attached;
     let session = state.id.clone();
     let mut connected = 0;
+    let steering = initial
+        .iter()
+        .any(|frame| matches!(frame, Reply::Ready { steering: true, .. }));
     for frame in initial.drain(..) {
         apply_frame(state, &mut connected, terminal, frame)?;
     }
@@ -412,6 +416,7 @@ async fn conversation(
             }
             action = terminal.next_action() => action?,
         };
+        let live = steering && matches!(action, Action::Submit(_));
         match action {
             Action::Detach => break,
             Action::Redraw => (),
@@ -538,7 +543,28 @@ async fn conversation(
                     .take()
                     .filter(|(_, previous)| previous == &prompt)
                     .map_or_else(new_id, |(id, _)| id);
-                match submit(profile, &session, &id, prompt.clone()).await {
+                let result = if live {
+                    async {
+                        let req = Request::Steer {
+                            session: session.clone(),
+                            id: id.clone(),
+                            prompt: prompt.clone(),
+                            route: crate::provider::expected_route(&profile.dir)?,
+                        };
+                        let ack = rpc(profile, req, true).await?;
+                        ensure!(
+                            matches!(ack,Reply::Accepted{id:actual} if actual==id),
+                            "Missing input acknowledgement"
+                        );
+                        Ok(())
+                    }
+                    .await
+                } else {
+                    submit(profile, &session, &id, prompt.clone())
+                        .await
+                        .map(|_| ())
+                };
+                match result {
                     Ok(_) => notice.clear(),
                     Err(error) => {
                         terminal.restore_draft(prompt.clone());

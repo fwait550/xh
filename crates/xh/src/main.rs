@@ -439,7 +439,7 @@ fn print_reply(reply: &Reply, json: bool) -> Result<()> {
                         t.id,
                         t.outcome(),
                         safe_text(&t.prompt),
-                        safe_text(&t.output)
+                        safe_text(&t.transcript())
                     )?;
                 }
             }

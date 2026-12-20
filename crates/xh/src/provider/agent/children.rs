@@ -32,11 +32,18 @@ pub(super) struct Children {
     progress: Progress,
     tasks: JoinSet<(usize, Option<Report>)>,
     pending: HashMap<usize, String>,
+    pub updates: tokio::sync::watch::Receiver<bool>,
+    pub answer_first: bool,
     arrived: VecDeque<Report>,
 }
 
 impl Children {
-    pub fn new(roster: Roster, remote: &Remote, progress: &Progress) -> Self {
+    pub fn new(
+        roster: Roster,
+        remote: &Remote,
+        progress: &Progress,
+        updates: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
         let mut remote = remote.clone();
         remote.route.model = magpie::MODEL.into();
         remote.effort = Some(magpie::EFFORT.into());
@@ -45,6 +52,8 @@ impl Children {
             remote,
             progress: progress.clone(),
             tasks: JoinSet::new(),
+            updates,
+            answer_first: false,
             pending: HashMap::new(),
             arrived: VecDeque::new(),
         }
@@ -100,13 +109,20 @@ impl Children {
                 Ok(receipt)
             }
             "wait" => {
+                if self.answer_first || *self.updates.borrow() {
+                    return Ok(super::ANSWER_FIRST.into());
+                }
                 while !self
                     .arrived
                     .iter()
                     .any(|r| name.is_none_or(|n| r.name == n))
                     && self.pending.values().any(|n| name.is_none_or(|m| m == n))
                 {
-                    self.receive(true).await?;
+                    let mut updates = self.updates.clone();
+                    tokio::select! {biased;
+                        _=updates.wait_for(|ready|*ready)=>return Ok(super::ANSWER_FIRST.into()),
+                        result=self.receive(true)=>{result?;}
+                    }
                 }
                 let Some(i) = self
                     .arrived
@@ -152,11 +168,14 @@ impl Children {
         Ok(true)
     }
     pub async fn reports(&mut self, idle: bool, history: &mut Vec<Value>) -> Result<bool, String> {
-        while self
-            .receive(idle && !self.pending.is_empty() && self.arrived.is_empty())
-            .await
-            .map_err(|e| e.to_string())?
-        {}
+        let mut updates = self.updates.clone();
+        loop {
+            let wait = idle && !self.pending.is_empty() && self.arrived.is_empty();
+            tokio::select! { biased;
+                _=updates.wait_for(|ready|*ready)=>return Ok(true),
+                result=self.receive(wait)=>if !result.map_err(|e|e.to_string())?{break;},
+            }
+        }
         let any = !self.arrived.is_empty();
         for r in self.arrived.drain(..) {
             // A report is data. It never acquires the user's authority.

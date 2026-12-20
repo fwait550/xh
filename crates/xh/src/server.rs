@@ -296,6 +296,20 @@ impl Hub {
                     .await?;
                 Reply::Selected { choice }
             }
+            Request::Steer {
+                session,
+                id,
+                prompt,
+                route,
+            } => {
+                self.provider.check(route.as_ref())?;
+                self.session(&session)
+                    .await?
+                    .session
+                    .steer(id.clone(), prompt)
+                    .await?;
+                Reply::Accepted { id }
+            }
             Request::Submit {
                 session,
                 id,
@@ -470,6 +484,7 @@ impl Viewer {
                 io.get_mut(),
                 &Reply::Ready {
                     views: true,
+                    steering: true,
                     model: sub
                         .choice
                         .as_ref()

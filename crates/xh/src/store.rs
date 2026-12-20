@@ -76,6 +76,7 @@ impl Store {
             let conn = Connection::open(path).context("cannot open session database")?;
             conn.execute_batch(SCHEMA)?;
             for (name, definition) in [
+                ("guidance", "TEXT NOT NULL DEFAULT '[]'"),
                 ("error", "TEXT"),
                 ("context_tokens", "INTEGER"),
                 ("choice", "TEXT"),
@@ -269,6 +270,10 @@ impl Store {
         .await
     }
 
+    pub async fn guided(&self, session: &str, id: &str, prompt: &str) -> Result<bool> {
+        let args = [session.to_owned(), id.to_owned(), prompt.to_owned()];
+        self.run(move|db|Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM input_receipts r JOIN turns t ON t.session=r.session AND t.id=substr(r.operation,7), json_each(t.guidance) g WHERE r.session=?1 AND r.id=?2 AND r.operation LIKE 'steer:%' AND json_extract(g.value,'$.id')=?2 AND json_extract(g.value,'$.prompt')=?3)",args,|r|r.get(0))?)).await
+    }
     pub async fn withdrawn(&self, session: &str, id: &str, operation: &str) -> Result<bool> {
         let args = [session.to_owned(), id.to_owned(), operation.to_owned()];
         self.run(move |db|Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM input_receipts WHERE session=? AND id=? AND operation=?)",args,|r|r.get(0))?)).await
@@ -284,7 +289,7 @@ impl Store {
         self.run(move |db| {
             Ok(db
                 .query_row(
-                    "SELECT id,prompt,output,status,error,tools,choice,context_tokens FROM turns WHERE session=?1 AND id=?2",
+                    "SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance FROM turns WHERE session=?1 AND id=?2",
                     params![session, id],
                     read_turn,
                 )
@@ -426,7 +431,7 @@ fn page(db: &Connection, session: &str, before: Option<&str>) -> Result<Vec<Turn
             .optional()?
             .context("unknown history cursor")?,
     };
-    let mut stmt = db.prepare("SELECT id,prompt,output,status,error,tools,choice,context_tokens FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
+    let mut stmt = db.prepare("SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
     let mut turns: Vec<_> = stmt
         .query_map(params![session, end, MAX_TURNS], read_turn)?
         .collect::<rusqlite::Result<_>>()?;
@@ -444,6 +449,9 @@ fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
     let mut turn = Turn {
+        guidance: serde_json::from_str(&r.get::<_, String>(8)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e))
+        })?,
         boundary: None,
         context_tokens: r.get(7)?,
         choice: r
@@ -597,6 +605,10 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
             "INSERT INTO turns(session,id,ordinal,prompt,status,choice) VALUES (?1,?2,?3,?4,'queued',(SELECT choice FROM session_choices WHERE session=?1))",
             params![session, id, seq, prompt],
         )?,
+        Change::Guided{id,input}=>{
+            remove_queued(db,session,&input.id,&format!("steer:{id}"))?;
+            db.execute("UPDATE turns SET guidance=json_insert(guidance,'$[#]',json(?3)) WHERE session=?1 AND id=?2 AND status='running' AND length(CAST(output AS BLOB))=?4",params![session,id,serde_json::to_string(input)?,input.at.offset])?
+        }
         Change::Withdrawn{id,operation}=>{
             remove_queued(db,session,id,operation)?;
             // Remove the queued prompt from replay too. Older cursors take a snapshot.

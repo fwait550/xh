@@ -44,15 +44,38 @@ fn nodes(turn: &Turn, parent: &str) -> Vec<Node> {
     };
     push("u", "user", &turn.prompt);
     let mut from = 0;
-    for step in &turn.tools {
-        if let Some(part) = turn.output.get(from..step.at.offset)
+    let mut entries: Vec<_> = turn
+        .tools
+        .iter()
+        .map(|step| {
+            (
+                step.at,
+                format!("t{}", step.index),
+                if step.is_worker() { "worker" } else { "tool" },
+                step.to_string(),
+            )
+        })
+        .collect();
+    entries.extend(
+        turn.guidance
+            .iter()
+            .enumerate()
+            .map(|(i, input)| (input.at, format!("g{i}"), "user", input.prompt.clone())),
+    );
+    entries.sort_by_key(|e| e.0);
+    for (at, suffix, kind, label) in entries {
+        if let Some(part) = turn.output.get(from..at.offset)
             && !part.is_empty()
         {
-            push(&format!("s{}", step.index), "assistant", part);
-            from = step.at.offset;
+            let before = if let Some(i) = suffix.strip_prefix('t') {
+                format!("s{i}")
+            } else {
+                format!("p{}", &suffix[1..])
+            };
+            push(&before, "assistant", part);
+            from = at.offset;
         }
-        let kind = if step.is_worker() { "worker" } else { "tool" };
-        push(&format!("t{}", step.index), kind, &step.to_string());
+        push(&suffix, kind, &label);
     }
     let tail = &turn.output[from..];
     if tail.is_empty() {
@@ -69,26 +92,60 @@ fn project(turn: &mut Turn, suffix: &str) -> Result<()> {
     if suffix == "a" {
         return Ok(());
     }
+    // Adjacent user messages have no assistant node between them. Branching
+    // immediately before one selects the preceding real user node.
+    if suffix == "u" || suffix.starts_with('g') {
+        let keep = if suffix == "u" {
+            0
+        } else {
+            suffix[1..]
+                .parse::<usize>()?
+                .checked_add(1)
+                .context("invalid cursor")?
+        };
+        let at = turn.guidance.get(keep).context("missing next input")?.at;
+        ensure!(
+            turn.output.is_char_boundary(at.offset),
+            "invalid history position"
+        );
+        turn.output.truncate(at.offset);
+        turn.tools.retain(|s| s.at < at);
+        turn.guidance.truncate(keep);
+        turn.context_tokens = None;
+        turn.boundary = Some(crate::protocol::Boundary::Before(at));
+        turn.status = Status::Completed;
+        turn.error = None;
+        return Ok(());
+    }
     let index: usize = suffix.get(1..).context("missing node")?.parse()?;
-    let step = turn
-        .tools
-        .iter()
-        .find(|s| s.index == index)
-        .context("tool not found")?;
+    let at = if suffix.starts_with('p') {
+        turn.guidance.get(index).context("input not found")?.at
+    } else {
+        turn.tools
+            .iter()
+            .find(|s| s.index == index)
+            .context("tool not found")?
+            .at
+    };
     ensure!(
-        turn.output.is_char_boundary(step.at.offset),
-        "invalid tool position"
+        turn.output.is_char_boundary(at.offset),
+        "invalid history position"
     );
     use crate::protocol::Boundary;
     turn.boundary = Some(if suffix.starts_with('t') {
-        Boundary::Through(step.at)
+        Boundary::Through(at)
     } else {
-        Boundary::Before(step.at)
+        Boundary::Before(at)
     });
     turn.context_tokens = None;
-    turn.output.truncate(step.at.offset);
-    turn.tools
-        .retain(|s| s.index < index || (suffix.starts_with('t') && s.index == index));
+    turn.output.truncate(at.offset);
+    turn.guidance.retain(|g| g.at < at);
+    if suffix.starts_with('p') {
+        turn.tools.retain(|step| step.at < at);
+    } else {
+        turn.tools
+            .retain(|s| s.index < index || (suffix.starts_with('t') && s.index == index));
+    }
     turn.status = Status::Completed;
     turn.error = None;
     Ok(())
@@ -117,7 +174,7 @@ pub(super) fn page(
     while !cursor.is_empty() && turns.len() < MAX_TURNS {
         let (id, suffix) = cursor.split_once(':').context("invalid branch cursor")?;
         let (mut turn, parent): (Turn, String) =
-            stmt.query_row([session, id], |r| Ok((read_turn(r)?, r.get(8)?)))?;
+            stmt.query_row([session, id], |r| Ok((read_turn(r)?, r.get(9)?)))?;
         project(&mut turn, suffix)?;
         turns.push(turn);
         cursor = parent;
@@ -126,7 +183,8 @@ pub(super) fn page(
     Ok(Some(turns))
 }
 
-const AT_NODE: &str = "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,p.node
+const AT_NODE: &str =
+    "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,guidance,p.node
     FROM turns t JOIN parents p ON p.session=t.session AND p.id=t.id
     WHERE t.session=? AND t.id=?";
 
@@ -135,7 +193,7 @@ impl Store {
         self.run(move |db| {
             let (_, seq) = header(db, &session)?;
             let mut stmt = db.prepare(
-                "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,p.node
+                "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,guidance,p.node
                  FROM turns t LEFT JOIN parents p ON p.session=t.session AND p.id=t.id
                  WHERE t.session=? ORDER BY t.ordinal",
             )?;
@@ -147,7 +205,7 @@ impl Store {
             let mut hidden = std::collections::HashMap::<String, String>::new();
             while let Some(r) = rows.next()? {
                 let turn = read_turn(r)?;
-                let parent: Option<String> = r.get(8)?;
+                let parent: Option<String> = r.get(9)?;
                 for mut node in nodes(&turn, parent.as_deref().unwrap_or(&last)) {
                     if let Some(ref mut id) = node.parent
                         && let Some(parent) = hidden.get(id)
@@ -194,16 +252,24 @@ impl Store {
             let (id, suffix) = target.split_once(':').context("invalid tree node")?;
             let (turn, parent): (Turn, String) = tx
                 .query_row(AT_NODE, params![session, id], |r| {
-                    Ok((read_turn(r)?, r.get(8)?))
+                    Ok((read_turn(r)?, r.get(9)?))
                 })
                 .optional()?
                 .context("turn not found")?;
-            ensure!(
-                nodes(&turn, &parent).iter().any(|n| n.id == target),
-                "unknown tree node"
-            );
+            let path = nodes(&turn, &parent);
+            let node = path
+                .iter()
+                .find(|n| n.id == target)
+                .context("unknown tree node")?;
             let (next, draft) = if suffix == "u" {
                 (parent, Some(turn.prompt))
+            } else if let Some(index) = suffix.strip_prefix('g') {
+                let i: usize = index.parse()?;
+                let message = turn.guidance.get(i).context("unknown message")?;
+                (
+                    node.parent.clone().context("missing input parent")?,
+                    Some(message.prompt.clone()),
+                )
             } else {
                 (target, None)
             };

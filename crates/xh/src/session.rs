@@ -34,6 +34,7 @@ enum Command {
     Navigate(u64, String, Answer<Option<String>>),
     Select(Choice, Answer<()>),
     Submit(String, String, Answer<Turn>),
+    Steer(String, String, Answer<()>),
     Withdraw(String, String, Answer<()>),
     Cancel(String, Answer<Turn>),
     Watch(Option<u64>, bool, Answer<Subscription>),
@@ -123,6 +124,9 @@ impl Session {
         self.call(|reply| Command::Select(choice, reply)).await
     }
 
+    pub async fn steer(&self, id: String, prompt: String) -> Result<()> {
+        self.call(|reply| Command::Steer(id, prompt, reply)).await
+    }
     pub async fn submit(&self, id: String, prompt: String) -> Result<Turn> {
         self.call(|reply| Command::Submit(id, prompt, reply)).await
     }
@@ -256,6 +260,97 @@ impl Actor {
             .context("queued turn missing")
     }
 
+    async fn steer(
+        &mut self,
+        active: Option<&mut Stream>,
+        id: String,
+        prompt: String,
+    ) -> Result<()> {
+        if self.store.guided(&self.state.id, &id, &prompt).await? {
+            return Ok(());
+        }
+        if let Some(turn) = self.state.turns.iter().find(|t| t.id == id) {
+            ensure!(
+                turn.prompt == prompt,
+                "request ID already used with another prompt"
+            );
+            return Ok(());
+        }
+        let direct = |s: &str| matches!(s.split_whitespace().next(), Some("/agent" | "/skill"));
+        let stream = active.filter(|_| {
+            self.route.is_some()
+                && !direct(&prompt)
+                && self
+                    .state
+                    .running()
+                    .is_some_and(|t| !t.prompt.trim_start().starts_with("/agent "))
+        });
+        if let (Some(current), Some(st)) = (self.state.running(), stream.as_ref()) {
+            ensure!(
+                current.guidance.len() + st.pending.len() < 64
+                    && current
+                        .guidance
+                        .iter()
+                        .map(|g| g.prompt.len())
+                        .sum::<usize>()
+                        + self
+                            .state
+                            .turns
+                            .iter()
+                            .filter(|t| st.pending.contains(&t.id))
+                            .map(|t| t.prompt.len())
+                            .sum::<usize>()
+                        + prompt.len()
+                        <= 64 * 1024,
+                "Current turn has too many updates. Use Alt+Enter to queue a new turn"
+            );
+        }
+        let accepted = self.submit(id.clone(), prompt).await?;
+        if accepted.status == Status::Queued
+            && let Some(stream) = stream
+        {
+            stream.offer(id);
+        }
+        Ok(())
+    }
+    // Until the model takes an update, it is an ordinary durable queue entry.
+    // A crash before the handoff leaves it runnable. The transaction that
+    // moves it into the running turn also prevents a second submission.
+    async fn take_input(
+        &mut self,
+        stream: &mut Stream,
+    ) -> Result<(Vec<crate::protocol::Guidance>, String)> {
+        let mut messages = vec![];
+        for id in stream.drain() {
+            let Some(queued) = self
+                .state
+                .turns
+                .iter()
+                .find(|t| t.id == id && t.status == Status::Queued)
+            else {
+                continue;
+            };
+            let current = self.state.running().context("turn ended")?;
+            let input = crate::protocol::Guidance {
+                id,
+                prompt: queued.prompt.clone(),
+                at: crate::protocol::Anchor {
+                    offset: current.output.len(),
+                    seq: self.state.seq,
+                },
+            };
+            self.publish(Change::Guided {
+                id: current.id.clone(),
+                input: input.clone(),
+            })
+            .await?;
+            messages.push(input);
+        }
+        Ok((
+            messages,
+            self.state.running().context("turn ended")?.output.clone(),
+        ))
+    }
     async fn withdraw(&mut self, id: String, operation: String) -> Result<()> {
         if self
             .state
@@ -359,6 +454,10 @@ impl Actor {
                     let current=self.state.running().context("output for inactive turn")?;
                     let at=crate::protocol::Anchor{offset:current.output.len(),seq:self.state.seq};
                     let change = match output {
+                        Output::TakeInput(reply)=>{
+                            let result=self.take_input(active.as_mut().context("missing stream")?).await.map_err(|e|e.to_string());
+                            let _=reply.send(result);continue;
+                        }
                         Output::Detail(kind,text,preview)=>{
                             let detail=Detail{turn:id,kind,text,at,preview};
                             self.details.push(detail.clone());
@@ -396,10 +495,16 @@ impl Actor {
                 command = rx.recv() => match command {
                     Some(Command::Navigate(seq,target,reply))=>{let _=reply.send(self.navigate(seq,target).await);}
                     Some(Command::Select(choice,reply))=>{let _=reply.send(self.select(choice).await);}
+                    Some(Command::Steer(id,prompt,reply))=>{let _=reply.send(self.steer(active.as_mut(),id,prompt).await);}
                     Some(Command::Submit(id, prompt, reply)) => { let _ = reply.send(self.submit(id, prompt).await); }
-                    Some(Command::Withdraw(id,operation,reply))=> { let _=reply.send(self.withdraw(id,operation).await); }
+                    Some(Command::Withdraw(id,operation,reply))=> {
+                        let result=self.withdraw(id.clone(),operation).await;
+                        if result.is_ok() && let Some(stream)=active.as_mut(){stream.forget(&id);}
+                        let _=reply.send(result);
+                    }
                     Some(Command::Cancel(id, reply)) => {
-                        let result = self.cancel(id).await;
+                        let result = self.cancel(id.clone()).await;
+                        if result.is_ok() && let Some(stream)=active.as_mut(){stream.forget(&id);}
                         if self.state.running().is_none() { Stream::stop(&mut active).await; }
                         let _ = reply.send(result);
                     }
@@ -460,7 +565,9 @@ mod tests {
                 assert_eq!(event.seq, last_seq + 1);
                 last_seq = event.seq;
                 match event.change {
-                    Change::Selected { .. } | Change::Withdrawn { .. } => unreachable!(),
+                    Change::Selected { .. } | Change::Guided { .. } | Change::Withdrawn { .. } => {
+                        unreachable!()
+                    }
                     Change::Queued { .. } => {}
                     Change::Usage { .. } => panic!("simulator has no usage"),
                     Change::Tool { .. } => panic!("the simulator should never use tools"),
