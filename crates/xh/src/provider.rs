@@ -177,6 +177,7 @@ pub(crate) fn configure_child(dir: &Path, cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct Remote {
     profile: std::path::PathBuf,
     client: Client,
