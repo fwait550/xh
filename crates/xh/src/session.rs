@@ -3,7 +3,7 @@ use crate::{
     protocol::{
         Change, Event, MAX_TURNS, Route, Snapshot, Status, Turn, Workspace, validate_prompt,
     },
-    provider::{Provider, Stream},
+    provider::{Output, Provider, Stream},
     store::Store,
 };
 use anyhow::{Context, Result, ensure};
@@ -239,16 +239,23 @@ impl Actor {
                 // Only send a request after its start is durable. A replacement
                 // actor interrupts running work instead of reissuing the POST.
                 let (previous, pending) = self.state.turns.split_at(index);
-                active = Some(
-                    self.provider
-                        .start(self.route.as_ref(), previous, &pending[0]),
-                );
+                active = Some(self.provider.start(
+                    self.route.as_ref(),
+                    self.workspace.clone(),
+                    previous,
+                    &pending[0],
+                ));
             }
             tokio::select! {
                 (id, output) = Stream::next(&mut active) => {
+                    let mut ack = None;
                     let change = match output {
-                        Ok(Some(text)) => Change::Delta { id: id.clone(), text },
-                        result => {
+                        Output::Text(text) => Change::Delta { id: id.clone(), text },
+                        Output::Tool{step,committed}=>{
+                            ack=Some(committed);
+                            Change::Tool{id:id.clone(),step}
+                        }
+                        Output::Finished(result) => {
                             active = None;
                             let error = result.err();
                             let status = if error.is_some() { Status::Interrupted } else { Status::Completed };
@@ -262,6 +269,8 @@ impl Actor {
                         eprintln!("session {}: cannot save output: {error}",self.state.id);
                         self.interrupt(id, "Could not save the response").await?;
                         active = None;
+                    } else if let Some(ack) = ack {
+                        let _ = ack.send(());
                     }
                 }
                 command = rx.recv() => match command {

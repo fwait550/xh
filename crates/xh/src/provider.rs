@@ -1,10 +1,12 @@
 //! A profile selects one OpenAI-compatible endpoint. Only the daemon owns the
 //! HTTP client. The persisted route and socket messages contain no credentials.
+mod agent;
 mod chat;
 mod magpie;
 mod sse;
+mod wire;
 
-use crate::protocol::{Route, ToolMode, Turn};
+use crate::protocol::{Route, ToolMode, ToolStep, Turn, Workspace};
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Url, header::HeaderValue};
 use serde::Deserialize;
@@ -237,36 +239,49 @@ impl Provider {
 
     /// Snapshot the context at the start of execution, after the previous
     /// turn has committed and before any future queued prompts are eligible.
-    pub fn start(&self, saved: Option<&Route>, previous: &[Turn], current: &Turn) -> Stream {
+    pub fn start(
+        &self,
+        saved: Option<&Route>,
+        workspace: Option<Workspace>,
+        previous: &[Turn],
+        current: &Turn,
+    ) -> Stream {
         let id = current.id.clone();
         let (tx, rx) = mpsc::channel(8);
         let task = if saved != self.route() {
             tokio::spawn(async move {
                 let _ = tx
-                    .send(Err(
+                    .send(Output::Finished(Err(
                         "Session provider changed. Restore its settings or start a new session"
                             .into(),
-                    ))
+                    )))
                     .await;
             })
         } else if let Some(remote) = self.0.clone() {
-            let input = chat::messages(previous, current);
+            let input = agent::messages(previous, current);
             tokio::spawn(async move {
-                let result = remote.complete(input, &tx).await;
-                let _ = tx.send(result.map(|()| None)).await;
+                let result = remote.complete(input, workspace, &tx).await;
+                let _ = tx.send(Output::Finished(result)).await;
             })
         } else {
             let prompt = current.prompt.clone();
             tokio::spawn(async move {
                 simulate(&prompt, &tx).await;
-                let _ = tx.send(Ok(None)).await;
+                let _ = tx.send(Output::Finished(Ok(()))).await;
             })
         };
         Stream { id, rx, task }
     }
 }
 
-type Output = Result<Option<String>, String>;
+pub(crate) enum Output {
+    Text(String),
+    Tool {
+        step: ToolStep,
+        committed: tokio::sync::oneshot::Sender<()>,
+    },
+    Finished(Result<(), String>),
+}
 
 pub(crate) struct Stream {
     id: String,
@@ -283,7 +298,7 @@ impl Stream {
             .rx
             .recv()
             .await
-            .unwrap_or_else(|| Err("Model worker stopped".into()));
+            .unwrap_or_else(|| Output::Finished(Err("Model worker stopped".into())));
         (stream.id.clone(), output)
     }
 }
@@ -307,7 +322,7 @@ async fn simulate(prompt: &str, tx: &mpsc::Sender<Output>) {
     let step = Duration::from_millis(1200) / (chunks.len() as u32 + 1);
     for text in chunks {
         tokio::time::sleep(step).await;
-        if tx.send(Ok(Some(text.to_owned()))).await.is_err() {
+        if tx.send(Output::Text(text.to_owned())).await.is_err() {
             break;
         }
     }

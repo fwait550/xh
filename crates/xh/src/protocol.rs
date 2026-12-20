@@ -46,7 +46,10 @@ impl Workspace {
         if mode == ToolMode::Off {
             return Ok(None);
         }
-        let root = std::env::current_dir()?.canonicalize()?;
+        Self::at(std::env::current_dir()?.canonicalize()?, mode).map(Some)
+    }
+
+    pub fn at(root: PathBuf, mode: ToolMode) -> Result<Self> {
         let meta = root.metadata()?;
         let workspace = Self {
             root,
@@ -55,10 +58,15 @@ impl Workspace {
             inode: meta.ino(),
         };
         workspace.verify()?;
-        Ok(Some(workspace))
+        Ok(workspace)
     }
 
     pub fn verify(&self) -> Result<()> {
+        self.open_root().map(drop)
+    }
+
+    pub fn open_root(&self) -> Result<std::fs::File> {
+        use rustix::fs::{Mode, OFlags, open};
         ensure!(
             self.mode != ToolMode::Off
                 && self.root.is_absolute()
@@ -66,10 +74,15 @@ impl Workspace {
                 && self.root.to_str().is_some(),
             "choose a project directory or disable tools"
         );
-        let meta = self
-            .root
-            .symlink_metadata()
-            .context("workspace unavailable")?;
+        let directory = std::fs::File::from(
+            open(
+                &self.root,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .context("workspace unavailable")?,
+        );
+        let meta = directory.metadata()?;
         ensure!(
             meta.is_dir()
                 && self.root.canonicalize()? == self.root
@@ -77,7 +90,7 @@ impl Workspace {
                 && meta.ino() == self.inode,
             "workspace moved or replaced, start a new session"
         );
-        Ok(())
+        Ok(directory)
     }
 }
 

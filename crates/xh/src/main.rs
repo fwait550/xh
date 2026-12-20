@@ -4,6 +4,7 @@ mod provider;
 mod server;
 mod session;
 mod store;
+mod tools;
 mod transport;
 mod ui;
 
