@@ -332,7 +332,14 @@ fn short_path(path: Option<&Path>, width: usize) -> String {
     let Some(path) = path else {
         return truncate_line("Unknown folder", width);
     };
-    let path = sanitize_inline(&path.to_string_lossy());
+    let path = if let Some(home) = std::env::home_dir()
+        && let Ok(relative) = path.strip_prefix(home)
+    {
+        Path::new("~").join(relative).to_string_lossy().into_owned()
+    } else {
+        path.to_string_lossy().into_owned()
+    };
+    let path = sanitize_inline(&path);
     if path.width() <= width {
         return path;
     }
@@ -356,73 +363,78 @@ fn session_row(s: &Summary, selected: bool, current: bool, global: bool, width: 
     };
     let mut line = Line::new(if selected { Tone::Selected } else { Tone::Text }, marker);
     let tone = |color| if selected { Tone::SelectedText } else { color };
-    let running = s.running.is_some();
-    let mut status = if running {
-        "Running".to_owned()
-    } else if s.queued > 0 {
-        String::new()
+    // Keep column starts stable as a job runs, queues work and becomes idle.
+    let remaining = width.saturating_sub(marker.width() + 1);
+    let id_width = if remaining >= 62 { 11 } else { 0 };
+    let clients_width = if remaining >= 32 {
+        16
+    } else if remaining >= 23 {
+        10
     } else {
-        "Idle".to_owned()
+        0
     };
-    if s.queued > 0 {
-        if running {
-            status.push_str(" · ");
-        }
-        status.push_str(&format!("{} queued", s.queued));
-    }
-    let mut clients = format!("{} connected", s.connected);
-    let remaining = width.saturating_sub(line.width() + 1);
-    if status.width() + clients.width() + 10 > remaining {
-        clients = format!("{} online", s.connected);
-    }
-    if status.width() + clients.width() + 7 > remaining {
-        clients.clear();
-    }
-    if status.width() + 6 > remaining {
-        status.clear();
-    }
-    let id = if remaining >= 55 && remaining >= clients.width() + status.width() + 20 {
-        short_id(s)
+    let state_width = if remaining >= 47 {
+        22
+    } else if remaining >= 16 {
+        10
     } else {
-        String::new()
+        0
     };
-    let space = |s: &str| if s.is_empty() { 0 } else { s.width() + 3 };
-    let left = remaining.saturating_sub(space(&clients) + space(&status) + space(&id));
-    let folder = if global && left > 19 {
-        short_path(s.directory.as_deref(), (left / 2).min(38))
+    let left = remaining.saturating_sub(id_width + clients_width + state_width);
+    let folder_width = if global && left >= 26 {
+        (left / 2).min(42)
     } else {
-        String::new()
+        0
     };
     let title = if current {
         format!("[current] {}", sanitize_inline(&s.title))
     } else {
         sanitize_inline(&s.title)
     };
-    let room = left.saturating_sub(space(&folder));
     line.push(
         tone(if current { Tone::Accent } else { Tone::Text }),
-        &truncate_line(&title, room),
+        &truncate_line(&title, left - folder_width),
     );
-    let mut edge = marker.width() + room;
-    for (text, color) in [
-        (&folder, Tone::Muted),
-        (
-            &status,
-            if running || s.queued > 0 {
-                Tone::Success
-            } else {
-                Tone::Muted
-            },
-        ),
-        (&clients, Tone::Muted),
-        (&id, Tone::Rule),
-    ] {
-        if !text.is_empty() {
-            edge += space(text);
-            line.fill(tone(Tone::Text), edge - text.width());
-            line.push(tone(color), text);
+    let mut edge = marker.width() + left - folder_width;
+    let mut column = |size: usize, text: &str, color: Tone| {
+        if size == 0 {
+            return;
         }
+        line.fill(tone(Tone::Text), edge + 2);
+        line.push(tone(color), &truncate_line(text, size - 2));
+        edge += size;
+    };
+    if folder_width > 0 {
+        column(
+            folder_width,
+            &short_path(s.directory.as_deref(), folder_width - 2),
+            Tone::Muted,
+        );
     }
+    let running = s.running.is_some();
+    let status = match (running, s.queued, state_width) {
+        (true, 0, _) => "Running".into(),
+        (false, 0, _) => "Idle".into(),
+        (true, n, 22) => format!("Running · {n} queued"),
+        (false, n, 22) => format!("{n} queued"),
+        (_, n, _) => format!("{} +{n}", if running { "Run" } else { "Wait" }),
+    };
+    column(
+        state_width,
+        &status,
+        if running || s.queued > 0 {
+            Tone::Success
+        } else {
+            Tone::Muted
+        },
+    );
+    let clients = if clients_width == 16 {
+        format!("{} connected", s.connected)
+    } else {
+        format!("{} live", s.connected)
+    };
+    column(clients_width, &clients, Tone::Muted);
+    column(id_width, &short_id(s), Tone::Rule);
     if selected {
         line.fill(Tone::Selected, width);
     }
