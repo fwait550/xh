@@ -1,21 +1,18 @@
 //! One turn keeps its private tool traffic in memory. The session actor
 //! acknowledges each start on disk before this worker can run its effect.
+mod children;
 use super::{Output, Remote, magpie, wire::Call};
 use crate::{
-    protocol::{MAX_TOOLS_PER_TURN, Status, ToolStatus, ToolStep, Turn, Workspace},
+    protocol::{Status, ToolStatus, ToolStep, Turn, Workspace},
     tools::Toolbox,
 };
 use anyhow::{Context, ensure};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
-use tokio::{
-    sync::{Mutex, mpsc, oneshot},
-    task::JoinSet,
-};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 const MAX_CONTEXT: usize = 128 * 1024;
 const MAX_OUTPUT: usize = 64 * 1024;
-const MAX_ROUNDS: usize = 16;
 
 pub(super) fn messages(previous: &[Turn], current: &Turn) -> Vec<Value> {
     let mut budget = MAX_CONTEXT.saturating_sub(current.prompt.len());
@@ -65,9 +62,6 @@ impl Progress {
 
     async fn begin(&self, name: &str) -> Result<ToolStep, String> {
         let mut next = self.next.lock().await;
-        if *next >= MAX_TOOLS_PER_TURN {
-            return Err("Tool call limit reached".into());
-        }
         let step = ToolStep {
             index: *next,
             name: name.into(),
@@ -106,6 +100,7 @@ impl Remote {
         &self,
         mut history: Vec<Value>,
         workspace: Option<Workspace>,
+        roster: crate::store::roster::Roster,
         tx: &mpsc::Sender<Output>,
     ) -> Result<(), String> {
         let prompt = history
@@ -128,13 +123,18 @@ impl Remote {
             }
             ws
         });
-        let mut tools = Toolbox::open(workspace, &self.profile, self.route.model == magpie::MODEL)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tools = Toolbox::open(
+            workspace,
+            &self.profile,
+            self.models.iter().any(|m| m.id == magpie::MODEL),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         let progress = Progress {
             tx: tx.clone(),
             next: Arc::default(),
         };
+        let mut children = children::Children::new(roster, self, &progress);
         let mut instructions = tools.instructions();
         match command {
             "/skill" => {
@@ -153,12 +153,14 @@ impl Remote {
                 if name.is_empty() || task.is_empty() {
                     return Err("usage: /agent NAME TASK".into());
                 }
-                let scope = tools.child().map_err(|e| e.to_string())?;
-                let args = json!({"agent":name,"task":task}).to_string();
                 let step = progress.begin("subagent").await?;
-                let mut child = self.clone();
-                child.effort = Some(magpie::EFFORT.into());
-                let result = child.delegate(scope, &args, &progress, step.index).await;
+                progress
+                    .detail(
+                        crate::detail::Kind::Call(step.index),
+                        &format!("{name} · {task}"),
+                    )
+                    .await?;
+                let result = children.direct(&tools, name, task, step.index).await;
                 let failed = result.is_err();
                 let content = progress.finish(step, result).await?;
                 if failed {
@@ -174,16 +176,13 @@ impl Remote {
         if let Some(prompt) = instructions {
             history.insert(0, json!({"role":"system","content":prompt}));
         }
-        let mut delegated = 0;
         let mut remaining = MAX_OUTPUT;
         let mut seen = HashSet::new();
-        for _ in 0..MAX_ROUNDS {
+        loop {
             let reply = self
                 .request(&history, &tools.definitions, Some(tx), &mut remaining)
                 .await?;
-            if reply.calls.is_empty() {
-                return Ok(());
-            }
+            let idle = reply.calls.is_empty();
             if reply.calls.iter().any(|c| !seen.insert(c.id.clone())) {
                 return Err("Duplicate tool call ID".into());
             }
@@ -191,43 +190,28 @@ impl Remote {
             let mut calls = reply.calls.into_iter().peekable();
             while let Some(call) = calls.next() {
                 if call.name == "subagent" && tools.enabled("subagent") {
-                    // Only adjacent read-only investigations may overlap. Calls
-                    // that could write to the workspace retain model order.
-                    let mut group = JoinSet::new();
-                    let mut batch = vec![call];
-                    while batch.len() < 4 && calls.peek().is_some_and(|c| c.name == "subagent") {
-                        batch.push(calls.next().unwrap());
+                    let mut group = vec![call];
+                    while let Some(next) = calls.next_if(|c| c.name == "subagent") {
+                        group.push(next);
                     }
-                    if delegated + batch.len() > 8 {
-                        return Err("Subagent limit reached".into());
-                    }
-                    delegated += batch.len();
-                    for (position, call) in batch.into_iter().enumerate() {
-                        let step = progress.begin("subagent").await?;
-                        let mut child = self.clone();
-                        child.effort = Some(magpie::EFFORT.into());
-                        let child_tools = tools.child().map_err(|e| e.to_string())?;
-                        let progress = progress.clone();
-                        group.spawn(async move {
-                            let result = child
-                                .delegate(child_tools, &call.arguments, &progress, step.index)
-                                .await;
-                            let content = progress.finish(step, result).await?;
-                            Ok::<_, String>((position, tool_message(&call.id, content)))
-                        });
-                    }
-                    let mut answers = Vec::new();
-                    while let Some(done) = group.join_next().await {
-                        answers.push(done.map_err(|_| "Subagent stopped")??);
-                    }
-                    answers.sort_by_key(|(position, _)| *position);
-                    history.extend(answers.into_iter().map(|(_, msg)| msg));
+                    children.dispatch(&tools, group, &mut history).await?;
                 } else {
                     history.push(progress.execute(&mut tools, call, "").await?);
                 }
             }
+            let reports = children.reports(idle, &mut history).await?;
+            if idle {
+                if !reports {
+                    return Ok(());
+                }
+                remaining = remaining
+                    .checked_sub(2)
+                    .ok_or("Model output limit reached")?;
+                tx.send(Output::Text("\n".into()))
+                    .await
+                    .map_err(|_| "Session closed")?;
+            }
         }
-        Err("Model round limit reached".into())
     }
 }
 
@@ -255,23 +239,12 @@ impl Remote {
     async fn delegate(
         &self,
         mut tools: Toolbox,
-        arguments: &str,
+        name: &str,
+        previous: &[(String, String)],
+        task: &str,
         progress: &Progress,
         index: usize,
     ) -> anyhow::Result<String> {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Args {
-            agent: Option<String>,
-            task: String,
-        }
-        let args: Args = serde_json::from_str(arguments)
-            .context("expected a subagent task and optional agent name")?;
-        ensure!(
-            !args.task.trim().is_empty() && args.task.len() <= 8192,
-            "subagent task must be 1 to 8192 bytes"
-        );
-        let name = args.agent.as_deref().unwrap_or("default");
         let role = match name {
             "default" => "Investigate the assigned question and report concise evidence.",
             _ => tools
@@ -286,13 +259,15 @@ impl Remote {
             "{}\nYou are a read-only subagent. Do not delegate. Return your findings to the main agent.\n{role}",
             tools.instructions().unwrap_or_default()
         );
-        let mut history = vec![
-            json!({"role":"system","content":system}),
-            json!({"role":"user","content":args.task}),
-        ];
+        let mut history = vec![json!({"role":"system","content":system})];
+        for (question, answer) in previous {
+            history.push(json!({"role":"user","content":question}));
+            history.push(json!({"role":"assistant","content":answer}));
+        }
+        history.push(json!({"role":"user","content":task}));
         let mut budget = MAX_OUTPUT / 2;
         let mut seen = HashSet::new();
-        for _ in 0..8 {
+        loop {
             let response = self
                 .request(&history, &tools.definitions, None, &mut budget)
                 .await
@@ -313,6 +288,5 @@ impl Remote {
                 history.push(msg);
             }
         }
-        anyhow::bail!("Subagent round limit reached")
     }
 }

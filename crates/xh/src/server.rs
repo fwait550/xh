@@ -165,6 +165,15 @@ impl Hub {
         ensure!(!*self.closing.borrow(), "server is shutting down");
         self.last_active = Instant::now();
         Ok(Response::Single(match req {
+            Request::Agents { session, action } => Reply::Agents {
+                agents: self
+                    .session(&session)
+                    .await?
+                    .session
+                    .roster
+                    .control(&action)
+                    .await?,
+            },
             Request::Status => Reply::Server {
                 model: self.provider.route().map(|r| r.model.clone()),
                 running: true,
@@ -308,6 +317,7 @@ impl Viewer {
         mut closing: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut probe = [0; 1];
+        let mut roster = self.session.roster.subscribe();
         loop {
             if let Some(session) = sub.snapshot.take() {
                 send_reply(io.get_mut(), &Reply::Snapshot { session }).await?;
@@ -323,6 +333,13 @@ impl Viewer {
                 .await?;
             }
             if self.interactive {
+                roster.borrow_and_update();
+                let agents = self
+                    .session
+                    .roster
+                    .control(&crate::protocol::AgentOp::Status)
+                    .await?;
+                send_reply(io.get_mut(), &Reply::Agents { agents }).await?;
                 send_reply(
                     io.get_mut(),
                     &Reply::Details {
@@ -357,6 +374,7 @@ impl Viewer {
                         Err(broadcast::error::RecvError::Lagged(_)) => break,
                         Err(broadcast::error::RecvError::Closed) => bail!("session stopped"),
                     },
+                    _=roster.changed(), if self.interactive=>Reply::Agents{agents:self.session.roster.control(&crate::protocol::AgentOp::Status).await?},
                     update=sub.updates.recv(), if self.interactive=>match update{
                         Ok(detail)=>Reply::Details{session:self.id.clone(),reset:false,rows:vec![detail]},
                         Err(broadcast::error::RecvError::Lagged(_))=>break,

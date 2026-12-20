@@ -6,7 +6,7 @@ use crate::{
         validate_prompt,
     },
     provider::{Output, Provider, Stream},
-    store::Store,
+    store::{Store, roster::Roster},
 };
 use anyhow::{Context, Result, ensure};
 use std::sync::{
@@ -38,6 +38,7 @@ enum Command {
 
 #[derive(Clone)]
 pub(crate) struct Session {
+    pub roster: Roster,
     pub model: Option<String>,
     pub models: Vec<Model>,
     pub effort: Option<String>,
@@ -61,7 +62,9 @@ impl Session {
         };
         let (tx, rx) = mpsc::channel(32);
         let busy = Arc::new(AtomicBool::new(has_work(&state)));
+        let roster = Roster::load(&store, &id).await?;
         let mut actor = Actor {
+            roster: roster.clone(),
             workspace: workspace.clone(),
             route,
             provider,
@@ -85,6 +88,7 @@ impl Session {
             }
         });
         Ok(Self {
+            roster,
             tx,
             busy,
             model,
@@ -140,6 +144,7 @@ impl Session {
 }
 
 struct Actor {
+    roster: Roster,
     workspace: Option<Workspace>,
     provider: Provider,
     route: Option<Route>,
@@ -283,6 +288,7 @@ impl Actor {
                 active = Some(self.provider.start(
                     self.route.as_ref(),
                     self.workspace.clone(),
+                    self.roster.clone(),
                     previous,
                     &pending[0],
                 ));

@@ -1,5 +1,6 @@
 //! The turn projection and replay log advance in the same SQLite transaction.
 //! Only the service holding the profile lock may open this store.
+pub(crate) mod roster;
 use crate::protocol::{
     Change, Choice, Event, MAX_TURNS, Route, Snapshot, Status, Summary, Turn, Workspace,
 };
@@ -18,6 +19,11 @@ PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
     activity INTEGER NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS agents (
+    session TEXT NOT NULL REFERENCES sessions(id), name TEXT NOT NULL,
+    agent_id TEXT NOT NULL UNIQUE, profile TEXT NOT NULL, history TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY(session,name)
 );
 CREATE TABLE IF NOT EXISTS session_models (
     session TEXT PRIMARY KEY REFERENCES sessions(id),

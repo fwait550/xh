@@ -292,6 +292,7 @@ impl Provider {
         &self,
         saved: Option<&Route>,
         workspace: Option<Workspace>,
+        roster: crate::store::roster::Roster,
         previous: &[Turn],
         current: &Turn,
     ) -> Stream {
@@ -324,7 +325,7 @@ impl Provider {
                     Ok(choice) => {
                         choice
                             .unwrap_or(remote)
-                            .complete(input, workspace, &tx)
+                            .complete(input, workspace, roster, &tx)
                             .await
                     }
                     Err(error) => Err(error.to_string()),

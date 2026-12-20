@@ -141,7 +141,23 @@ impl fmt::Display for Status {
     }
 }
 
-pub(crate) const MAX_TOOLS_PER_TURN: usize = 32;
+// Bound retained progress, never the amount of work an agent can perform.
+const MAX_COMPLETED_STEPS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AgentOp {
+    Status,
+    Stop(String),
+    Close(String),
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AgentInfo {
+    pub name: String,
+    pub profile: String,
+    pub running: bool,
+    pub queued: usize,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,8 +180,7 @@ pub(crate) struct ToolStep {
 impl ToolStep {
     pub fn apply(&self, steps: &mut Vec<Self>) -> Result<()> {
         ensure!(
-            self.index < MAX_TOOLS_PER_TURN
-                && self.name.len() <= 96
+            self.name.len() <= 96
                 && !self.name.is_empty()
                 && self
                     .name
@@ -174,10 +189,21 @@ impl ToolStep {
             "invalid tool step"
         );
         if self.status == ToolStatus::Running {
-            ensure!(self.index == steps.len(), "out-of-order tool start");
+            ensure!(
+                self.index == steps.last().map_or(0, |s| s.index + 1),
+                "out-of-order tool start"
+            );
+            if steps.len() >= MAX_COMPLETED_STEPS
+                && let Some(done) = steps.iter().position(|s| s.status != ToolStatus::Running)
+            {
+                steps.remove(done);
+            }
             steps.push(self.clone());
         } else {
-            let prior = steps.get_mut(self.index).context("missing tool start")?;
+            let prior = steps
+                .iter_mut()
+                .find(|s| s.index == self.index)
+                .context("missing tool start")?;
             ensure!(
                 prior.name == self.name && prior.status == ToolStatus::Running,
                 "invalid tool completion"
@@ -369,6 +395,10 @@ impl Snapshot {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
+    Agents {
+        session: String,
+        action: AgentOp,
+    },
     Select {
         session: String,
         route: Route,
@@ -460,7 +490,9 @@ impl Request {
                 }
                 validate_id(session)
             }
-            Self::Watch { session, .. } | Self::Select { session, .. } => validate_id(session),
+            Self::Agents { session, .. }
+            | Self::Watch { session, .. }
+            | Self::Select { session, .. } => validate_id(session),
             Self::Get { session, id }
             | Self::Cancel { session, id }
             | Self::Submit { session, id, .. } => {
@@ -477,6 +509,9 @@ impl Request {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    Agents {
+        agents: Vec<AgentInfo>,
+    },
     Details {
         session: String,
         reset: bool,

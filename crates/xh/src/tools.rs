@@ -42,7 +42,12 @@ impl Toolbox {
                 definitions.push(function("load_skill","Load the full instructions for a skill listed in the catalog.",json!({"name":{"type":"string","enum":catalog.skills.keys().collect::<Vec<_>>()}}),&["name"]));
             }
             if delegate {
-                definitions.push(function("subagent", "Delegate an independent read-only investigation to a DeepSeek subagent. Use a listed agent or default. Calls in a batch run in parallel. Pass all necessary context in task.",json!({"agent":{"type":"string"},"task":{"type":"string"}}),&["task"]));
+                definitions.push(function(
+                    "subagent",
+                    "Work with named read-only DeepSeek agents. message starts an agent or queues work for the same name and returns immediately. An optional profile sets the role at creation. Continue your own work. Reports arrive automatically. wait gets a report, status lists names, stop cancels current and queued work, close forgets the conversation. Pass necessary context in message.",
+                    json!({"action":{"type":"string","enum":["message","status","wait","stop","close"]},"agent":{"type":"string"},"message":{"type":"string"},"profile":{"type":"string"}}),
+                    &["action"],
+                ));
             }
             if ws.mode == ToolMode::Full {
                 definitions.push(shell::definition());

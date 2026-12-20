@@ -53,9 +53,14 @@ def check(h):
     assert direct['output'] == 'direct reply' and 'reviewer-marker' in str(h.requests[-1])
     assert h.requests[-1]['messages'][-1]['content'] == 'inspect'
     assert 'subagent' not in names(h.requests[-1])
+    # An arbitrary name starts an agent, but explicitly unknown profiles are rejected.
+    h.script = ['new agent']
+    assert h.run('ask', '--tools', 'read', '/agent analyst task')['turn']['output'] == 'new agent'
     before = len(h.requests)
-    missing = h.run('ask', '--tools', 'read', '/agent unknown task', success=False)
-    assert len(h.requests) == before and 'unknown agent' in missing['turn']['error']
+    h.script = [[('subagent', {'action': 'message', 'agent': 'analyst', 'profile': 'missing', 'message': 'task'})], 'rejected']
+    missing = h.run('ask', '--tools', 'read', 'missing profile')['turn']
+    assert len(h.requests) == before + 2 and missing['tools'][0]['status'] == 'failed'
+    assert 'unknown agent' in results(h.requests[-1])[0]
     print('PASS: AGENTS.md, skill discovery, direct invocation, isolated DeepSeek subagent and nested file read')
 
 

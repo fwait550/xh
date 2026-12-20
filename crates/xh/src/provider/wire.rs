@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-const MAX_CALLS: usize = 16;
+const MAX_CALLS: usize = crate::store::roster::MAX_OPEN;
 const MAX_ARGUMENTS: usize = 64 * 1024;
 const MAX_REASONING: usize = 256 * 1024;
 const INVALID: &str = "Invalid model tool call";
