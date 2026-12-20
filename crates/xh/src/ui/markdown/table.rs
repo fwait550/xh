@@ -1,6 +1,7 @@
-//! GFM pipe tables rendered as aligned, width-bounded plain text.
+//! GFM pipe tables rendered as aligned, width-bounded styled lines.
 
-use super::super::text::wrap_plain;
+use super::super::text::wrap_line;
+use super::{Line, Tone, find_backticks, inline, run_len};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -11,7 +12,7 @@ enum Align {
     Right,
 }
 
-pub(super) fn render(lines: &[&str], width: usize) -> Option<(usize, Vec<String>)> {
+pub(super) fn render(lines: &[&str], width: usize) -> Option<(usize, Vec<Line>)> {
     if width == 0 || lines.len() < 2 || !lines[0].contains('|') || !lines[1].contains('|') {
         return None;
     }
@@ -38,7 +39,10 @@ pub(super) fn render(lines: &[&str], width: usize) -> Option<(usize, Vec<String>
     if cols * 2 + 1 > width {
         return None;
     }
-    let header: Vec<String> = header_cells.iter().map(|cell| render_cell(cell)).collect();
+    let header: Vec<Line> = header_cells
+        .iter()
+        .map(|cell| render_cell(cell, Tone::Bold))
+        .collect();
     let mut rows = Vec::new();
     let mut consumed = 2;
     for line in &lines[2..] {
@@ -54,7 +58,7 @@ pub(super) fn render(lines: &[&str], width: usize) -> Option<(usize, Vec<String>
             cells
                 .into_iter()
                 .take(cols)
-                .map(render_cell)
+                .map(|cell| render_cell(cell, Tone::Text))
                 .collect::<Vec<_>>(),
         );
         consumed += 1;
@@ -92,21 +96,8 @@ fn split_row(line: &str) -> (Vec<&str>, bool) {
     let mut start = 0;
     let mut i = 0;
     let mut had_pipe = false;
-    let mut code = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if code > 0 {
-            if b == b'`' {
-                let run = run_len(bytes, i, b'`');
-                if run == code {
-                    code = 0;
-                }
-                i += run;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
         match b {
             b'\\' => {
                 if bytes.get(i + 1).is_some_and(|b| b.is_ascii()) {
@@ -117,10 +108,7 @@ fn split_row(line: &str) -> (Vec<&str>, bool) {
             }
             b'`' => {
                 let run = run_len(bytes, i, b'`');
-                if find_backticks(bytes, i + run, run).is_some() {
-                    code = run;
-                }
-                i += run;
+                i = find_backticks(bytes, i + run, run).map_or(i + run, |end| end + run);
             }
             b'|' => {
                 cells.push(&line[start..i]);
@@ -159,7 +147,7 @@ fn alignment(cell: &str) -> Option<Align> {
     })
 }
 
-fn render_cell(raw: &str) -> String {
+fn render_cell(raw: &str, base: Tone) -> Line {
     let clean: String = raw
         .chars()
         .filter_map(|c| match c {
@@ -168,58 +156,40 @@ fn render_cell(raw: &str) -> String {
             c => Some(c),
         })
         .collect();
-    let mut line = super::Line::default();
-    super::inline(&mut line, clean.trim(), super::Tone::Text);
-    line.text.replace("\\|", "|")
-}
-
-fn run_len(bytes: &[u8], i: usize, mark: u8) -> usize {
-    bytes[i..].iter().take_while(|&&b| b == mark).count()
-}
-
-pub(super) fn find_backticks(bytes: &[u8], mut i: usize, run: usize) -> Option<usize> {
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let n = run_len(bytes, i, b'`');
-            if n == run {
-                return Some(i);
-            }
-            i += n;
-        } else {
-            i += 1;
-        }
-    }
-    None
+    let text = clean.trim().replace("\\|", "|");
+    let mut line = Line::default();
+    inline(&mut line, &text, base);
+    line
 }
 
 fn layout(
-    header: &[String],
-    rows: &[Vec<String>],
+    header: &[Line],
+    rows: &[Vec<Line>],
     aligns: &[Align],
     width: usize,
-) -> Option<Vec<String>> {
+) -> Option<Vec<Line>> {
     let cols = header.len();
     let mut natural = vec![1usize; cols];
     let mut min = vec![1usize; cols];
     for row in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)) {
         for (j, cell) in row.iter().enumerate().take(cols) {
             natural[j] = natural[j].max(cell.width());
-            min[j] = min[j].max(max_grapheme(cell));
+            min[j] = min[j].max(max_grapheme(&cell.text));
         }
     }
     for j in 0..cols {
         natural[j] = natural[j].max(min[j]);
     }
-    let total: usize = natural.iter().sum();
     let min_total: usize = min.iter().sum();
     let overhead = |pad: usize| cols + 1 + 2 * pad * cols;
-    let pad = usize::from(total + overhead(1) <= width);
+    // Reserve padding before wrapping long cells. On tiny screens prefer
+    // readable words to a grid of one-letter columns.
+    let comfortable: usize = natural.iter().map(|&w| w.min(4)).sum();
+    let pad = usize::from(overhead(1) + comfortable <= width);
     let avail = width.checked_sub(overhead(pad))?;
     if avail < min_total {
         return None;
     }
-    // Give every column room for its widest grapheme, then share the
-    // remaining cells between columns that still need room.
     let mut widths = min;
     let mut free = avail - min_total;
     while free > 0 {
@@ -235,18 +205,23 @@ fn layout(
         }
     }
     let mut out = vec![rule("┌", "┬", "┐", &widths, pad)];
+    let separator = rule("├", "┼", "┤", &widths, pad);
     for (idx, row) in std::iter::once(header)
         .chain(rows.iter().map(Vec::as_slice))
         .enumerate()
     {
-        let cells: Vec<_> = widths
+        let cells: Vec<Vec<Line>> = widths
             .iter()
             .enumerate()
-            .map(|(i, &size)| wrap_plain(row.get(i).map_or("", String::as_str), size))
+            .map(|(i, &size)| {
+                row.get(i)
+                    .map_or_else(|| vec![Line::default()], |cell| wrap_line(cell, size))
+            })
             .collect();
         push_row(&mut out, &cells, aligns, &widths, pad);
-        if idx == 0 {
-            out.push(rule("├", "┼", "┤", &widths, pad));
+        // One separator per logical row, never between wrapped cell lines.
+        if idx < rows.len() {
+            out.push(separator.clone());
         }
     }
     out.push(rule("└", "┴", "┘", &widths, pad));
@@ -261,40 +236,43 @@ fn max_grapheme(text: &str) -> usize {
         .max(1)
 }
 
-fn rule(left: &str, mid: &str, right: &str, widths: &[usize], pad: usize) -> String {
-    let mut line = String::from(left);
+fn rule(left: &str, mid: &str, right: &str, widths: &[usize], pad: usize) -> Line {
+    let mut text = String::from(left);
     for (j, width) in widths.iter().enumerate() {
         if j > 0 {
-            line.push_str(mid);
+            text.push_str(mid);
         }
-        line.push_str(&"─".repeat(width + 2 * pad));
+        text.push_str(&"─".repeat(width + 2 * pad));
     }
-    line.push_str(right);
-    line
+    text.push_str(right);
+    Line::new(Tone::Rule, text)
 }
 
 fn push_row(
-    out: &mut Vec<String>,
-    cells: &[Vec<String>],
+    out: &mut Vec<Line>,
+    cells: &[Vec<Line>],
     aligns: &[Align],
     widths: &[usize],
     pad: usize,
 ) {
     let height = cells.iter().map(Vec::len).max().unwrap_or(1);
     for line in 0..height {
-        let mut row = String::from("│");
+        let mut row = Line::new(Tone::Rule, "│");
         for j in 0..widths.len() {
-            let text = cells[j].get(line).map_or("", String::as_str);
-            let extra = widths[j].saturating_sub(text.width());
+            let cell = cells[j].get(line);
+            let used = cell.map_or(0, Line::width);
+            let extra = widths[j].saturating_sub(used);
             let (left, right) = match aligns[j] {
                 Align::Left => (0, extra),
                 Align::Right => (extra, 0),
                 Align::Center => (extra / 2, extra - extra / 2),
             };
-            row.push_str(&" ".repeat(pad + left));
-            row.push_str(text);
-            row.push_str(&" ".repeat(right + pad));
-            row.push('│');
+            row.push(Tone::Text, &" ".repeat(pad + left));
+            if let Some(cell) = cell {
+                row.append(cell);
+            }
+            row.push(Tone::Text, &" ".repeat(right + pad));
+            row.push(Tone::Rule, "│");
         }
         out.push(row);
     }
@@ -305,14 +283,56 @@ mod tests {
     use super::super::Markdown;
     use super::*;
 
-    fn assert_safe(lines: &[String], width: usize) {
+    fn assert_safe(lines: &[Line], width: usize) {
         for line in lines {
-            assert!(line.width() <= width, "line exceeds {width}: {line:?}");
             assert!(
-                !line.chars().any(char::is_control),
-                "control char in {line:?}"
+                line.width() <= width,
+                "line exceeds {width}: {:?}",
+                line.text
+            );
+            assert!(
+                !line.text.chars().any(char::is_control),
+                "control char in {:?}",
+                line.text
             );
         }
+    }
+
+    fn texts(lines: &[Line]) -> Vec<&str> {
+        lines.iter().map(|line| line.text.as_str()).collect()
+    }
+
+    fn tone_at(line: &Line, needle: &str) -> Option<Tone> {
+        let position = line.text.find(needle)?;
+        let mut start = 0;
+        for &(end, tone) in line.runs() {
+            if position >= start && position < end {
+                return Some(tone);
+            }
+            start = end;
+        }
+        None
+    }
+
+    fn tone_text(lines: &[Line], tone: Tone) -> String {
+        let mut out = String::new();
+        for line in lines {
+            let mut start = 0;
+            for &(end, run_tone) in line.runs() {
+                if run_tone == tone {
+                    out.push_str(&line.text[start..end]);
+                }
+                start = end;
+            }
+        }
+        out
+    }
+
+    fn is_border(c: char) -> bool {
+        matches!(
+            c,
+            '┌' | '┬' | '┐' | '├' | '┼' | '┤' | '└' | '┴' | '┘' | '─' | '│'
+        )
     }
 
     #[test]
@@ -327,16 +347,19 @@ mod tests {
         assert_eq!(used, 4);
         assert_safe(&out, 60);
         assert_eq!(
-            out,
+            texts(&out),
             [
                 "┌──────┬───────┬───────┐",
                 "│ Name │ Score │  Note │",
                 "├──────┼───────┼───────┤",
                 "│ 你好 │   7   │   a|b │",
+                "├──────┼───────┼───────┤",
                 "│ x    │  100  │ a | b │",
                 "└──────┴───────┴───────┘",
             ]
         );
+        assert_eq!(tone_at(&out[1], "Name"), Some(Tone::Bold));
+        assert_eq!(tone_at(&out[3], "a|b"), Some(Tone::Violet));
     }
 
     #[test]
@@ -350,7 +373,7 @@ mod tests {
         assert_eq!(used, 3);
         assert_safe(&out, 12);
         assert_eq!(
-            out,
+            texts(&out),
             [
                 "┌────┬─────┐",
                 "│Name│Value│",
@@ -376,16 +399,81 @@ mod tests {
         let (used, out) = Markdown::table(&lines, 40).unwrap();
         assert_eq!(used, 5);
         assert_safe(&out, 40);
-        assert!(out.iter().any(|l| l.contains("a | b") && l.contains("x|y")));
-        assert!(out.iter().any(|l| l.contains("bold") && l.contains("c|`d")));
         assert!(
             out.iter()
-                .any(|l| l.contains("*lit*") && l.contains("a  b"))
+                .any(|line| line.text.contains("a | b") && line.text.contains("x|y"))
+        );
+        assert!(
+            out.iter()
+                .any(|line| line.text.contains("bold") && line.text.contains("c|`d"))
+        );
+        assert!(
+            out.iter()
+                .any(|line| line.text.contains("*lit*") && line.text.contains("a  b"))
         );
         assert!(
             !out.iter()
-                .any(|l| l.contains("\\|") || l.contains("**") || l.contains("``"))
+                .any(|line| line.text.contains("\\|") || line.text.contains("**"))
         );
+        let escaped = out.iter().find(|line| line.text.contains("a | b")).unwrap();
+        assert_eq!(tone_at(escaped, "a | b"), Some(Tone::Text));
+        assert_eq!(tone_at(escaped, "x|y"), Some(Tone::Violet));
+        let bold = out.iter().find(|line| line.text.contains("bold")).unwrap();
+        assert_eq!(tone_at(bold, "bold"), Some(Tone::Bold));
+        assert_eq!(tone_at(bold, "c|`d"), Some(Tone::Violet));
+        let literal = out.iter().find(|line| line.text.contains("*lit*")).unwrap();
+        assert_eq!(tone_at(literal, "*lit*"), Some(Tone::Text));
+        assert_eq!(tone_at(literal, "a  b"), Some(Tone::Violet));
+    }
+
+    #[test]
+    fn preserves_inline_styles_and_unified_border_color() {
+        let lines = [
+            "| Name | Code | Bold |",
+            "| --- | --- | --- |",
+            "| x | **`usql`** | **bold** |",
+        ];
+        let (used, out) = Markdown::table(&lines, 40).unwrap();
+        assert_eq!(used, 3);
+        assert_safe(&out, 40);
+        assert_eq!(
+            texts(&out),
+            [
+                "┌──────┬──────┬──────┐",
+                "│ Name │ Code │ Bold │",
+                "├──────┼──────┼──────┤",
+                "│ x    │ usql │ bold │",
+                "└──────┴──────┴──────┘",
+            ]
+        );
+        assert_eq!(tone_at(&out[1], "Name"), Some(Tone::Bold));
+        assert_eq!(tone_at(&out[3], "usql"), Some(Tone::Violet));
+        assert_eq!(tone_at(&out[3], "bold"), Some(Tone::Bold));
+        assert_eq!(tone_at(&out[3], "x"), Some(Tone::Text));
+        assert!(
+            !out.iter()
+                .any(|line| line.text.contains('`') || line.text.contains('*'))
+        );
+        for line in &out {
+            let mut start = 0;
+            for &(end, tone) in line.runs() {
+                if line.text[start..end].chars().any(is_border) {
+                    assert_eq!(tone, Tone::Rule, "border tone mismatch: {:?}", line.text);
+                }
+                start = end;
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_code_cells_wrap_with_style() {
+        let lines = ["| A | B |", "| - | - |", "| `abcdefghij` | 中文 |"];
+        let (_, out) = Markdown::table(&lines, 14).unwrap();
+        assert_safe(&out, 14);
+        assert_eq!(tone_text(&out, Tone::Violet), "abcdefghij");
+        let all: String = out.iter().map(|line| line.text.as_str()).collect();
+        assert!(all.contains("中文"));
+        assert!(!all.contains('`'));
     }
 
     #[test]
@@ -413,9 +501,15 @@ mod tests {
         let (used, out) = Markdown::table(&lines, 40).unwrap();
         assert_eq!(used, 4);
         assert_safe(&out, 40);
-        assert!(out.iter().any(|l| l.contains('1')));
-        assert!(out.iter().any(|l| l.contains('2') && l.contains('3')));
-        assert!(!out.iter().any(|l| l.contains('4') || l.contains('5')));
+        assert!(out.iter().any(|line| line.text.contains('1')));
+        assert!(
+            out.iter()
+                .any(|line| line.text.contains('2') && line.text.contains('3'))
+        );
+        assert!(
+            !out.iter()
+                .any(|line| line.text.contains('4') || line.text.contains('5'))
+        );
 
         let (used, out) = Markdown::table(&["| a | b |", "| - | - |"], 40).unwrap();
         assert_eq!(used, 2);
@@ -438,6 +532,9 @@ mod tests {
         let lines = ["| a | b |", "| - | - |", "| x\x1b[31m | y\tz |"];
         let (_, out) = Markdown::table(&lines, 40).unwrap();
         assert_safe(&out, 40);
-        assert!(out.iter().any(|l| l.contains("x[31m") && l.contains("y z")));
+        assert!(
+            out.iter()
+                .any(|line| line.text.contains("x[31m") && line.text.contains("y z"))
+        );
     }
 }

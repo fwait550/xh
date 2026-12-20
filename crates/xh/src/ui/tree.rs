@@ -48,15 +48,15 @@ impl Tree {
                 ids.insert(node.id.clone(), index);
                 let search = format!("{} {}", node.kind, node.label).to_lowercase();
                 if node.kind == "assistant" {
-                    let mut line = Line::default();
                     let summary = node
                         .label
                         .split_once("```")
                         .map(|(text, _)| text.trim())
                         .filter(|text| !text.is_empty())
                         .unwrap_or(&node.label);
-                    super::markdown::Markdown::default().push(&mut line, summary, usize::MAX);
-                    node.label = line.text;
+                    node.label = super::markdown::Markdown::default()
+                        .render(summary, usize::MAX)
+                        .text;
                 }
                 Entry {
                     node,

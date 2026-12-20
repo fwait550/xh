@@ -238,8 +238,7 @@ impl Transcript {
 #[derive(Debug, Clone, Copy)]
 enum Row {
     Prompt,
-    Answer(Markdown),
-    Table(Tone),
+    Styled { runs: (u32, u32) },
     Thinking(Anchor),
     Space,
     Tool(Tone),
@@ -254,6 +253,7 @@ struct Block {
     tools: Vec<ToolStep>,
     text: String,
     rows: Vec<(u32, Row)>,
+    runs: Vec<(u32, Tone)>,
 }
 
 enum Part<'a> {
@@ -272,6 +272,7 @@ impl Block {
             tools: turn.tools.clone(),
             text: String::new(),
             rows: Vec::new(),
+            runs: Vec::new(),
         };
         block.push("", Row::Prompt);
         block.wrap(turn.prompt.trim_end_matches('\n'), inner, Row::Prompt);
@@ -410,27 +411,30 @@ impl Block {
             if !md.in_code()
                 && let Some((used, table)) = Markdown::table(lines, width)
             {
-                let mut header = true;
-                for row in table {
-                    if row.starts_with('├') {
-                        header = false;
-                    }
-                    let tone = if row.starts_with('│') {
-                        if header { Tone::Bold } else { Tone::Text }
-                    } else {
-                        Tone::Rule
-                    };
-                    self.push(&row, Row::Table(tone));
+                for line in table {
+                    self.push_styled(&line);
                 }
                 lines = &lines[used..];
                 continue;
             }
-            for row in wrap_plain(raw, width) {
-                self.push(&row, Row::Answer(md));
+            for line in md.line(raw, width) {
+                self.push_styled(&line);
             }
-            md.advance(raw);
             lines = rest;
         }
+    }
+    fn push_styled(&mut self, line: &Line) {
+        let start = self.runs.len() as u32;
+        if !matches!(line.runs(), [(_, Tone::Text)]) {
+            self.runs
+                .extend(line.runs().iter().map(|&(end, tone)| (end as u32, tone)));
+        }
+        self.push(
+            &line.text,
+            Row::Styled {
+                runs: (start, self.runs.len() as u32),
+            },
+        );
     }
     fn len(&self) -> usize {
         self.rows.len()
@@ -450,8 +454,15 @@ impl Block {
                 line.fill(Tone::Prompt, width);
             }
             Row::Status(tone) => line.push(tone, &truncate_line(text, width)),
-            Row::Answer(md) => md.push(&mut line, text, width),
-            Row::Table(tone) => line.push(tone, text),
+            Row::Styled { runs } => {
+                let mut previous = 0;
+                for &(end, tone) in &self.runs[runs.0 as usize..runs.1 as usize] {
+                    let end = end as usize;
+                    line.push(tone, &text[previous..end]);
+                    previous = end;
+                }
+                line.push(Tone::Text, &text[previous..]);
+            }
             Row::Tool(tone) => {
                 line.push(tone, text);
                 line.fill(Tone::ToolResult, width);

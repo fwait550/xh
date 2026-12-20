@@ -147,6 +147,29 @@ impl Line {
         }
     }
 
+    pub fn runs(&self) -> &[(usize, Tone)] {
+        &self.runs
+    }
+
+    pub fn append(&mut self, other: &Self) {
+        self.append_range(other, 0..other.text.len());
+    }
+
+    /// Range boundaries are UTF-8 offsets from the layout pass. No ANSI bytes
+    /// are stored in the wrapped text or counted as display columns.
+    pub fn append_range(&mut self, other: &Self, range: std::ops::Range<usize>) {
+        let mut start = range.start;
+        let first = other.runs.partition_point(|&(end, _)| end <= start);
+        for &(end, tone) in &other.runs[first..] {
+            let end = end.min(range.end);
+            self.push(tone, &other.text[start..end]);
+            if end == range.end {
+                break;
+            }
+            start = end;
+        }
+    }
+
     pub fn width(&self) -> usize {
         self.text.width()
     }
