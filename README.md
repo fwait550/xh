@@ -36,21 +36,46 @@ cargo build --release --locked
 | `/status` | 仅在当前终端显示本会话的连接数、名称和 ID，按 Esc 或继续输入可收起 |
 | `/` | 显示命令建议。继续输入可过滤，用 ↑ ↓ 选择，Tab 补全，Enter 使用，Esc 收起 |
 | Ctrl+P | 按顺序切到下一个模型，末尾回到第一个。输入 `/model` 并按 Enter 才会打开模型列表 |
-| Shift+Tab | 循环切换当前模型支持的思考等级。输入框上下两条线和底栏等级使用同一种颜色。可用 `/effort` 直接选择 |
+| Shift+Tab | 循环切换当前模型支持的思考等级。输入框上下两条线与底栏等级同步换色，底栏的颜色更柔和。可用 `/effort` 直接选择 |
 | Ctrl+T 或 `/thinking` | 一次展开或收起当前视图的所有思考块 |
 | 鼠标左键单击 `Thinking…` 或展开的思考内容 | 只切换这一段的显示状态 |
 | `/new` | 在当前项目新建空白会话并进入主对话，只切换本终端 |
 | `/resume` | 浏览当前目录的历史会话。按 Tab 切换到全部项目 |
-| Ctrl+O 或 `/tools` | 在当前终端展开或收起工具参数和结果 |
+| 单击工具标题、预览或展开的内容 | 只展开或收起这一次调用 |
+| Ctrl+O 或 `/tools` | 同时展开或收起当前视图的所有工具详情，清除单独切换的状态 |
 | Ctrl+X、空输入框按 ↓ 或 `/agents` | 打开代理列表，预览主代理和子代理的工作 |
 | `/stop NAME`、`/close NAME` | 停止指定代理，或关闭并清除该代理的独立历史 |
 | `/tree` 或空输入框连按两次 Esc | 在主对话中打开会话树，选择消息或工具节点 |
 | `/skills` | 浏览可用技能并补全名称 |
 | 方向键 ↑ ↓、Page Up、Page Down 或滚轮 | 在当前终端滚动记录。菜单打开后方向键用于选择，空输入框按 ↓ 打开代理列表 |
+| Ctrl+End 或单击 `↓ Jump to latest message` | 回到最新消息并继续跟随输出。保留输入草稿和光标位置 |
 
 模型和思考等级属于会话，变更会同步到其他终端并在重启后保留。切换本身不调用模型。已提交的任务继续使用入队时的选择，新任务按新的选择计费。切换模型时会保留可用的同名等级，否则采用目标模型支持的最高等级。`NO_COLOR=1` 可关闭颜色。
 
-回复、思考和工具按实际发生的顺序穿插显示。展开状态、草稿和滚动位置只属于当前终端。思考文本取决于服务商是否返回 `reasoning_content`。思考文本、工具参数及结果只在活动会话内存中保留有限预览，最多 512 KiB。服务释放空闲会话或重启后，仍能查看工具名和状态，无法再展开原始内容。
+回复、思考和工具按实际发生的顺序穿插显示。展开状态、草稿和滚动位置只属于当前终端。上翻时，输入框上方会出现居中的跳转提示，窄屏只显示短提示或向下箭头。按 End 仍会把光标移到草稿末尾。
+
+### 思考和工具预览
+
+默认把服务商返回的 `reasoning_content` 折叠成 `Thinking…`。在 `~/.xh/settings.json` 顶层设置 `thinking_display`，新开的终端按该设置显示。这个选项只控制显示，不改变模型的思考等级。
+
+| `thinking_display` | 打开会话时 | 按 Ctrl+T 后 | 再按一次 |
+| --- | --- | --- | --- |
+| `collapsed`（默认） | `Thinking…` | 展开 | `Thinking…` |
+| `expanded` | 展开 | `Thinking…` | 展开 |
+| `hidden` | 隐藏内容和标签 | 展开 | 恢复隐藏 |
+
+工具标题显示操作对象。成功时省略 `done`，运行中、失败或停止时仍显示状态。单击展开长文件时可从开头阅读。折叠时的预览取决于工具返回的内容。
+
+| 调用 | 折叠时可见的内容 |
+| --- | --- |
+| `read` 文件或图片 | 文件路径和指定的行号范围，如 `read src/main.rs:1-120`。图片显示类型和字节数 |
+| `read` 目录 | 当前页的前 20 项，子目录以 `/` 结尾。展开可看本次返回的其余条目 |
+| `write` | 路径、创建或更新、行数和字节数。写入的正文需要展开查看 |
+| `shell` | 命令和末尾最多 6 行非空输出。命令报错时保留退出状态或报错信息 |
+| 技能和子代理 | `skill` 显示名称和已有说明，`agent` 显示名称和操作。这两项仍通过 `read` 调用 |
+| MCP | 服务器和工具名，展开可看参数和结果 |
+
+同一会话的终端都能看到预览，包括命令和部分输出。分享屏幕时请留意这些内容。原始思考、工具参数和结果只在活动会话内存中保留有限预览，合计最多 512 KiB。详情过期或服务重启后仍有工具名称和状态，展开会提示 `Details unavailable`，不会重跑工具。
 
 ### 新建、查找、切换和删除会话
 
@@ -76,6 +101,40 @@ cargo build --release --locked
 
 底栏第一行显示项目目录。下一行右侧显示模型和思考等级，左侧显示最近一次模型请求的 token 用量、当前模型的上下文窗口及占比，例如 `2,500 / 10,000 (25%)`。用量来自服务商返回的 `usage`，各轮请求独立计算。主代理和子代理分别显示。服务商未返回计数或切换模型后尚未收到新数据时，用 `—` 表示未知。没有窗口信息或终端空间不足时隐藏此项。Magpie 从模型目录读取 `context_window`。直连服务可在 `provider` 内设置该字段，单位为 token。模型窗口与下文的会话历史发送上限分别生效。
 
+### 自定义主题
+
+把需要的字段合并到 `settings.json` 顶层，保留原来的 `provider` 和 `tools`。下例使用默认的折叠方式，并指定部分深色主题颜色。
+
+```json
+{
+  "thinking_display": "collapsed",
+  "theme": {
+    "mode": "dark",
+    "colors": {
+      "prompt_bg": "#475363",
+      "thinking": "#8999B5",
+      "tool_bg": "#0B1622",
+      "tool_title": "#9AB8E8",
+      "inline_code": "#8FCBC9"
+    }
+  }
+}
+```
+
+`theme.mode` 默认为 `auto`。当 `COLORFGBG` 的背景编号为 7 或 15 时使用浅色，否则使用深色。可指定 `dark` 或 `light`。正文默认沿用终端前景色，终端背景不变。
+
+`theme.colors` 的值使用 `#RRGGBB`。只需填写要覆盖的颜色。支持真彩的终端使用 24 位颜色，256 色终端取近似色，基础终端使用内置 ANSI 样式。`NO_COLOR=1` 或 `TERM=dumb` 关闭样式。通过 SSH 或 tmux 连接时，颜色能力取决于 xh 启动时看到的 `TERM` 和 `COLORTERM`。
+
+| 界面区域 | 可设置的字段 |
+| --- | --- |
+| 正文和消息 | `text`、`muted`、`accent`、`prompt_fg`、`prompt_bg`、`thinking`、`inline_code`、`code` |
+| 工具 | `tool_title`、`tool_argument`、`tool_output`、`tool_bg`、`tool_pending_bg`、`tool_error_bg` |
+| 菜单和跳转 | `selected_fg`、`selected_bg`、`selected_text`、`scroll_hint_fg`、`scroll_hint_bg` |
+| 提示和底栏 | `success`、`warning`、`error`、`working`、`footer`、`border` |
+| 思考等级 | `effort_low`、`effort_medium`、`effort_high`、`effort_xhigh`、`effort_max`、`effort_ultra`、`effort_persistent` |
+
+`border` 设置表格线和没有对应思考等级时的输入框边框。已知等级使用对应的 `effort_*` 颜色，底栏等级跟随该颜色调整亮度。
+
 ### 查看子代理
 
 按 Ctrl+X，或在空输入框按 ↓。列表中 `main` 是主代理，下面按名称显示子代理、运行状态、等待消息数和角色。用 ↑ ↓ 预览任务、回复和工具调用。输入名称或角色可以过滤列表。按 Enter 留在所选对话，按 Esc 清除搜索后再按一次返回原对话。没有搜索词时按一次 Esc 即可返回。
@@ -88,7 +147,7 @@ cargo build --release --locked
 
 按 Enter 确认。选用户消息会回到它的上一节点，并在当前终端恢复原文，方便修改后再发送。选回复或 `[tool]` 会保留到该节点为止的内容。继续提问会创建分支，旧分支仍可在树中选回。切换不调用模型，不重跑工具，也不会回滚磁盘上的文件。
 
-**确认后，同一会话的其他终端会同步切换分支。** 各终端未发送的草稿保持独立。任务运行或排队时可以浏览，等队列清空后再切换。如果浏览期间会话有更新，重新打开树选择即可。树最多列出 30,000 个节点。工具节点保留名称和状态。选择工具继续时，模型能看到内存中仍可用的该次结果预览。预览过期后只能看到工具摘要。
+**确认后，同一会话的其他终端会同步切换分支。** 各终端未发送的草稿保持独立。任务运行或排队时可以浏览，等队列清空后再切换。如果浏览期间会话有更新，重新打开树选择即可。树最多列出 30,000 个节点。工具节点保留名称和状态。详情仍在内存时，树中也可按路径或命令搜索。选择工具继续时，模型能看到内存中仍可用的该次结果预览。预览过期后只能看到工具摘要。
 
 ## 接入模型
 
@@ -276,9 +335,13 @@ python3 -B tests/resume.py target/release/xh
 python3 -B tests/new.py target/release/xh
 python3 -B tests/empty.py target/release/xh
 python3 -B tests/working.py target/release/xh
+python3 -B tests/thinking.py target/release/xh
+python3 -B tests/presentation.py target/release/xh
+python3 -B tests/jump.py target/release/xh
+python3 -B tests/theme.py target/release/xh
 python3 -B tests/layout.py target/release/xh
 python3 -B tests/markdown.py target/release/xh
 python3 -B tests/context.py target/release/xh
 ```
 
-这些测试使用临时目录和本地模拟网关，覆盖模型流式响应、工具顺序、图片读取、并行委派、代理视图、会话新建、切换和删除、运行指示器、会话树、Markdown 表格、思考块单击、上下文统计、MCP、断流和跨终端取消。测试不会调用真实模型。
+这些测试使用临时目录和本地模拟网关，覆盖模型流式响应、工具顺序、图片读取、并行委派、代理视图、会话新建、切换和删除、运行指示器、会话树、Markdown 表格、思考和工具折叠、滚动跳转、终端配色、上下文统计、MCP、断流和跨终端取消。测试不会调用真实模型。
