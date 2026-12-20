@@ -109,6 +109,7 @@ impl Workspace {
     }
 }
 
+pub(crate) const DEFAULT_TITLE: &str = "New session";
 pub(crate) const MAX_PROMPT_BYTES: usize = 8192;
 // Large enough to always include the running turn and the entire queue.
 pub(crate) const MAX_TURNS: usize = 64;
@@ -302,6 +303,8 @@ pub fn format_outcome(status: Status, error: Option<&str>) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Summary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<PathBuf>,
     pub id: String,
     pub title: String,
     pub seq: u64,
@@ -458,6 +461,9 @@ pub(crate) enum Request {
     Status,
     Stop,
     Create {
+        // Directory metadata for a session with tools disabled. Never grants file access.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<Workspace>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -466,6 +472,11 @@ pub(crate) enum Request {
         title: String,
     },
     List,
+    Browse,
+    Delete {
+        session: String,
+        seq: u64,
+    },
     History {
         session: String,
         before: Option<String>,
@@ -516,13 +527,20 @@ pub(crate) fn validate_prompt(prompt: &str) -> Result<()> {
 impl Request {
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Status | Self::Stop | Self::List => Ok(()),
+            Self::Status | Self::Stop | Self::List | Self::Browse => Ok(()),
             Self::Create {
+                directory,
                 session,
                 title,
                 workspace,
                 route,
             } => {
+                if let Some(dir) = directory {
+                    ensure!(
+                        workspace.is_none() && dir.is_absolute(),
+                        "expected an absolute session directory without tools"
+                    );
+                }
                 if let Some(ws) = workspace {
                     ensure!(route.is_some(), "tools require a model provider");
                     ws.verify()?;
@@ -545,7 +563,8 @@ impl Request {
                 validate_id(name)?;
                 validate_id(session)
             }
-            Self::Tree { session }
+            Self::Delete { session, .. }
+            | Self::Tree { session }
             | Self::Navigate { session, .. }
             | Self::Agents { session, .. }
             | Self::Watch { session, .. }
@@ -606,6 +625,9 @@ pub(crate) enum Reply {
         busy: usize,
     },
     Created {
+        session: String,
+    },
+    Deleted {
         session: String,
     },
     Sessions {

@@ -178,6 +178,10 @@ impl Actor {
         self.store.append(&self.state.id, &event).await?;
         self.state.apply(&event)?;
         self.busy.store(has_work(&self.state), Ordering::Release);
+        // The picker follows lifecycle changes without refreshing for each token.
+        if !matches!(event.change, Change::Delta { .. } | Change::Tool { .. }) {
+            self.store.list_changes.send_replace(());
+        }
         // No receivers is normal when the last terminal has left.
         let _ = self.events.send(event);
         Ok(())
@@ -194,6 +198,7 @@ impl Actor {
             .await?;
         self.state = state;
         self.reset.send_replace(());
+        self.store.list_changes.send_replace(());
         Ok(draft)
     }
     async fn select(&mut self, choice: Choice) -> Result<()> {
@@ -389,7 +394,7 @@ mod tests {
         let store = Store::open(dir.path().join("sessions.sqlite3"))
             .await
             .unwrap();
-        store.create(id, "test", None, None).await.unwrap();
+        store.create(id, "test", None, None, None).await.unwrap();
         let session = Session::start(store.clone(), id.to_owned(), Provider::default())
             .await
             .unwrap();

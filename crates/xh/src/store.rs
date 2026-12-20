@@ -12,6 +12,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
+use tokio::sync::watch;
 
 const RETAIN_EVENTS: u64 = 512;
 const SCHEMA: &str = "
@@ -34,6 +35,9 @@ CREATE TABLE IF NOT EXISTS session_models (
 CREATE TABLE IF NOT EXISTS session_choices (
     session TEXT PRIMARY KEY REFERENCES sessions(id), choice TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS session_directories (
+    session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, directory TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS session_workspaces (
     session TEXT PRIMARY KEY REFERENCES sessions(id), workspace TEXT NOT NULL
 );
@@ -51,7 +55,10 @@ CREATE TABLE IF NOT EXISTS events (
 );";
 
 #[derive(Clone)]
-pub(crate) struct Store(Arc<Mutex<Connection>>);
+pub(crate) struct Store {
+    conn: Arc<Mutex<Connection>>,
+    pub list_changes: watch::Sender<()>,
+}
 
 impl Store {
     pub async fn open(path: PathBuf) -> Result<Self> {
@@ -75,7 +82,10 @@ impl Store {
                 }
             }
             conn.execute_batch(tree::SCHEMA)?;
-            Ok(Self(Arc::new(Mutex::new(conn))))
+            Ok(Self {
+                conn: Arc::new(Mutex::new(conn)),
+                list_changes: watch::channel(()).0,
+            })
         })
         .await?
     }
@@ -98,7 +108,7 @@ impl Store {
         &self,
         op: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let conn = self.0.clone();
+        let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let mut db = conn.lock().map_err(|_| anyhow!("database worker failed"))?;
             op(&mut db)
@@ -112,6 +122,7 @@ impl Store {
         title: &str,
         route: Option<&Route>,
         workspace: Option<Workspace>,
+        directory: Option<PathBuf>,
     ) -> Result<()> {
         let route = route.cloned();
         let (id, title) = (id.to_owned(), title.to_owned());
@@ -124,13 +135,29 @@ impl Store {
                 params![id, title],
             )?;
             if created == 0 {
+                let stored_dir: Option<String> = tx
+                    .query_row(
+                        "SELECT directory FROM session_directories WHERE session=?",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
                 ensure!(
                     header(&tx, &id)?.0 == title
                         && read_route(&tx, &id)? == route
-                        && read_workspace(&tx, &id)? == workspace,
+                        && read_workspace(&tx, &id)? == workspace
+                        && stored_dir.map(PathBuf::from) == directory,
                     "session already exists with different settings"
                 );
-            } else if let Some(route) = route {
+                return Ok(());
+            }
+            if let Some(dir) = directory {
+                tx.execute(
+                    "INSERT INTO session_directories(session,directory) VALUES (?1,?2)",
+                    params![id, dir.to_str().context("invalid directory")?],
+                )?;
+            }
+            if let Some(route) = route {
                 tx.execute(
                     "INSERT INTO session_models(session,endpoint,model) VALUES (?1,?2,?3)",
                     params![id, route.endpoint, route.model],
@@ -154,26 +181,70 @@ impl Store {
             .await
     }
 
-    pub async fn list(&self) -> Result<Vec<Summary>> {
-        self.run(|db| {
-            let mut stmt = db.prepare(
-                "SELECT id,title,seq,
-                (SELECT id FROM turns WHERE session=s.id AND status='running'),
-                (SELECT count(*) FROM turns WHERE session=s.id AND status='queued')
-                FROM sessions s ORDER BY activity DESC",
+    pub async fn list(&self, preview: bool) -> Result<Vec<Summary>> {
+        // Project identity comes from the creating client, never the daemon's cwd.
+        // Old tool sessions already recorded their directory in the workspace.
+        self.run(move |db| {
+            let mut stmt = db.prepare_cached(
+                "SELECT s.id,
+                 CASE WHEN ?1 AND s.title=?2 THEN coalesce(
+                    (SELECT substr(prompt,1,160) FROM turns WHERE session=s.id ORDER BY ordinal LIMIT 1), s.title)
+                 ELSE s.title END, s.seq,
+                 (SELECT id FROM turns WHERE session=s.id AND status='running'),
+                 (SELECT count(*) FROM turns WHERE session=s.id AND status='queued'),
+                 coalesce(json_extract(w.workspace,'$.root'),d.directory)
+                 FROM sessions s
+                 LEFT JOIN session_workspaces w ON w.session=s.id
+                 LEFT JOIN session_directories d ON d.session=s.id
+                 ORDER BY s.activity DESC",
             )?;
-            Ok(stmt
-                .query_map([], |r| {
-                    Ok(Summary {
-                        id: r.get(0)?,
-                        title: r.get(1)?,
-                        seq: r.get(2)?,
-                        running: r.get(3)?,
-                        queued: r.get(4)?,
-                        connected: 0,
-                    })
-                })?
-                .collect::<rusqlite::Result<_>>()?)
+            let rows=stmt.query_map(params![preview,crate::protocol::DEFAULT_TITLE],|r| {
+                Ok(Summary {
+                    id:r.get(0)?,
+                    title:r.get(1)?,
+                    seq:r.get(2)?,
+                    running:r.get(3)?,
+                    queued:r.get(4)?,
+                    connected:0,
+                    directory:r.get::<_,Option<String>>(5)?.map(PathBuf::from),
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        }).await
+    }
+
+    pub async fn delete(&self, session: String, seq: u64) -> Result<()> {
+        self.run(move |db| {
+            let tx = db.transaction()?;
+            ensure!(
+                header(&tx, &session)?.1 == seq,
+                "Session changed. Select it again to delete."
+            );
+            let busy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns
+                    WHERE session=? AND status IN ('queued','running'))",
+                [&session],
+                |row| row.get(0),
+            )?;
+            ensure!(!busy, "Session has running or queued work");
+            // Existing databases predate cascading foreign keys. Delete children
+            // in dependency order, including every branch, in one transaction.
+            for table in [
+                "parents",
+                "heads",
+                "events",
+                "turns",
+                "agents",
+                "session_choices",
+                "session_models",
+                "session_workspaces",
+            ] {
+                tx.execute(&format!("DELETE FROM {table} WHERE session=?"), [&session])?;
+            }
+            let deleted = tx.execute("DELETE FROM sessions WHERE id=?", [&session])?;
+            ensure!(deleted == 1, "session not found");
+            tx.commit()?;
+            Ok(())
         })
         .await
     }
@@ -423,10 +494,55 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn deleting_a_session_rolls_back_all_rows_on_failure() -> Result<()> {
+        let db = Store::open(":memory:".into()).await?;
+        let dir = Some(PathBuf::from("/example"));
+        db.create("s", "test", None, None, dir.clone()).await?;
+        assert!(db.create("s", "test", None, None, None).await.is_err());
+        db.append(
+            "s",
+            &Event {
+                seq: 1,
+                change: Change::Queued {
+                    id: "t".into(),
+                    prompt: "original".into(),
+                },
+            },
+        )
+        .await?;
+        assert!(db.delete("s".into(), 1).await.is_err());
+        db.append(
+            "s",
+            &Event {
+                seq: 2,
+                change: Change::Finished {
+                    id: "t".into(),
+                    status: Status::Cancelled,
+                    error: None,
+                },
+            },
+        )
+        .await?;
+        db.run(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER fail_delete BEFORE DELETE ON sessions
+                BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )?;
+            Ok(())
+        })
+        .await?;
+        assert!(db.delete("s".into(), 2).await.is_err());
+        assert_eq!(db.list(false).await?[0].directory, dir);
+        assert_eq!(db.load("s").await?.turns[0].prompt, "original");
+        assert_eq!(db.replay("s", 0).await?.unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn tool_progress_survives_replay_and_interruption() -> Result<()> {
         use crate::protocol::{ToolStatus, ToolStep};
         let db = Store::open(":memory:".into()).await?;
-        db.create("s", "test", None, None).await?;
+        db.create("s", "test", None, None, None).await?;
         let mut view = db.load("s").await?;
         let step = |index, status| Change::Tool {
             id: "a".into(),
@@ -472,9 +588,9 @@ mod tests {
     #[tokio::test]
     async fn failed_transition_rolls_back_projection_and_sequence() -> Result<()> {
         let db = Store::open(":memory:".into()).await?;
-        db.create("s", "shared", None, None).await?;
-        db.create("s", "shared", None, None).await?;
-        assert!(db.create("s", "different", None, None).await.is_err());
+        db.create("s", "shared", None, None, None).await?;
+        db.create("s", "shared", None, None, None).await?;
+        assert!(db.create("s", "different", None, None, None).await.is_err());
         let event = |seq, change| Event { seq, change };
         let queue = |id: &str| Change::Queued {
             id: id.into(),
@@ -496,14 +612,14 @@ mod tests {
         db.append("s", &event(3, start("a"))).await?;
         assert!(db.append("s", &event(4, start("b"))).await.is_err());
         assert_eq!(db.replay("s", 0).await?.unwrap().len(), 3);
-        assert_eq!(db.list().await?[0].queued, 1);
+        assert_eq!(db.list(false).await?[0].queued, 1);
         Ok(())
     }
 
     #[tokio::test]
     async fn replay_cursor_expiry_is_independent_of_history_pagination() -> Result<()> {
         let db = Store::open(":memory:".into()).await?;
-        db.create("s", "shared", None, None).await?;
+        db.create("s", "shared", None, None, None).await?;
         let total = RETAIN_EVENTS + 2;
         for i in 0..total / 2 {
             let id = format!("turn-{i}");

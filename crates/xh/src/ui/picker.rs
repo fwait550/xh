@@ -245,6 +245,7 @@ mod tests {
     fn fixture() -> [Summary; 2] {
         [
             Summary {
+                directory: None,
                 id: "0123456789abcdef".into(),
                 title: "Design session".into(),
                 seq: 3,
@@ -253,6 +254,7 @@ mod tests {
                 connected: 1,
             },
             Summary {
+                directory: None,
                 id: "9876543210abcdef".into(),
                 title: "第二个\x1b[31m".into(),
                 seq: 4,

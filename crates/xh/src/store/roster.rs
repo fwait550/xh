@@ -255,8 +255,8 @@ mod tests {
     async fn limits_count_open_names_and_current_backlog_only() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = Store::open(dir.path().join("state")).await?;
-        db.create("a", "first", None, None).await?;
-        db.create("b", "other", None, None).await?;
+        db.create("a", "first", None, None, None).await?;
+        db.create("b", "other", None, None, None).await?;
         let roster = Roster::load(&db, "a").await?;
         for i in 0..MAX_OPEN {
             roster

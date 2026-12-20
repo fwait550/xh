@@ -11,7 +11,9 @@ mod ui;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
-use protocol::{Reply, Request, Status, ToolMode, Workspace, safe_text, validate_prompt};
+use protocol::{
+    DEFAULT_TITLE, Reply, Request, Status, ToolMode, Workspace, safe_text, validate_prompt,
+};
 use std::{
     io::{self, IsTerminal, Write},
     process::ExitCode,
@@ -41,7 +43,7 @@ struct Cli {
 enum Command {
     /// Create a session. A terminal attaches unless --json or --detach is used.
     New {
-        #[arg(long, default_value = "New session")]
+        #[arg(long, default_value = DEFAULT_TITLE)]
         title: String,
         #[arg(long)]
         detach: bool,
@@ -175,8 +177,17 @@ fn new_id() -> String {
 
 async fn create(profile: &Profile, title: String, tools: Option<ToolMode>) -> Result<String> {
     let (route, default_mode) = provider::session_settings(&profile.dir)?;
+    let workspace = Workspace::current(tools.unwrap_or(default_mode))?;
+    let directory = if workspace.is_none() {
+        std::env::current_dir()
+            .ok()
+            .filter(|dir| dir.to_str().is_some())
+    } else {
+        None
+    };
     let request = Request::Create {
-        workspace: Workspace::current(tools.unwrap_or(default_mode))?,
+        directory,
+        workspace,
         route,
         session: new_id(),
         title,
@@ -190,7 +201,7 @@ async fn create(profile: &Profile, title: String, tools: Option<ToolMode>) -> Re
 async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
     let json = cli.json;
     let command = cli.command.unwrap_or_else(|| Command::New {
-        title: "New session".into(),
+        title: DEFAULT_TITLE.into(),
         detach: false,
     });
     ensure!(
@@ -318,7 +329,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                     create(
                         &profile,
                         if title.is_empty() {
-                            "New session".into()
+                            DEFAULT_TITLE.into()
                         } else {
                             title
                         },

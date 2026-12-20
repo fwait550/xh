@@ -93,6 +93,7 @@ impl Live {
 }
 
 struct Viewer {
+    list_changes: watch::Sender<()>,
     interactive: bool,
     id: String,
     session: Session,
@@ -103,6 +104,7 @@ struct Viewer {
 impl Drop for Viewer {
     fn drop(&mut self) {
         self.count.send_modify(|count| *count -= 1);
+        self.list_changes.send_replace(());
     }
 }
 
@@ -161,6 +163,23 @@ impl Hub {
         self.live.values().filter(|s| s.session.is_busy()).count()
     }
 
+    fn check_subscriber_capacity(&self) -> Result<()> {
+        // Leave capacity for cancellation, status and other commands.
+        ensure!(
+            self.connected() + self.store.list_changes.receiver_count() < MAX_CLIENTS - 1,
+            "too many subscribers"
+        );
+        Ok(())
+    }
+
+    async fn sessions(&self, preview: bool) -> Result<Reply> {
+        let mut sessions = self.store.list(preview).await?;
+        for summary in &mut sessions {
+            summary.connected = self.live.get(&summary.id).map_or(0, Live::count);
+        }
+        Ok(Reply::Sessions { sessions })
+    }
+
     async fn dispatch(&mut self, req: Request) -> Result<Response> {
         ensure!(!*self.closing.borrow(), "server is shutting down");
         self.last_active = Instant::now();
@@ -211,6 +230,7 @@ impl Hub {
                 return Ok(Response::Stop);
             }
             Request::Create {
+                directory,
                 session,
                 title,
                 route,
@@ -218,16 +238,38 @@ impl Hub {
             } => {
                 self.provider.check(route.as_ref())?;
                 self.store
-                    .create(&session, &title, self.provider.route(), workspace)
+                    .create(
+                        &session,
+                        &title,
+                        self.provider.route(),
+                        workspace,
+                        directory,
+                    )
                     .await?;
+                self.store.list_changes.send_replace(());
                 Reply::Created { session }
             }
-            Request::List => {
-                let mut sessions = self.store.list().await?;
-                for summary in &mut sessions {
-                    summary.connected = self.live.get(&summary.id).map_or(0, Live::count);
+            Request::List => self.sessions(false).await?,
+            Request::Browse => {
+                self.check_subscriber_capacity()?;
+                return Ok(Response::Browse(self.store.list_changes.subscribe()));
+            }
+            Request::Delete { session, seq } => {
+                // The hub serializes admission, attachment and removal. Recheck
+                // the durable sequence even if the row looked idle in the UI.
+                if let Some(live) = self.live.get(&session) {
+                    ensure!(live.count() == 0, "Session has connected clients");
+                    ensure!(
+                        !live.session.is_busy(),
+                        "Session has running or queued work"
+                    );
                 }
-                Reply::Sessions { sessions }
+                self.store.delete(session.clone(), seq).await?;
+                if let Some(live) = self.live.remove(&session) {
+                    live.session.shutdown().await;
+                }
+                self.store.list_changes.send_replace(());
+                Reply::Deleted { session }
             }
             Request::History { session, before } => {
                 let turns = self.store.history(&session, before.as_deref()).await?;
@@ -278,12 +320,14 @@ impl Hub {
                 after,
                 interactive,
             } => {
-                // Leave capacity for cancellation, status and other commands.
-                ensure!(self.connected() < MAX_CLIENTS - 1, "too many subscribers");
+                self.check_subscriber_capacity()?;
+                let list_changes = self.store.list_changes.clone();
                 let live = self.session(&session).await?;
                 let sub = live.session.subscribe(after, interactive).await?;
                 live.connected.send_modify(|n| *n += 1);
+                list_changes.send_replace(());
                 let viewer = Viewer {
+                    list_changes,
                     interactive,
                     id: session,
                     session: live.session.clone(),
@@ -306,10 +350,11 @@ impl Hub {
                 }
             }
         }
-        if self
-            .live
-            .values()
-            .any(|s| s.count() != 0 || s.session.is_busy())
+        if self.store.list_changes.receiver_count() > 0
+            || self
+                .live
+                .values()
+                .any(|s| s.count() != 0 || s.session.is_busy())
         {
             self.last_active = Instant::now();
         }
@@ -326,6 +371,7 @@ impl Hub {
 
 enum Response {
     Stop,
+    Browse(watch::Receiver<()>),
     Single(Reply),
     Watch(Viewer, Box<Subscription>),
     Observe(crate::store::roster::Roster, String),
@@ -444,6 +490,19 @@ async fn serve_one(
         Err(e) => Err(e),
     };
     match response {
+        Ok(Response::Browse(mut changes)) => {
+            let mut probe = [0; 1];
+            loop {
+                changes.borrow_and_update();
+                let reply = hub.lock().await.sessions(true).await?;
+                send_reply(io.get_mut(), &reply).await?;
+                tokio::select! {
+                    _=closing.changed()=>break,
+                    _=io.read(&mut probe)=>break,
+                    result=changes.changed()=>if result.is_err(){break;},
+                }
+            }
+        }
         Ok(Response::Observe(roster, name)) => {
             let (mut updates, saved) = roster.observe(&name).await?;
             let mut probe = [0u8; 1];
