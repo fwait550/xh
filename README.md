@@ -34,7 +34,18 @@ cargo build --release --locked
 | Ctrl+D 或 `/detach` | 退出当前终端，丢弃本地未发送的草稿 |
 | Ctrl+U | 清空本地草稿 |
 | `/status` | 仅在当前终端显示本会话的连接数、名称和 ID，按 Esc 或继续输入可收起 |
-| 方向键 ↑ ↓、Page Up、Page Down 或滚轮 | 在当前终端滚动记录 |
+| `/` | 显示命令建议。继续输入可过滤，用 ↑ ↓ 选择，Tab 补全，Enter 使用，Esc 收起 |
+| Ctrl+P | 按顺序切到下一个模型，末尾回到第一个。输入 `/model` 并按 Enter 才会打开模型列表 |
+| Shift+Tab | 循环切换当前模型支持的思考等级。输入框上下两条线和底栏等级使用同一种颜色。可用 `/effort` 直接选择 |
+| Ctrl+T 或 `/thinking` | 在当前终端展开或收起服务商返回的思考文本 |
+| Ctrl+O 或 `/tools` | 在当前终端展开或收起工具参数和结果 |
+| `/agents`、`/stop NAME`、`/close NAME` | 查看子代理、停止工作或关闭并清除该代理的独立历史 |
+| `/skills` | 浏览可用技能并补全名称 |
+| 方向键 ↑ ↓、Page Up、Page Down 或滚轮 | 未选择菜单时，在当前终端滚动记录 |
+
+模型和思考等级属于会话，变更会同步到其他终端并在重启后保留。切换本身不调用模型。已提交的任务继续使用入队时的选择，新任务按新的选择计费。切换模型时会保留可用的同名等级，否则采用目标模型支持的最高等级。`NO_COLOR=1` 可关闭颜色。
+
+展开状态、草稿和滚动位置只属于当前终端。思考文本取决于服务商是否返回 `reasoning_content`。思考文本、工具参数及结果只在活动会话内存中保留有限预览，最多 512 KiB。服务释放空闲会话或重启后，仍能查看工具名和状态，无法再展开原始内容。
 
 ## 接入模型
 
@@ -56,7 +67,7 @@ cargo build --release --locked
 
 xh 从 `FX_HOME` 或默认的 `~/.fx` 读取 `settings.json`。如果 `fx status --json` 中的 `fx_home` 指向另一个目录，在 `provider` 内加上 `"fx_home": "/absolute/path/to/fx-profile"`。这个字段优先于 `FX_HOME`。
 
-这个入口只支持本机、无需额外认证的 Magpie Chat Completions 网关。主模型和子代理都固定使用 `group/deepseek-flash`，发送 `reasoning_effort` 为 `persistent`。如果 fx 的模型目录没有这一档，xh 会给出错误。切换 fx 当前使用的模型不会改变 xh 的选择。xh 不会写入 fx 的配置、会话或密钥。
+这个入口只支持本机、无需额外认证的 Magpie Chat Completions 网关。新会话默认使用 `group/deepseek-flash` 和 `persistent`。Ctrl+P 和 `/model` 从同一 Magpie 服务商的模型目录中选择。子代理始终使用 `group/deepseek-flash` 和 `persistent`。如果 fx 的模型目录没有这一档，xh 会给出错误。切换 fx 当前使用的模型不会改变 xh 的选择。xh 不会写入 fx 的配置、会话或密钥。
 
 ### 直接配置 OpenAI 兼容接口
 
@@ -86,7 +97,7 @@ xh 从 `FX_HOME` 或默认的 `~/.fx` 读取 `settings.json`。如果 `fx status
 - xh 在 `base_url` 后追加 `/chat/completions`。远程地址需要 HTTPS。本机的 `localhost`、`127.0.0.1` 和 `[::1]` 可用 HTTP。请求不跟随重定向。
 - 在启动服务的终端导出指定的环境变量。自动启动的服务空闲退出后，下次启动仍需要该变量。不要把密钥放进 JSON、URL 或会话。配置错误和服务异常都会报错。
 - 更换地址、模型或密钥前，先等任务结束并处理各终端的草稿，再运行 `xh server stop`。该命令会断开当前 `XH_HOME` 中的所有订阅。下一次启动时加载新配置。`xh server status` 可查看运行中的服务使用的模型。
-- 会话固定使用创建时的地址和模型。切换配置后可以查看旧会话，继续发送需要恢复原配置。若要使用新的配置，请运行 `xh new`。从模拟器切换到真实模型也适用这条规则。
+- 会话绑定创建时的服务地址和配置中的默认模型。手动选择只影响该会话。改变配置中的地址或默认模型后可以查看旧会话，继续发送需要恢复原配置。若要使用新的配置，请运行 `xh new`。从模拟器切换到真实模型也适用这条规则。
 - 发送时，服务会带上当前问题及最近已完成的问答，按完整轮次选取，合计最多 128 KiB 的 UTF-8 文本。取消和中断的任务不进入上下文。单次回复上限为 64 KiB，按 JSON 转义后的文本长度计算。超限或断流会保留已保存的部分并显示中断原因。
 
 保存配置后，用 `xh ask "请写一句简短的问候"` 测试。交互界面的底栏会显示当前会话的模型 ID。远程调用可能产生费用。
@@ -115,7 +126,7 @@ xh new --tools full --title '修改并测试'
 - 文件路径相对于会话目录。文件工具跳过软链接、硬链接、特殊文件及 `.git`、`.xh`、`.fx`、`.env*` 等受保护路径。按文件名过滤无法识别任意文件中的敏感内容。读取单个 UTF-8 文件最大 1 MiB，每页最多 200 行。编辑要求原文恰好匹配一次。
 - `shell` 用 `/bin/sh` 在会话目录执行，使用精简环境，`HOME` 指向会话目录。默认超时 120 秒，上限 600 秒。标准输出和标准错误各保留前 30 KiB。取消或超时会终止该进程组，主动脱离进程组的程序可能继续运行。取消不会撤销已经发生的修改。
 - 两个终端会同步显示工具名和状态。`xh history ID --json` 可查看 `turns[].tools`。模型的工具参数、原始结果和推理字段不会作为工具记录保存。模型最终回复里引用的内容仍会随回复保存。
-- 每轮最多 16 次主模型请求、32 次工具调用，子代理的工具调用也计入总数。耗尽预算时会报告中断。
+- 执行不会因固定的轮数或工具调用次数而结束。每次模型请求的 JSON 上限是 2 MiB。工具进度保留最近 256 条记录，并保留仍在执行的步骤。
 
 ## 项目指令、技能和子代理
 
@@ -136,7 +147,11 @@ description: 检查修改是否有遗漏的调用方或测试。
 先列出修改涉及的公开接口。检查各个调用方，并给出文件路径和行号。
 ```
 
-使用 `group/deepseek-flash` 时，模型可以调用 `subagent`，也可直接输入 `/agent default 读取 README.md 并总结测试步骤`。将 `default` 换成自定义代理名称即可加载对应指令。子代理拥有独立的对话，只能读取文件和技能，不能改写文件、执行 Shell、调用 MCP 或递归委派。每轮主任务最多委派 8 次，同一批最多并行 4 个。每个子代理最多请求模型 8 次，会产生额外模型费用。
+服务商目录包含 `group/deepseek-flash` 时，可直接输入 `/agent reader 读取 README.md 并总结测试步骤`。首次使用的名字会创建独立对话。如果有对应的 `reader.md`，就使用它的角色指令，否则使用默认角色。再次向同名代理分配工作会沿用上下文。每个代理的已完成问答按完整对保留最近 128 KiB，保存在本会话的 SQLite 数据库中。空闲代理不占用运行任务。
+
+主模型可用 `subagent` 的 `message` 异步委派，继续自己的工作。报告会在后续模型请求中送达。如果主模型已经回答，等待中的报告到达后，它会在同一任务内继续处理。`wait` 可以等待指定代理，`status` 查询状态。`stop` 取消该代理的当前工作和排队消息，保留已完成的问答。`close` 同时删除独立历史，之后可以用相同名字重新创建。主对话中已显示的回复仍保留。
+
+不同名称可以并行，同名消息按顺序处理。每个会话最多保留 256 个打开的代理，每个代理最多有 64 条消息等待处理。没有单轮累计委派次数限制。子代理只能读取文件和技能，不能改写文件、执行 Shell、调用 MCP 或递归委派。每次子代理模型请求都会产生额外用量。
 
 ## MCP
 
@@ -202,6 +217,10 @@ python3 -B tests/tools.py target/release/xh
 python3 -B tests/agents.py target/release/xh
 python3 -B tests/mcp.py target/release/xh
 python3 -B tests/progress.py target/release/xh
+python3 -B tests/delegation.py target/release/xh
+python3 -B tests/controls.py target/release/xh
+python3 -B tests/details.py target/release/xh
+python3 -B tests/models.py target/release/xh
 ```
 
 这些测试使用临时目录和本地模拟网关，覆盖模型流式响应、工具调用、并行委派、MCP、断流和跨终端取消。测试不会调用真实模型。
