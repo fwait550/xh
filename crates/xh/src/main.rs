@@ -351,6 +351,9 @@ fn print_reply(reply: &Reply, json: bool) -> Result<()> {
             )?,
             Reply::History { turns, .. } => {
                 for t in turns {
+                    for step in &t.tools {
+                        writeln!(out, "[{step}]")?;
+                    }
                     writeln!(
                         out,
                         "{} [{}]\n> {}\n{}",

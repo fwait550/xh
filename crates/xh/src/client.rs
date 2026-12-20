@@ -173,6 +173,9 @@ pub(crate) async fn attach(
                 Reply::Snapshot { session } => {
                     writeln!(out, "xh · {} · {}", session.id, safe_text(&session.title))?;
                     for turn in session.turns {
+                        for step in &turn.tools {
+                            writeln!(out, "[{step}]")?;
+                        }
                         writeln!(
                             out,
                             "[{}] > {}\n{}",
@@ -185,6 +188,7 @@ pub(crate) async fn attach(
                 Reply::Event { event, .. } => match event.change {
                     Change::Queued { prompt, .. } => writeln!(out, "\n> {}", safe_text(&prompt))?,
                     Change::Started { id } => writeln!(out, "[{id} running]")?,
+                    Change::Tool { step, .. } => writeln!(out, "[{step}]")?,
                     Change::Delta { text, .. } => write!(out, "{}", safe_text(&text))?,
                     Change::Finished { id, status, error } => {
                         let outcome = crate::protocol::format_outcome(status, error.as_deref());

@@ -493,6 +493,7 @@ mod tests {
             prompt: prompt.to_string(),
             output: output.to_string(),
             status,
+            tools: Vec::new(),
             error: None,
         }
     }

@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS turns (
     session TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL,
     ordinal INTEGER NOT NULL, prompt TEXT NOT NULL, output TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK(status IN ('queued','running','completed','cancelled','interrupted')),
-    error TEXT, PRIMARY KEY(session,id), UNIQUE(session,ordinal)
+    error TEXT, tools TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(session,id), UNIQUE(session,ordinal)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_running ON turns(session) WHERE status='running';
 CREATE INDEX IF NOT EXISTS queue ON turns(session,ordinal) WHERE status='queued';
@@ -47,13 +47,17 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(path).context("cannot open session database")?;
             conn.execute_batch(SCHEMA)?;
-            // Profiles predating interruption details keep all existing turns.
-            if !conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name='error')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )? {
-                conn.execute("ALTER TABLE turns ADD COLUMN error TEXT", [])?;
+            for (name, definition) in [("error", "TEXT"), ("tools", "TEXT NOT NULL DEFAULT '[]'")] {
+                if !conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name=?1)",
+                    [name],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    conn.execute(
+                        &format!("ALTER TABLE turns ADD COLUMN {name} {definition}"),
+                        [],
+                    )?;
+                }
             }
             Ok(Self(Arc::new(Mutex::new(conn))))
         })
@@ -178,7 +182,7 @@ impl Store {
         self.run(move |db| {
             Ok(db
                 .query_row(
-                    "SELECT id,prompt,output,status,error FROM turns WHERE session=?1 AND id=?2",
+                    "SELECT id,prompt,output,status,error,tools FROM turns WHERE session=?1 AND id=?2",
                     params![session, id],
                     read_turn,
                 )
@@ -285,7 +289,7 @@ fn page(db: &Connection, session: &str, before: Option<&str>) -> Result<Vec<Turn
             .optional()?
             .context("unknown history cursor")?,
     };
-    let mut stmt = db.prepare("SELECT id,prompt,output,status,error FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
+    let mut stmt = db.prepare("SELECT id,prompt,output,status,error,tools FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
     let mut turns: Vec<_> = stmt
         .query_map(params![session, end, MAX_TURNS], read_turn)?
         .collect::<rusqlite::Result<_>>()?;
@@ -302,13 +306,18 @@ fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
         "interrupted" => Status::Interrupted,
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
-    Ok(Turn {
+    let mut turn = Turn {
         id: r.get(0)?,
         prompt: r.get(1)?,
         output: r.get(2)?,
         status,
         error: r.get(4)?,
-    })
+        tools: serde_json::from_str(&r.get::<_, String>(5)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+    };
+    turn.close_tools();
+    Ok(turn)
 }
 
 fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Result<()> {
@@ -333,6 +342,19 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
             "UPDATE turns SET output=output||?3 WHERE session=?1 AND id=?2 AND status='running'",
             params![session, id, text],
         )?,
+        Change::Tool { id, step } => {
+            let stored: String = db.query_row(
+                "SELECT tools FROM turns WHERE session=?1 AND id=?2 AND status='running'",
+                params![session, id],
+                |r| r.get(0),
+            )?;
+            let mut steps = serde_json::from_str(&stored)?;
+            step.apply(&mut steps)?;
+            db.execute(
+                "UPDATE turns SET tools=?3 WHERE session=?1 AND id=?2",
+                params![session, id, serde_json::to_string(&steps)?],
+            )?
+        }
         Change::Finished { id, status, error } => {
             ensure!(status.is_finished(), "invalid final status");
             db.execute("UPDATE turns SET status=?3,error=?4 WHERE session=?1 AND id=?2 AND (status='running' OR (status='queued' AND ?3='cancelled'))",
@@ -356,6 +378,51 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tool_progress_survives_replay_and_interruption() -> Result<()> {
+        use crate::protocol::{ToolStatus, ToolStep};
+        let db = Store::open(":memory:".into()).await?;
+        db.create("s", "test", None, None).await?;
+        let mut view = db.load("s").await?;
+        let step = |index, status| Change::Tool {
+            id: "a".into(),
+            step: ToolStep {
+                index,
+                name: "read_file".into(),
+                status,
+            },
+        };
+        for change in [
+            Change::Queued {
+                id: "a".into(),
+                prompt: "test".into(),
+            },
+            Change::Started { id: "a".into() },
+            step(0, ToolStatus::Running),
+            step(0, ToolStatus::Done),
+            step(1, ToolStatus::Running),
+            Change::Finished {
+                id: "a".into(),
+                status: Status::Interrupted,
+                error: None,
+            },
+        ] {
+            db.append(
+                "s",
+                &Event {
+                    seq: view.seq + 1,
+                    change,
+                },
+            )
+            .await?;
+            view.apply(&db.replay("s", view.seq).await?.unwrap()[0])?;
+            assert_eq!(view, db.load("s").await?);
+        }
+        assert_eq!(view.turns[0].tools[0].status, ToolStatus::Done);
+        assert_eq!(view.turns[0].tools[1].status, ToolStatus::Stopped);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn failed_transition_rolls_back_projection_and_sequence() -> Result<()> {

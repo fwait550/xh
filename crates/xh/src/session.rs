@@ -192,6 +192,7 @@ impl Actor {
             })
             .await?;
             turn.status = Status::Cancelled;
+            turn.close_tools();
         }
         Ok(turn)
     }
@@ -328,6 +329,7 @@ mod tests {
                 last_seq = event.seq;
                 match event.change {
                     Change::Queued { .. } => {}
+                    Change::Tool { .. } => panic!("the simulator should never use tools"),
                     Change::Started { id } => assert_eq!(id, "a"),
                     Change::Delta { id, text } => {
                         assert_eq!(id, "a");

@@ -113,17 +113,87 @@ impl fmt::Display for Status {
     }
 }
 
+pub(crate) const MAX_TOOLS_PER_TURN: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolStatus {
+    Running,
+    Done,
+    Failed,
+    Stopped,
+}
+
+/// Only execution metadata crosses the socket. Arguments, tool output and
+/// private model reasoning stay out of the replay log and transcript.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ToolStep {
+    pub index: usize,
+    pub name: String,
+    pub status: ToolStatus,
+}
+
+impl ToolStep {
+    pub fn apply(&self, steps: &mut Vec<Self>) -> Result<()> {
+        ensure!(
+            self.index < MAX_TOOLS_PER_TURN
+                && self.name.len() <= 96
+                && !self.name.is_empty()
+                && self
+                    .name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/')),
+            "invalid tool step"
+        );
+        if self.status == ToolStatus::Running {
+            ensure!(self.index == steps.len(), "out-of-order tool start");
+            steps.push(self.clone());
+        } else {
+            let prior = steps.get_mut(self.index).context("missing tool start")?;
+            ensure!(
+                prior.name == self.name && prior.status == ToolStatus::Running,
+                "invalid tool completion"
+            );
+            prior.status = self.status;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for ToolStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let status = match self.status {
+            ToolStatus::Running => "running",
+            ToolStatus::Done => "done",
+            ToolStatus::Failed => "failed",
+            ToolStatus::Stopped => "stopped",
+        };
+        write!(f, "{} · {status}", self.name)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Turn {
     pub id: String,
     pub prompt: String,
     pub output: String,
     pub status: Status,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 impl Turn {
+    pub fn close_tools(&mut self) {
+        if self.status.is_finished() {
+            for step in &mut self.tools {
+                if step.status == ToolStatus::Running {
+                    step.status = ToolStatus::Stopped;
+                }
+            }
+        }
+    }
     pub fn outcome(&self) -> String {
         format_outcome(self.status, self.error.as_deref())
     }
@@ -175,6 +245,10 @@ pub(crate) enum Change {
         id: String,
         text: String,
     },
+    Tool {
+        id: String,
+        step: ToolStep,
+    },
     Finished {
         id: String,
         status: Status,
@@ -213,6 +287,7 @@ impl Snapshot {
                     prompt: prompt.clone(),
                     output: String::new(),
                     status: Status::Queued,
+                    tools: Vec::new(),
                     error: None,
                 });
             }
@@ -231,6 +306,11 @@ impl Snapshot {
                 ensure!(turn.status == Status::Running, "output for inactive turn");
                 turn.output.push_str(text);
             }
+            Change::Tool { id, step } => {
+                let turn = self.turn_mut(id)?;
+                ensure!(turn.status == Status::Running, "tool for inactive turn");
+                step.apply(&mut turn.tools)?;
+            }
             Change::Finished { id, status, error } => {
                 let turn = self.turn_mut(id)?;
                 ensure!(
@@ -240,6 +320,7 @@ impl Snapshot {
                     "invalid completion"
                 );
                 turn.status = *status;
+                turn.close_tools();
                 turn.error.clone_from(error);
             }
         }

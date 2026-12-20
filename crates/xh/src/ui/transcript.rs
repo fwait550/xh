@@ -1,7 +1,7 @@
 //! Reflow changed turns only. Store byte offsets for off-screen rows so a
 //! long answer does not allocate padding and styles for the entire history.
 use super::{Line, Tone, sanitize_inline, truncate_line, wrap_plain};
-use crate::protocol::{Snapshot, Status, Turn, safe_text};
+use crate::protocol::{Snapshot, Status, ToolStatus, ToolStep, Turn, safe_text};
 
 #[derive(Debug, Default)]
 pub(super) struct Transcript {
@@ -36,6 +36,7 @@ impl Transcript {
                 if cached.id != turn.id
                     || cached.status != turn.status
                     || cached.bytes != turn.output.len()
+                    || cached.tools != turn.tools
                 {
                     *cached = Block::new(turn, inner);
                 }
@@ -93,6 +94,7 @@ struct Block {
     id: String,
     status: Status,
     bytes: usize,
+    tools: Vec<ToolStep>,
     text: String,
     ends: Vec<u32>,
     prompt_rows: usize,
@@ -134,6 +136,7 @@ impl Block {
             id: turn.id.clone(),
             status: turn.status,
             bytes: turn.output.len(),
+            tools: turn.tools.clone(),
             text,
             ends,
             prompt_rows,
@@ -142,10 +145,22 @@ impl Block {
     }
 
     fn len(&self) -> usize {
-        self.ends.len() + usize::from(self.label.is_some())
+        self.ends.len() + self.tools.len() + usize::from(self.label.is_some())
     }
 
     fn row(&self, i: usize, width: usize) -> Line {
+        let i = if i < self.prompt_rows {
+            i
+        } else if let Some(step) = self.tools.get(i - self.prompt_rows) {
+            let tone = match step.status {
+                ToolStatus::Running => Tone::Accent,
+                ToolStatus::Done => Tone::Muted,
+                ToolStatus::Failed | ToolStatus::Stopped => Tone::Warning,
+            };
+            return Line::new(tone, truncate_line(&format!("   ↳ {step}"), width));
+        } else {
+            i - self.tools.len()
+        };
         if i == self.ends.len()
             && let Some((tone, label)) = &self.label
         {
