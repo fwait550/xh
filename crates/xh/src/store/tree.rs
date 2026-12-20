@@ -16,7 +16,7 @@ BEGIN
     UPDATE heads SET node=NEW.id||':a' WHERE session=NEW.session;
 END;";
 
-fn head(db: &Connection, session: &str) -> Result<Option<String>> {
+pub(super) fn head(db: &Connection, session: &str) -> Result<Option<String>> {
     Ok(db
         .query_row("SELECT node FROM heads WHERE session=?", [session], |r| {
             r.get(0)
@@ -208,6 +208,26 @@ pub(super) fn branch(db: &Connection, session: &str) -> Result<Vec<(String, Turn
     }
     rows.reverse();
     Ok(rows)
+}
+
+/// Load one projected tree node without loading any ancestor turn payload.
+pub(super) fn node_turn(db: &Connection, session: &str, node: &str) -> Result<(Turn, String)> {
+    let (id, suffix) = node.split_once(':').context("invalid branch cursor")?;
+    let (mut turn, parent) = db
+        .prepare_cached(AT_NODE)?
+        .query_row([session, id], |row| Ok((read_turn(row)?, row.get(9)?)))?;
+    project(&mut turn, suffix)?;
+    Ok((turn, parent))
+}
+
+pub(super) fn parent_node(db: &Connection, session: &str, id: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT node FROM parents WHERE session=? AND id=?",
+            params![session, id],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 const AT_NODE: &str =

@@ -558,28 +558,6 @@ impl Actor {
                 return Ok(false);
             }
             if let Some(summary) = &context.summary {
-                let model = self.active_model();
-                let window = self
-                    .provider
-                    .models()
-                    .iter()
-                    .find(|m| m.id == model)
-                    .and_then(|m| m.context_window);
-                let usage = self
-                    .state
-                    .turns
-                    .iter()
-                    .rev()
-                    .find(|t| t.status == Status::Completed)
-                    .and_then(|t| t.context_tokens);
-                if !compaction::should_auto_compact(usage, window)
-                    && !compaction::history_full(
-                        &context.turns[summary.chain_index + 1..],
-                        Some(&summary.record.summary),
-                    )
-                {
-                    return Ok(false);
-                }
                 let new_turns = completed
                     .saturating_sub(summary.covered_turns)
                     .saturating_sub(compaction::KEEP_RECENT_TURNS);
@@ -737,32 +715,56 @@ impl Actor {
         if self.job.is_some() || self.auto_last_turn.as_deref() == Some(turn_id) {
             return;
         }
+        if !self.provider.auto_compact() {
+            return;
+        }
         if self.provider.route().is_none() || self.provider.route() != self.route.as_ref() {
             return;
         }
         let model = self.active_model().to_owned();
+        // Without a configured model window there is nothing reliable to
+        // compare usage against, so automatic compaction does not guess.
         let window = self
             .provider
             .models()
             .iter()
             .find(|model_meta| model_meta.id == model)
-            .and_then(|model_meta| model_meta.context_window);
-        if !self.provider.auto_compact() {
-            return;
-        }
-        let Some(turn) = self.state.turns.iter().find(|t| t.id == turn_id) else {
+            .and_then(|model_meta| model_meta.context_window)
+            .filter(|window| *window > 0);
+        let Some(window) = window else {
             return;
         };
-        let used_model = turn.choice.as_ref().map_or_else(
-            || self.route.as_ref().map(|r| r.model.as_str()),
-            |c| Some(c.model.as_str()),
-        );
-        if used_model != Some(model.as_str()) {
+        let (real_usage, same_model) = {
+            let Some(turn) = self.state.turns.iter().find(|t| t.id == turn_id) else {
+                return;
+            };
+            let used_model = turn.choice.as_ref().map_or_else(
+                || self.route.as_ref().map(|r| r.model.as_str()),
+                |c| Some(c.model.as_str()),
+            );
+            (turn.context_tokens, used_model == Some(model.as_str()))
+        };
+        if !same_model {
             return;
         }
-        if !compaction::should_auto_compact(turn.context_tokens, window)
-            && !compaction::history_full(&self.state.turns, None)
-        {
+        let usage = match real_usage {
+            Some(tokens) => tokens,
+            None => match self
+                .store
+                .model_context(&self.state.id, turn_id, true)
+                .await
+            {
+                Ok(context) => compaction::estimate_context_tokens(
+                    context
+                        .summary
+                        .as_ref()
+                        .map(|summary| summary.summary.as_str()),
+                    &context.turns,
+                ),
+                Err(_) => return,
+            },
+        };
+        if !compaction::should_auto_compact(Some(usage), Some(window)) {
             return;
         }
         self.auto_last_turn = Some(turn_id.to_owned());
@@ -841,36 +843,27 @@ impl Actor {
                 }
                 // Only send a request after its start is durable. A replacement
                 // actor interrupts running work instead of reissuing the POST.
-                let (previous, pending) = self.state.turns.split_at(index);
-                let compacted = if self.store.has_summaries(&self.state.id).await? {
-                    Some(self.store.branch_context(&self.state.id).await?)
-                } else {
-                    None
-                };
-                let (previous, summary) = compacted
-                    .as_ref()
-                    .and_then(|context| {
-                        let applicable = context.summary.as_ref()?;
-                        Some((
-                            &context.turns[applicable.chain_index + 1..],
-                            Some(applicable.record.summary.as_str()),
-                        ))
-                    })
-                    .unwrap_or((previous, None));
-                active = Some(self.provider.start(
-                    self.route.as_ref(),
-                    self.workspace.clone(),
-                    self.roster.clone(),
-                    crate::provider::History {
-                        previous,
-                        summary,
-                        details: &self.details,
-                    },
-                    TurnInput {
-                        turn: &pending[0],
-                        images,
-                    },
-                ));
+                // Main-model context comes from the active branch, not the UI page.
+                let model_context = self.store.model_context(&self.state.id, &id, false).await?;
+                active = Some(
+                    self.provider.start(
+                        self.route.as_ref(),
+                        self.workspace.clone(),
+                        self.roster.clone(),
+                        crate::provider::History {
+                            previous: &model_context.turns,
+                            summary: model_context
+                                .summary
+                                .as_ref()
+                                .map(|record| record.summary.as_str()),
+                            details: &self.details,
+                        },
+                        TurnInput {
+                            turn: &self.state.turns[index],
+                            images,
+                        },
+                    ),
+                );
             }
             tokio::select! {
                 (id, output) = Stream::next(&mut active) => {

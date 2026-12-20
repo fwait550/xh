@@ -149,8 +149,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             raise AssertionError(f'unsupported scripted response: {spec!r}')
         with gateway.lock:
-            usage = dict(gateway.usage)
-        frames.append({'choices': [], 'usage': usage})
+            usage = None if gateway.usage is None else dict(gateway.usage)
+        if usage is not None:
+            frames.append({'choices': [], 'usage': usage})
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -180,10 +181,13 @@ class Harness:
         fx = self.tmp / 'fx'
         fx.mkdir(mode=0o700, exist_ok=True)
         choices = {level: {'reasoning_effort': level} for level in ('low', 'high', 'persistent')}
-        catalog = {
-            MODEL: {'reasoning_efforts': choices, 'context_window': window},
-            OTHER: {'reasoning_efforts': {'low': choices['low']}, 'context_window': other_window},
-        }
+        main = {'reasoning_efforts': choices}
+        if window is not None:
+            main['context_window'] = window
+        other = {'reasoning_efforts': {'low': choices['low']}}
+        if other_window is not None:
+            other['context_window'] = other_window
+        catalog = {MODEL: main, OTHER: other}
         provider = {'base_url': self.gateway.url, 'protocol': 'openai-chat-completions',
                     'auth': {'type': 'none'}, 'model_metadata': catalog}
         (fx / 'settings.json').write_text(json.dumps({'providers': {'magpie': provider}}))
@@ -338,7 +342,6 @@ def test_manual_progress_cancel_failure(h):
         assert 'question 5' in text and 'answer five' in text
         assert 'question 6' in text
         assert 'question 1' not in text and 'answer one' not in text
-        assert content_bytes(normal) <= 128 * 1024
 
         # Add enough completed turns for another compaction. Cancel while the
         # provider is holding the response, on the other terminal.
@@ -426,7 +429,7 @@ def test_chunked_summary_progress_and_budget(h):
     gw.usage = {'prompt_tokens': 100, 'completion_tokens': 100}
     sid = h.run('new')['session']
     for index in range(1, 6):
-        gw.script = [f'BIG-{index}-' + 'x' * (45 * 1024)]
+        gw.script = [f'BIG-{index}-' + 'x' * (30 * 1024)]
         h.run('ask', '--session', sid, f'big question {index}')
     baseline = h.rpc(op='history', session=sid)['turns']
     first_gate = gw.arm_compaction(hold=True, responses=['FIRST-ROLLING'])
@@ -468,7 +471,8 @@ def test_chunked_summary_progress_and_budget(h):
         h.run('ask', '--session', sid, 'question six')
         normal = gw.normal_requests[-1]
         assert summary_in(normal, 'FINAL-ROLLING')
-        assert content_bytes(normal) <= 128 * 1024
+        normal_text = messages_text(normal)
+        assert 'BIG-4-' in normal_text and 'BIG-5-' in normal_text
         a.detach()
         b.detach()
     finally:
@@ -695,26 +699,93 @@ def test_crash_preserves_old_summary(h):
     assert len(h.rpc(op='history', session=sid)['turns']) == 8
 
 
-def test_history_budget(h):
-    gw=h.gateway
-    gw.usage={'prompt_tokens': 50,'completion_tokens': 30}
-    sid=h.run('new')['session']
+def test_large_summary_not_truncated(h):
+    h.manual_only()
+    gw = h.gateway
+    gw.usage = {'prompt_tokens': 100, 'completion_tokens': 100}
+    sid = h.run('new')['session']
     for i in range(3):
-        gw.script=[f'large-answer-{i} '+('x'*(36*1024))]
-        h.run('ask','--session',sid,f'large question {i}')
+        gw.script = [f'summary source {i}']
+        h.run('ask', '--session', sid, f'summary question {i}')
+    big = 'S' * (40 * 1024) + 'SUMMARY-END'
+    gw.arm_compaction(responses=[big])
+    assert compact_rpc(h, sid)['type'] == 'compaction'
     gw.wait_compactions(1)
     h.wait_idle()
-    assert len(gw.compact_requests)==1
-    text=all_text(gw.compact_requests[0]);assert 'large-answer-0' in text and 'large-answer-1' not in text
-    gw.script=['new response']
-    h.run('ask','--session',sid,'continue')
-    assert summary_in(gw.normal_requests[-1], 'COMPACTED-SUMMARY')
-    assert 'large-answer-1' in messages_text(gw.normal_requests[-1])
+    assert h.summary_count(sid) == 1
+
+    gw.script = ['after summary']
+    h.run('ask', '--session', sid, 'next question')
+    normal = gw.normal_requests[-1]
+    carried = [m['content'] for m in normal['messages']
+               if m.get('role') == 'assistant'
+               and 'Compacted conversation summary' in (m.get('content') or '')]
+    assert len(carried) == 1
+    assert carried[0].endswith('SUMMARY-END')
+    assert big in carried[0]
+
+    # A later compaction chunk also receives the full rolling summary.
+    gw.arm_compaction(responses=['SECOND-SUMMARY'])
+    assert compact_rpc(h, sid)['type'] == 'compaction'
+    gw.wait_compactions(2)
+    h.wait_idle()
+    second = gw.compact_requests[1]
+    assert big in all_text(second)
+    assert '[summary truncated]' not in all_text(second)
+    assert content_bytes(second) <= 128 * 1024
+
+
+def test_auto_compact_false(h):
+    h.manual_only()
+    gw = h.gateway
+    gw.usage = {'prompt_tokens': 900, 'completion_tokens': 100}
+    sid = h.run('new')['session']
+    for i in range(3):
+        gw.script = [f'manual only {i}']
+        h.run('ask', '--session', sid, f'question {i}')
+    h.wait_idle()
+    assert not gw.compact_requests
+    assert h.summary_count(sid) == 0
+
+
+def test_missing_window_does_not_guess(h):
+    gw = h.gateway
+    gw.usage = {'prompt_tokens': 900, 'completion_tokens': 100}
+    sid = h.run('new')['session']
+    for i in range(3):
+        gw.script = [f'no window {i}']
+        h.run('ask', '--session', sid, f'question {i}')
+    h.wait_idle()
+    assert not gw.compact_requests
+    assert h.summary_count(sid) == 0
+
+
+def test_missing_usage_uses_estimate(h):
+    gw = h.gateway
+    gw.usage = None
+    sid = h.run('new')['session']
+    for i in range(3):
+        gw.script = [f'estimate-{i}-' + 'x' * 1500]
+        h.run('ask', '--session', sid, f'estimate question {i}')
+    gw.wait_compactions(1)
+    h.wait_idle()
+    assert h.summary_count(sid) == 1
+    compact = gw.compact_requests[0]
+    text = all_text(compact)
+    assert 'estimate-0-' in text
+    assert 'estimate-1-' not in text
+    assert content_bytes(compact) <= 128 * 1024
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix='xh-budget-') as tmp, Harness(tmp,window=1048000) as h:
-        test_history_budget(h)
+    with tempfile.TemporaryDirectory(prefix='xh-summary-size-') as tmp, Harness(tmp) as h:
+        test_large_summary_not_truncated(h)
+    with tempfile.TemporaryDirectory(prefix='xh-auto-off-') as tmp, Harness(tmp, window=1000) as h:
+        test_auto_compact_false(h)
+    with tempfile.TemporaryDirectory(prefix='xh-no-window-') as tmp, Harness(tmp, window=None) as h:
+        test_missing_window_does_not_guess(h)
+    with tempfile.TemporaryDirectory(prefix='xh-auto-estimate-') as tmp, Harness(tmp, window=1000) as h:
+        test_missing_usage_uses_estimate(h)
     with tempfile.TemporaryDirectory(prefix='xh-compact-manual-') as tmp, Harness(tmp) as h:
         test_manual_progress_cancel_failure(h)
     with tempfile.TemporaryDirectory(prefix='xh-compact-chunks-') as tmp, Harness(tmp) as h:
@@ -727,7 +798,7 @@ def main():
         test_restart_and_history_window_reuse(h)
     with tempfile.TemporaryDirectory(prefix='xh-compact-crash-') as tmp, Harness(tmp) as h:
         test_crash_preserves_old_summary(h)
-    print('PASS: manual /compact, progress, cancel, failures, crash, chunks, auto threshold, branches/tools, restart and 64-turn window')
+    print('PASS: compaction, cancellation, crash, branches, large summaries, auto window/usage/estimate')
 
 
 if __name__ == '__main__':

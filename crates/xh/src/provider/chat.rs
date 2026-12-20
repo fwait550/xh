@@ -38,9 +38,6 @@ impl Remote {
     ) -> Result<Completion, String> {
         let body = request_body(&self.route.model, messages, tools, self.effort.as_deref());
         let encoded = serde_json::to_vec(&body).map_err(|_| "Cannot encode model request")?;
-        if encoded.len() > 2 * 1024 * 1024 {
-            return Err("Tool conversation reached the request size limit".into());
-        }
         let mut request = self
             .client
             .post(&self.route.endpoint)

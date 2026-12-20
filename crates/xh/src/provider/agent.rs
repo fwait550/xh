@@ -26,16 +26,6 @@ pub(super) fn messages(
     summary: Option<&str>,
     images: &[ImageData],
 ) -> Vec<Value> {
-    let mut budget = crate::compaction::HISTORY_BYTES.saturating_sub(current.prompt.len());
-    let mut summary_message = None;
-    if let Some(summary) = summary {
-        let mut content = crate::compaction::summary_message(summary);
-        if content.len() > budget {
-            content.truncate(content.floor_char_boundary(budget));
-        }
-        budget -= content.len();
-        summary_message = Some(json!({"role":"assistant","content":content}));
-    }
     let current_message = if images.is_empty() {
         json!({"role":"user","content":current.prompt})
     } else {
@@ -70,14 +60,6 @@ pub(super) fn messages(
                 turn.output
             ));
         }
-        let Some(left) = budget.checked_sub(
-            turn.prompt.len()
-                + output.len()
-                + turn.guidance.iter().map(|g| g.prompt.len()).sum::<usize>(),
-        ) else {
-            break;
-        };
-        budget = left;
         let mut end = output.len();
         for input in turn.guidance.iter().rev() {
             if let Some(part) = output.get(input.at.offset..end) {
@@ -94,8 +76,14 @@ pub(super) fn messages(
         messages.push(json!({"role":"user","content":turn.prompt}));
     }
     messages.reverse();
-    if let Some(summary) = summary_message {
-        messages.insert(0, summary);
+    if let Some(summary) = summary {
+        messages.insert(
+            0,
+            json!({
+                "role":"assistant",
+                "content": crate::compaction::summary_message(summary)
+            }),
+        );
     }
     messages
 }
@@ -123,10 +111,18 @@ impl Progress {
         self.detail(Kind::Call(index), text, None).await
     }
     async fn detail(&self, kind: Kind, text: &str, meta: Option<Preview>) -> Result<(), String> {
-        let mut preview = text[..text.floor_char_boundary(64 * 1024)].to_owned();
-        if preview.len() < text.len() {
-            preview.push_str("\n[truncated]");
-        }
+        // Tool results sent back to the model must stay complete. Keep the
+        // result detail intact as well so a selected tool boundary can replay
+        // it; only transient reasoning/call previews are bounded.
+        let preview = if matches!(&kind, Kind::Result(_)) {
+            text.to_owned()
+        } else {
+            let mut preview = text[..text.floor_char_boundary(64 * 1024)].to_owned();
+            if preview.len() < text.len() {
+                preview.push_str("\n[truncated]");
+            }
+            preview
+        };
         match &self.sink {
             Sink::Main(tx) => tx
                 .send(Output::Detail(kind, preview, meta))
@@ -188,11 +184,7 @@ impl Progress {
         };
         let index = step.index;
         self.record(step).await?;
-        let mut content = result.unwrap_or_else(|error| format!("Tool error: {error}"));
-        if content.len() > 64 * 1024 {
-            content.truncate(content.floor_char_boundary(64 * 1024));
-            content.push_str("\n[tool output truncated]");
-        }
+        let content = result.unwrap_or_else(|error| format!("Tool error: {error}"));
         self.detail(Kind::Result(index), &content, preview).await?;
         Ok(content)
     }
