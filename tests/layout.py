@@ -95,14 +95,19 @@ def check(h):
 
         thinking = [i for i, line in enumerate(lines) if 'Thinking' in line]
         tools = [i for i, line in enumerate(lines) if 'read ' in line and '.txt' in line]
-        assert len(thinking) == 2 and len(tools) == 2, (thinking, tools, lines)
-        assert thinking[0] < tools[0] < tools[1] < thinking[1], (thinking, tools, lines)
-        for index in thinking + tools:
+        headers = [i for i, line in enumerate(lines) if '2 tools' in line]
+        assert len(thinking) == 2 and len(tools) == 2 and len(headers) == 1, (thinking, tools, headers, lines)
+        assert thinking[0] < headers[0] < tools[0] < tools[1] < thinking[1], (thinking, tools, headers, lines)
+        for index in thinking:
             assert index > 0 and index + 1 < len(lines), (index, lines)
             assert not lines[index - 1].strip(), (index, lines)
             assert not lines[index + 1].strip(), (index, lines)
-        # One background row on each side of the title, plus the gap between calls.
-        assert tools[1] == tools[0] + 4, (tools, lines)
+        # One shared block: header, adjacent tree rows, and one background margin.
+        assert tools[0] == headers[0] + 1 and tools[1] == tools[0] + 1, (headers, tools, lines)
+        assert '2 tools · read' in lines[headers[0]], lines
+        assert lines[tools[0]].lstrip().startswith('├─ read notes.txt'), lines
+        assert lines[tools[1]].lstrip().startswith('└─ read other.txt'), lines
+        assert not lines[headers[0] - 1].strip() and not lines[tools[1] + 1].strip(), lines
 
         # One click folds one Thinking section; the other stays unchanged.
         click_thinking(view, 0, 'thought-one')

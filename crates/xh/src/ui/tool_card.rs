@@ -12,6 +12,28 @@ pub(super) struct ToolDetails<'a> {
 }
 
 impl ToolDetails<'_> {
+    pub fn category<'a>(&self, tool: &'a str) -> &'a str {
+        match tool {
+            "delegate" => "agent",
+            "read" if self.is_skill() => "skill",
+            "read" => "read",
+            _ if tool.starts_with("mcp__") => "mcp",
+            _ => tool,
+        }
+    }
+
+    fn is_skill(&self) -> bool {
+        let args = self
+            .input
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or_default();
+        args["skill"].is_string()
+            || matches!(
+                self.result.and_then(|d| d.preview.as_ref()),
+                Some(Preview::Skill { .. })
+            )
+    }
+
     // Return the byte boundary between the tool name and its arguments as well
     // as the text, so styling never has to parse the visible label again.
     pub fn heading(&self, tool: &str, status: ToolStatus, width: usize) -> (String, usize) {
@@ -217,6 +239,30 @@ mod tests {
                     assert!(!title.contains("private") && !title.chars().any(char::is_control));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn categories_aggregate_repeated_tools() {
+        let skill = ToolDetails {
+            input: Some(r#"{"skill":"demo"}"#),
+            ..Default::default()
+        };
+        let delegated = ToolDetails {
+            input: Some(r#"{"agent":{"name":"dev","action":"message"}}"#),
+            ..Default::default()
+        };
+        for (card, tool, expected) in [
+            (&skill, "read", "skill"),
+            (&delegated, "delegate", "agent"),
+            (&ToolDetails::default(), "read", "read"),
+            (&ToolDetails::default(), "edit", "edit"),
+            (&ToolDetails::default(), "write", "write"),
+            (&ToolDetails::default(), "shell", "shell"),
+            (&ToolDetails::default(), "mcp__docs__query", "mcp"),
+            (&ToolDetails::default(), "custom", "custom"),
+        ] {
+            assert_eq!(card.category(tool), expected);
         }
     }
 

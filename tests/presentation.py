@@ -96,7 +96,7 @@ def other_tools(h):
                   'read icon.png', 'image/png', 'edit log', 'Created · 2 lines', 'Updated · 1 line',
                   'shell seq 101 112', 'exit code: 7', 'failed',
                   absent=('file-looking.txt', 'hide-this', 'replacement', 'private-skill-body', '· done'))
-        lines = [s.strip() for s in view.screen.text().splitlines()]
+        lines = [s.strip().removeprefix('│  ') for s in view.screen.text().splitlines()]
         assert '112' in lines and '101' not in lines and 'oops' in lines, lines
         click(view, 'seq 101')
         view.wait('stdout:', '101', absent=('hide-this', 'replacement', 'private-skill-body'))
