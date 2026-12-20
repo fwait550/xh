@@ -178,6 +178,7 @@ pub(crate) fn configure_child(dir: &Path, cmd: &mut Command) -> Result<()> {
 }
 
 struct Remote {
+    profile: std::path::PathBuf,
     client: Client,
     route: Route,
     auth: Option<HeaderValue>,
@@ -218,6 +219,7 @@ impl Provider {
             .build()
             .context("failed to initialize model client")?;
         Ok(Self(Some(Arc::new(Remote {
+            profile: dir.to_owned(),
             client,
             route,
             auth,

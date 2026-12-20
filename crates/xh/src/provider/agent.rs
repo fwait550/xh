@@ -89,7 +89,9 @@ impl Remote {
         workspace: Option<Workspace>,
         tx: &mpsc::Sender<Output>,
     ) -> Result<(), String> {
-        let mut tools = Toolbox::open(workspace).await.map_err(|e| e.to_string())?;
+        let mut tools = Toolbox::open(workspace, &self.profile)
+            .await
+            .map_err(|e| e.to_string())?;
         if let Some(prompt) = tools.instructions() {
             history.insert(0, json!({"role":"system","content":prompt}));
         }

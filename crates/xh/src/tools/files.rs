@@ -130,7 +130,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
     Ok(parts)
 }
 
-fn open(parent: &File, name: &str, directory: bool) -> Result<File> {
+pub(super) fn open(parent: &File, name: &str, directory: bool) -> Result<File> {
     let kind =
         FileType::from_raw_mode(fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode);
     ensure!(

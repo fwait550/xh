@@ -82,6 +82,10 @@ enum Command {
         #[arg(long)]
         before: Option<String>,
     },
+    /// List local and project skills without calling a model.
+    Skills,
+    /// List named subagent profiles in this directory and the user profile.
+    Agents,
     /// Manage the local session service. It normally starts automatically.
     Server {
         #[command(subcommand)]
@@ -184,6 +188,28 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
         "--tools only applies when creating a session"
     );
     let reply = match command {
+        Command::Skills | Command::Agents => {
+            profile.prepare(false)?;
+            let workspace =
+                Workspace::current(ToolMode::Read)?.context("choose a project directory")?;
+            let catalog = tools::Catalog::load(&workspace, &profile.dir)?;
+            let entries = if matches!(command, Command::Skills) {
+                catalog.skills
+            } else {
+                catalog.agents
+            };
+            let mut out = io::stdout().lock();
+            if json {
+                writeln!(out, "{}", serde_json::to_string(&entries)?)?;
+            } else if entries.is_empty() {
+                writeln!(out, "No definitions found.")?;
+            } else {
+                for (name, doc) in entries {
+                    writeln!(out, "{name}  {}", safe_text(&doc.description))?;
+                }
+            }
+            return Ok(());
+        }
         Command::Serve => return server::serve(profile, true).await,
         Command::Server { action } => match action {
             ServerCommand::Start { foreground: true } => {
