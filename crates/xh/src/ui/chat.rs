@@ -230,28 +230,63 @@ impl State {
             line.push(Tone::Muted, " · ");
             line.push(Tone::level(self.effort.as_deref()), effort);
         }
-        let hints: &[&str] = if menu {
-            &[
-                "↑↓ move   Tab complete   Enter select   Esc close",
-                "↑↓ move   Tab complete   Esc close",
-                "Tab complete",
-            ]
-        } else if running {
-            &[
-                "Enter queue   Ctrl+C cancel   Ctrl+D detach",
-                "Enter queue   Ctrl+C cancel",
-                "Ctrl+C cancel",
-            ]
+        if !menu && let Some(ws) = &self.workspace {
+            let name = ws
+                .root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let place = format!(" · {}", sanitize_inline(name));
+            if line.width() + place.width() + 20 <= width {
+                line.push(Tone::Muted, &place);
+            }
+        }
+        let room = width.saturating_sub(line.width() + 4);
+        if !running && !menu {
+            let mut hints = Line::new(Tone::Muted, "/ commands");
+            let tools = "   Ctrl+O tools";
+            let thinking = "   Ctrl+T thinking";
+            if hints.width() + thinking.width() + tools.width() <= room {
+                hints.push(
+                    if self.transcript.thinking {
+                        Tone::Violet
+                    } else {
+                        Tone::Muted
+                    },
+                    thinking,
+                );
+            }
+            if hints.width() + tools.width() <= room {
+                hints.push(
+                    if self.transcript.expanded {
+                        Tone::Accent
+                    } else {
+                        Tone::Muted
+                    },
+                    tools,
+                );
+            }
+            if hints.width() <= room {
+                line.fill(Tone::Text, width - 1 - hints.width());
+                line.append(&hints);
+            }
         } else {
-            &[
-                "/ commands   Ctrl+T thinking   Ctrl+O tools",
-                "/ commands   Ctrl+O tools",
-                "/ commands",
-            ]
-        };
-        let start = line.width();
-        if let Some(hint) = hints.iter().find(|h| h.width() + start + 4 <= width) {
-            line.right(Tone::Muted, hint, width - 1);
+            let hints = if menu {
+                [
+                    "↑↓ move   Tab complete   Enter select   Esc close",
+                    "↑↓ move   Tab complete   Esc close",
+                    "Tab complete",
+                ]
+            } else {
+                [
+                    "Enter queue   Ctrl+C cancel   Ctrl+D detach",
+                    "Enter queue   Ctrl+C cancel",
+                    "Ctrl+C cancel",
+                ]
+            };
+            if let Some(hint) = hints.into_iter().find(|h| h.width() <= room) {
+                line.right(Tone::Muted, hint, width - 1);
+            }
         }
         line
     }

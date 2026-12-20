@@ -31,6 +31,8 @@ use text::{
 
 use crate::protocol::{MAX_PROMPT_BYTES, Snapshot, Status};
 
+const NO_THINKING: &str = "Thinking enabled · no provider thinking text available yet";
+const NO_CALLS: &str = "Tool details enabled · no calls available yet";
 const MAX_INLINE_CHARS: usize = 256;
 const MAX_COMPOSER_LINES: usize = 5;
 const SCROLL_STEP: usize = 3;
@@ -138,6 +140,11 @@ impl Terminal {
 
     pub(crate) fn details(&mut self, reset: bool, rows: Vec<crate::detail::Detail>) {
         self.state.transcript.update(reset, rows);
+        if (self.state.menu.hint == NO_THINKING && self.state.transcript.available(true))
+            || (self.state.menu.hint == NO_CALLS && self.state.transcript.available(false))
+        {
+            self.state.menu.hint.clear();
+        }
     }
     pub(crate) fn workspace(&self) -> Option<&crate::protocol::Workspace> {
         self.state.workspace.as_ref()
@@ -181,11 +188,12 @@ impl Default for State {
 impl State {
     fn toggle_detail(&mut self, thinking: bool) -> Action {
         let shown = self.transcript.toggle(thinking);
-        let label = if thinking { "Thinking" } else { "Tool details" };
-        self.hint(&format!(
-            "{label} {}",
-            if shown { "expanded" } else { "collapsed" }
-        ))
+        self.menu.hint.clear();
+        if shown && !self.transcript.available(thinking) {
+            self.hint(if thinking { NO_THINKING } else { NO_CALLS })
+        } else {
+            Action::Redraw
+        }
     }
     fn handle_event(&mut self, event: Event) -> Option<Action> {
         match event {
@@ -1078,6 +1086,35 @@ mod tests {
         assert!(frame.text().contains("┃ question"));
         state.scroll_down(usize::MAX);
         assert!(state.frame(&snap, 2, "", 80, 14).text().contains("row-79"));
+    }
+
+    #[test]
+    fn menu_and_fold_widths_preserve_the_local_draft() {
+        let snap = snapshot(vec![turn(
+            "s",
+            "中文",
+            "# 结果\n```rust\nlet x = 1;\n```",
+            Status::Completed,
+        )]);
+        let mut state = State {
+            model: Some("group/deepseek-flash".into()),
+            effort: Some("persistent".into()),
+            ..State::default()
+        };
+        state.menu.skills.push(("sample".into(), "中文指令".into()));
+        state.editor.restore("/skill s".into());
+        for width in 1..=100 {
+            for height in [1, 2, 3, 5, 7, 12, 24] {
+                let frame = state.frame(&snap, 1, "", width, height);
+                assert_frame_safe(&frame, width, height);
+            }
+        }
+        assert_eq!(state.handle_event(key(KeyCode::Tab)), Some(Action::Redraw));
+        assert_eq!(state.editor.text, "/skill sample ");
+        state.handle_event(ctrl('t'));
+        state.handle_event(ctrl('o'));
+        assert_eq!(state.editor.text, "/skill sample ");
+        assert!(state.transcript.thinking && state.transcript.expanded);
     }
 
     #[test]

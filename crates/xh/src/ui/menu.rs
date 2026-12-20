@@ -13,6 +13,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/close", "Close an agent and forget its history"),
     ("/skill", "Use a skill for this task"),
     ("/skills", "Browse available skills"),
+    ("/thinking", "Toggle thinking text · Ctrl+T"),
+    ("/tools", "Toggle tool details · Ctrl+O"),
     ("/cancel", "Cancel the running task"),
     ("/detach", "Leave this terminal"),
 ];
@@ -251,6 +253,8 @@ impl State {
             "Ctrl+P model · Shift+Tab level · Ctrl+T thinking · Ctrl+O tools · Ctrl+D detach";
         match command {
             "/help" => self.hint(SHORTCUTS),
+            "/thinking" => self.toggle_detail(true),
+            "/tools" => self.toggle_detail(false),
             "/status" => {
                 self.show_status = true;
                 Action::Redraw

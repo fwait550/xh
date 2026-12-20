@@ -21,7 +21,8 @@ pub(crate) struct Details {
     bytes: usize,
 }
 impl Details {
-    pub fn push(&mut self, detail: Detail) {
+    pub fn push(&mut self, detail: Detail) -> bool {
+        let mut discarded = false;
         self.bytes += detail.text.len();
         if let Some(last) = self.rows.back_mut()
             && last.turn == detail.turn
@@ -37,6 +38,8 @@ impl Details {
                 break;
             };
             self.bytes -= first.text.len();
+            discarded = true;
         }
+        discarded
     }
 }

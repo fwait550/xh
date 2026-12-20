@@ -13,9 +13,10 @@ pub(super) struct Transcript {
     turns: Vec<Block>,
     height: usize,
     details: Details,
-    thinking: bool,
-    expanded: bool,
+    pub(super) thinking: bool,
+    pub(super) expanded: bool,
     dirty: bool,
+    changed: std::collections::HashSet<String>,
 }
 
 impl Transcript {
@@ -23,10 +24,22 @@ impl Transcript {
         if reset {
             self.details = Details::default();
         }
+        self.dirty |= reset && (self.thinking || self.expanded);
         for row in rows {
-            self.details.push(row);
+            if (row.kind == Kind::Thinking && self.thinking)
+                || (row.kind != Kind::Thinking && self.expanded)
+            {
+                self.changed.insert(row.turn.clone());
+            }
+            let discarded = self.details.push(row);
+            self.dirty |= discarded && (self.thinking || self.expanded);
         }
-        self.dirty |= self.thinking || self.expanded;
+    }
+    pub(super) fn available(&self, thinking: bool) -> bool {
+        self.details
+            .rows
+            .iter()
+            .any(|row| (row.kind == Kind::Thinking) == thinking)
     }
     pub(super) fn toggle(&mut self, thinking: bool) -> bool {
         self.dirty = true;
@@ -43,7 +56,7 @@ impl Transcript {
             self.width = width;
             self.session.clone_from(&session.id);
             self.turns.clear();
-        } else if !self.dirty && self.seq == session.seq {
+        } else if !self.dirty && self.changed.is_empty() && self.seq == session.seq {
             return self.height;
         }
         let dirty = std::mem::take(&mut self.dirty);
@@ -60,6 +73,7 @@ impl Transcript {
         for (index, turn) in session.turns.iter().enumerate() {
             if let Some(cached) = self.turns.get_mut(index) {
                 if dirty
+                    || self.changed.contains(&turn.id)
                     || cached.id != turn.id
                     || cached.status != turn.status
                     || cached.bytes != turn.output.len()
@@ -78,6 +92,7 @@ impl Transcript {
             }
             self.height += self.turns[index].len() + usize::from(index > 0);
         }
+        self.changed.clear();
         self.height
     }
 
