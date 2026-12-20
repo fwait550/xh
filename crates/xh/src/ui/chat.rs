@@ -38,6 +38,15 @@ impl State {
         } else {
             session
         };
+        // Cache decoded pixels with this draft. Layout changes only resample them.
+        for image in self.images.iter().skip(self.editor.thumbnails.len()) {
+            self.editor.thumbnails.push(
+                image
+                    .decode()
+                    .ok()
+                    .and_then(|(_, raw)| crate::raster::Raster::decode(&raw)),
+            );
+        }
         let editor = &self.editor;
         let notice = if editor.limit_hit {
             format!(
@@ -100,7 +109,13 @@ impl State {
         } else {
             self.menu_lines(width, max_menu)
         };
-        let body = space - composer_h - menu.len();
+        let room = space - composer_h - menu.len();
+        let thumbnails = super::pictures::strip(
+            &editor.thumbnails,
+            width,
+            room.saturating_sub(2).min(available / 3),
+        );
+        let body = room - thumbnails.len();
         let border = self
             .display_effort()
             .and_then(Level::from_name)
@@ -219,6 +234,7 @@ impl State {
         if show_notice {
             lines.push(Line::new(Tone::Warning, truncate_line(&notice, width)));
         }
+        lines.extend(thumbnails);
         let mut spinner = None;
         if has_rules {
             let (rule, column) = top_rule(width, border, running, queued, &self.compaction);

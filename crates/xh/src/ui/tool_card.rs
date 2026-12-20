@@ -161,8 +161,19 @@ impl ToolDetails<'_> {
                 let unit = if *lines == 1 { "line" } else { "lines" };
                 vec![format!("{verb} · {lines} {unit} · {bytes} bytes")]
             }
-            Some(Preview::Image { mime, bytes }) => {
-                vec![format!("{} · {bytes} bytes", sanitize_inline(mime))]
+            Some(Preview::Image {
+                mime,
+                bytes,
+                raster,
+            }) => {
+                let dims = raster
+                    .as_ref()
+                    .map(|pic| {
+                        let (x, y) = pic.size();
+                        format!(" · {x}×{y}")
+                    })
+                    .unwrap_or_default();
+                vec![format!("{}{dims} · {bytes} bytes", sanitize_inline(mime))]
             }
             Some(Preview::Skill { description }) if !description.is_empty() => {
                 vec![sanitize_inline(description)]

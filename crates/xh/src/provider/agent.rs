@@ -437,8 +437,13 @@ impl Progress {
                     preview = Some(meta);
                     text
                 }
-                ToolOutput::Image { mime, bytes } => {
+                ToolOutput::Image {
+                    mime,
+                    bytes,
+                    raster,
+                } => {
                     preview = Some(Preview::Image {
+                        raster,
                         mime: mime.into(),
                         bytes: bytes.len(),
                     });

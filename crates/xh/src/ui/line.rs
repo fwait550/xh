@@ -80,6 +80,11 @@ impl Line {
         debug_assert!(!self.text.chars().any(char::is_control));
         let mut start = 0;
         for &(end, tone) in &self.runs {
+            if let Tone::Pixels(top, bottom) = tone {
+                palette.pixels(out, top, bottom, (end - start) / '▀'.len_utf8());
+                start = end;
+                continue;
+            }
             let style = palette.style(tone);
             if !style.is_empty() {
                 out.extend_from_slice(b"\x1b[");

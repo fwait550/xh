@@ -153,6 +153,7 @@ pub(crate) enum Tone {
     Border(Level),
     Label(Level),
     Agent(u8),
+    Pixels([u8; 3], [u8; 3]),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -182,8 +183,54 @@ impl Level {
 }
 
 #[derive(Default)]
-pub(crate) struct Palette(BTreeMap<Tone, String>);
+pub(crate) struct Palette(BTreeMap<Tone, String>, u8);
 impl Palette {
+    pub fn pixels(&self, out: &mut Vec<u8>, fg: [u8; 3], bg: [u8; 3], n: usize) {
+        use std::io::Write;
+        let [r, g, b] = fg;
+        let [x, y, z] = bg;
+        let glyph = match self.1 {
+            24 => {
+                let _ = write!(out, "\x1b[38;2;{r};{g};{b};48;2;{x};{y};{z}m");
+                "▀"
+            }
+            8 => {
+                let cube = |c: [u8; 3]| {
+                    let [a, b, c] = c.map(|v| match v {
+                        0..=47 => 0,
+                        48..=114 => 1,
+                        115..=154 => 2,
+                        155..=194 => 3,
+                        195..=234 => 4,
+                        _ => 5,
+                    });
+                    16 + 36 * a + 6 * b + c
+                };
+                let _ = write!(out, "\x1b[38;5;{};48;5;{}m", cube(fg), cube(bg));
+                "▀"
+            }
+            4 => {
+                let index = |[r, g, b]: [u8; 3]| {
+                    u8::from(r >= 128) + 2 * u8::from(g >= 128) + 4 * u8::from(b >= 128)
+                };
+                let _ = write!(out, "\x1b[{};{}m", 30 + index(fg), 40 + index(bg));
+                "▀"
+            }
+            _ => {
+                let sum = [r, g, b, x, y, z]
+                    .into_iter()
+                    .map(usize::from)
+                    .sum::<usize>();
+                ["░", "▒", "▓", "█"][sum / 384]
+            }
+        };
+        for _ in 0..n {
+            out.extend_from_slice(glyph.as_bytes());
+        }
+        if self.1 != 0 {
+            out.extend_from_slice(b"\x1b[0m");
+        }
+    }
     pub fn style(&self, tone: Tone) -> &str {
         self.0.get(&tone).map_or("", String::as_str)
     }
@@ -347,7 +394,16 @@ impl Palette {
             let rgb = color(key, dark, bright);
             set(Tone::Agent(index), ansi, "", Some(rgb), None);
         }
-        Self(styles)
+        Self(
+            styles,
+            if truecolor {
+                24
+            } else if basic {
+                4
+            } else {
+                8
+            },
+        )
     }
 }
 

@@ -1,0 +1,496 @@
+//! Bounded image thumbnails for terminal previews.
+use base64::prelude::{BASE64_STANDARD, Engine as _};
+use image::{DynamicImage, ImageFormat, ImageReader, Limits, imageops::FilterType};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, Visitor},
+};
+use std::{fmt, io::Cursor};
+
+const MAX_THUMB_WIDTH: usize = 192;
+const MAX_THUMB_HEIGHT: usize = 160;
+const MAX_RGB_BYTES: usize = MAX_THUMB_WIDTH * MAX_THUMB_HEIGHT * 3;
+const MAX_B64_LEN: usize = MAX_RGB_BYTES.div_ceil(3) * 4;
+const MAX_SOURCE_WIDTH: usize = 8192;
+const MAX_SOURCE_HEIGHT: usize = 8192;
+const MAX_SOURCE_PIXELS: usize = 4096 * 4096;
+const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
+const CHECKER_SIZE: usize = 8;
+const CHECKER: [u8; 2] = [204, 153];
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RasterWire", into = "RasterWire")]
+pub(crate) struct Raster {
+    width: u32,
+    height: u32,
+    thumb_width: u16,
+    thumb_height: u16,
+    rgb: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RasterWire {
+    width: u32,
+    height: u32,
+    thumb_width: u16,
+    thumb_height: u16,
+    #[serde(with = "b64_rgb")]
+    rgb: Vec<u8>,
+}
+
+mod b64_rgb {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        if bytes.len() > MAX_RGB_BYTES {
+            return Err(serde::ser::Error::custom(
+                "RGB data exceeds thumbnail limit",
+            ));
+        }
+        serializer.serialize_str(&BASE64_STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct Bounded;
+        impl Visitor<'_> for Bounded {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("bounded base64 RGB data")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Vec<u8>, E> {
+                if value.len() > MAX_B64_LEN {
+                    return Err(E::invalid_length(value.len(), &"bounded base64 RGB data"));
+                }
+                let bytes = BASE64_STANDARD
+                    .decode(value)
+                    .map_err(|_| E::custom("invalid base64 RGB data"))?;
+                if bytes.len() > MAX_RGB_BYTES {
+                    return Err(E::invalid_length(bytes.len(), &"bounded RGB bytes"));
+                }
+                Ok(bytes)
+            }
+        }
+        deserializer.deserialize_str(Bounded)
+    }
+}
+
+impl TryFrom<RasterWire> for Raster {
+    type Error = &'static str;
+    fn try_from(wire: RasterWire) -> Result<Self, Self::Error> {
+        let (w, h) = (wire.width, wire.height);
+        if w == 0 || h == 0 || w as usize > MAX_SOURCE_WIDTH || h as usize > MAX_SOURCE_HEIGHT {
+            return Err("source dimensions out of bounds");
+        }
+        if u64::from(w) * u64::from(h) > MAX_SOURCE_PIXELS as u64 {
+            return Err("source pixel limit exceeded");
+        }
+        let (tw, th) = (wire.thumb_width as usize, wire.thumb_height as usize);
+        if tw == 0 || th == 0 || tw > MAX_THUMB_WIDTH || th > MAX_THUMB_HEIGHT {
+            return Err("thumbnail dimensions out of bounds");
+        }
+        tw.checked_mul(th)
+            .and_then(|n| n.checked_mul(3))
+            .filter(|&n| n <= MAX_RGB_BYTES && wire.rgb.len() == n)
+            .ok_or("RGB data length mismatch")?;
+        Ok(Self {
+            width: w,
+            height: h,
+            thumb_width: tw as u16,
+            thumb_height: th as u16,
+            rgb: wire.rgb,
+        })
+    }
+}
+
+impl From<Raster> for RasterWire {
+    fn from(raster: Raster) -> Self {
+        Self {
+            width: raster.width,
+            height: raster.height,
+            thumb_width: raster.thumb_width,
+            thumb_height: raster.thumb_height,
+            rgb: raster.rgb,
+        }
+    }
+}
+
+impl fmt::Debug for Raster {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Raster")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("thumb_width", &self.thumb_width)
+            .field("thumb_height", &self.thumb_height)
+            .field("rgb_bytes", &self.rgb.len())
+            .finish()
+    }
+}
+
+fn fit_pixels(width: usize, height: usize, max_w: usize, max_h: usize) -> Option<(usize, usize)> {
+    if width == 0 || height == 0 || max_w == 0 || max_h == 0 {
+        return None;
+    }
+    if width <= max_w && height <= max_h {
+        return Some((width, height));
+    }
+    let (width, height, max_w, max_h) =
+        (width as u128, height as u128, max_w as u128, max_h as u128);
+    if width * max_h >= height * max_w {
+        let h = ((height * max_w + width / 2) / width).max(1).min(max_h);
+        Some((max_w as usize, h as usize))
+    } else {
+        let w = ((width * max_h + height / 2) / height).max(1).min(max_w);
+        Some((w as usize, max_h as usize))
+    }
+}
+
+fn composite_rgba(raw: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    let pixels = width.checked_mul(height)?;
+    if raw.len() != pixels.checked_mul(4)? {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(pixels.checked_mul(3)?);
+    for (i, px) in raw.as_chunks::<4>().0.iter().enumerate() {
+        let a = u32::from(px[3]);
+        if a == 255 {
+            rgb.extend_from_slice(&px[..3]);
+            continue;
+        }
+        let (x, y) = (i % width, i / width);
+        let bg = u32::from(CHECKER[(x / CHECKER_SIZE + y / CHECKER_SIZE) % 2]);
+        for &channel in &px[..3] {
+            let value = (u32::from(channel) * a + bg * (255 - a) + 127) / 255;
+            rgb.push(value as u8);
+        }
+    }
+    Some(rgb)
+}
+
+fn thumbnail(image: DynamicImage, tw: usize, th: usize) -> Option<Vec<u8>> {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let filter = FilterType::Lanczos3;
+    match image {
+        DynamicImage::ImageRgb8(img) => {
+            let raw = if (w, h) == (tw, th) {
+                img.into_raw()
+            } else {
+                image::imageops::resize(&img, tw as u32, th as u32, filter).into_raw()
+            };
+            (raw.len() == tw.checked_mul(th)?.checked_mul(3)?).then_some(raw)
+        }
+        DynamicImage::ImageRgba8(img) => {
+            let img = if (w, h) == (tw, th) {
+                img
+            } else {
+                image::imageops::resize(&img, tw as u32, th as u32, filter)
+            };
+            composite_rgba(img.as_raw(), tw, th)
+        }
+        other => {
+            let img = other.into_rgba8();
+            let img = if (w, h) == (tw, th) {
+                img
+            } else {
+                image::imageops::resize(&img, tw as u32, th as u32, filter)
+            };
+            composite_rgba(img.as_raw(), tw, th)
+        }
+    }
+}
+
+impl Raster {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_INPUT_BYTES {
+            return None;
+        }
+        let mut reader = ImageReader::new(Cursor::new(bytes));
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_SOURCE_WIDTH as u32);
+        limits.max_image_height = Some(MAX_SOURCE_HEIGHT as u32);
+        limits.max_alloc = Some(MAX_DECODE_ALLOC);
+        reader.limits(limits);
+        let reader = reader.with_guessed_format().ok()?;
+        if !matches!(
+            reader.format()?,
+            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+        ) {
+            return None;
+        }
+        use image::ImageDecoder;
+        let decoder = reader.into_decoder().ok()?;
+        let (width, height) = decoder.dimensions();
+        if width == 0
+            || height == 0
+            || width as usize > MAX_SOURCE_WIDTH
+            || height as usize > MAX_SOURCE_HEIGHT
+            || u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS as u64
+        {
+            return None;
+        }
+        let image = DynamicImage::from_decoder(decoder).ok()?;
+        let (tw, th) = fit_pixels(
+            width as usize,
+            height as usize,
+            MAX_THUMB_WIDTH,
+            MAX_THUMB_HEIGHT,
+        )?;
+        let rgb = thumbnail(image, tw, th)?;
+        if rgb.len() != tw.checked_mul(th)?.checked_mul(3)? {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            thumb_width: tw as u16,
+            thumb_height: th as u16,
+            rgb,
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.rgb.len()
+    }
+    pub fn size(&self) -> (usize, usize) {
+        (self.width as usize, self.height as usize)
+    }
+
+    pub fn fit(&self, max_columns: usize, max_rows: usize) -> (usize, usize) {
+        let (tw, th) = (self.thumb_width as usize, self.thumb_height as usize);
+        if tw == 0 || th == 0 || max_columns == 0 || max_rows == 0 {
+            return (0, 0);
+        }
+        if tw <= max_columns && th <= max_rows.saturating_mul(2) {
+            return (tw, th.div_ceil(2));
+        }
+        let (tw, th) = (tw as u128, th as u128);
+        let (max_cols, max_px_h) = (max_columns as u128, (max_rows as u128) * 2);
+        if max_cols * th <= tw * max_px_h {
+            let px_h = ((th * max_cols + tw / 2) / tw).max(1).min(max_px_h);
+            (max_columns, px_h.div_ceil(2) as usize)
+        } else {
+            let cols = ((tw * max_px_h + th / 2) / th).max(1).min(max_cols);
+            (cols as usize, max_rows)
+        }
+    }
+
+    pub fn cell(&self, x: usize, y: usize, columns: usize, rows: usize) -> ([u8; 3], [u8; 3]) {
+        let (tw, th) = (self.thumb_width as usize, self.thumb_height as usize);
+        if tw == 0 || th == 0 || columns == 0 || rows == 0 || x >= columns || y >= rows {
+            return ([0; 3], [0; 3]);
+        }
+        let sx = (x as u128 * tw as u128 / columns as u128).min(tw as u128 - 1) as usize;
+        let grid_h = rows as u128 * 2;
+        let sy_top = (y as u128 * 2 * th as u128 / grid_h).min(th as u128 - 1) as usize;
+        let sy_bottom = ((y as u128 * 2 + 1) * th as u128 / grid_h).min(th as u128 - 1) as usize;
+        let pixel = |sy: usize| -> [u8; 3] {
+            let at = (sy * tw + sx) * 3;
+            self.rgb
+                .get(at..at + 3)
+                .map_or([0; 3], |p| [p[0], p[1], p[2]])
+        };
+        (pixel(sy_top), pixel(sy_bottom))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{
+        ExtendedColorType, ImageEncoder, Rgb, RgbImage, Rgba, RgbaImage, codecs::png::PngEncoder,
+    };
+
+    fn png(img: &RgbaImage) -> Vec<u8> {
+        let mut out = Vec::new();
+        PngEncoder::new(&mut out)
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        out
+    }
+
+    fn png_rgb(img: &RgbImage) -> Vec<u8> {
+        let mut out = Vec::new();
+        PngEncoder::new(&mut out)
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        out
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut c = 0xffff_ffffu32;
+        for &b in bytes {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ 0xedb8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut ihdr = b"IHDR".to_vec();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn decodes_pixels_fit_and_cells() {
+        let img = RgbaImage::from_fn(2, 2, |x, y| match (x, y) {
+            (0, 0) => Rgba([255, 0, 0, 255]),
+            (1, 0) => Rgba([0, 255, 0, 255]),
+            (0, 1) => Rgba([0, 0, 255, 255]),
+            _ => Rgba([255, 255, 255, 255]),
+        });
+        let raster = Raster::decode(&png(&img)).unwrap();
+        assert_eq!(raster.size(), (2, 2));
+        assert_eq!(raster.fit(80, 24), (2, 1));
+        assert_eq!(raster.fit(0, 10), (0, 0));
+        assert_eq!(raster.fit(10, 0), (0, 0));
+        assert_eq!(raster.cell(0, 0, 2, 1), ([255, 0, 0], [0, 0, 255]));
+        assert_eq!(raster.cell(1, 0, 2, 1), ([0, 255, 0], [255, 255, 255]));
+        assert_eq!(raster.cell(2, 0, 2, 1), ([0; 3], [0; 3]));
+        let large =
+            Raster::decode(&png_rgb(&RgbImage::from_pixel(400, 200, Rgb([10, 20, 30])))).unwrap();
+        assert_eq!(large.size(), (400, 200));
+        assert_eq!((large.thumb_width, large.thumb_height), (192, 96));
+        assert_eq!(large.fit(80, 24), (80, 20));
+        assert_eq!(large.fit(1000, 1000), (192, 48));
+        let (cols, rows) = large.fit(80, 24);
+        assert!((cols as f64 / (rows as f64 * 2.0) - 2.0).abs() < 0.02);
+        let (top, bottom) = large.cell(0, 0, cols, rows);
+        assert_eq!(top, [10, 20, 30]);
+        assert_eq!(bottom, [10, 20, 30]);
+    }
+
+    #[test]
+    fn composites_transparency_on_neutral_checker_and_blends_alpha() {
+        let img = RgbaImage::from_fn(16, 16, |x, y| {
+            if x == 0 && y == 0 {
+                Rgba([255, 255, 255, 128])
+            } else {
+                Rgba([200, 0, 0, 0])
+            }
+        });
+        let raster = Raster::decode(&png(&img)).unwrap();
+        assert_eq!(raster.fit(16, 8), (16, 8));
+        let (top, bottom) = raster.cell(0, 0, 16, 8);
+        assert_eq!(top, [230, 230, 230]);
+        assert_eq!(bottom, [204, 204, 204]);
+        let (dark, _) = raster.cell(8, 0, 16, 8);
+        assert_eq!(dark, [153, 153, 153]);
+        let (_, light_again) = raster.cell(0, 7, 16, 8);
+        assert_eq!(light_again, [153, 153, 153]);
+    }
+
+    #[test]
+    fn serde_uses_bounded_base64_and_rejects_malformed_input() {
+        let img = RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255]));
+        let raster = Raster::decode(&png(&img)).unwrap();
+        let json = serde_json::to_string(&raster).unwrap();
+        assert!(json.contains("\"rgb\":\""));
+        assert!(json.len() <= MAX_B64_LEN + 512);
+        let decoded: Raster = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, raster);
+        assert_eq!(decoded.clone(), raster);
+        let encoded = serde_json::from_str::<serde_json::Value>(&json).unwrap();
+        let encoded = encoded["rgb"].as_str().unwrap();
+        let debug = format!("{raster:?}");
+        assert!(debug.contains("rgb_bytes: 12") && !debug.contains(encoded));
+        let valid = BASE64_STANDARD.encode([0u8; 12]);
+        let bad = [
+            serde_json::json!({"width":2,"height":2,"thumb_width":2,"thumb_height":2,"rgb":"***"}),
+            serde_json::json!({"width":2,"height":2,"thumb_width":2,"thumb_height":2,"rgb":BASE64_STANDARD.encode([0u8; 11])}),
+            serde_json::json!({"width":2,"height":2,"thumb_width":2,"thumb_height":2,"rgb":format!("{valid}AAAA")}),
+            serde_json::json!({"width":2,"height":2,"thumb_width":2,"thumb_height":2,"rgb":12}),
+            serde_json::json!({"width":0,"height":2,"thumb_width":2,"thumb_height":2,"rgb":valid}),
+            serde_json::json!({"width":4096,"height":4097,"thumb_width":2,"thumb_height":2,"rgb":valid}),
+            serde_json::json!({"width":8193,"height":2,"thumb_width":2,"thumb_height":2,"rgb":valid}),
+            serde_json::json!({"width":2,"height":2,"thumb_width":0,"thumb_height":2,"rgb":valid}),
+            serde_json::json!({"width":2,"height":2,"thumb_width":193,"thumb_height":2,"rgb":valid}),
+            serde_json::json!({"width":2,"height":2,"thumb_width":2,"thumb_height":2,"rgb":"A".repeat(MAX_B64_LEN + 4)}),
+        ];
+        for case in bad {
+            assert!(serde_json::from_str::<Raster>(&case.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_corrupt_and_oversized_images() {
+        assert!(Raster::decode(&[]).is_none());
+        assert!(Raster::decode(b"not an image").is_none());
+        for sig in [
+            b"\x89PNG\r\n\x1a\n".as_slice(),
+            b"\xff\xd8\xff\xe0",
+            b"GIF89a",
+            b"RIFFxxxxWEBP",
+        ] {
+            let mut bytes = sig.to_vec();
+            bytes.extend_from_slice(&[0; 32]);
+            assert!(Raster::decode(&bytes).is_none());
+        }
+        let valid = png(&RgbaImage::from_pixel(8, 8, Rgba([1, 2, 3, 255])));
+        assert!(Raster::decode(&valid[..valid.len() / 2]).is_none());
+        assert!(Raster::decode(&png_header(9000, 100)).is_none());
+        assert!(Raster::decode(&png_header(4096, 4097)).is_none());
+    }
+
+    #[test]
+    fn decodes_jpeg_gif_and_webp_synthetic_images() {
+        use image::codecs::{gif::GifEncoder, jpeg::JpegEncoder, webp::WebPEncoder};
+        let rgba = RgbaImage::from_pixel(16, 8, Rgba([10, 20, 30, 255]));
+        let rgb = RgbImage::from_pixel(16, 8, Rgb([10, 20, 30]));
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .write_image(rgb.as_raw(), 16, 8, ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!(Raster::decode(&jpeg).unwrap().size(), (16, 8));
+        let mut gif = Vec::new();
+        GifEncoder::new(&mut gif)
+            .write_image(rgba.as_raw(), 16, 8, ExtendedColorType::Rgba8)
+            .unwrap();
+        let decoded = Raster::decode(&gif).unwrap();
+        assert_eq!(decoded.size(), (16, 8));
+        assert_eq!(decoded.cell(0, 0, 16, 4).0, [10, 20, 30]);
+        let mut webp = Vec::new();
+        WebPEncoder::new_lossless(&mut webp)
+            .write_image(rgba.as_raw(), 16, 8, ExtendedColorType::Rgba8)
+            .unwrap();
+        let decoded = Raster::decode(&webp).unwrap();
+        assert_eq!(decoded.size(), (16, 8));
+        assert_eq!(decoded.cell(0, 0, 16, 4).0, [10, 20, 30]);
+    }
+
+    #[test]
+    fn four_k_screenshot_is_supported() {
+        let img = RgbImage::from_pixel(3840, 2160, Rgb([12, 34, 56]));
+        let raster = Raster::decode(&png_rgb(&img)).unwrap();
+        assert_eq!(raster.size(), (3840, 2160));
+        assert_eq!((raster.thumb_width, raster.thumb_height), (192, 108));
+        let (cols, rows) = raster.fit(80, 24);
+        assert_eq!(cols, 80);
+        assert!((22..=24).contains(&rows));
+        let (top, bottom) = raster.cell(cols - 1, rows - 1, cols, rows);
+        assert_eq!(top, [12, 34, 56]);
+        assert_eq!(bottom, [12, 34, 56]);
+    }
+}

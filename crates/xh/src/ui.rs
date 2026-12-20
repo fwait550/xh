@@ -6,6 +6,7 @@ mod line;
 mod markdown;
 mod menu;
 mod picker;
+mod pictures;
 mod queue;
 mod terminal_image;
 mod text;
@@ -732,6 +733,9 @@ impl State {
             self.editor.cursor = start;
             self.editor.limit_hit = false;
             self.images.remove(i);
+            if i < self.editor.thumbnails.len() {
+                self.editor.thumbnails.remove(i);
+            }
             for slot in i..self.images.len() {
                 self.editor.text = self
                     .editor
@@ -802,6 +806,7 @@ impl State {
 
 #[derive(Debug, Default)]
 struct Editor {
+    thumbnails: Vec<Option<crate::raster::Raster>>,
     text: String,
     cursor: usize,
     limit_hit: bool,
@@ -909,6 +914,7 @@ impl Editor {
     }
 
     fn take(&mut self) -> String {
+        self.thumbnails.clear();
         let text = std::mem::take(&mut self.text);
         self.cursor = 0;
         self.limit_hit = false;
@@ -916,12 +922,14 @@ impl Editor {
     }
 
     fn clear(&mut self) {
+        self.thumbnails.clear();
         self.text.clear();
         self.cursor = 0;
         self.limit_hit = false;
     }
 
     fn restore(&mut self, text: String) {
+        self.thumbnails.clear();
         self.text = sanitize_input(&text);
         self.cursor = self.text.len();
         self.limit_hit = false;

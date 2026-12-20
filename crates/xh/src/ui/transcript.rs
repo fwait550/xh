@@ -215,16 +215,6 @@ impl Transcript {
                             })
                             .count()
                     }
-                    Row::Tool { index, .. } => {
-                        toggle_one(&mut self.tool_overrides, &block.id, index);
-                        block.rows[..offset]
-                            .iter()
-                            .rev()
-                            .take_while(|(_, prior)| {
-                                matches!(*prior, Row::Tool { index: previous, .. } if previous == index)
-                            })
-                            .count()
-                    }
                     Row::Group { index, .. } => {
                         toggle_one(&mut self.tool_overrides, &block.id, index);
                         block.rows[..offset]
@@ -322,11 +312,6 @@ enum Row {
     },
     Thinking(Anchor),
     Space,
-    Tool {
-        index: usize,
-        tone: Tone,
-        split: u32,
-    },
     GroupHeader {
         group: usize,
         runs: (u32, u32),
@@ -499,73 +484,35 @@ impl Block {
         }
         block
     }
-    fn tool(&mut self, step: &ToolStep, details: ToolDetails<'_>, open: bool, width: usize) {
-        let name = if matches!(step.agent, Some(AgentStep::Delegate)) {
-            "delegate"
-        } else {
-            &step.name
-        };
-        let (heading, split) = details.heading(name, step.status, width);
-        let role = |tone, split| Row::Tool {
-            index: step.index,
-            split: if step.status == ToolStatus::Done {
-                split as u32
-            } else {
-                0
-            },
-            tone: match step.status {
-                ToolStatus::Done => tone,
-                ToolStatus::Running => Tone::ToolPending,
-                ToolStatus::Failed | ToolStatus::Stopped => Tone::ToolError,
-            },
-        };
-        let output = role(Tone::ToolResult, 0);
-        self.spacer();
-        self.push("", output);
-        self.push(&heading, role(Tone::Tool, split));
-        if open {
-            self.push("", output);
-            if let Some(input) = details.input {
-                self.wrap(
-                    &format!("Input   {}", input.trim_end_matches('\n')),
-                    width,
-                    role(Tone::ToolDetail, 0),
-                );
-            }
-            if let Some(result) = details.result {
-                self.push(&truncate_line("Result", width), role(Tone::ToolDetail, 0));
-                self.wrap(result.text.trim_end_matches('\n'), width, output);
-            } else if details.input.is_none() && step.status != ToolStatus::Running {
-                self.push(&truncate_line("Details unavailable", width), output);
-            }
-        } else {
-            let preview = details.summary(name, step.status);
-            if !preview.is_empty() {
-                self.push("", output);
-            }
-            for line in preview {
-                self.push(&truncate_line(&line, width), output);
-            }
-        }
-        self.push("", output);
-    }
     fn flush_tools(&mut self, pending: &mut Vec<GroupTool<'_>>, width: usize) {
-        match pending.len() {
-            0 => {}
-            1 => {
-                if let Some(tool) = pending.pop() {
-                    self.tool(tool.step, tool.details, tool.open, width);
-                }
-            }
-            _ => {
-                self.tool_group(pending, width);
-                pending.clear();
-            }
+        if pending.is_empty() {
+            return;
         }
-    }
-    fn tool_group(&mut self, tools: &[GroupTool<'_>], width: usize) {
         self.spacer();
-        self.push_group_pad(Tone::ToolResult);
+        let grouped = pending.len() > 1;
+        if grouped {
+            self.push_group_pad(Tone::ToolResult);
+            self.tool_header(pending, width);
+        }
+        for (i, tool) in pending.iter().enumerate() {
+            let last = i + 1 == pending.len();
+            let (branch, cont) = match (grouped, last, width) {
+                (false, _, _) | (_, _, 0) => ("", ""),
+                (_, false, 1) => ("├", "│"),
+                (_, true, 1) => ("└", " "),
+                (_, false, 2..=3) => ("├ ", "│ "),
+                (_, true, 2..=3) => ("└ ", "  "),
+                (_, false, _) => ("├─ ", "│  "),
+                (_, true, _) => ("└─ ", "   "),
+            };
+            self.tool_item(tool, width, branch, cont);
+        }
+        if grouped {
+            self.push_group_pad(Tone::ToolResult);
+        }
+        pending.clear();
+    }
+    fn tool_header(&mut self, tools: &[GroupTool<'_>], width: usize) {
         let group = self.groups.len();
         self.groups
             .push(tools.iter().map(|tool| tool.step.index).collect());
@@ -579,97 +526,100 @@ impl Block {
             line.push(Tone::Tool, &header);
         }
         self.push_group_header(&line, group);
-        let (branch_mid, branch_last, cont_mid, cont_last) = match width {
-            0 => ("", "", "", ""),
-            1 => ("├", "└", "│", " "),
-            2..=3 => ("├ ", "└ ", "│ ", "  "),
-            _ => ("├─ ", "└─ ", "│  ", "   "),
+    }
+    fn tool_item(&mut self, tool: &GroupTool<'_>, width: usize, branch: &str, cont: &str) {
+        let tone = |preferred: Tone| match tool.step.status {
+            ToolStatus::Done => preferred,
+            ToolStatus::Running => Tone::ToolPending,
+            ToolStatus::Failed | ToolStatus::Stopped => Tone::ToolError,
         };
-        for (position, tool) in tools.iter().enumerate() {
-            let last = position + 1 == tools.len();
-            let branch = if last { branch_last } else { branch_mid };
-            let cont = if last { cont_last } else { cont_mid };
-            let tone = |preferred: Tone| match tool.step.status {
-                ToolStatus::Done => preferred,
-                ToolStatus::Running => Tone::ToolPending,
-                ToolStatus::Failed | ToolStatus::Stopped => Tone::ToolError,
-            };
-            let fill = tone(Tone::ToolResult);
-            let name = if matches!(tool.step.agent, Some(AgentStep::Delegate)) {
-                "delegate"
-            } else {
-                &tool.step.name
-            };
-            let available = width.saturating_sub(branch.width());
-            let (heading, split) = tool.details.heading(name, tool.step.status, available);
-            let split = split.min(heading.len());
-            let mut title = Line::default();
-            title.push(tone(Tone::ToolDetail), branch);
-            if split > 0 {
-                title.push(tone(Tone::Tool), &heading[..split]);
-                title.push(tone(Tone::ToolDetail), &heading[split..]);
-            } else {
-                title.push(tone(Tone::ToolDetail), &heading);
+        let fill = tone(Tone::ToolResult);
+        let name = if matches!(tool.step.agent, Some(AgentStep::Delegate)) {
+            "delegate"
+        } else {
+            &tool.step.name
+        };
+        let available = width.saturating_sub(branch.width());
+        let (heading, split) = tool.details.heading(name, tool.step.status, available);
+        let split = split.min(heading.len());
+        let mut title = Line::default();
+        title.push(tone(Tone::ToolDetail), branch);
+        if split > 0 {
+            title.push(tone(Tone::Tool), &heading[..split]);
+            title.push(tone(Tone::ToolDetail), &heading[split..]);
+        } else {
+            title.push(tone(Tone::ToolDetail), &heading);
+        }
+        let single = branch.is_empty();
+        let index = tool.step.index;
+        if single {
+            self.push_group_item(&Line::default(), index, fill);
+        }
+        self.push_group_item(&title, index, fill);
+        let mut push = |part: Line| {
+            let mut line = Line::new(tone(Tone::ToolDetail), cont);
+            line.append(&part);
+            self.push_group_item(&line, index, fill);
+        };
+        if tool.open {
+            if single {
+                push(Line::default());
             }
-            self.push_group_item(&title, tool.step.index, fill);
-            if tool.open {
-                if let Some(input) = tool.details.input {
-                    let input = format!("Input   {}", input.trim_end_matches('\n'));
-                    self.group_wrap(
-                        cont,
-                        &input,
-                        tone(Tone::ToolDetail),
-                        tone(Tone::ToolDetail),
-                        tool.step.index,
-                        fill,
-                        width,
-                    );
+            let wrap = |text: &str| {
+                if available == 0 {
+                    vec![]
+                } else {
+                    wrap_plain(&safe_text(text), available)
                 }
-                if let Some(result) = tool.details.result {
-                    self.group_line(
-                        cont,
-                        "Result",
-                        tone(Tone::ToolDetail),
-                        tone(Tone::ToolDetail),
-                        tool.step.index,
-                        fill,
-                        width,
-                    );
-                    self.group_wrap(
-                        cont,
-                        result.text.trim_end_matches('\n'),
-                        tone(Tone::ToolDetail),
-                        tone(Tone::ToolResult),
-                        tool.step.index,
-                        fill,
-                        width,
-                    );
-                } else if tool.details.input.is_none() && tool.step.status != ToolStatus::Running {
-                    self.group_line(
-                        cont,
-                        "Details unavailable",
-                        tone(Tone::ToolDetail),
-                        tone(Tone::ToolResult),
-                        tool.step.index,
-                        fill,
-                        width,
-                    );
+            };
+            if let Some(input) = tool.details.input {
+                for row in wrap(&format!("Input   {}", input.trim_end_matches('\n'))) {
+                    push(Line::new(tone(Tone::ToolDetail), row));
                 }
-            } else {
-                for row in tool.details.summary(name, tool.step.status) {
-                    self.group_line(
-                        cont,
-                        &row,
+            }
+            if let Some(result) = tool.details.result {
+                if let Some(crate::detail::Preview::Image {
+                    raster: Some(pic),
+                    mime,
+                    ..
+                }) = &result.preview
+                {
+                    let (x, y) = pic.size();
+                    push(Line::new(
                         tone(Tone::ToolDetail),
-                        tone(Tone::ToolResult),
-                        tool.step.index,
-                        fill,
-                        width,
-                    );
+                        truncate_line(&format!("{mime} · {x}×{y}"), available),
+                    ));
+                    let (cols, rows) = pic.fit(available.min(120), 22);
+                    for y in 0..rows {
+                        push(super::pictures::row(pic, cols, rows, y));
+                    }
+                } else {
+                    push(Line::new(
+                        tone(Tone::ToolDetail),
+                        truncate_line("Result", available),
+                    ));
+                    for row in wrap(result.text.trim_end_matches('\n')) {
+                        push(Line::new(fill, row));
+                    }
                 }
+            } else if tool.details.input.is_none() && tool.step.status != ToolStatus::Running {
+                push(Line::new(
+                    fill,
+                    truncate_line("Details unavailable", available),
+                ));
+            }
+        } else {
+            let preview = tool.details.summary(name, tool.step.status);
+            if single && !preview.is_empty() {
+                push(Line::default());
+            }
+            for line in preview {
+                push(Line::new(fill, truncate_line(&line, available)));
             }
         }
-        self.push_group_pad(Tone::ToolResult);
+        if single {
+            push(Line::default());
+        }
     }
     fn add_runs(&mut self, line: &Line) -> (u32, u32) {
         let start = self.runs.len() as u32;
@@ -687,47 +637,6 @@ impl Block {
     }
     fn push_group_pad(&mut self, fill: Tone) {
         self.push("", Row::GroupPad { fill });
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn group_line(
-        &mut self,
-        prefix: &str,
-        body: &str,
-        prefix_tone: Tone,
-        body_tone: Tone,
-        index: usize,
-        fill: Tone,
-        width: usize,
-    ) {
-        let available = width.saturating_sub(prefix.width());
-        let mut line = Line::default();
-        line.push(prefix_tone, prefix);
-        line.push(body_tone, &truncate_line(body, available));
-        self.push_group_item(&line, index, fill);
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn group_wrap(
-        &mut self,
-        prefix: &str,
-        text: &str,
-        prefix_tone: Tone,
-        body_tone: Tone,
-        index: usize,
-        fill: Tone,
-        width: usize,
-    ) {
-        let available = width.saturating_sub(prefix.width());
-        let rows = if available == 0 {
-            vec![String::new()]
-        } else {
-            wrap_plain(&safe_text(text), available)
-        };
-        for row in rows {
-            let mut line = Line::default();
-            line.push(prefix_tone, prefix);
-            line.push(body_tone, &truncate_line(&row, available));
-            self.push_group_item(&line, index, fill);
-        }
     }
     fn spacer(&mut self) {
         if !matches!(self.rows.last(), Some((_, Row::Space))) {
@@ -750,10 +659,7 @@ impl Block {
         }
         if matches!(
             self.rows.last(),
-            Some((
-                _,
-                Row::Prompt | Row::Tool { .. } | Row::Group { .. } | Row::GroupPad { .. }
-            ))
+            Some((_, Row::Prompt | Row::Group { .. } | Row::GroupPad { .. }))
         ) {
             self.spacer();
         }
@@ -817,22 +723,6 @@ impl Block {
                     previous = end;
                 }
                 line.push(Tone::Text, &text[previous..]);
-            }
-            Row::Tool { tone, split, .. } => {
-                if split != 0 {
-                    line.push(tone, &text[..split as usize]);
-                    line.push(Tone::ToolDetail, &text[split as usize..]);
-                } else {
-                    line.push(tone, text);
-                }
-                line.fill(
-                    if matches!(tone, Tone::ToolPending | Tone::ToolError) {
-                        tone
-                    } else {
-                        Tone::ToolResult
-                    },
-                    width,
-                );
             }
             Row::Thinking(_) => line.push(Tone::Thinking, text),
             Row::GroupHeader { runs, .. } => {

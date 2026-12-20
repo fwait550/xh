@@ -23,7 +23,11 @@ const MAX_LINES: usize = 200;
 pub(crate) enum Output {
     Text(String),
     Annotated(String, Preview),
-    Image { mime: &'static str, bytes: Vec<u8> },
+    Image {
+        mime: &'static str,
+        bytes: Vec<u8>,
+        raster: Option<crate::raster::Raster>,
+    },
 }
 
 pub(super) fn definitions(can_edit: bool, delegate: bool, mail: bool, skills: bool) -> Vec<Value> {
@@ -234,7 +238,11 @@ fn read(file: &File, directory: bool, start: usize, end: usize) -> Result<Output
     }
     let data = bytes(file)?;
     if let Some(mime) = image_mime(&data) {
-        return Ok(Output::Image { mime, bytes: data });
+        return Ok(Output::Image {
+            mime,
+            raster: crate::raster::Raster::decode(&data),
+            bytes: data,
+        });
     }
     ensure!(!data.contains(&0), "binary file");
     let text = String::from_utf8(data).context("file must be UTF-8")?;
@@ -536,7 +544,9 @@ mod tests {
         for (name, data, mime) in cases {
             std::fs::write(root.join(name), data)?;
             match run(&ws, "read", json!({"path":name}))? {
-                Output::Image { mime: got, bytes } => {
+                Output::Image {
+                    mime: got, bytes, ..
+                } => {
                     assert_eq!(got, mime);
                     assert_eq!(bytes, data);
                 }

@@ -4,6 +4,7 @@ mod compaction;
 mod detail;
 mod protocol;
 mod provider;
+mod raster;
 mod server;
 mod session;
 mod store;

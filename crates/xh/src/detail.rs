@@ -16,6 +16,8 @@ pub(crate) enum Preview {
     Background,
     Directory,
     Image {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raster: Option<crate::raster::Raster>,
         mime: String,
         bytes: usize,
     },
@@ -45,7 +47,9 @@ impl Detail {
     fn bytes(&self) -> usize {
         self.text.len()
             + match &self.preview {
-                Some(Preview::Image { mime, .. }) => mime.len(),
+                Some(Preview::Image { mime, raster, .. }) => {
+                    mime.len() + raster.as_ref().map_or(0, crate::raster::Raster::bytes)
+                }
                 Some(Preview::Skill { description }) => description.len(),
                 Some(Preview::Write { path, .. }) => path.len(),
                 _ => 0,
