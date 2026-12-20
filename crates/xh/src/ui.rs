@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::terminal::{
     self, BeginSynchronizedUpdate, Clear, ClearType, DisableLineWrap, EnableLineWrap,
@@ -15,9 +15,265 @@ use crossterm::terminal::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::protocol::Summary;
+use crate::protocol::{MAX_PROMPT_BYTES, Summary};
 
 const MAX_INLINE_CHARS: usize = 256;
+const SCROLL_STEP: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Submit(String),
+    Cancel,
+    Detach,
+    Redraw,
+}
+
+#[derive(Debug)]
+pub struct State {
+    editor: Editor,
+    scroll_back: usize,
+    max_scroll: usize,
+    page: usize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            editor: Editor::default(),
+            scroll_back: 0,
+            max_scroll: 0,
+            page: 1,
+        }
+    }
+}
+
+impl State {
+    pub fn handle_event(&mut self, event: Event) -> Option<Action> {
+        match event {
+            Event::Key(key) => self.handle_key(key),
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll_up(SCROLL_STEP),
+                MouseEventKind::ScrollDown => self.scroll_down(SCROLL_STEP),
+                _ => None,
+            },
+            Event::Paste(text) => self.editor.insert_text(&text).then_some(Action::Redraw),
+            Event::Resize(_, _) => Some(Action::Redraw),
+            _ => None,
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && !alt {
+            match key.code {
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') => return Some(Action::Cancel),
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') => return Some(Action::Detach),
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'u') => {
+                    self.editor.clear();
+                    return Some(Action::Redraw);
+                }
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'a') => {
+                    return self.editor.move_home().then_some(Action::Redraw);
+                }
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'e') => {
+                    return self.editor.move_end().then_some(Action::Redraw);
+                }
+                _ => {}
+            }
+        }
+        match key.code {
+            KeyCode::Enter => self.editor.submit(),
+            KeyCode::Char('\r' | '\n') if !ctrl && !alt => self.editor.submit(),
+            KeyCode::Backspace => self.editor.backspace().then_some(Action::Redraw),
+            KeyCode::Delete => self.editor.delete().then_some(Action::Redraw),
+            KeyCode::Left => self.editor.move_left().then_some(Action::Redraw),
+            KeyCode::Right => self.editor.move_right().then_some(Action::Redraw),
+            KeyCode::Home => self.editor.move_home().then_some(Action::Redraw),
+            KeyCode::End => self.editor.move_end().then_some(Action::Redraw),
+            KeyCode::Up => self.scroll_up(1),
+            KeyCode::Down => self.scroll_down(1),
+            KeyCode::PageUp => {
+                let page = self.page.max(1);
+                self.scroll_up(page)
+            }
+            KeyCode::PageDown => {
+                let page = self.page.max(1);
+                self.scroll_down(page)
+            }
+            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+                self.editor.insert_char(c).then_some(Action::Redraw)
+            }
+            _ => None,
+        }
+    }
+
+    fn scroll_up(&mut self, amount: usize) -> Option<Action> {
+        if self.max_scroll == 0 {
+            return None;
+        }
+        let next = self.scroll_back.saturating_add(amount).min(self.max_scroll);
+        if next == self.scroll_back {
+            None
+        } else {
+            self.scroll_back = next;
+            Some(Action::Redraw)
+        }
+    }
+
+    fn scroll_down(&mut self, amount: usize) -> Option<Action> {
+        let next = self.scroll_back.saturating_sub(amount);
+        if next == self.scroll_back {
+            None
+        } else {
+            self.scroll_back = next;
+            Some(Action::Redraw)
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Editor {
+    text: String,
+    cursor: usize,
+    limit_hit: bool,
+}
+
+impl Editor {
+    fn insert_char(&mut self, c: char) -> bool {
+        if c.is_control() {
+            return false;
+        }
+        if self.text.len() + c.len_utf8() > MAX_PROMPT_BYTES {
+            if self.limit_hit {
+                return false;
+            }
+            self.limit_hit = true;
+            return true;
+        }
+        self.text.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+        self.limit_hit = false;
+        true
+    }
+
+    fn insert_text(&mut self, raw: &str) -> bool {
+        let clean = sanitize_input(raw);
+        if clean.is_empty() {
+            return false;
+        }
+        let end = clean.floor_char_boundary(MAX_PROMPT_BYTES.saturating_sub(self.text.len()));
+        let was_limited = self.limit_hit;
+        self.limit_hit = end < clean.len();
+        self.text.insert_str(self.cursor, &clean[..end]);
+        self.cursor += end;
+        end > 0 || self.limit_hit != was_limited
+    }
+
+    fn backspace(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let prev = prev_boundary(&self.text, self.cursor);
+        self.text.remove(prev);
+        self.cursor = prev;
+        self.limit_hit = false;
+        true
+    }
+
+    fn delete(&mut self) -> bool {
+        if self.cursor >= self.text.len() {
+            return false;
+        }
+        self.text.remove(self.cursor);
+        self.limit_hit = false;
+        true
+    }
+
+    fn move_left(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        self.cursor = prev_boundary(&self.text, self.cursor);
+        true
+    }
+
+    fn move_right(&mut self) -> bool {
+        if self.cursor >= self.text.len() {
+            return false;
+        }
+        self.cursor = next_boundary(&self.text, self.cursor);
+        true
+    }
+
+    fn move_home(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        self.cursor = 0;
+        true
+    }
+
+    fn move_end(&mut self) -> bool {
+        if self.cursor >= self.text.len() {
+            return false;
+        }
+        self.cursor = self.text.len();
+        true
+    }
+
+    fn submit(&mut self) -> Option<Action> {
+        let trimmed = self.text.trim();
+        if self.limit_hit || trimmed.is_empty() {
+            return None;
+        }
+        if trimmed == "/detach" {
+            self.clear();
+            return Some(Action::Detach);
+        }
+        if trimmed == "/cancel" {
+            self.clear();
+            return Some(Action::Cancel);
+        }
+        let text = std::mem::take(&mut self.text);
+        self.cursor = 0;
+        self.limit_hit = false;
+        Some(Action::Submit(text))
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.limit_hit = false;
+    }
+
+    #[cfg(test)]
+    fn restore(&mut self, text: String) {
+        self.text = sanitize_input(&text);
+        self.cursor = self.text.len();
+        self.limit_hit = false;
+    }
+}
+
+fn prev_boundary(text: &str, index: usize) -> usize {
+    text.floor_char_boundary(index.saturating_sub(1))
+}
+
+fn next_boundary(text: &str, index: usize) -> usize {
+    text.ceil_char_boundary(index + 1)
+}
+
+fn sanitize_input(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ")
+        .chars()
+        .filter(|&c| c == '\n' || !c.is_control())
+        .collect()
+}
 
 struct Screen {
     stdout: io::Stdout,
@@ -366,6 +622,161 @@ mod tests {
         if let Some((col, row)) = frame.cursor {
             assert!((col as usize) < width);
             assert!((row as usize) < height);
+        }
+    }
+
+    #[test]
+    fn editor_editing_and_unicode_cursor() {
+        let mut editor = Editor::default();
+        assert!(editor.insert_char('a'));
+        assert!(editor.insert_char('你'));
+        assert!(editor.insert_char('b'));
+        assert_eq!(editor.text, "a你b");
+        assert_eq!(editor.cursor, "a你b".len());
+        assert!(editor.move_left());
+        assert_eq!(editor.cursor, "a你".len());
+        assert!(editor.insert_char('X'));
+        assert_eq!(editor.text, "a你Xb");
+        assert_eq!(editor.cursor, "a你X".len());
+        assert!(editor.backspace());
+        assert_eq!(editor.text, "a你b");
+        assert_eq!(editor.cursor, "a你".len());
+        assert!(editor.move_home());
+        assert!(!editor.move_left());
+        assert!(editor.delete());
+        assert_eq!(editor.text, "你b");
+        assert!(editor.move_end());
+        assert!(!editor.move_right());
+        assert!(!editor.delete());
+        assert!(editor.move_left());
+        assert!(editor.backspace());
+        assert_eq!(editor.text, "b");
+        assert_eq!(editor.cursor, 0);
+        assert!(!editor.backspace());
+    }
+
+    #[test]
+    fn paste_sanitizes_controls_and_normalizes_newlines() {
+        let mut editor = Editor::default();
+        assert!(editor.insert_text("hi\r\nthere\x1b[31m!\x07\tend"));
+        assert_eq!(editor.text, "hi\nthere[31m!    end");
+        assert!(!editor.text.chars().any(|c| c.is_control() && c != '\n'));
+        assert_eq!(editor.cursor, editor.text.len());
+        assert!(!editor.insert_text("\x1b\x07"));
+        assert_eq!(editor.text, "hi\nthere[31m!    end");
+    }
+
+    #[test]
+    fn paste_at_cursor_and_restore_round_trip() {
+        let mut editor = Editor::default();
+        editor.insert_text("hello");
+        editor.move_home();
+        assert!(editor.insert_text("你"));
+        assert_eq!(editor.text, "你hello");
+        assert_eq!(editor.cursor, "你".len());
+        assert!(editor.insert_char('!'));
+        assert_eq!(editor.text, "你!hello");
+
+        let mut state = State::default();
+        state.editor.restore("hi 你".to_string());
+        assert_eq!(state.editor.text, "hi 你");
+        assert_eq!(state.editor.cursor, "hi 你".len());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Submit("hi 你".to_string()))
+        );
+        assert!(state.editor.text.is_empty());
+    }
+
+    #[test]
+    fn submit_empty_keeps_draft_and_commands_dispatch() {
+        let mut state = State::default();
+        assert_eq!(state.handle_event(key(KeyCode::Enter)), None);
+        state.editor.restore("   ".to_string());
+        assert_eq!(state.handle_event(key(KeyCode::Enter)), None);
+        assert_eq!(state.editor.text, "   ");
+
+        for ch in "hello".chars() {
+            assert_eq!(
+                state.handle_event(key(KeyCode::Char(ch))),
+                Some(Action::Redraw)
+            );
+        }
+        state.editor.clear();
+        state.editor.restore("hello".to_string());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Submit("hello".to_string()))
+        );
+        assert!(state.editor.text.is_empty());
+
+        state.editor.restore(" /cancel ".to_string());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Cancel)
+        );
+        assert!(state.editor.text.is_empty());
+
+        state.editor.restore("/detach".to_string());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Detach)
+        );
+        assert!(state.editor.text.is_empty());
+    }
+
+    #[test]
+    fn ctrl_c_cancels_without_losing_draft_and_ctrl_d_detaches() {
+        let mut state = State::default();
+        state.editor.restore("draft".to_string());
+        assert_eq!(state.handle_event(ctrl('c')), Some(Action::Cancel));
+        assert_eq!(state.editor.text, "draft");
+        assert_eq!(state.handle_event(ctrl('d')), Some(Action::Detach));
+        assert_eq!(state.editor.text, "draft");
+
+        let release = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        assert_eq!(state.handle_event(release), None);
+        assert_eq!(state.editor.text, "draft");
+
+        state.editor.restore("abc".to_string());
+        assert_eq!(state.handle_event(ctrl('a')), Some(Action::Redraw));
+        assert_eq!(state.editor.cursor, 0);
+        assert_eq!(state.handle_event(ctrl('e')), Some(Action::Redraw));
+        assert_eq!(state.editor.cursor, 3);
+        assert_eq!(
+            state.handle_event(Event::Resize(30, 10)),
+            Some(Action::Redraw)
+        );
+    }
+
+    #[test]
+    fn input_limit_counts_bytes_and_clears_after_backspace() {
+        let mut editor = Editor::default();
+        let long = "a".repeat(MAX_PROMPT_BYTES + 5);
+        assert!(editor.insert_text(&long));
+        assert_eq!(editor.text.len(), MAX_PROMPT_BYTES);
+        assert!(editor.limit_hit);
+        assert_eq!(editor.submit(), None);
+        assert!(!editor.insert_char('b'));
+        assert!(!editor.insert_text("b"));
+        assert!(editor.backspace());
+        assert!(!editor.limit_hit);
+        assert!(editor.insert_char('b'));
+        assert!(!editor.limit_hit);
+        assert_eq!(editor.text.len(), MAX_PROMPT_BYTES);
+
+        if MAX_PROMPT_BYTES >= 3 {
+            let mut cjk = Editor::default();
+            let long_cjk = "你".repeat(MAX_PROMPT_BYTES / 3 + 2);
+            assert!(cjk.insert_text(&long_cjk));
+            assert!(cjk.limit_hit);
+            assert_eq!(cjk.text.len(), (MAX_PROMPT_BYTES / 3) * 3);
+            assert_eq!(cjk.text.chars().count(), MAX_PROMPT_BYTES / 3);
+            assert_eq!(cjk.cursor, cjk.text.len());
         }
     }
 

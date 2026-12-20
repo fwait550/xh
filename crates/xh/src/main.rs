@@ -4,7 +4,7 @@ mod server;
 mod session;
 mod store;
 mod transport;
-mod ui;
+pub mod ui;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
