@@ -2,7 +2,7 @@
 
 在同一台机器上，多个终端可以一起操作一个会话。任一终端都能提交和取消任务，其他终端会实时看到队列、输出和执行结果。所有终端断开后，后台继续处理已接收的任务。
 
-xh 支持 OpenAI 兼容的 Chat Completions 接口。没有配置文件时，底栏显示 `Simulated`，本地模拟器会分段回显输入，不发起模型请求。当前仅支持文本对话，还没有接入文件工具、Shell、MCP 或子代理。
+xh 支持 OpenAI 兼容的 Chat Completions 接口。没有配置文件时，底栏显示 `Simulated`，本地模拟器会分段回显输入，不发起模型请求。接入模型后，可以按会话启用文件工具、Shell、MCP、技能和子代理。
 
 ## 在两个终端试用
 
@@ -24,7 +24,7 @@ cargo build --release --locked
    ./target/release/xh resume
    ```
 
-3. 在 A 输入 `/status` 并按 Enter，可以看到 `2 connected`。按 Esc 或继续输入即可收起。B 看不到这个本地命令。先在 B 输入草稿，暂时不要发送。回到 A 输入一段文字并按 Enter。两边都能看到 `Running` 和逐步出现的回复，B 的草稿仍在本地。
+3. 在 A 输入 `/status` 并按 Enter，可以看到 `2 connected`。按 Esc 或继续输入即可收起。B 看不到这个本地命令。先在 B 输入草稿，暂时不要发送。回到 A 输入一段文字并按 Enter。任务运行时会显示 `Running`，两边都能看到回复，B 的草稿仍在本地。
 4. 在任何一端按 Ctrl+D 断开。另一个终端仍可操作会话。再次执行 `resume` 即可查看结果。
 
 | 操作 | 效果 |
@@ -39,6 +39,26 @@ cargo build --release --locked
 ## 接入模型
 
 把配置保存到 `~/.xh/settings.json`。如果已设置 `XH_HOME`，使用 `$XH_HOME/settings.json`。一个目录共用一个后台服务和一套模型配置。想单独试用时，在两个终端都设置 `export XH_HOME="$HOME/.xh-test"`，再用 `mkdir -p -m 700 "$XH_HOME"` 创建私有目录。
+
+### 使用 fx 配置中的 Magpie
+
+如果 fx 已配置本机 Magpie，以下内容可直接保存为 xh 的 `settings.json`。
+
+```json
+{
+  "provider": {
+    "source": "fx",
+    "model": "group/deepseek-flash"
+  },
+  "tools": "read"
+}
+```
+
+xh 从 `FX_HOME` 或默认的 `~/.fx` 读取 `settings.json`。如果 `fx status --json` 中的 `fx_home` 指向另一个目录，在 `provider` 内加上 `"fx_home": "/absolute/path/to/fx-profile"`。这个字段优先于 `FX_HOME`。
+
+这个入口只支持本机、无需额外认证的 Magpie Chat Completions 网关。主模型和子代理都固定使用 `group/deepseek-flash`，发送 `reasoning_effort` 为 `persistent`。如果 fx 的模型目录没有这一档，xh 会给出错误。切换 fx 当前使用的模型不会改变 xh 的选择。xh 不会写入 fx 的配置、会话或密钥。
+
+### 直接配置 OpenAI 兼容接口
 
 以下示例假设本机已有兼容服务监听 8080 端口，模型 ID 是 `smollm2`。xh 不会安装或启动模型服务。
 
@@ -70,6 +90,70 @@ cargo build --release --locked
 - 发送时，服务会带上当前问题及最近已完成的问答，按完整轮次选取，合计最多 128 KiB 的 UTF-8 文本。取消和中断的任务不进入上下文。单次回复上限为 64 KiB，按 JSON 转义后的文本长度计算。超限或断流会保留已保存的部分并显示中断原因。
 
 保存配置后，用 `xh ask "请写一句简短的问候"` 测试。交互界面的底栏会显示当前会话的模型 ID。远程调用可能产生费用。
+
+## 启用工具
+
+在要处理的项目目录创建会话。`--tools` 只适用于新会话，优先于 `settings.json` 顶层的 `tools`。两处都未指定时关闭工具。启用工具需要先配置模型。
+
+| 模式 | 允许的操作 |
+| --- | --- |
+| `off` | 仅对话，不加载项目文件 |
+| `read` | `read_file`、`list_files`、`grep_files`、加载项目指令和技能。使用 DeepSeek Flash 时还可以委派只读任务 |
+| `write` | 在 `read` 基础上允许 `write_file` 和 `edit_file` |
+| `full` | 在 `write` 基础上允许 Shell 和已配置的 MCP 工具 |
+
+```sh
+xh ask --tools read '找出配置解析入口，列出文件和行号'
+xh new --tools write --title '更新文档'
+xh new --tools full --title '修改并测试'
+```
+
+`/status` 显示当前会话的模式和目录。另一个终端接入同一会话后会沿用原来的权限和目录。创建会话后如果目录被移走或替换，请在正确的位置新建会话。旧会话不会因修改默认配置而获得更多权限。
+
+**只在信任的目录启用工具。** 允许的工具可自动运行，文件和工具结果会传给模型。`full` 中的 Shell 以当前用户身份运行，没有文件系统或网络沙箱，能访问项目以外的位置。MCP 服务器也有自己的权限。不要在不可信项目中启用 `full`。
+
+- 文件路径相对于会话目录。文件工具跳过软链接、硬链接、特殊文件及 `.git`、`.xh`、`.fx`、`.env*` 等受保护路径。按文件名过滤无法识别任意文件中的敏感内容。读取单个 UTF-8 文件最大 1 MiB，每页最多 200 行。编辑要求原文恰好匹配一次。
+- `shell` 用 `/bin/sh` 在会话目录执行，使用精简环境，`HOME` 指向会话目录。默认超时 120 秒，上限 600 秒。标准输出和标准错误各保留前 30 KiB。取消或超时会终止该进程组，主动脱离进程组的程序可能继续运行。取消不会撤销已经发生的修改。
+- 两个终端会同步显示工具名和状态。`xh history ID --json` 可查看 `turns[].tools`。模型的工具参数、原始结果和推理字段不会作为工具记录保存。模型最终回复里引用的内容仍会随回复保存。
+- 每轮最多 16 次主模型请求、32 次工具调用，子代理的工具调用也计入总数。耗尽预算时会报告中断。
+
+## 项目指令、技能和子代理
+
+启用工具时，xh 读取用户配置目录和会话根目录下的 `AGENTS.md`。只加载这两个位置。技能和代理使用 Markdown 文件，目录名或文件名就是调用名，文件头可以用 `description` 描述用途。
+
+| 类型 | 项目路径 | 用户路径 |
+| --- | --- | --- |
+| 技能 | `.xh/skills/NAME/SKILL.md` 或 `.agents/skills/NAME/SKILL.md` | `$XH_HOME/skills/NAME/SKILL.md` |
+| 子代理 | `.xh/agents/NAME.md` | `$XH_HOME/agents/NAME.md` |
+
+同名项目定义优先。`xh skills` 和 `xh agents` 列出当前目录下可见的定义，不调用模型。模型先收到技能名称和说明，再按需调用 `load_skill`。也可以在会话中直接输入 `/skill NAME 任务`。例如，创建 `.xh/skills/review/SKILL.md` 后，输入 `/skill review 检查最近的改动`。
+
+```md
+---
+name: review
+description: 检查修改是否有遗漏的调用方或测试。
+---
+先列出修改涉及的公开接口。检查各个调用方，并给出文件路径和行号。
+```
+
+使用 `group/deepseek-flash` 时，模型可以调用 `subagent`，也可直接输入 `/agent default 读取 README.md 并总结测试步骤`。将 `default` 换成自定义代理名称即可加载对应指令。子代理拥有独立的对话，只能读取文件和技能，不能改写文件、执行 Shell、调用 MCP 或递归委派。每轮主任务最多委派 8 次，同一批最多并行 4 个。每个子代理最多请求模型 8 次，会产生额外模型费用。
+
+## MCP
+
+将 `mcp_servers` 放在用户 `settings.json` 顶层，与 `provider` 并列。可以使用 stdio 或 Streamable HTTP。以下是配置格式示例，使用时请替换为已安装的程序或可访问的地址。
+
+```json
+{
+  "provider": {"source": "fx"},
+  "tools": "read",
+  "mcp_servers": {
+    "local": {"command": "/absolute/path/to/server", "args": ["--stdio"]},
+    "docs": {"url": "http://127.0.0.1:8080/mcp"}
+  }
+}
+```
+
+`xh mcp list` 只列出服务器名称。`xh mcp tools` 会启动程序或连接服务器并列出工具。两条命令都支持 `--json`。只有 `full` 会话会把工具提供给模型。每轮独立建立连接，工具名形如 `mcp__local__lookup`。stdio 可通过 `env` 显式设置环境变量。HTTP 远程地址需要 HTTPS。当前支持工具发现和调用，不支持 OAuth、资源或提示模板。
 
 ## 从脚本使用会话
 
@@ -113,6 +197,11 @@ cargo test --workspace --all-targets --locked
 cargo build --release --locked
 python3 -B tests/terminal.py target/release/xh
 python3 -B tests/provider.py target/release/xh
+python3 -B tests/magpie.py target/release/xh
+python3 -B tests/tools.py target/release/xh
+python3 -B tests/agents.py target/release/xh
+python3 -B tests/mcp.py target/release/xh
+python3 -B tests/progress.py target/release/xh
 ```
 
-`tests/provider.py` 只在本机启动测试 HTTP 服务，覆盖流式回复、上下文、重复请求、断流、取消和认证错误。不会调用配置中的模型。
+这些测试使用临时目录和本地模拟网关，覆盖模型流式响应、工具调用、并行委派、MCP、断流和跨终端取消。测试不会调用真实模型。
