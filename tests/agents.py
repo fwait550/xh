@@ -44,7 +44,19 @@ def check(h):
     assert 'note-marker' in results(follow)[0]
     assert results(last)[-1] == 'child-answer'
     assert 'reviewer-marker' not in str(last) and 'note-marker' not in str(last)
-    print('PASS: AGENTS.md, skill discovery, on-demand load, isolated DeepSeek subagent and nested file read')
+    h.script = ['used skill']
+    direct = h.run('ask', '--tools', 'read', '/skill demo check')['turn']
+    assert direct['output'] == 'used skill' and 'private-skill-body' in str(h.requests[-1])
+    assert direct['tools'][0]['name'] == 'load_skill'
+    h.script = ['direct reply']
+    direct = h.run('ask', '--tools', 'read', '/agent reviewer inspect')['turn']
+    assert direct['output'] == 'direct reply' and 'reviewer-marker' in str(h.requests[-1])
+    assert h.requests[-1]['messages'][-1]['content'] == 'inspect'
+    assert 'subagent' not in names(h.requests[-1])
+    before = len(h.requests)
+    missing = h.run('ask', '--tools', 'read', '/agent unknown task', success=False)
+    assert len(h.requests) == before and 'unknown agent' in missing['turn']['error']
+    print('PASS: AGENTS.md, skill discovery, direct invocation, isolated DeepSeek subagent and nested file read')
 
 
 if __name__ == '__main__':

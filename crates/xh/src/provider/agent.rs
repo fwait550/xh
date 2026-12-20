@@ -95,16 +95,72 @@ impl Remote {
         workspace: Option<Workspace>,
         tx: &mpsc::Sender<Output>,
     ) -> Result<(), String> {
+        let prompt = history
+            .last()
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default();
+        let mut words = prompt.trim().splitn(2, char::is_whitespace);
+        let command = words.next().unwrap_or_default();
+        let mut rest = words
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .splitn(2, char::is_whitespace);
+        let name = rest.next().unwrap_or_default();
+        let task = rest.next().unwrap_or_default().trim();
+        // Direct delegation cannot start an MCP server or acquire the parent shell.
+        let workspace = workspace.map(|mut ws| {
+            if command == "/agent" {
+                ws.mode = crate::protocol::ToolMode::Read;
+            }
+            ws
+        });
         let mut tools = Toolbox::open(workspace, &self.profile, self.route.model == magpie::MODEL)
             .await
             .map_err(|e| e.to_string())?;
-        if let Some(prompt) = tools.instructions() {
-            history.insert(0, json!({"role":"system","content":prompt}));
-        }
         let progress = Progress {
             tx: tx.clone(),
             next: Arc::default(),
         };
+        let mut instructions = tools.instructions();
+        match command {
+            "/skill" => {
+                let doc = tools
+                    .catalog
+                    .skills
+                    .get(name)
+                    .ok_or("unknown skill, run 'xh skills' and enable tools")?;
+                let step = progress.begin("load_skill").await?;
+                let body = progress.finish(step, Ok(doc.body.clone())).await?;
+                instructions
+                    .get_or_insert_default()
+                    .push_str(&format!("\n\nRequested skill {name}\n{body}"));
+            }
+            "/agent" => {
+                if name.is_empty() || task.is_empty() {
+                    return Err("usage: /agent NAME TASK".into());
+                }
+                let scope = tools.child().map_err(|e| e.to_string())?;
+                let args = json!({"agent":name,"task":task}).to_string();
+                let step = progress.begin("subagent").await?;
+                let mut child = self.clone();
+                child.effort = Some(magpie::EFFORT.into());
+                let result = child.delegate(scope, &args, &progress, step.index).await;
+                let failed = result.is_err();
+                let content = progress.finish(step, result).await?;
+                if failed {
+                    return Err(content);
+                }
+                return tx
+                    .send(Output::Text(content))
+                    .await
+                    .map_err(|_| "Session closed".into());
+            }
+            _ => (),
+        }
+        if let Some(prompt) = instructions {
+            history.insert(0, json!({"role":"system","content":prompt}));
+        }
         let mut delegated = 0;
         let mut remaining = MAX_OUTPUT;
         let mut seen = HashSet::new();
