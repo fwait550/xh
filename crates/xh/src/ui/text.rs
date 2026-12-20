@@ -102,6 +102,9 @@ fn layout(text: &str, cursor: Option<usize>, width: usize) -> DraftLayout {
             n => (g, n),
         };
         if cursor.is_none() && g == " " && used == width && has_word {
+            // The next word starts a row. Wrapping at a previous space would
+            // move the last word and join it to the next one.
+            last_break = None;
             continue;
         }
         if used + cells > width {
@@ -146,5 +149,18 @@ fn layout(text: &str, cursor: Option<usize>, width: usize) -> DraftLayout {
         lines,
         cursor_line,
         cursor_col,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_space_at_the_right_edge_cannot_join_two_words() {
+        assert_eq!(wrap_plain("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap_plain("中 文  后续", 5), ["中 文", "后续"]);
+        let draft = layout_draft("one two three", 8, 7);
+        assert_eq!(draft.lines.concat(), "one two three");
     }
 }
