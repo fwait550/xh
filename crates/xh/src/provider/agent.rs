@@ -2,6 +2,7 @@
 //! acknowledges each start on disk before this worker can run its effect.
 mod children;
 mod mail;
+mod steer;
 use super::{Output, Remote, chat::Destination, magpie, wire::Call};
 use crate::{
     detail::{Kind, Preview},
@@ -446,6 +447,12 @@ impl Progress {
     }
 }
 
+struct ChildRuntime {
+    view: Option<Arc<crate::store::feed::Run>>,
+    mail: mail::ChildMail,
+    steer: Option<steer::ChildSteer>,
+}
+
 impl Remote {
     async fn delegate(
         &self,
@@ -453,9 +460,13 @@ impl Remote {
         name: &str,
         previous: &[(String, String)],
         task: &str,
-        view: Option<Arc<crate::store::feed::Run>>,
-        mail: mail::ChildMail,
+        runtime: ChildRuntime,
     ) -> anyhow::Result<String> {
+        let ChildRuntime {
+            view,
+            mail,
+            mut steer,
+        } = runtime;
         let role = match name {
             "default" => "Investigate the assigned question and report concise evidence.",
             _ => tools
@@ -480,6 +491,9 @@ impl Remote {
         let mut budget = MAX_OUTPUT / 2;
         let mut seen = HashSet::new();
         loop {
+            if let Some(steer) = steer.as_mut() {
+                append_steer(&mut history, steer.take());
+            }
             let response = self
                 .request(
                     &history,
@@ -493,6 +507,13 @@ impl Remote {
                 run.usage(response.context_tokens);
             }
             if response.calls.is_empty() {
+                if let Some(steer) = steer.as_mut()
+                    && let Some(messages) = steer.finish_or_take()
+                {
+                    history.push(response.assistant);
+                    append_steer(&mut history, messages);
+                    continue;
+                }
                 return Ok(response.assistant["content"]
                     .as_str()
                     .context("no subagent reply")?
@@ -517,6 +538,12 @@ impl Remote {
             }
             attach_images(&mut history, images);
         }
+    }
+}
+
+fn append_steer(history: &mut Vec<Value>, messages: Vec<String>) {
+    for message in messages {
+        history.push(json!({"role":"user","content": steer::text(&message)}));
     }
 }
 

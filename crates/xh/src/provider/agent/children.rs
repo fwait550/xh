@@ -4,6 +4,7 @@
 use super::{
     Call, Progress, Remote, Toolbox, magpie,
     mail::{self, ChildMail, Notice, ParentMail, SyncGuard},
+    steer::{ChildSteer, ParentSteer},
     tool_message,
 };
 use crate::{
@@ -36,6 +37,7 @@ pub(super) struct Children {
     remote: Remote,
     progress: Progress,
     mail: ParentMail,
+    steer: ParentSteer,
     pub updates: tokio::sync::watch::Receiver<bool>,
     pub answer_first: bool,
     tasks: JoinSet<(u64, Option<Report>)>,
@@ -63,6 +65,7 @@ impl Children {
             remote,
             progress: progress.clone(),
             mail: ParentMail::new(),
+            steer: ParentSteer::new(),
             updates,
             answer_first: false,
             tasks: JoinSet::new(),
@@ -133,13 +136,14 @@ impl Children {
         self.generations
             .insert(name.to_owned(), self.next_generation);
     }
-    fn child_mail(&mut self, name: &str, can_wait: bool) -> (u64, ChildMail) {
+    fn child_mail(&mut self, name: &str, can_wait: bool) -> (u64, ChildMail, ChildSteer) {
         self.next_attempt += 1;
         let attempt = self.next_attempt;
         let generation = self.generation(name);
         (
             attempt,
             self.mail.child(name, attempt, generation, can_wait),
+            self.steer.child(name, attempt),
         )
     }
     fn valid_notice(&self, notice: &Notice) -> bool {
@@ -170,10 +174,10 @@ impl Children {
     }
     pub async fn direct(&mut self, tools: &Toolbox, name: &str, task: &str) -> Result<String> {
         let (ticket, scope) = self.prepare(tools, name, None, task).await?;
-        let (_, mail) = self.child_mail(name, false);
+        let (_, mail, _) = self.child_mail(name, false);
         let result = self
             .remote
-            .run_child(scope, Some(ticket), task, mail)
+            .run_child(scope, Some(ticket), task, mail, None)
             .await?;
         let mut notices = Vec::new();
         while let Some(notice) = self.mail.pop(None) {
@@ -201,12 +205,14 @@ impl Children {
                 let (ticket, scope) = self
                     .prepare(tools, &name, req.profile.as_deref(), &task)
                     .await?;
-                let (attempt, mail) = self.child_mail(&name, true);
+                let (attempt, mail, steer) = self.child_mail(&name, true);
                 let remote = self.remote.clone();
                 self.pending.insert(attempt, name.clone());
                 let receipt = format!("Sent to {name}. Continue working while it runs.");
                 self.tasks.spawn(async move {
-                    let result = remote.run_child(scope, Some(ticket), &task, mail).await;
+                    let result = remote
+                        .run_child(scope, Some(ticket), &task, mail, Some(steer))
+                        .await;
                     let text = match result {
                         Ok(text) => text,
                         Err(e) if e.is::<Stopped>() => return (attempt, None),
@@ -222,6 +228,19 @@ impl Children {
                 let message = req.message.context("missing message")?;
                 self.mail.reply(name, &message)?;
                 Ok(format!("Replied to {name}."))
+            }
+            "steer" => {
+                let name = name.context("missing agent name")?;
+                validate_id(name)?;
+                let message = req.message.context("missing message")?;
+                ensure!(
+                    self.mail.waiting(Some(name)).is_none(),
+                    "agent {name} is waiting for a reply; use action reply to answer its question instead of steer"
+                );
+                self.steer.steer(name, &message)?;
+                Ok(format!(
+                    "Sent steering to {name}. It applies at its next safe boundary."
+                ))
             }
             "wait" => loop {
                 if self.answer_first || *self.updates.borrow() {
@@ -271,6 +290,7 @@ impl Children {
                 self.pending.retain(|_, n| n != name);
                 self.arrived.retain(|r| r.name != name);
                 self.mail.discard(name);
+                self.steer.discard(name);
                 self.invalidate(name);
                 Ok(format!("{action} completed for {name}"))
             }
@@ -418,7 +438,7 @@ impl Children {
                     let prepared = match prepared {
                         Ok((ticket, scope)) => {
                             let name = agent.as_deref().unwrap_or("default");
-                            let (_, mail) = self.child_mail(name, false);
+                            let (_, mail, _) = self.child_mail(name, false);
                             Ok((ticket, scope, mail))
                         }
                         Err(e) => Err(e),
@@ -428,7 +448,7 @@ impl Children {
                     synchronous.spawn(async move {
                         let result = match prepared {
                             Ok((ticket, scope, mail)) => {
-                                remote.run_child(scope, ticket, &task, mail).await
+                                remote.run_child(scope, ticket, &task, mail, None).await
                             }
                             Err(e) => Err(e),
                         };
@@ -475,20 +495,36 @@ impl Remote {
         ticket: Option<Ticket>,
         task: &str,
         mail: ChildMail,
+        mut steer: Option<ChildSteer>,
     ) -> Result<String> {
         validate_prompt(task)?;
         let Some(mut ticket) = ticket else {
-            return self.delegate(tools, "default", &[], task, None, mail).await;
+            return self
+                .delegate(
+                    tools,
+                    "default",
+                    &[],
+                    task,
+                    super::ChildRuntime {
+                        view: None,
+                        mail,
+                        steer,
+                    },
+                )
+                .await;
         };
         if let Some(previous) = ticket.previous.take() {
             tokio::select! {biased; _=ticket.stop.changed()=>return Err(Stopped.into()), _=previous=>()}
         }
         let mut history = ticket.history().await?;
+        if let Some(steer) = steer.as_mut() {
+            steer.activate()?;
+        }
         let view = std::sync::Arc::new(ticket.start(&history, task));
         let result = tokio::select! {
             biased;
             _=ticket.stop.changed()=>return Err(Stopped.into()),
-            answer=self.delegate(tools,&ticket.profile,&history,task,Some(view.clone()),mail)=>answer?,
+            answer=self.delegate(tools,&ticket.profile,&history,task,super::ChildRuntime{view:Some(view.clone()),mail,steer})=>answer?,
         };
         history.push((task.into(), result.clone()));
         ticket.save(history).await?;

@@ -38,9 +38,9 @@ pub(super) fn definitions(can_edit: bool, delegate: bool, mail: bool, skills: bo
     }
     if delegate {
         properties["agent"] = json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
-            "action":{"type":"string","enum":["message","reply","wait","status","stop","close"]},
+            "action":{"type":"string","enum":["message","reply","steer","wait","status","stop","close"]},
             "name":{"type":"string"},"message":{"type":"string"},"profile":{"type":"string"}}});
-        description.push_str(" Or use agent instead of path to delegate a read-only investigation. agent={action:message,name,message} starts or queues work for a named DeepSeek agent and returns immediately. Choose profile at creation. Reports arrive automatically. reply answers a named agent that is waiting for a reply. wait waits for any or a named message or report. status shows task, stage, reported progress and tool counts; specify name for one agent. stop cancels work. close forgets a named agent.");
+        description.push_str(" Or use agent instead of path to delegate a read-only investigation. agent={action:message,name,message} starts or queues work for a named DeepSeek agent and returns immediately. Choose profile at creation. Reports arrive automatically. reply answers a named agent that is waiting for a reply. steer appends an instruction to the active asynchronous task at its next safe boundary without queuing another task; it fails if the agent is idle or waiting for a reply. wait waits for any or a named message or report. status shows task, stage, reported progress and tool counts; specify name for one agent. stop cancels work. close forgets a named agent.");
     }
     if mail {
         properties["agent"] = json!({"type":"object","additionalProperties":false,"required":["action","name","kind","message"],"properties":{
