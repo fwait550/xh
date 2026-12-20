@@ -30,14 +30,7 @@ pub(super) fn take_head_chars(raw: &str, max: usize) -> String {
     }
 }
 
-pub(super) fn take_tail_chars(raw: &str, max: usize) -> (&str, bool) {
-    match raw.grapheme_indices(true).rev().nth(max) {
-        None => (raw, false),
-        Some((index, ch)) => (&raw[index + ch.len()..], true),
-    }
-}
-
-pub(super) fn append_ellipsis(text: &str, width: usize) -> String {
+fn append_ellipsis(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }

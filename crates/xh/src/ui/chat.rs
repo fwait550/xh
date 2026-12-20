@@ -1,31 +1,9 @@
-//! Session chrome and composer. Short conversations flow down from the title.
+//! Chat viewport, transient session details and local composer.
 use super::{
     Frame, Line, MAX_COMPOSER_LINES, MAX_PROMPT_BYTES, Snapshot, State, Status, Tone, layout_draft,
-    sanitize_inline, transcript_lines, truncate_line,
+    sanitize_inline, truncate_line,
 };
 use unicode_width::UnicodeWidthStr;
-
-// A session sequence advances on every transcript mutation. Drafts, presence,
-// scroll position and viewport height only affect the visible slice.
-#[derive(Debug, Default)]
-pub(super) struct Transcript {
-    session: String,
-    seq: u64,
-    width: usize,
-    pub(super) rows: Vec<Line>,
-}
-
-impl Transcript {
-    fn layout(&mut self, session: &Snapshot, width: usize) -> &[Line] {
-        if self.width != width || self.seq != session.seq || self.session != session.id {
-            self.width = width;
-            self.seq = session.seq;
-            self.session.clone_from(&session.id);
-            self.rows = transcript_lines(session, width);
-        }
-        &self.rows
-    }
-}
 
 impl State {
     pub(super) fn frame(
@@ -53,7 +31,6 @@ impl State {
         let draft = layout_draft(&editor.text, editor.cursor, width - indent);
         let has_rules = available >= 6;
         let has_footer = available >= 3;
-        let mut lines = Vec::with_capacity(height);
         let space = available - usize::from(has_footer) - 2 * usize::from(has_rules);
         let composer_h = draft
             .lines
@@ -61,11 +38,11 @@ impl State {
             .clamp(1, MAX_COMPOSER_LINES)
             .min(space.saturating_sub(1).max(1));
         let page = space - composer_h;
-        let body = self.transcript.layout(session, width);
+        let body_height = self.transcript.layout(session, width);
         let max_scroll = if page == 0 {
             0
         } else {
-            body.len().saturating_sub(page)
+            body_height.saturating_sub(page)
         };
         if self.scroll_back > 0 {
             // Keep the top row anchored while other terminals add messages.
@@ -75,7 +52,7 @@ impl State {
         self.max_scroll = max_scroll;
         self.page = page.max(1);
         let start = max_scroll - self.scroll_back;
-        lines.extend(body.iter().skip(start).take(page).cloned());
+        let mut lines = self.transcript.visible(start, page);
         if session.turns.is_empty() && page >= 4 && width >= 30 {
             lines.push(Line::new(
                 Tone::Muted,

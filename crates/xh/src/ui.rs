@@ -2,6 +2,7 @@ mod chat;
 mod line;
 mod picker;
 mod text;
+mod transcript;
 
 pub(crate) use picker::pick;
 
@@ -22,16 +23,12 @@ use crossterm::terminal::{
     EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use text::{
-    append_ellipsis, layout_draft, next_boundary, paste_boundary, prev_boundary, take_head_chars,
-    take_tail_chars, truncate_line, wrap_plain,
+    layout_draft, next_boundary, paste_boundary, prev_boundary, take_head_chars, truncate_line,
+    wrap_plain,
 };
 
-use crate::protocol::{MAX_PROMPT_BYTES, Snapshot, Status, safe_text};
+use crate::protocol::{MAX_PROMPT_BYTES, Snapshot, Status};
 
-const MAX_PROMPT_CHARS: usize = 600;
-const MAX_OUTPUT_CHARS: usize = 3000;
-const MAX_PROMPT_LINES: usize = 3;
-const MAX_OUTPUT_LINES: usize = 12;
 const MAX_INLINE_CHARS: usize = 256;
 const MAX_COMPOSER_LINES: usize = 5;
 const SCROLL_STEP: usize = 3;
@@ -92,7 +89,7 @@ impl Terminal {
 #[derive(Debug)]
 struct State {
     editor: Editor,
-    transcript: chat::Transcript,
+    transcript: transcript::Transcript,
     show_status: bool,
     model: Option<String>,
     scroll_back: usize,
@@ -104,7 +101,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             editor: Editor::default(),
-            transcript: chat::Transcript::default(),
+            transcript: transcript::Transcript::default(),
             show_status: false,
             model: None,
             scroll_back: 0,
@@ -454,77 +451,6 @@ fn terminal_size() -> (usize, usize) {
 struct Frame {
     lines: Vec<Line>,
     cursor: Option<(u16, u16)>,
-}
-
-fn transcript_lines(snapshot: &Snapshot, width: usize) -> Vec<Line> {
-    let mut lines = vec![
-        Line::new(
-            Tone::Muted,
-            truncate_line(concat!("  v", env!("CARGO_PKG_VERSION")), width),
-        ),
-        Line::default(),
-    ];
-    let gutter = if width >= 8 { 3 } else { 0 };
-    let inner = width - gutter;
-    for (index, turn) in snapshot.turns.iter().enumerate() {
-        if index > 0 {
-            lines.push(Line::default());
-        }
-        let prompt = safe_text(&take_head_chars(&turn.prompt, MAX_PROMPT_CHARS));
-        let mut rows = wrap_plain(prompt.trim_end_matches('\n'), inner);
-        if rows.len() > MAX_PROMPT_LINES {
-            rows.truncate(MAX_PROMPT_LINES);
-            let last = rows.last_mut().unwrap();
-            *last = append_ellipsis(last, inner);
-        }
-        for text in rows {
-            let mut row = Line::new(Tone::Accent, if gutter == 0 { "" } else { " ┃ " });
-            row.push(Tone::Prompt, &text);
-            row.fill(Tone::Prompt, width);
-            lines.push(row);
-        }
-        let (output, clipped) = take_tail_chars(&turn.output, MAX_OUTPUT_CHARS);
-        let text = safe_text(output.trim_end_matches('\n'));
-        if !text.is_empty() {
-            let mut rows = wrap_plain(&text, inner);
-            if clipped || rows.len() > MAX_OUTPUT_LINES {
-                let keep = MAX_OUTPUT_LINES - 1;
-                rows.drain(..rows.len().saturating_sub(keep));
-                rows.insert(0, truncate_line("… earlier output", inner));
-            }
-            for (i, text) in rows.into_iter().enumerate() {
-                let prefix = match (gutter, i) {
-                    (0, _) => "",
-                    (_, 0) => " ● ",
-                    _ => "   ",
-                };
-                let mut row = Line::new(Tone::Violet, prefix);
-                row.push(Tone::Text, &text);
-                lines.push(row);
-            }
-        }
-        let label = match turn.status {
-            Status::Queued => Some((Tone::Muted, " ○ Queued")),
-            Status::Cancelled => Some((Tone::Muted, " × Cancelled")),
-            Status::Interrupted => Some((Tone::Warning, " ! Interrupted")),
-            Status::Running if text.is_empty() => Some((Tone::Muted, " ● Working…")),
-            Status::Running | Status::Completed => None,
-        };
-        if let Some((tone, label)) = label {
-            let mut row = Line::new(tone, truncate_line(label, width));
-            if let Some(reason) = &turn.error {
-                row.push(
-                    tone,
-                    &truncate_line(
-                        &format!(" · {}", sanitize_inline(reason)),
-                        width.saturating_sub(row.width()),
-                    ),
-                );
-            }
-            lines.push(row);
-        }
-    }
-    lines
 }
 
 fn sanitize_inline(raw: &str) -> String {
@@ -995,7 +921,17 @@ mod tests {
             turn("b", "next", "", Status::Queued),
         ]);
         let mut bytes = Vec::new();
-        let lines = transcript_lines(&snap, 32);
+        let mut transcript = transcript::Transcript::default();
+        let count = transcript.layout(&snap, 32);
+        let lines = transcript.visible(0, count);
+        for start in 0..=count {
+            for size in 0..=count {
+                assert_eq!(
+                    transcript.visible(start, size),
+                    lines[start..(start + size).min(count)]
+                );
+            }
+        }
         for row in &lines {
             row.write(&mut bytes, Palette::Plain);
             bytes.push(b'\n');
@@ -1009,13 +945,31 @@ mod tests {
     }
 
     #[test]
-    fn long_output_is_truncated_with_ellipsis() {
-        let long_output = "x".repeat(MAX_OUTPUT_CHARS + 500);
-        let snap = snapshot(vec![turn("t", "p", &long_output, Status::Completed)]);
+    fn full_response_scrolls_past_the_version_and_back_to_the_first_row() {
+        let output = (0..80)
+            .map(|i| format!("row-{i:02} {}\n", "word ".repeat(12)))
+            .collect::<String>();
+        let snap = snapshot(vec![turn("t", "question", &output, Status::Completed)]);
         let mut state = State::default();
-        let frame = state.frame(&snap, 0, "", 20, 20);
-        assert_frame_safe(&frame, 20, 20);
-        assert!(frame.text().contains("… earlier output"));
+        let mut frame = state.frame(&snap, 2, "", 80, 14);
+        assert!(frame.text().contains("row-79"));
+        assert!(!frame.text().contains(env!("CARGO_PKG_VERSION")));
+        let mut pages = String::new();
+        loop {
+            assert_frame_safe(&frame, 80, 14);
+            pages.push_str(&frame.text());
+            if state.handle_event(key(KeyCode::PageUp)).is_none() {
+                break;
+            }
+            frame = state.frame(&snap, 2, "", 80, 14);
+        }
+        assert!(frame.lines[0].text.contains(env!("CARGO_PKG_VERSION")));
+        for i in 0..80 {
+            assert!(pages.contains(&format!("row-{i:02}")), "missing row {i}");
+        }
+        assert!(frame.text().contains("┃ question"));
+        state.scroll_down(usize::MAX);
+        assert!(state.frame(&snap, 2, "", 80, 14).text().contains("row-79"));
     }
 
     #[test]
@@ -1052,10 +1006,10 @@ mod tests {
             Status::Running,
         )]);
         let wide = state.frame(&snap, 1, "", 80, 20);
-        let cached = state.transcript.rows.as_ptr();
+        let cached = state.transcript.first_buffer();
         state.editor.restore("local draft".to_string());
         let typed = state.frame(&snap, 2, "", 80, 20);
-        assert_eq!(cached, state.transcript.rows.as_ptr());
+        assert_eq!(cached, state.transcript.first_buffer());
         assert!(typed.text().contains("local draft") && !typed.text().contains("connected"));
         assert!(wide.text().contains("first output"));
         snap.turns[0].output.push_str(" continues");
