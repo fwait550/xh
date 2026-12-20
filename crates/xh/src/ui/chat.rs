@@ -2,7 +2,7 @@
 use super::agents;
 use super::{
     Frame, Line, MAX_COMPOSER_LINES, MAX_PROMPT_BYTES, SPINNER, Snapshot, State, Status, Tone,
-    layout_draft, sanitize_inline, truncate_line,
+    layout_draft, sanitize_inline, truncate_line, wrap_plain,
 };
 use crate::provider::{AGENT_EFFORT, AGENT_MODEL};
 use crate::theme::Level;
@@ -54,6 +54,19 @@ impl State {
         let show_status = self.show_status && height > 1 + usize::from(show_notice);
         let available = height - usize::from(show_notice) - usize::from(show_status);
         let draft = layout_draft(&editor.text, editor.cursor, width);
+        let attachments = if self.images.is_empty() {
+            Vec::new()
+        } else {
+            let labels = self
+                .images
+                .iter()
+                .enumerate()
+                .map(|(index, _)| format!("[Image #{}]", index + 1))
+                .collect::<Vec<_>>()
+                .join(" ");
+            wrap_plain(&labels, width)
+        };
+        let total_lines = attachments.len() + draft.lines.len();
         let has_rules = available >= 6;
         let has_footer = available >= 3;
         let directory = self
@@ -62,13 +75,19 @@ impl State {
             .map(|ws| ws.root.as_path())
             .or(self.directory.as_deref())
             .filter(|_| available >= 10);
+        let running = session.running().is_some();
+        let queued = session
+            .turns
+            .iter()
+            .filter(|t| t.status == Status::Queued)
+            .count();
+        let extra_rule = has_rules && !self.images.is_empty() && (running || queued > 0);
         let space = available
             - usize::from(has_footer)
             - 2 * usize::from(has_rules)
+            - usize::from(extra_rule)
             - usize::from(directory.is_some());
-        let composer_h = draft
-            .lines
-            .len()
+        let composer_h = total_lines
             .clamp(1, MAX_COMPOSER_LINES)
             .min(space.saturating_sub(1).max(1));
         let max_menu = (space - composer_h).saturating_sub(1);
@@ -210,12 +229,6 @@ impl State {
             }
             lines.push(line);
         }
-        let running = session.running().is_some();
-        let queued = session
-            .turns
-            .iter()
-            .filter(|t| t.status == Status::Queued)
-            .count();
         if show_notice {
             lines.push(Line::new(Tone::Warning, truncate_line(&notice, width)));
         }
@@ -224,16 +237,24 @@ impl State {
             let (rule, column) = top_rule(width, border, running, queued, &self.compaction);
             spinner = column.map(|x| ((padding + x) as u16, lines.len() as u16));
             lines.push(rule);
+            if extra_rule {
+                lines.push(Line::new(border, "─".repeat(width)));
+            }
         }
-        let window = draft
-            .cursor_line
+        let cursor_line = attachments.len() + draft.cursor_line;
+        let window = cursor_line
             .saturating_sub(composer_h - 1)
-            .min(draft.lines.len() - composer_h);
+            .min(total_lines - composer_h);
         let cursor = (
             (padding + draft.cursor_col.min(width - 1)) as u16,
-            (lines.len() + draft.cursor_line - window) as u16,
+            (lines.len() + cursor_line - window) as u16,
         );
-        for text in draft.lines.iter().skip(window).take(composer_h) {
+        for text in attachments
+            .iter()
+            .chain(draft.lines.iter())
+            .skip(window)
+            .take(composer_h)
+        {
             lines.push(Line::new(Tone::Text, text.as_str()));
         }
         if has_rules {

@@ -9,7 +9,7 @@ pub(crate) use magpie::{EFFORT as AGENT_EFFORT, MODEL as AGENT_MODEL};
 pub(crate) mod sse;
 mod wire;
 
-use crate::protocol::{Choice, Model, Route, ToolMode, ToolStep, Turn, Workspace};
+use crate::protocol::{Choice, ImageData, Model, Route, ToolMode, ToolStep, Turn, Workspace};
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Url, header::HeaderValue};
 use serde::Deserialize;
@@ -261,6 +261,11 @@ struct Remote {
     models: Vec<Model>,
 }
 
+pub(crate) struct TurnInput<'a> {
+    pub turn: &'a Turn,
+    pub images: Vec<ImageData>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Provider(Option<Arc<Remote>>);
 
@@ -366,9 +371,9 @@ impl Provider {
         workspace: Option<Workspace>,
         roster: crate::store::roster::Roster,
         history: History<'_>,
-        current: &Turn,
+        current: TurnInput<'_>,
     ) -> Stream {
-        let id = current.id.clone();
+        let id = current.turn.id.clone();
         let (tx, rx) = mpsc::channel(8);
         let (wake, updates) = tokio::sync::watch::channel(false);
         let task = if saved != self.route() {
@@ -381,9 +386,15 @@ impl Provider {
                     .await;
             })
         } else if let Some(remote) = self.0.clone() {
-            let input =
-                agent::messages(history.previous, current, history.details, history.summary);
+            let input = agent::messages(
+                history.previous,
+                current.turn,
+                history.details,
+                history.summary,
+                &current.images,
+            );
             let selected = current
+                .turn
                 .choice
                 .as_ref()
                 .map(|choice| {
@@ -407,7 +418,7 @@ impl Provider {
                 let _ = tx.send(Output::Finished(result)).await;
             })
         } else {
-            let prompt = current.prompt.clone();
+            let prompt = current.turn.prompt.clone();
             tokio::spawn(async move {
                 simulate(&prompt, &tx).await;
                 let _ = tx.send(Output::Finished(Ok(()))).await;

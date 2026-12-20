@@ -1,4 +1,5 @@
 mod client;
+mod clipboard;
 mod compaction;
 mod detail;
 mod protocol;

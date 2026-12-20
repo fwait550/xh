@@ -5,7 +5,8 @@ pub(crate) mod feed;
 pub(crate) mod roster;
 mod tree;
 use crate::protocol::{
-    Change, Choice, Event, MAX_TURNS, NewSession, Route, Snapshot, Status, Summary, Turn, Workspace,
+    Change, Choice, Event, ImageData, MAX_TURNS, NewSession, Route, Snapshot, Status, Summary,
+    Turn, Workspace,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -59,6 +60,15 @@ CREATE INDEX IF NOT EXISTS queue ON turns(session,ordinal) WHERE status='queued'
 CREATE TABLE IF NOT EXISTS input_receipts (
     session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, id TEXT NOT NULL,
     operation TEXT NOT NULL, PRIMARY KEY(session,id)
+);
+CREATE TABLE IF NOT EXISTS pending_images (
+    session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, turn TEXT NOT NULL,
+    ordinal INTEGER NOT NULL, mime TEXT NOT NULL, bytes BLOB NOT NULL,
+    PRIMARY KEY(session,turn,ordinal)
+);
+CREATE TABLE IF NOT EXISTS turn_images (
+    session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, turn TEXT NOT NULL,
+    count INTEGER NOT NULL, PRIMARY KEY(session,turn)
 );
 CREATE TABLE IF NOT EXISTS events (
     session TEXT NOT NULL REFERENCES sessions(id), seq INTEGER NOT NULL,
@@ -253,6 +263,8 @@ impl Store {
             // Existing databases predate cascading foreign keys. Delete children
             // in dependency order, including every branch, in one transaction.
             for table in [
+                "pending_images",
+                "turn_images",
                 "parents",
                 "heads",
                 "events",
@@ -310,13 +322,59 @@ impl Store {
         .await
     }
 
+    #[cfg(test)]
     pub async fn append(&self, session: &str, event: &Event) -> Result<()> {
+        self.append_images(session, event, Vec::new()).await
+    }
+
+    pub async fn append_images(
+        &self,
+        session: &str,
+        event: &Event,
+        images: Vec<(String, Vec<u8>)>,
+    ) -> Result<()> {
         let (session, event) = (session.to_owned(), event.clone());
         self.run(move |db| {
             let tx = db.transaction()?;
-            persist(&tx, &session, &event)?;
+            persist(&tx, &session, &event, &images)?;
             tx.commit()?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn pending_images(&self, session: &str, turn: &str) -> Result<Vec<ImageData>> {
+        let (session, turn) = (session.to_owned(), turn.to_owned());
+        let rows = self
+            .run(move |db| {
+                let mut stmt = db.prepare(
+                    "SELECT mime,bytes FROM pending_images WHERE session=? AND turn=? ORDER BY ordinal",
+                )?;
+                let rows = stmt
+                    .query_map([&session, &turn], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(mime, bytes)| ImageData::from_parts(mime, &bytes))
+            .collect())
+    }
+
+    pub async fn turn_image_count(&self, session: &str, turn: &str) -> Result<usize> {
+        let (session, turn) = (session.to_owned(), turn.to_owned());
+        self.run(move |db| {
+            let count: Option<i64> = db
+                .query_row(
+                    "SELECT count FROM turn_images WHERE session=? AND turn=?",
+                    [&session, &turn],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(count.unwrap_or(0).max(0) as usize)
         })
         .await
     }
@@ -559,6 +617,14 @@ fn remove_queued(db: &Connection, session: &str, id: &str, operation: &str) -> R
             [session, id],
         )?;
     }
+    db.execute(
+        "DELETE FROM pending_images WHERE session=? AND turn=?",
+        [session, id],
+    )?;
+    db.execute(
+        "DELETE FROM turn_images WHERE session=? AND turn=?",
+        [session, id],
+    )?;
     ensure!(
         db.execute(
             "DELETE FROM turns WHERE session=? AND id=? AND status='queued'",
@@ -573,7 +639,12 @@ fn remove_queued(db: &Connection, session: &str, id: &str, operation: &str) -> R
     Ok(())
 }
 
-fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Result<()> {
+fn persist(
+    db: &rusqlite::Transaction<'_>,
+    session: &str,
+    event: &Event,
+    images: &[(String, Vec<u8>)],
+) -> Result<()> {
     let seq = event.seq;
     match &event.change {
         Change::Selected { choice } => {
@@ -604,10 +675,25 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
     ensure!(updated == 1, "invalid event sequence");
     let count = match &event.change {
         Change::Selected {choice}=>db.execute("INSERT INTO session_choices(session,choice) VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET choice=excluded.choice", params![session,serde_json::to_string(choice)?])?,
-        Change::Queued { id, prompt } => db.execute(
-            "INSERT INTO turns(session,id,ordinal,prompt,status,choice) VALUES (?1,?2,?3,?4,'queued',(SELECT choice FROM session_choices WHERE session=?1))",
-            params![session, id, seq, prompt],
-        )?,
+        Change::Queued { id, prompt } => {
+            let inserted = db.execute(
+                "INSERT INTO turns(session,id,ordinal,prompt,status,choice) VALUES (?1,?2,?3,?4,'queued',(SELECT choice FROM session_choices WHERE session=?1))",
+                params![session, id, seq, prompt],
+            )?;
+            for (ordinal, (mime, bytes)) in images.iter().enumerate() {
+                db.execute(
+                    "INSERT INTO pending_images(session,turn,ordinal,mime,bytes) VALUES (?,?,?,?,?)",
+                    params![session, id, ordinal as i64, mime, bytes.as_slice()],
+                )?;
+            }
+            if !images.is_empty() {
+                db.execute(
+                    "INSERT INTO turn_images(session,turn,count) VALUES (?,?,?)",
+                    params![session, id, images.len() as i64],
+                )?;
+            }
+            inserted
+        }
         Change::Guided{id,input}=>{
             remove_queued(db,session,&input.id,&format!("steer:{id}"))?;
             db.execute("UPDATE turns SET guidance=json_insert(guidance,'$[#]',json(?3)) WHERE session=?1 AND id=?2 AND status='running' AND length(CAST(output AS BLOB))=?4",params![session,id,serde_json::to_string(input)?,input.at.offset])?
@@ -618,11 +704,21 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
             db.execute("DELETE FROM events WHERE session=?",[session])?;
             1
         }
-        Change::Started { id } => db.execute(
-            "UPDATE turns SET status='running' WHERE session=?1 AND id=?2 AND status='queued'
+        Change::Started { id } => {
+            db.execute(
+                "DELETE FROM pending_images WHERE session=? AND turn=?",
+                [session, id],
+            )?;
+            db.execute(
+                "DELETE FROM turn_images WHERE session=? AND turn=?",
+                [session, id],
+            )?;
+            db.execute(
+                "UPDATE turns SET status='running' WHERE session=?1 AND id=?2 AND status='queued'
              AND ordinal=(SELECT min(ordinal) FROM turns WHERE session=?1 AND status='queued')",
-            params![session, id],
-        )?,
+                params![session, id],
+            )?
+        }
         Change::Usage{id,context_tokens}=>db.execute(
             "UPDATE turns SET context_tokens=?3 WHERE session=?1 AND id=?2 AND status='running'",
             params![session,id,context_tokens],
@@ -646,6 +742,14 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
         }
         Change::Finished { id, status, error } => {
             ensure!(status.is_finished(), "invalid final status");
+            db.execute(
+                "DELETE FROM pending_images WHERE session=? AND turn=?",
+                [session, id],
+            )?;
+            db.execute(
+                "DELETE FROM turn_images WHERE session=? AND turn=?",
+                [session, id],
+            )?;
             db.execute("UPDATE turns SET status=?3,error=?4 WHERE session=?1 AND id=?2 AND (status='running' OR (status='queued' AND ?3='cancelled'))",
                 params![session,id,status.to_string(),error])?
         }
@@ -667,6 +771,110 @@ fn persist(db: &rusqlite::Transaction<'_>, session: &str, event: &Event) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_images_stay_out_of_events_and_clear_at_lifecycle() -> Result<()> {
+        let db = Store::open(":memory:".into()).await?;
+        db.create("s", "test", None, None, None).await?;
+        let image = ImageData::from_bytes(b"\x89PNG\r\n\x1a\nfixture")?;
+        let (mime, bytes) = image.decode()?;
+        db.append_images(
+            "s",
+            &Event {
+                seq: 1,
+                change: Change::Queued {
+                    id: "a".into(),
+                    prompt: "[Image #1] hi".into(),
+                },
+            },
+            vec![(mime.clone(), bytes.clone())],
+        )
+        .await?;
+        assert_eq!(db.pending_images("s", "a").await?, vec![image.clone()]);
+        assert_eq!(db.turn_image_count("s", "a").await?, 1);
+        let payloads: Vec<String> = db
+            .run(|db| {
+                let mut stmt =
+                    db.prepare("SELECT payload FROM events WHERE session='s' ORDER BY seq")?;
+                let rows = stmt
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok(rows)
+            })
+            .await?;
+        assert_eq!(payloads.len(), 1);
+        assert!(payloads[0].contains("[Image #1]"));
+        assert!(!payloads[0].contains("base64") && !payloads[0].contains(image.data.as_str()));
+
+        db.append(
+            "s",
+            &Event {
+                seq: 2,
+                change: Change::Started { id: "a".into() },
+            },
+        )
+        .await?;
+        assert!(db.pending_images("s", "a").await?.is_empty());
+        assert_eq!(db.turn_image_count("s", "a").await?, 0);
+
+        db.append_images(
+            "s",
+            &Event {
+                seq: 3,
+                change: Change::Queued {
+                    id: "b".into(),
+                    prompt: "[Image #1] cancel".into(),
+                },
+            },
+            vec![(mime.clone(), bytes.clone())],
+        )
+        .await?;
+        assert_eq!(db.pending_images("s", "b").await?.len(), 1);
+        db.append(
+            "s",
+            &Event {
+                seq: 4,
+                change: Change::Finished {
+                    id: "b".into(),
+                    status: Status::Cancelled,
+                    error: None,
+                },
+            },
+        )
+        .await?;
+        assert!(db.pending_images("s", "b").await?.is_empty());
+        assert_eq!(db.turn_image_count("s", "b").await?, 0);
+
+        db.append_images(
+            "s",
+            &Event {
+                seq: 5,
+                change: Change::Queued {
+                    id: "c".into(),
+                    prompt: "[Image #1] recall".into(),
+                },
+            },
+            vec![(mime, bytes)],
+        )
+        .await?;
+        assert_eq!(db.pending_images("s", "c").await?.len(), 1);
+        db.append(
+            "s",
+            &Event {
+                seq: 6,
+                change: Change::Withdrawn {
+                    id: "c".into(),
+                    operation: "op".into(),
+                },
+            },
+        )
+        .await?;
+        assert!(db.pending_images("s", "c").await?.is_empty());
+        assert_eq!(db.turn_image_count("s", "c").await?, 0);
+        assert!(db.withdrawn("s", "c", "op").await?);
+        assert!(db.turn("s", "c").await?.is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn first_prompt_promotes_only_once_and_failed_writes_preserve_the_draft() -> Result<()> {

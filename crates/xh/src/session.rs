@@ -3,10 +3,10 @@ use crate::{
     compaction::{self, Plan, SummaryRecord},
     detail::{Detail, Details},
     protocol::{
-        Change, Choice, CompactionPhase, CompactionState, Event, MAX_TURNS, Model, Route, Snapshot,
-        Status, Turn, Workspace, validate_prompt,
+        Change, Choice, CompactionPhase, CompactionState, Event, ImageData, MAX_IMAGE_BYTES,
+        MAX_TURNS, Model, Route, Snapshot, Status, Turn, Workspace, validate_prompt_with_images,
     },
-    provider::{CompactOutput, CompactStream, Output, Provider, Stream},
+    provider::{CompactOutput, CompactStream, Output, Provider, Stream, TurnInput},
     store::{Store, roster::Roster},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -36,9 +36,9 @@ type Answer<T> = oneshot::Sender<Result<T>>;
 enum Command {
     Navigate(u64, String, Answer<Option<String>>),
     Select(Choice, Answer<()>),
-    Submit(String, String, Answer<Turn>),
+    Submit(String, String, Vec<ImageData>, Answer<Turn>),
     Steer(String, String, Answer<()>),
-    Withdraw(String, String, Answer<()>),
+    Withdraw(String, String, Answer<Vec<ImageData>>),
     Cancel(String, Answer<Turn>),
     Compact(Answer<CompactionState>),
     CancelCompaction(Answer<CompactionState>),
@@ -93,6 +93,7 @@ impl Session {
             auto_last_attempt: None,
             auto_last_turn: None,
             details: Details::default(),
+            recalled: Vec::new(),
         };
         // The registry grants a single owner. Any running turn predates this
         // owner, whether the daemon crashed or the previous actor failed.
@@ -139,11 +140,21 @@ impl Session {
     pub async fn steer(&self, id: String, prompt: String) -> Result<()> {
         self.call(|reply| Command::Steer(id, prompt, reply)).await
     }
+    #[cfg(test)]
     pub async fn submit(&self, id: String, prompt: String) -> Result<Turn> {
-        self.call(|reply| Command::Submit(id, prompt, reply)).await
+        self.submit_images(id, prompt, Vec::new()).await
+    }
+    pub async fn submit_images(
+        &self,
+        id: String,
+        prompt: String,
+        images: Vec<ImageData>,
+    ) -> Result<Turn> {
+        self.call(|reply| Command::Submit(id, prompt, images, reply))
+            .await
     }
 
-    pub async fn withdraw(&self, id: String, operation: String) -> Result<()> {
+    pub async fn withdraw(&self, id: String, operation: String) -> Result<Vec<ImageData>> {
         self.call(|reply| Command::Withdraw(id, operation, reply))
             .await
     }
@@ -195,6 +206,7 @@ struct Actor {
     events: broadcast::Sender<Event>,
     details: Details,
     updates: broadcast::Sender<Detail>,
+    recalled: Vec<(String, String, Vec<ImageData>)>,
     compaction: CompactionState,
     compaction_tx: broadcast::Sender<CompactionState>,
     job: Option<CompactionJob>,
@@ -253,11 +265,21 @@ impl Actor {
     }
 
     async fn publish(&mut self, change: Change) -> Result<()> {
+        self.publish_images(change, Vec::new()).await
+    }
+
+    async fn publish_images(
+        &mut self,
+        change: Change,
+        images: Vec<(String, Vec<u8>)>,
+    ) -> Result<()> {
         let event = Event {
             seq: self.state.seq.checked_add(1).context("sequence overflow")?,
             change,
         };
-        self.store.append(&self.state.id, &event).await?;
+        self.store
+            .append_images(&self.state.id, &event, images)
+            .await?;
         self.state.apply(&event)?;
         self.refresh_busy();
         // The picker follows lifecycle changes without refreshing for each token.
@@ -299,13 +321,34 @@ impl Actor {
         Ok(())
     }
 
-    async fn submit(&mut self, id: String, prompt: String) -> Result<Turn> {
-        validate_prompt(&prompt)?;
+    async fn submit(&mut self, id: String, prompt: String, images: Vec<ImageData>) -> Result<Turn> {
+        let mut decoded = Vec::with_capacity(images.len());
+        let mut total = 0usize;
+        for image in &images {
+            let (mime, bytes) = image.decode()?;
+            total = total
+                .checked_add(bytes.len())
+                .context("image size overflow")?;
+            ensure!(total <= MAX_IMAGE_BYTES, "images exceed 1 MiB total");
+            decoded.push((mime, bytes));
+        }
+        let prompt = validate_prompt_with_images(&prompt, decoded.len())?;
         if let Some(existing) = self.store.turn(&self.state.id, &id).await? {
             ensure!(
                 existing.prompt == prompt,
                 "request ID already used with another prompt"
             );
+            if existing.status == Status::Queued {
+                let pending = self.store.pending_images(&self.state.id, &id).await?;
+                let same = pending.len() == decoded.len()
+                    && pending.iter().zip(&decoded).all(|(image, (mime, bytes))| {
+                        image.mime == *mime
+                            && image
+                                .decode()
+                                .is_ok_and(|(detected, data)| detected == *mime && data == *bytes)
+                    });
+                ensure!(same, "request ID already used with another prompt");
+            }
             return Ok(existing);
         }
         ensure!(
@@ -326,7 +369,8 @@ impl Actor {
             turns.len() < MAX_TURNS || turns[0].status.is_finished(),
             "session window full, wait for the active turn"
         );
-        self.publish(Change::Queued { id, prompt }).await?;
+        self.publish_images(Change::Queued { id, prompt }, decoded)
+            .await?;
         self.state
             .turns
             .last()
@@ -379,7 +423,7 @@ impl Actor {
                 "Current turn has too many updates. Use Alt+Enter to queue a new turn"
             );
         }
-        let accepted = self.submit(id.clone(), prompt).await?;
+        let accepted = self.submit(id.clone(), prompt, Vec::new()).await?;
         if accepted.status == Status::Queued
             && let Some(stream) = stream
         {
@@ -425,14 +469,29 @@ impl Actor {
             self.state.running().context("turn ended")?.output.clone(),
         ))
     }
-    async fn withdraw(&mut self, id: String, operation: String) -> Result<()> {
+    async fn withdraw(&mut self, id: String, operation: String) -> Result<Vec<ImageData>> {
         if self
             .state
             .turns
             .iter()
             .any(|t| t.id == id && t.status == Status::Queued)
         {
-            return self.publish(Change::Withdrawn { id, operation }).await;
+            let expected = self.store.turn_image_count(&self.state.id, &id).await?;
+            let images = self.store.pending_images(&self.state.id, &id).await?;
+            ensure!(
+                images.len() == expected,
+                "Images for this message are no longer available"
+            );
+            self.publish(Change::Withdrawn {
+                id: id.clone(),
+                operation: operation.clone(),
+            })
+            .await?;
+            self.recalled.push((id, operation, images.clone()));
+            if self.recalled.len() > 8 {
+                self.recalled.remove(0);
+            }
+            return Ok(images);
         }
         // A retry after a lost acknowledgement must refer to the same operation.
         ensure!(
@@ -441,7 +500,13 @@ impl Actor {
                 .await?,
             "Message is no longer queued"
         );
-        Ok(())
+        Ok(self
+            .recalled
+            .iter()
+            .rev()
+            .find(|(turn, op, _)| turn == &id && op == &operation)
+            .map(|(_, _, images)| images.clone())
+            .unwrap_or_default())
     }
 
     async fn cancel(&mut self, id: String) -> Result<Turn> {
@@ -759,12 +824,20 @@ impl Actor {
                 if self.compaction.phase != CompactionPhase::Idle {
                     self.set_compaction(CompactionState::idle());
                 }
-                self.publish(Change::Started {
-                    id: self.state.turns[index].id.clone(),
-                })
-                .await?;
-                // Only reuse a summary after the start is durable. Its exact
-                // cutoff node was validated against the full branch.
+                let id = self.state.turns[index].id.clone();
+                let expected = self.store.turn_image_count(&self.state.id, &id).await?;
+                let images = self.store.pending_images(&self.state.id, &id).await?;
+                self.publish(Change::Started { id: id.clone() }).await?;
+                if images.len() != expected {
+                    self.interrupt(
+                        id,
+                        "Images for this message are no longer available. Send it again.",
+                    )
+                    .await?;
+                    continue;
+                }
+                // Only send a request after its start is durable. A replacement
+                // actor interrupts running work instead of reissuing the POST.
                 let (previous, pending) = self.state.turns.split_at(index);
                 let compacted = if self.store.has_summaries(&self.state.id).await? {
                     Some(self.store.branch_context(&self.state.id).await?)
@@ -790,7 +863,10 @@ impl Actor {
                         summary,
                         details: &self.details,
                     },
-                    &pending[0],
+                    TurnInput {
+                        turn: &pending[0],
+                        images,
+                    },
                 ));
             }
             tokio::select! {
@@ -848,7 +924,7 @@ impl Actor {
                     Some(Command::Navigate(seq,target,reply))=>{let _=reply.send(self.navigate(seq,target).await);}
                     Some(Command::Select(choice,reply))=>{let _=reply.send(self.select(choice).await);}
                     Some(Command::Steer(id,prompt,reply))=>{let _=reply.send(self.steer(active.as_mut(),id,prompt).await);}
-                    Some(Command::Submit(id, prompt, reply)) => { let _ = reply.send(self.submit(id, prompt).await); }
+                    Some(Command::Submit(id, prompt, images, reply)) => { let _ = reply.send(self.submit(id, prompt, images).await); }
                     Some(Command::Withdraw(id,operation,reply))=> {
                         let result=self.withdraw(id.clone(),operation).await;
                         if result.is_ok() && let Some(stream)=active.as_mut(){stream.forget(&id);}
@@ -1016,6 +1092,139 @@ mod tests {
         let current = store.turn("s3", "b").await.unwrap().unwrap();
         assert!(!current.status.is_finished());
         session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn image_turns_clear_pending_and_reject_oversize() {
+        let (_dir, store, session) = setup("img").await;
+        let image = ImageData::from_bytes(b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        let mut sub = session.subscribe(None, false).await.unwrap();
+        let turn = session
+            .submit_images("a".into(), "look".into(), vec![image])
+            .await
+            .unwrap();
+        assert_eq!(turn.prompt, "[Image #1] look");
+        assert_eq!(turn.status, Status::Queued);
+        let finished = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = sub.events.recv().await.unwrap();
+                if matches!(
+                    &event.change,
+                    Change::Finished {
+                        id,
+                        status: Status::Completed,
+                        ..
+                    } if id == "a"
+                ) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(finished.is_ok());
+        assert!(store.pending_images("img", "a").await.unwrap().is_empty());
+        assert_eq!(store.turn_image_count("img", "a").await.unwrap(), 0);
+        assert_eq!(
+            store.turn("img", "a").await.unwrap().unwrap().output,
+            "[Image #1] look"
+        );
+
+        // Literal placeholder-looking text must still run without an image payload.
+        let mut sub = session.subscribe(None, false).await.unwrap();
+        let lit = session
+            .submit("lit".into(), "[Image #1] literal".into())
+            .await
+            .unwrap();
+        assert_eq!(lit.prompt, "[Image #1] literal");
+        let finished = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = sub.events.recv().await.unwrap();
+                if matches!(
+                    &event.change,
+                    Change::Finished {
+                        id,
+                        status: Status::Completed,
+                        ..
+                    } if id == "lit"
+                ) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(finished.is_ok());
+        assert_eq!(
+            store.turn("img", "lit").await.unwrap().unwrap().output,
+            "[Image #1] literal"
+        );
+
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(600 * 1024, 0);
+        let big = ImageData::from_bytes(&big).unwrap();
+        assert!(
+            session
+                .submit_images("big".into(), "x".into(), vec![big.clone(), big])
+                .await
+                .is_err()
+        );
+        assert!(store.turn("img", "big").await.unwrap().is_none());
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn queued_image_turn_without_payload_is_interrupted_clearly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sessions.sqlite3");
+        let store = Store::open(path.clone()).await?;
+        store.create("s", "test", None, None, None).await?;
+        let image = ImageData::from_bytes(b"\x89PNG\r\n\x1a\nfixture")?;
+        let (mime, bytes) = image.decode()?;
+        store
+            .append_images(
+                "s",
+                &Event {
+                    seq: 1,
+                    change: Change::Queued {
+                        id: "img".into(),
+                        prompt: "[Image #1] hi".into(),
+                    },
+                },
+                vec![(mime, bytes)],
+            )
+            .await?;
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute(
+            "DELETE FROM pending_images WHERE session='s' AND turn='img'",
+            [],
+        )?;
+        drop(conn);
+        let session = Session::start(store.clone(), "s".into(), Provider::default()).await?;
+        let mut sub = session.subscribe(None, false).await?;
+        let mut state = sub.snapshot.take().unwrap();
+        let deadline = Duration::from_secs(5);
+        while !state
+            .turns
+            .iter()
+            .any(|turn| turn.id == "img" && turn.status.is_finished())
+        {
+            let event = tokio::time::timeout(deadline, sub.events.recv())
+                .await?
+                .unwrap();
+            state.apply(&event)?;
+        }
+        let turn = state.turns.iter().find(|turn| turn.id == "img").unwrap();
+        assert_eq!(turn.status, Status::Interrupted);
+        assert!(
+            turn.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Images for this message are no longer available")
+        );
+        assert_eq!(turn.prompt, "[Image #1] hi");
+        assert!(store.pending_images("s", "img").await?.is_empty());
+        assert_eq!(store.turn_image_count("s", "img").await?, 0);
+        session.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]

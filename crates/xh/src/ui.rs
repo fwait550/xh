@@ -35,7 +35,10 @@ use text::{
     wrap_plain,
 };
 
-use crate::protocol::{MAX_PROMPT_BYTES, Snapshot, Status};
+use crate::protocol::{
+    ImageData, MAX_IMAGE_BYTES, MAX_PROMPT_BYTES, Snapshot, Status, image_prompt,
+    leading_image_count, strip_image_labels,
+};
 use crate::provider::{DisplaySettings, ThinkingDisplay};
 
 const NO_THINKING: &str = "Thinking enabled · no provider thinking text available yet";
@@ -48,6 +51,10 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Submit(String),
+    SubmitWithImages {
+        prompt: String,
+        images: Vec<ImageData>,
+    },
     Enqueue(String),
     Recall(String),
     New,
@@ -117,6 +124,29 @@ impl Terminal {
                 self.tree = None;
                 return Ok(action);
             }
+            if let Event::Key(key) = &event
+                && key.kind != KeyEventKind::Release
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                && matches!(key.code, KeyCode::Char('v' | 'V'))
+                && !self.state.queue.is_open()
+                && !self.state.switcher.is_open()
+            {
+                if self.state.focus.is_some() {
+                    return Ok(self.state.hint("Images are not supported in agent view"));
+                }
+                match crate::clipboard::read().await {
+                    Ok(bytes) => match self.state.add_image_bytes(bytes) {
+                        Ok(()) => return Ok(Action::Redraw),
+                        Err(error) => return Ok(self.state.hint(&error.to_string())),
+                    },
+                    Err(error) => {
+                        return Ok(self
+                            .state
+                            .hint(&format!("Clipboard image unavailable: {error:#}")));
+                    }
+                }
+            }
             if let Some(action) = self.state.handle_event(event) {
                 return Ok(action);
             }
@@ -131,17 +161,23 @@ impl Terminal {
         self.state.just_created = created;
         state.drafts.insert(
             state.focus,
-            (state.editor, state.scroll_back, state.max_scroll),
+            (
+                state.editor,
+                state.images,
+                state.scroll_back,
+                state.max_scroll,
+            ),
         );
-        state
-            .drafts
-            .retain(|_, (editor, back, _)| !editor.text.is_empty() || *back > 0);
+        state.drafts.retain(|_, (editor, images, back, _)| {
+            !editor.text.is_empty() || !images.is_empty() || *back > 0
+        });
         if !state.drafts.is_empty() {
             self.saved.insert(old.into(), state.drafts);
         }
         if let Some(mut drafts) = self.saved.remove(new) {
-            if let Some((editor, back, max)) = drafts.remove(&None) {
+            if let Some((editor, images, back, max)) = drafts.remove(&None) {
                 self.state.editor = editor;
+                self.state.images = images;
                 self.state.scroll_back = back;
                 self.state.max_scroll = max;
             }
@@ -254,26 +290,65 @@ impl Terminal {
     pub(crate) fn workspace(&self) -> Option<&crate::protocol::Workspace> {
         self.state.workspace.as_ref()
     }
-    pub(crate) fn recovered_draft(&self, text: &str) -> Result<String> {
+    pub(crate) fn recall_check(&self, prompt: &str, image_count: usize) -> Result<()> {
+        anyhow::ensure!(
+            image_count == 0 || self.state.focus.is_none(),
+            "Images are not supported in agent view"
+        );
+        let raw = strip_image_labels(prompt, image_count);
         let editor = &self.state.editor;
         anyhow::ensure!(
-            !editor.limit_hit && sanitize_input(text) == text,
+            !editor.limit_hit && sanitize_input(&raw) == raw,
             "Draft cannot hold this message unchanged"
         );
         let combined = if editor.text.is_empty() {
-            text.to_owned()
+            raw
+        } else if raw.is_empty() {
+            editor.text.clone()
         } else {
-            format!("{text}\n{}", editor.text)
+            format!("{raw}\n{}", editor.text)
         };
+        let count = image_count.saturating_add(self.state.images.len());
         anyhow::ensure!(
-            combined.len() <= MAX_PROMPT_BYTES,
+            image_prompt(&combined, count).len() <= MAX_PROMPT_BYTES,
             "Keep or clear your current draft before recalling this message"
         );
-        Ok(combined)
+        Ok(())
     }
-    pub(crate) fn restore_draft(&mut self, text: String) {
+    pub(crate) fn restore_recalled(&mut self, prompt: &str, images: Vec<ImageData>) -> Result<()> {
+        let count = images.len();
+        anyhow::ensure!(
+            leading_image_count(prompt) == count,
+            "Images are no longer available to recall"
+        );
+        self.recall_check(prompt, count)?;
+        let raw = strip_image_labels(prompt, count);
+        let mut combined_images = images;
+        combined_images.extend(self.state.images.iter().cloned());
+        let total = combined_images
+            .iter()
+            .map(ImageData::byte_len)
+            .sum::<usize>();
+        anyhow::ensure!(
+            total <= MAX_IMAGE_BYTES,
+            "Keep or clear your current images before recalling this message"
+        );
+        let combined = if self.state.editor.text.is_empty() {
+            raw
+        } else if raw.is_empty() {
+            self.state.editor.text.clone()
+        } else {
+            format!("{raw}\n{}", self.state.editor.text)
+        };
+        self.state.editor.restore(combined);
+        self.state.images = combined_images;
+        self.state.menu.reset();
+        Ok(())
+    }
+    pub(crate) fn restore_draft(&mut self, text: String, images: Vec<ImageData>) {
         // The worker prefix is implicit while the worker is focused.
-        let text = if let Some(name) = &self.state.focus
+        let text = if images.is_empty()
+            && let Some(name) = &self.state.focus
             && let Some(body) = text.strip_prefix(&format!("/agent {name} "))
         {
             body.to_string()
@@ -281,16 +356,18 @@ impl Terminal {
             text
         };
         self.state.editor.restore(text);
+        self.state.images = images;
     }
 }
 
-type Drafts = std::collections::HashMap<Option<String>, (Editor, usize, usize)>;
+type Drafts = std::collections::HashMap<Option<String>, (Editor, Vec<ImageData>, usize, usize)>;
 
 #[derive(Debug)]
 struct State {
     padding: usize,
     thinking_display: ThinkingDisplay,
     editor: Editor,
+    images: Vec<ImageData>,
     last_escape: Option<std::time::Instant>,
     queue: queue::Queue,
     switcher: agents::Agents,
@@ -326,6 +403,7 @@ impl State {
             padding,
             thinking_display,
             editor: Editor::default(),
+            images: Vec::new(),
             last_escape: None,
             queue: Default::default(),
             switcher: agents::Agents::default(),
@@ -363,8 +441,9 @@ impl State {
         if next != self.focus {
             let mut draft = self.drafts.remove(&next).unwrap_or_default();
             std::mem::swap(&mut draft.0, &mut self.editor);
-            std::mem::swap(&mut draft.1, &mut self.scroll_back);
-            std::mem::swap(&mut draft.2, &mut self.max_scroll);
+            std::mem::swap(&mut draft.1, &mut self.images);
+            std::mem::swap(&mut draft.2, &mut self.scroll_back);
+            std::mem::swap(&mut draft.3, &mut self.max_scroll);
             self.drafts
                 .insert(std::mem::replace(&mut self.focus, next), draft);
             self.menu.reset();
@@ -417,6 +496,24 @@ impl State {
                 self.last_escape = None;
                 self.switcher.close();
                 self.menu.reset();
+                let trimmed = text.trim();
+                if trimmed
+                    .get(..11)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/"))
+                {
+                    if self.focus.is_some() {
+                        return Some(self.hint("Images are not supported in agent view"));
+                    }
+                    return match ImageData::from_data_url(trimmed)
+                        .and_then(|image| self.add_image(image))
+                    {
+                        Ok(()) => {
+                            self.show_status = false;
+                            Some(Action::Redraw)
+                        }
+                        Err(error) => Some(self.hint(&error.to_string())),
+                    };
+                }
                 if self.editor.insert_text(&text) {
                     self.show_status = false;
                     Some(Action::Redraw)
@@ -520,6 +617,7 @@ impl State {
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'u') => {
                     self.show_status = false;
                     self.editor.clear();
+                    self.images.clear();
                     return Some(Action::Redraw);
                 }
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'a') => {
@@ -534,6 +632,10 @@ impl State {
         match key.code {
             KeyCode::Enter => self.submit(),
             KeyCode::Char('\r' | '\n') if !ctrl && !alt => self.submit(),
+            KeyCode::Backspace if self.editor.text.is_empty() && !self.images.is_empty() => {
+                self.images.pop();
+                Some(Action::Redraw)
+            }
             KeyCode::Backspace => self.editor.backspace().then_some(Action::Redraw),
             KeyCode::Delete => self.editor.delete().then_some(Action::Redraw),
             KeyCode::Left => self.editor.move_left().then_some(Action::Redraw),
@@ -566,7 +668,76 @@ impl State {
             Action::Agents(crate::protocol::AgentOp::Stop(name.clone()))
         })
     }
+    fn add_image_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
+        anyhow::ensure!(
+            self.focus.is_none(),
+            "Images are not supported in agent view"
+        );
+        let image = ImageData::from_bytes(&bytes)?;
+        self.add_image(image)
+    }
+    fn add_image(&mut self, image: ImageData) -> Result<()> {
+        anyhow::ensure!(
+            self.focus.is_none(),
+            "Images are not supported in agent view"
+        );
+        let total = self
+            .images
+            .iter()
+            .map(ImageData::byte_len)
+            .sum::<usize>()
+            .saturating_add(image.byte_len());
+        anyhow::ensure!(total <= MAX_IMAGE_BYTES, "images exceed 1 MiB total");
+        self.images.push(image);
+        self.show_status = false;
+        self.menu.reset();
+        Ok(())
+    }
     fn submit(&mut self) -> Option<Action> {
+        if !self.images.is_empty() {
+            if self.editor.limit_hit {
+                return None;
+            }
+            let trimmed = self.editor.text.trim();
+            if trimmed == "/detach" {
+                self.editor.clear();
+                self.images.clear();
+                self.show_status = false;
+                self.menu.reset();
+                return Some(Action::Detach);
+            }
+            if trimmed == "/cancel" {
+                self.editor.clear();
+                self.images.clear();
+                self.show_status = false;
+                self.menu.reset();
+                return Some(Action::Cancel);
+            }
+            if trimmed.is_empty() {
+                let images = std::mem::take(&mut self.images);
+                return Some(Action::SubmitWithImages {
+                    prompt: String::new(),
+                    images,
+                });
+            }
+            if trimmed.starts_with('/') {
+                self.menu.reset();
+                let text = self.editor.take();
+                return Some(match self.slash(text) {
+                    Action::Submit(prompt) => {
+                        let images = std::mem::take(&mut self.images);
+                        Action::SubmitWithImages { prompt, images }
+                    }
+                    other => other,
+                });
+            }
+            if self.focus.is_some() {
+                return Some(self.hint("Images are not supported in agent view"));
+            }
+            let prompt = self.editor.take();
+            let images = std::mem::take(&mut self.images);
+            return Some(Action::SubmitWithImages { prompt, images });
+        }
         match self.editor.submit()? {
             Action::Cancel => Some(self.cancel_action()),
             Action::Submit(text) if text.trim_start().starts_with('/') => {
@@ -714,10 +885,15 @@ impl Editor {
             self.clear();
             return Some(Action::Cancel);
         }
+        let text = self.take();
+        Some(Action::Submit(text))
+    }
+
+    fn take(&mut self) -> String {
         let text = std::mem::take(&mut self.text);
         self.cursor = 0;
         self.limit_hit = false;
-        Some(Action::Submit(text))
+        text
     }
 
     fn clear(&mut self) {
@@ -1849,6 +2025,98 @@ mod tests {
         assert!(!menu[2].text.contains("older question"));
         state.handle_event(key(KeyCode::Esc));
         assert_eq!(state.editor.text, "draft");
+    }
+
+    #[test]
+    fn attachments_show_numbered_labels_and_submit_with_text() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
+        let mut state = State::new(0, ThinkingDisplay::default());
+        let snap = snapshot(vec![]);
+        state.add_image_bytes(PNG.to_vec()).unwrap();
+        state.add_image_bytes(PNG.to_vec()).unwrap();
+        state.editor.restore("look".into());
+        let frame = state.frame(&snap, 0, "", 40, 16);
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("[Image #1] [Image #2]"), "{text}");
+        assert!(text.contains("look"), "{text}");
+        match state.submit().unwrap() {
+            Action::SubmitWithImages { prompt, images } => {
+                assert_eq!(prompt, "look");
+                assert_eq!(images.len(), 2);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(state.images.is_empty());
+        assert!(state.editor.text.is_empty());
+    }
+
+    #[test]
+    fn attachments_clear_data_url_limits_and_agent_view() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
+        let mut state = State::new(0, ThinkingDisplay::default());
+        let url = ImageData::from_bytes(PNG).unwrap().data_url();
+        assert_eq!(
+            state.handle_event(Event::Paste(url.clone())),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.images.len(), 1);
+        assert!(state.editor.text.is_empty());
+        assert_eq!(
+            state.handle_event(Event::Paste("/tmp/icon.png".into())),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "/tmp/icon.png");
+        assert_eq!(state.images.len(), 1);
+        state.editor.clear();
+        assert_eq!(
+            state.handle_event(key(KeyCode::Backspace)),
+            Some(Action::Redraw)
+        );
+        assert!(state.images.is_empty());
+        state.add_image_bytes(PNG.to_vec()).unwrap();
+        state.editor.restore("draft".into());
+        assert_eq!(state.handle_event(ctrl('u')), Some(Action::Redraw));
+        assert!(state.editor.text.is_empty() && state.images.is_empty());
+
+        let mut big = PNG.to_vec();
+        big.resize(MAX_IMAGE_BYTES, 0);
+        state.add_image_bytes(big.clone()).unwrap();
+        assert!(state.add_image_bytes(big).is_err());
+        assert_eq!(state.images.len(), 1);
+
+        state.images.clear();
+        state.focus = Some("worker".into());
+        assert_eq!(state.handle_event(Event::Paste(url)), Some(Action::Redraw));
+        assert!(state.images.is_empty());
+        assert!(state.menu.hint.contains("not supported"));
+        assert!(state.editor.text.is_empty());
+    }
+
+    #[test]
+    fn image_command_loads_relative_path_and_restores_failures() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("pic.png"), PNG).unwrap();
+        let mut state = State::new(0, ThinkingDisplay::default());
+        state.directory = Some(tmp.path().to_path_buf());
+        assert_eq!(state.slash("/image pic.png".into()), Action::Redraw);
+        assert_eq!(state.images.len(), 1);
+        assert_eq!(state.slash("/image missing.png".into()), Action::Redraw);
+        assert!(state.menu.hint.contains("cannot open image path"));
+        assert_eq!(state.editor.text, "/image missing.png");
+        state.editor.clear();
+        match state.submit().unwrap() {
+            Action::SubmitWithImages { prompt, images } => {
+                assert!(prompt.is_empty());
+                assert_eq!(images.len(), 1);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 
     #[test]

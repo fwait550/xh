@@ -6,7 +6,7 @@ mod steer;
 use super::{Output, Remote, chat::Destination, magpie, wire::Call};
 use crate::{
     detail::{Kind, Preview},
-    protocol::{AgentStep, Status, ToolStatus, ToolStep, Turn, Workspace},
+    protocol::{AgentStep, ImageData, Status, ToolStatus, ToolStep, Turn, Workspace},
     tools::{ToolOutput, Toolbox},
 };
 use anyhow::{Context, ensure};
@@ -24,6 +24,7 @@ pub(super) fn messages(
     current: &Turn,
     details: &crate::detail::Details,
     summary: Option<&str>,
+    images: &[ImageData],
 ) -> Vec<Value> {
     let mut budget = crate::compaction::HISTORY_BYTES.saturating_sub(current.prompt.len());
     let mut summary_message = None;
@@ -35,7 +36,19 @@ pub(super) fn messages(
         budget -= content.len();
         summary_message = Some(json!({"role":"assistant","content":content}));
     }
-    let mut messages = vec![json!({"role":"user","content":current.prompt})];
+    let current_message = if images.is_empty() {
+        json!({"role":"user","content":current.prompt})
+    } else {
+        let mut content = vec![json!({"type":"text","text":current.prompt})];
+        for image in images {
+            content.push(json!({
+                "type":"image_url",
+                "image_url":{"url":image.data_url()}
+            }));
+        }
+        json!({"role":"user","content":content})
+    };
+    let mut messages = vec![current_message];
     for turn in previous
         .iter()
         .rev()
@@ -594,5 +607,59 @@ impl Progress {
         .await;
         let content = self.finish(step, result, None).await?;
         Ok(tool_message(&call.id, content))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(id: &str, prompt: &str, output: &str, status: Status) -> Turn {
+        Turn {
+            guidance: vec![],
+            context_tokens: None,
+            boundary: None,
+            choice: None,
+            id: id.into(),
+            prompt: prompt.into(),
+            output: output.into(),
+            status,
+            tools: vec![],
+            error: None,
+        }
+    }
+
+    #[test]
+    fn messages_attach_images_only_to_the_current_user_turn() {
+        let image = ImageData::from_bytes(b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        let previous = vec![turn("old", "[Image #1] old", "answer", Status::Completed)];
+        let current = turn("new", "[Image #1] new", "", Status::Running);
+        let details = crate::detail::Details::default();
+        let history = messages(
+            &previous,
+            &current,
+            &details,
+            None,
+            std::slice::from_ref(&image),
+        );
+        let last = history.last().unwrap();
+        assert_eq!(last["role"], "user");
+        let content = last["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "[Image #1] new");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], image.data_url());
+        let old = history
+            .iter()
+            .find(|message| message["content"] == "[Image #1] old")
+            .unwrap();
+        assert!(old["content"].is_string());
+        assert!(
+            !serde_json::to_string(&history[..history.len() - 1])
+                .unwrap()
+                .contains("image_url")
+        );
+        let text_only = messages(&previous, &current, &details, None, &[]);
+        assert!(text_only.last().unwrap()["content"].is_string());
     }
 }

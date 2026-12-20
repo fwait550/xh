@@ -1,5 +1,7 @@
 //! Shared by the service, the terminal and the line-oriented CLI.
+use crate::tools::image_mime;
 use anyhow::{Context, Result, ensure};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{fmt, os::unix::fs::MetadataExt, path::PathBuf};
 
@@ -113,8 +115,167 @@ impl Workspace {
 
 pub(crate) const DEFAULT_TITLE: &str = "New session";
 pub(crate) const MAX_PROMPT_BYTES: usize = 8192;
+pub(crate) const MAX_IMAGE_BYTES: usize = 1024 * 1024;
 // Large enough to always include the running turn and the entire queue.
 pub(crate) const MAX_TURNS: usize = 64;
+
+/// A validated image payload. Debug output is redacted so base64 never reaches logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ImageData {
+    pub mime: String,
+    pub data: String,
+}
+
+impl fmt::Debug for ImageData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImageData")
+            .field("mime", &self.mime)
+            .field("bytes", &self.byte_len())
+            .finish()
+    }
+}
+
+impl ImageData {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        ensure!(bytes.len() <= MAX_IMAGE_BYTES, "image exceeds 1 MiB");
+        let mime = image_mime(bytes).context("unsupported image format")?;
+        Ok(Self {
+            mime: mime.into(),
+            data: BASE64_STANDARD.encode(bytes),
+        })
+    }
+
+    pub fn from_parts(mime: String, bytes: &[u8]) -> Self {
+        Self {
+            mime,
+            data: BASE64_STANDARD.encode(bytes),
+        }
+    }
+
+    pub fn from_data_url(text: &str) -> Result<Self> {
+        let rest = text
+            .strip_prefix("data:")
+            .context("invalid image data URL")?;
+        let (meta, data) = rest.split_once(',').context("invalid image data URL")?;
+        let (mime, encoding) = meta.split_once(';').unwrap_or((meta, ""));
+        ensure!(
+            encoding.eq_ignore_ascii_case("base64"),
+            "invalid image data URL"
+        );
+        ensure!(data.len() <= MAX_IMAGE_BYTES * 2, "image exceeds 1 MiB");
+        let clean: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let bytes = BASE64_STANDARD
+            .decode(clean)
+            .context("invalid image data URL")?;
+        ensure!(bytes.len() <= MAX_IMAGE_BYTES, "image exceeds 1 MiB");
+        let detected = image_mime(&bytes).context("unsupported image format")?;
+        ensure!(
+            mime_matches(mime.trim(), detected),
+            "invalid image data URL"
+        );
+        Ok(Self {
+            mime: detected.into(),
+            data: BASE64_STANDARD.encode(bytes),
+        })
+    }
+
+    pub fn decode(&self) -> Result<(String, Vec<u8>)> {
+        ensure!(
+            self.data.len() <= MAX_IMAGE_BYTES * 2,
+            "image exceeds 1 MiB"
+        );
+        let bytes = BASE64_STANDARD
+            .decode(&self.data)
+            .context("invalid image data")?;
+        ensure!(bytes.len() <= MAX_IMAGE_BYTES, "image exceeds 1 MiB");
+        let detected = image_mime(&bytes).context("unsupported image format")?;
+        ensure!(mime_matches(&self.mime, detected), "image type mismatch");
+        Ok((detected.into(), bytes))
+    }
+
+    pub fn byte_len(&self) -> usize {
+        let padding = self
+            .data
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'=')
+            .count()
+            .min(2);
+        (self.data.len() / 4 * 3).saturating_sub(padding)
+    }
+
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime, self.data)
+    }
+}
+
+fn mime_matches(declared: &str, detected: &str) -> bool {
+    declared.eq_ignore_ascii_case(detected)
+        || (detected == "image/jpeg" && declared.eq_ignore_ascii_case("image/jpg"))
+}
+
+pub(crate) fn image_prompt(prompt: &str, count: usize) -> String {
+    if count == 0 {
+        return prompt.to_owned();
+    }
+    let labels = (1..=count)
+        .map(|index| format!("[Image #{index}]"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if prompt.is_empty() {
+        labels
+    } else {
+        format!("{labels} {prompt}")
+    }
+}
+
+pub(crate) fn leading_image_count(prompt: &str) -> usize {
+    let mut count = 0;
+    let mut rest = prompt;
+    loop {
+        let label = format!("[Image #{}]", count + 1);
+        let Some(after) = rest.strip_prefix(&label) else {
+            break;
+        };
+        if after.is_empty() {
+            count += 1;
+            break;
+        }
+        let Some(after) = after.strip_prefix(' ') else {
+            break;
+        };
+        count += 1;
+        rest = after;
+    }
+    count
+}
+
+pub(crate) fn strip_image_labels(prompt: &str, count: usize) -> String {
+    if count == 0 {
+        return prompt.to_owned();
+    }
+    let labels = (1..=count)
+        .map(|index| format!("[Image #{index}]"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if prompt == labels {
+        String::new()
+    } else if let Some(rest) = prompt.strip_prefix(&format!("{labels} ")) {
+        rest.to_owned()
+    } else {
+        prompt.to_owned()
+    }
+}
+
+pub(crate) fn validate_prompt_with_images(prompt: &str, count: usize) -> Result<String> {
+    let full = image_prompt(prompt, count);
+    ensure!(!full.trim().is_empty(), "prompt cannot be empty");
+    ensure!(
+        full.len() <= MAX_PROMPT_BYTES,
+        "prompt exceeds {MAX_PROMPT_BYTES} bytes"
+    );
+    Ok(full)
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -692,6 +853,8 @@ pub(crate) enum Request {
         session: String,
         id: String,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageData>,
     },
     Withdraw {
         session: String,
@@ -798,13 +961,28 @@ impl Request {
                 validate_id(id)?;
                 validate_id(operation)
             }
-            Self::Get { session, id }
-            | Self::Cancel { session, id }
-            | Self::Steer { session, id, .. }
-            | Self::Submit { session, id, .. } => {
-                if let Self::Submit { prompt, .. } | Self::Steer { prompt, .. } = self {
-                    validate_prompt(prompt)?;
-                }
+            Self::Get { session, id } | Self::Cancel { session, id } => {
+                validate_id(session)?;
+                validate_id(id)
+            }
+            Self::Steer {
+                session,
+                id,
+                prompt,
+                ..
+            } => {
+                validate_prompt(prompt)?;
+                validate_id(session)?;
+                validate_id(id)
+            }
+            Self::Submit {
+                session,
+                id,
+                prompt,
+                images,
+                ..
+            } => {
+                validate_prompt_with_images(prompt, images.len())?;
                 validate_id(session)?;
                 validate_id(id)
             }
@@ -862,6 +1040,8 @@ pub(crate) enum Reply {
     },
     Withdrawn {
         id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageData>,
     },
     Deleted {
         session: String,
@@ -1018,6 +1198,58 @@ mod tests {
             serde_json::from_str(r#"{"index":0,"name":"write","status":"done"}"#).unwrap();
         assert_eq!(step.name, "write");
         assert_eq!(serde_json::to_value(&step).unwrap()["name"], "write");
+    }
+
+    #[test]
+    fn image_data_validates_and_redacts_wire_payloads() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
+        let image = ImageData::from_bytes(PNG).unwrap();
+        assert_eq!(image.mime, "image/png");
+        assert_eq!(image.byte_len(), PNG.len());
+        let url = image.data_url();
+        assert_eq!(url, format!("data:image/png;base64,{}", image.data));
+        assert_eq!(ImageData::from_data_url(&url).unwrap(), image);
+        assert!(!format!("{image:?}").contains(&image.data));
+        assert!(ImageData::from_bytes(b"plain").is_err());
+        assert!(ImageData::from_data_url("data:image/jpeg;base64,AAAA").is_err());
+        assert!(ImageData::from_data_url("data:image/png;base64,bm90").is_err());
+        let request = Request::Submit {
+            route: None,
+            session: "s".into(),
+            id: "t".into(),
+            prompt: "look".into(),
+            images: vec![image],
+        };
+        request.validate().unwrap();
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["images"].as_array().unwrap().len(), 1);
+        let text_only = Request::Submit {
+            route: None,
+            session: "s".into(),
+            id: "t".into(),
+            prompt: "look".into(),
+            images: vec![],
+        };
+        assert!(
+            serde_json::to_value(&text_only)
+                .unwrap()
+                .get("images")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn image_placeholders_only_cover_complete_prefixes() {
+        assert_eq!(image_prompt("", 2), "[Image #1] [Image #2]");
+        assert_eq!(image_prompt("hi", 1), "[Image #1] hi");
+        assert_eq!(leading_image_count("[Image #1] [Image #2] hi"), 2);
+        assert_eq!(strip_image_labels("[Image #1] [Image #2] hi", 2), "hi");
+        assert_eq!(leading_image_count("[Image #1]x"), 0);
+        assert_eq!(strip_image_labels("[Image #1] hi", 1), "hi");
+        assert_eq!(validate_prompt_with_images("", 1).unwrap(), "[Image #1]");
+        assert!(validate_prompt_with_images("", 0).is_err());
+        let huge = format!("[Image #1] {}", "x".repeat(MAX_PROMPT_BYTES));
+        assert!(validate_prompt_with_images(&huge, 1).is_err());
     }
 
     #[test]

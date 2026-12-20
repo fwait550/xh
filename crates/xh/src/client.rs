@@ -1,7 +1,10 @@
 mod resume;
 use crate::{
     new_id,
-    protocol::{Change, Choice, NewSession, Reply, Request, Snapshot, Status, Turn, safe_text},
+    protocol::{
+        Change, Choice, ImageData, NewSession, Reply, Request, Snapshot, Status, Turn,
+        leading_image_count, safe_text,
+    },
     transport::{self, Connection, Profile, rpc},
     ui::{Action, Terminal},
 };
@@ -44,11 +47,22 @@ pub(crate) async fn submit(
     id: &str,
     prompt: String,
 ) -> Result<Turn> {
+    submit_images(profile, session, id, prompt, Vec::new()).await
+}
+
+async fn submit_images(
+    profile: &Profile,
+    session: &str,
+    id: &str,
+    prompt: String,
+    images: Vec<ImageData>,
+) -> Result<Turn> {
     let request = Request::Submit {
         route: crate::provider::expected_route(&profile.dir)?,
         session: session.into(),
         id: id.into(),
         prompt,
+        images,
     };
     let Reply::Turn { turn, .. } = rpc(profile, request, true)
         .await
@@ -314,6 +328,13 @@ fn subscribe(profile: &Profile, request: Request, launch: bool) -> mpsc::Receive
     rx
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct Pending {
+    id: String,
+    prompt: String,
+    images: Vec<ImageData>,
+}
+
 pub(crate) enum Entry {
     New(NewSession),
     Open(String),
@@ -364,7 +385,7 @@ async fn conversation(
     profile: &Profile,
     terminal: &mut Terminal,
     attached: &mut resume::Attached,
-    pending: &mut Option<(String, String)>,
+    pending: &mut Option<Pending>,
 ) -> Result<Option<resume::Attached>> {
     let resume::Attached {
         state, rx, initial, ..
@@ -508,13 +529,14 @@ async fn conversation(
                 Err(error) => notice = error.to_string(),
             },
             Action::Recall(id) => {
-                let result: Result<String> = async {
+                let result: Result<()> = async {
                     let turn = state
                         .turns
                         .iter()
                         .find(|t| t.id == id && t.status == Status::Queued)
                         .context("Message is no longer queued")?;
-                    let draft = terminal.recovered_draft(&turn.prompt)?;
+                    let prompt = turn.prompt.clone();
+                    terminal.recall_check(&prompt, leading_image_count(&prompt))?;
                     let operation = new_id();
                     let withdraw = || {
                         rpc(
@@ -535,26 +557,24 @@ async fn conversation(
                         }
                         Err(error) => return Err(error),
                     };
-                    ensure!(
-                        matches!(reply,Reply::Withdrawn{id:ref ack} if ack==&id),
-                        "Could not confirm recall"
-                    );
-                    Ok(draft)
+                    let images = match reply {
+                        Reply::Withdrawn { id: ack, images } if ack == id => images,
+                        _ => bail!("Could not confirm recall"),
+                    };
+                    terminal.restore_recalled(&prompt, images)?;
+                    Ok(())
                 }
                 .await;
                 match result {
-                    Ok(draft) => {
-                        terminal.restore_draft(draft);
-                        notice.clear();
-                    }
+                    Ok(()) => notice.clear(),
                     Err(e) => notice = e.to_string(),
                 }
             }
             Action::Submit(prompt) | Action::Enqueue(prompt) => {
                 let id = pending
                     .take()
-                    .filter(|(_, previous)| previous == &prompt)
-                    .map_or_else(new_id, |(id, _)| id);
+                    .filter(|previous| previous.prompt == prompt && previous.images.is_empty())
+                    .map_or_else(new_id, |previous| previous.id);
                 let result = if live {
                     async {
                         let req = Request::Steer {
@@ -572,15 +592,19 @@ async fn conversation(
                     }
                     .await
                 } else {
-                    submit(profile, &session, &id, prompt.clone())
+                    submit_images(profile, &session, &id, prompt.clone(), Vec::new())
                         .await
                         .map(|_| ())
                 };
                 match result {
                     Ok(_) => notice.clear(),
                     Err(error) => {
-                        terminal.restore_draft(prompt.clone());
-                        *pending = Some((id, prompt));
+                        terminal.restore_draft(prompt.clone(), Vec::new());
+                        *pending = Some(Pending {
+                            id,
+                            prompt,
+                            images: Vec::new(),
+                        });
                         // The CLI needs the request ID for manual retries. The
                         // editor keeps it with the draft, so lead with the cause.
                         notice = error.root_cause().to_string();
@@ -603,6 +627,20 @@ async fn conversation(
                     }
                     Ok(_) => notice = "Unexpected compaction response".into(),
                     Err(error) => notice = error.to_string(),
+                }
+            }
+            Action::SubmitWithImages { prompt, images } => {
+                let id = pending
+                    .take()
+                    .filter(|previous| previous.prompt == prompt && previous.images == images)
+                    .map_or_else(new_id, |previous| previous.id);
+                match submit_images(profile, &session, &id, prompt.clone(), images.clone()).await {
+                    Ok(_) => notice.clear(),
+                    Err(error) => {
+                        terminal.restore_draft(prompt.clone(), images.clone());
+                        *pending = Some(Pending { id, prompt, images });
+                        notice = error.root_cause().to_string();
+                    }
                 }
             }
             Action::Cancel => {

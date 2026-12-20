@@ -18,7 +18,7 @@ use tokio::{
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_REQUEST: usize = 64 * 1024;
+const MAX_REQUEST: usize = 2 * 1024 * 1024;
 // A 64-turn snapshot may include 256 recent tool records per turn.
 const MAX_REPLY: usize = 16 * 1024 * 1024;
 

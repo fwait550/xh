@@ -314,6 +314,7 @@ impl Hub {
                 session,
                 id,
                 prompt,
+                images,
                 route,
             } => {
                 self.provider.check(route.as_ref())?;
@@ -321,7 +322,7 @@ impl Hub {
                     .session(&session)
                     .await?
                     .session
-                    .submit(id, prompt)
+                    .submit_images(id, prompt, images)
                     .await?;
                 Reply::Turn { session, turn }
             }
@@ -330,12 +331,13 @@ impl Hub {
                 id,
                 operation,
             } => {
-                self.session(&session)
+                let images = self
+                    .session(&session)
                     .await?
                     .session
                     .withdraw(id.clone(), operation)
                     .await?;
-                Reply::Withdrawn { id }
+                Reply::Withdrawn { id, images }
             }
             Request::Cancel { session, id } => {
                 let turn = self.session(&session).await?.session.cancel(id).await?;

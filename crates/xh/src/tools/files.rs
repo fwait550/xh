@@ -162,7 +162,7 @@ fn bytes(file: &File) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn image_mime(data: &[u8]) -> Option<&'static str> {
+pub(crate) fn image_mime(data: &[u8]) -> Option<&'static str> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if data.starts_with(&[0xff, 0xd8, 0xff]) {

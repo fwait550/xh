@@ -20,6 +20,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/close", "Close an agent and forget its history"),
     ("/skill", "Use a skill for this task"),
     ("/skills", "Browse available skills"),
+    ("/image", "Attach a local image file"),
     ("/thinking", "Toggle thinking text · Ctrl+T"),
     ("/tools", "Toggle tool details · Ctrl+O"),
     ("/cancel", "Cancel the running task"),
@@ -256,6 +257,29 @@ impl State {
             effort: Some(levels[index].clone()),
         })
     }
+    fn attach_image(&mut self, arg: &str) -> Result<(), String> {
+        if self.focus.is_some() {
+            return Err("Images are not supported in agent view".into());
+        }
+        if arg.is_empty() {
+            return Err("Usage: /image PATH".into());
+        }
+        let path = std::path::Path::new(arg);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            let base = self
+                .workspace
+                .as_ref()
+                .map(|ws| ws.root.as_path())
+                .or(self.directory.as_deref())
+                .ok_or_else(|| "Session directory unavailable".to_string())?;
+            base.join(path)
+        };
+        let bytes = crate::clipboard::read_path(&path).map_err(|error| error.to_string())?;
+        self.add_image_bytes(bytes)
+            .map_err(|error| error.to_string())
+    }
     pub fn hint(&mut self, text: &str) -> Action {
         self.menu.hint = text.to_owned();
         Action::Redraw
@@ -276,6 +300,13 @@ impl State {
                 self.hint("Use /new without arguments")
             }
             "/resume" => Action::Resume,
+            "/image" => match self.attach_image(arg) {
+                Ok(()) => Action::Redraw,
+                Err(message) => {
+                    self.editor.restore(format!("/image {arg}"));
+                    self.hint(&message)
+                }
+            },
             "/queue" => self.open_queue(),
             "/status" => {
                 self.show_status = true;

@@ -3,6 +3,8 @@ mod context;
 mod files;
 pub(crate) use context::Catalog;
 pub(crate) use files::Output as ToolOutput;
+pub(crate) use files::image_mime;
+pub(crate) use process::Group;
 pub(crate) mod mcp;
 mod process;
 mod shell;

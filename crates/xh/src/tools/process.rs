@@ -20,13 +20,13 @@ pub(super) fn command(program: &str, root: &Path) -> Command {
     command
 }
 
-pub(super) struct Group {
-    pub child: Child,
+pub(crate) struct Group {
+    pub(crate) child: Child,
     pgid: Option<Pid>,
 }
 
 impl Group {
-    pub fn spawn(mut command: Command) -> Result<Self> {
+    pub(crate) fn spawn(mut command: Command) -> Result<Self> {
         let child = command
             .process_group(0)
             .kill_on_drop(true)
@@ -46,7 +46,7 @@ impl Group {
             let _ = kill_process_group(pgid, Signal::KILL);
         }
     }
-    pub async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+    pub(crate) async fn wait(&mut self) -> std::io::Result<ExitStatus> {
         let status = self.child.wait().await;
         // A background descendant may still own the output pipes.
         self.kill();
