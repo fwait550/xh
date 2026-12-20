@@ -380,6 +380,22 @@ pub(crate) async fn interactive(profile: &Profile, entry: Entry) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct Peer {
+    connected: usize,
+    steering: bool,
+    large_images: bool,
+}
+
+impl Peer {
+    fn accepts_images(&self, images: &[ImageData]) -> bool {
+        // Servers predating the larger frames close the socket before they
+        // can report the previous aggregate limit. Keep small pastes working.
+        const LEGACY_TOTAL: usize = 1024 * 1024;
+        self.large_images || images.iter().map(ImageData::byte_len).sum::<usize>() <= LEGACY_TOTAL
+    }
+}
+
 async fn conversation(
     profile: &Profile,
     terminal: &mut Terminal,
@@ -390,12 +406,9 @@ async fn conversation(
         state, rx, initial, ..
     } = attached;
     let session = state.id.clone();
-    let mut connected = 0;
-    let steering = initial
-        .iter()
-        .any(|frame| matches!(frame, Reply::Ready { steering: true, .. }));
+    let mut peer = Peer::default();
     for frame in initial.drain(..) {
-        apply_frame(state, &mut connected, terminal, frame)?;
+        apply_frame(state, &mut peer, terminal, frame)?;
     }
     let (catalog_tx, mut catalog_rx) = mpsc::channel(1);
     if let Some(ws) = terminal.workspace().cloned() {
@@ -425,12 +438,12 @@ async fn conversation(
                 )
             });
         }
-        terminal.draw(state, connected, &notice)?;
+        terminal.draw(state, peer.connected, &notice)?;
         let action = tokio::select! {
             count = rx.recv_many(&mut frames, 32) => {
                 if count == 0 { break; }
                 for frame in frames.drain(..) {
-                    apply_frame(state, &mut connected, terminal, frame?)?;
+                    apply_frame(state, &mut peer, terminal, frame?)?;
                 }
                 continue;
             }
@@ -448,7 +461,7 @@ async fn conversation(
             }
             action = terminal.next_action() => action?,
         };
-        let live = steering && matches!(action, Action::Submit(_));
+        let live = peer.steering && matches!(action, Action::Submit(_));
         match action {
             Action::Detach => break,
             Action::Redraw => (),
@@ -616,12 +629,12 @@ async fn conversation(
                 // Apply the paste before later keys (including Enter) without
                 // blocking live updates from another terminal or the model.
                 let result = loop {
-                    terminal.draw(state, connected, "Preparing image…")?;
+                    terminal.draw(state, peer.connected, "Preparing image…")?;
                     tokio::select! {
                         result = &mut work => break result,
                         count = rx.recv_many(&mut frames,32) => {
                             if count == 0 {return Ok(None);}
-                            for frame in frames.drain(..) {apply_frame(state,&mut connected,terminal,frame?)?;}
+                            for frame in frames.drain(..) {apply_frame(state,&mut peer,terminal,frame?)?;}
                         }
                     }
                 };
@@ -651,6 +664,13 @@ async fn conversation(
                 }
             }
             Action::SubmitWithImages { prompt, images } => {
+                if !peer.accepts_images(&images) {
+                    terminal.restore_draft(prompt, images);
+                    notice =
+                        "Older xh server · save drafts, detach, run xh server stop, then reopen xh"
+                            .into();
+                    continue;
+                }
                 let id = pending
                     .take()
                     .filter(|previous| previous.prompt == prompt && previous.images == images)
@@ -704,7 +724,7 @@ async fn conversation(
 
 fn apply_frame(
     state: &mut Snapshot,
-    connected: &mut usize,
+    peer: &mut Peer,
     terminal: &mut Terminal,
     frame: Reply,
 ) -> Result<()> {
@@ -720,6 +740,8 @@ fn apply_frame(
         }
         Reply::Ready {
             connected: count,
+            steering,
+            large_images,
             model,
             models,
             effort,
@@ -729,15 +751,35 @@ fn apply_frame(
             views,
             ..
         } => {
-            *connected = count;
+            *peer = Peer {
+                connected: count,
+                steering,
+                large_images,
+            };
             terminal.compaction(compaction);
             terminal.set_session(model, effort, models, workspace, directory, views);
         }
         Reply::Presence {
             connected: count, ..
-        } => *connected = count,
+        } => peer.connected = count,
         Reply::Compaction { state, .. } => terminal.compaction(state),
         _ => bail!("unexpected live event"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_service_cannot_receive_large_attachment_frames() {
+        let mut peer = Peer::default();
+        let image = ImageData::from_parts("image/png".into(), &vec![0; 512 * 1024]);
+        let images = vec![image; 3];
+        assert!(peer.accepts_images(&images[..2]));
+        assert!(!peer.accepts_images(&images));
+        peer.large_images = true;
+        assert!(peer.accepts_images(&images));
+    }
 }

@@ -499,6 +499,7 @@ impl Viewer {
                 io.get_mut(),
                 &Reply::Ready {
                     views: true,
+                    large_images: true,
                     steering: true,
                     compaction: sub.compaction.clone(),
                     model: sub

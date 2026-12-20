@@ -1049,6 +1049,8 @@ pub(crate) enum Reply {
     },
     Ready {
         #[serde(default)]
+        large_images: bool,
+        #[serde(default)]
         steering: bool,
         #[serde(default)]
         views: bool,
