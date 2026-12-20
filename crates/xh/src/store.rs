@@ -201,6 +201,7 @@ impl Store {
                  FROM sessions s
                  LEFT JOIN session_workspaces w ON w.session=s.id
                  LEFT JOIN session_directories d ON d.session=s.id
+                 WHERE EXISTS (SELECT 1 FROM turns WHERE session=s.id)
                  ORDER BY s.activity DESC",
             )?;
             let rows=stmt.query_map(params![preview,crate::protocol::DEFAULT_TITLE],|r| {

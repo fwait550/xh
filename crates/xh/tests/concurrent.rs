@@ -68,7 +68,18 @@ fn concurrent_new_and_idempotent_ask_share_one_service() {
     assert!(status["type"] == "server" && status["running"] == true);
     assert!(status["pid"].as_u64().is_some());
     let sessions = json(&xh(home.0.path(), &["sessions", "--json"]));
-    assert_eq!(sessions["sessions"].as_array().expect("sessions").len(), N);
+    assert!(
+        sessions["sessions"]
+            .as_array()
+            .expect("sessions")
+            .is_empty()
+    );
+    for id in &ids {
+        assert_eq!(
+            json(&xh(home.0.path(), &["history", id, "--json"]))["turns"],
+            serde_json::json!([])
+        );
+    }
 
     let session = ids.into_iter().next().expect("id");
     home.1 = Some(session.clone());
@@ -83,6 +94,9 @@ fn concurrent_new_and_idempotent_ask_share_one_service() {
     }
 
     let history = || json(&xh(home.0.path(), &["history", "--json", &session]));
+    let saved = json(&xh(home.0.path(), &["sessions", "--json"]));
+    assert_eq!(saved["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["sessions"][0]["id"], session);
     let first = history();
     assert_eq!(first["turns"].as_array().expect("turns").len(), 1);
     assert_eq!(first["turns"][0]["id"], "duplicate");

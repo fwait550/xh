@@ -64,8 +64,8 @@ def check(h):
     started, release = threading.Event(), threading.Event()
 
     def respond(body):
-        if body['messages'][-1]['content'] == 'seed-alpha':
-            return 'alpha-reply'
+        if body['messages'][-1]['content'].startswith('seed-'):
+            return body['messages'][-1]['content'][5:] + '-reply'
         started.set()
         assert release.wait(8)
         return 'beta-reply'
@@ -77,6 +77,8 @@ def check(h):
 
     alpha, beta = new('Alpha idle'), new('Beta running')
     delta, omega = new('Delta delete'), new('Omega other', other)
+    h.run('ask', '--session', delta, 'seed-delta')
+    h.run('ask', '--session', omega, 'seed-omega')
     h.run('ask', '--session', alpha, 'seed-alpha')
     h.run('ask', '--session', beta, '--detach', 'hold-task')
     assert started.wait(5)
@@ -143,7 +145,7 @@ def check(h):
         a.send('\r')
         a.wait('Current folder', '[current] Beta running')
         a.send('\tOmega\r')
-        a.wait('────', absent=('Resume session', 'beta-reply'))
+        a.wait('omega-reply', absent=('Resume session', 'beta-reply'))
         a.send('/status\r')
         a.wait('Omega other', '1 connected')
         b.wait('1 connected')

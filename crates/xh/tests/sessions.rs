@@ -119,9 +119,13 @@ fn two_subscribers_share_order_and_resume_exactly_after_a_cursor() {
     let mut b = profile.watch(id, Some(0));
     assert_eq!(b.read()["connected"], 2);
     assert_eq!(a.read()["connected"], 2);
-    assert_eq!(profile.run(&["sessions"])["sessions"][0]["connected"], 2);
+    assert_eq!(
+        profile.run(&["sessions"])["sessions"],
+        serde_json::json!([])
+    );
     let prompt = "two clients · 两个终端";
     profile.submit(id, "a", prompt);
+    assert_eq!(profile.run(&["sessions"])["sessions"][0]["connected"], 2);
     for kind in ["queued", "started", "delta"] {
         let event = a.event();
         assert_eq!(event["kind"], kind);

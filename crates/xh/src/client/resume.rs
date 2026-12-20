@@ -85,7 +85,12 @@ pub(super) async fn choose(
 ) -> Result<Selection> {
     let mut updates = subscribe(profile, Request::Browse, true);
     let mut rows = updates.recv().await.context("session browser closed")??;
-    let mut cwd = std::env::current_dir().ok();
+    // A new session has a project but no entry in history yet.
+    let mut cwd = terminal
+        .workspace()
+        .map(|ws| ws.root.clone())
+        .or_else(|| terminal.directory().map(ToOwned::to_owned))
+        .or_else(|| std::env::current_dir().ok());
     let legacy = matches!(&rows,Reply::Error{message} if message=="invalid xh message");
     if legacy {
         rows = rpc(profile, Request::List, true).await?;

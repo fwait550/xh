@@ -5,6 +5,7 @@ Build first, then run `python3 tests/terminal.py [path/to/xh]`.
 import json
 import os
 import pty
+import re
 import select
 import signal
 import shutil
@@ -84,15 +85,15 @@ def check(home):
         assert a.screen.text().splitlines()[0].strip() == version
         a.send('/status\r')
         a.wait('1 connected', 'shared-demo')
-        session, = run('sessions')['sessions']
-        sid = session['id']
-        b = terminal('resume')
-        b.wait('Resume session', 'Current folder', 'shared-demo', '1 connected')
-        b.send('no-such-session')
-        b.wait('No matches')
-        b.send('\x15SHARED')
-        b.wait('shared-demo', 'SHARED', absent=('No matches',))
-        b.send('\r')
+        assert run('sessions')['sessions'] == []
+        sid = re.search(r'\b[a-f0-9]{32}\b', a.screen.text())[0]
+        picker = terminal('resume')
+        picker.wait('No sessions in current folder', absent=('shared-demo',))
+        picker.send('\x1b')
+        picker.wait(absent=('Resume session',))
+        assert picker.process.wait(timeout=3) == 0
+        picker.check_restored()
+        b = terminal('attach', sid)
         b.wait(version, '────', absent=('connected', 'shared-demo'))
         a.wait('2 connected')
         a.send('\x1b')
@@ -130,7 +131,13 @@ def check(home):
         rows = run('history', sid)['turns']
         assert [t['status'] for t in rows] == ['cancelled', 'completed']
         assert rows[1]['output'] == 'second-task'
-        c = terminal('attach', sid)
+        c = terminal('resume')
+        c.wait('Resume session', 'Current folder', 'shared-demo', '0 connected')
+        c.send('no-such-session')
+        c.wait('No matches')
+        c.send('\x15SHARED')
+        c.wait('shared-demo', 'SHARED', absent=('No matches',))
+        c.send('\r')
         c.wait('  second-task\n\n\n  second-task', absent=('Working', '2 turns'))
         # Queue input alongside each resize. Each draft must appear without
         # a later key waking the terminal reader.

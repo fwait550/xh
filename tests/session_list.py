@@ -13,6 +13,10 @@ def check(h):
     other.mkdir()
     a = h.run('new', '--tools', 'off', '--title', 'Off here')['session']
     b = h.run('new', '--tools', 'read', '--title', 'Other project', cwd=other)['session']
+    assert h.run('sessions')['sessions'] == h.run('resume')['sessions'] == []
+    h.script = ['off reply', 'other reply']
+    for sid in [a, b]:
+        h.run('ask', '--session', sid, 'seed')
     rows = h.run('sessions')['sessions']
     assert [(s['id'], s.get('directory')) for s in rows] == [(b, str(other.resolve())), (a, str(h.root.resolve()))]
     assert h.run('resume')['sessions'] == rows
