@@ -9,7 +9,7 @@ mod ui;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
-use protocol::{Reply, Request, Status, safe_text, validate_prompt};
+use protocol::{Reply, Request, Status, ToolMode, Workspace, safe_text, validate_prompt};
 use std::{
     io::{self, IsTerminal, Write},
     process::ExitCode,
@@ -28,6 +28,9 @@ struct Cli {
     /// Print JSON. Watch commands emit one JSON object per line.
     #[arg(long, global = true)]
     json: bool,
+    /// Access for a new session. Full permits unsandboxed shell and configured MCP servers.
+    #[arg(long, global = true, value_enum)]
+    tools: Option<ToolMode>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -151,9 +154,11 @@ fn new_id() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
-async fn create(profile: &Profile, title: String) -> Result<String> {
+async fn create(profile: &Profile, title: String, tools: Option<ToolMode>) -> Result<String> {
+    let (route, default_mode) = provider::session_settings(&profile.dir)?;
     let request = Request::Create {
-        route: provider::expected_route(&profile.dir)?,
+        workspace: Workspace::current(tools.unwrap_or(default_mode))?,
+        route,
         session: new_id(),
         title,
     };
@@ -169,6 +174,14 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
         title: "New session".into(),
         detach: false,
     });
+    ensure!(
+        cli.tools.is_none()
+            || matches!(
+                &command,
+                Command::New { .. } | Command::Ask { session: None, .. }
+            ),
+        "--tools only applies when creating a session"
+    );
     let reply = match command {
         Command::Serve => return server::serve(profile, true).await,
         Command::Server { action } => match action {
@@ -182,7 +195,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
             ServerCommand::Stop => rpc(&profile, Request::Stop, false).await?,
         },
         Command::New { title, detach } => {
-            let session = create(&profile, title).await?;
+            let session = create(&profile, title, cli.tools).await?;
             if interactive && !detach {
                 return client::interactive(&profile, session).await;
             }
@@ -239,6 +252,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                         } else {
                             title
                         },
+                        cli.tools,
                     )
                     .await?
                 }

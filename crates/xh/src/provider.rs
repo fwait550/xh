@@ -4,7 +4,7 @@ mod chat;
 mod magpie;
 mod sse;
 
-use crate::protocol::{Route, Turn};
+use crate::protocol::{Route, ToolMode, Turn};
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Url, header::HeaderValue};
 use serde::Deserialize;
@@ -15,6 +15,8 @@ use tokio::{process::Command, sync::mpsc};
 #[serde(deny_unknown_fields)]
 struct Settings {
     provider: Source,
+    #[serde(default)]
+    tools: ToolMode,
 }
 
 #[derive(Deserialize)]
@@ -89,7 +91,7 @@ impl Config {
     }
 }
 
-fn settings(dir: &Path) -> Result<Option<Config>> {
+fn settings(dir: &Path) -> Result<Option<Settings>> {
     let path = dir.join("settings.json");
     let data = match fs::read(path) {
         Ok(data) => data,
@@ -97,15 +99,30 @@ fn settings(dir: &Path) -> Result<Option<Config>> {
         Err(e) => return Err(e).context("cannot read xh settings.json"),
     };
     // Do not include a malformed field's contents in startup diagnostics.
-    let settings:Settings=serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid settings.json, expected provider.source = fx or provider.base_url and provider.model"))?;
-    match settings.provider {
-        Source::Fx(reference) => reference.load().map(Some),
-        Source::Direct(config) => Ok(Some(config)),
+    let settings = serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!(
+        "invalid settings.json, expected provider.source = fx or provider.base_url and provider.model"
+    ))?;
+    Ok(Some(settings))
+}
+
+impl Source {
+    fn config(self) -> Result<Config> {
+        match self {
+            Self::Fx(reference) => reference.load(),
+            Self::Direct(config) => Ok(config),
+        }
     }
 }
 
+pub(crate) fn session_settings(dir: &Path) -> Result<(Option<Route>, ToolMode)> {
+    let Some(settings) = settings(dir)? else {
+        return Ok((None, ToolMode::Off));
+    };
+    Ok((Some(settings.provider.config()?.route()?), settings.tools))
+}
+
 pub(crate) fn expected_route(dir: &Path) -> Result<Option<Route>> {
-    settings(dir)?.map(|s| s.route()).transpose()
+    Ok(session_settings(dir)?.0)
 }
 
 // Never copy the shell environment wholesale or use a configured name as
@@ -123,6 +140,7 @@ fn resolve(dir: &Path) -> Result<Option<(Connection, Option<String>)>> {
     let Some(settings) = settings(dir)? else {
         return Ok(None);
     };
+    let settings = settings.provider.config()?;
     let route = settings.route()?;
     let key = settings
         .api_key_env

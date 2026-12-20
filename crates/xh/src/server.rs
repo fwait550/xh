@@ -183,10 +183,11 @@ impl Hub {
                 session,
                 title,
                 route,
+                workspace,
             } => {
                 self.provider.check(route.as_ref())?;
                 self.store
-                    .create(&session, &title, self.provider.route())
+                    .create(&session, &title, self.provider.route(), workspace)
                     .await?;
                 Reply::Created { session }
             }
@@ -307,6 +308,7 @@ impl Viewer {
                 io.get_mut(),
                 &Reply::Ready {
                     model: self.session.model.clone(),
+                    workspace: self.session.workspace.clone(),
                     session: self.id.clone(),
                     seq: sub.seq,
                     connected,

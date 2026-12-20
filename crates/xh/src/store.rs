@@ -1,6 +1,8 @@
 //! The turn projection and replay log advance in the same SQLite transaction.
 //! Only the service holding the profile lock may open this store.
-use crate::protocol::{Change, Event, MAX_TURNS, Route, Snapshot, Status, Summary, Turn};
+use crate::protocol::{
+    Change, Event, MAX_TURNS, Route, Snapshot, Status, Summary, Turn, Workspace,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{
@@ -20,6 +22,9 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS session_models (
     session TEXT PRIMARY KEY REFERENCES sessions(id),
     endpoint TEXT NOT NULL, model TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_workspaces (
+    session TEXT PRIMARY KEY REFERENCES sessions(id), workspace TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS turns (
     session TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL,
@@ -81,7 +86,13 @@ impl Store {
         .await?
     }
 
-    pub async fn create(&self, id: &str, title: &str, route: Option<&Route>) -> Result<()> {
+    pub async fn create(
+        &self,
+        id: &str,
+        title: &str,
+        route: Option<&Route>,
+        workspace: Option<Workspace>,
+    ) -> Result<()> {
         let route = route.cloned();
         let (id, title) = (id.to_owned(), title.to_owned());
         self.run(move |db| {
@@ -94,14 +105,22 @@ impl Store {
             )?;
             if created == 0 {
                 ensure!(
-                    header(&tx, &id)?.0 == title && read_route(&tx, &id)? == route,
-                    "session already exists with a different title or provider"
+                    header(&tx, &id)?.0 == title
+                        && read_route(&tx, &id)? == route
+                        && read_workspace(&tx, &id)? == workspace,
+                    "session already exists with different settings"
                 );
             } else if let Some(route) = route {
                 tx.execute(
                     "INSERT INTO session_models(session,endpoint,model) VALUES (?1,?2,?3)",
                     params![id, route.endpoint, route.model],
                 )?;
+                if let Some(ws) = workspace {
+                    tx.execute(
+                        "INSERT INTO session_workspaces(session,workspace) VALUES (?1,?2)",
+                        params![id, serde_json::to_string(&ws)?],
+                    )?;
+                }
             }
             tx.commit()?;
             Ok(())
@@ -109,9 +128,10 @@ impl Store {
         .await
     }
 
-    pub async fn route(&self, id: &str) -> Result<Option<Route>> {
+    pub async fn binding(&self, id: &str) -> Result<(Option<Route>, Option<Workspace>)> {
         let id = id.to_owned();
-        self.run(move |db| read_route(db, &id)).await
+        self.run(move |db| Ok((read_route(db, &id)?, read_workspace(db, &id)?)))
+            .await
     }
 
     pub async fn list(&self) -> Result<Vec<Summary>> {
@@ -213,6 +233,19 @@ impl Store {
         })
         .await
     }
+}
+
+fn read_workspace(db: &Connection, session: &str) -> Result<Option<Workspace>> {
+    let row: Option<String> = db
+        .query_row(
+            "SELECT workspace FROM session_workspaces WHERE session=?",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    row.map(|json| serde_json::from_str(&json))
+        .transpose()
+        .context("invalid stored workspace")
 }
 
 fn read_route(db: &Connection, session: &str) -> Result<Option<Route>> {
@@ -327,9 +360,9 @@ mod tests {
     #[tokio::test]
     async fn failed_transition_rolls_back_projection_and_sequence() -> Result<()> {
         let db = Store::open(":memory:".into()).await?;
-        db.create("s", "shared", None).await?;
-        db.create("s", "shared", None).await?;
-        assert!(db.create("s", "different", None).await.is_err());
+        db.create("s", "shared", None, None).await?;
+        db.create("s", "shared", None, None).await?;
+        assert!(db.create("s", "different", None, None).await.is_err());
         let event = |seq, change| Event { seq, change };
         let queue = |id: &str| Change::Queued {
             id: id.into(),
@@ -358,7 +391,7 @@ mod tests {
     #[tokio::test]
     async fn replay_cursor_expiry_is_independent_of_history_pagination() -> Result<()> {
         let db = Store::open(":memory:".into()).await?;
-        db.create("s", "shared", None).await?;
+        db.create("s", "shared", None, None).await?;
         let total = RETAIN_EVENTS + 2;
         for i in 0..total / 2 {
             let id = format!("turn-{i}");

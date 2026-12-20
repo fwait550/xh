@@ -292,10 +292,11 @@ fn apply_frame(
         Reply::Ready {
             connected: count,
             model,
+            workspace,
             ..
         } => {
             *connected = count;
-            terminal.set_model(model);
+            terminal.set_session(model, workspace);
         }
         Reply::Presence {
             connected: count, ..

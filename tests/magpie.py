@@ -1,6 +1,6 @@
 """Exercise fx configuration reuse with a local stub. No real provider is used."""
 import json
-import os
+import socket
 import subprocess
 import tempfile
 from pathlib import Path
@@ -40,6 +40,28 @@ def check(home):
         assert request['body']['reasoning_effort'] == 'persistent'
         assert request['auth'] is None and request['path'] == '/v1/chat/completions'
         assert source.read_bytes() == original
+        # The server runs in the profile. The tool root is always the directory
+        # where the session was created, even when another client resumes it.
+        project = root / 'project'
+        project.mkdir()
+        created = subprocess.check_output([BINARY, 'new', '--tools', 'read', '--json'],
+                                          cwd=project, env=env, timeout=8)
+        sid = json.loads(created)['session']
+        run('server', 'stop')
+        run('server', 'start')
+        with socket.socket(socket.AF_UNIX) as viewer:
+            viewer.settimeout(5)
+            viewer.connect(str(root / 'xh.sock'))
+            viewer.sendall(json.dumps({'op': 'watch', 'session': sid}).encode() + b'\n')
+            with viewer.makefile('rb') as reader:
+                assert json.loads(reader.readline())['type'] == 'snapshot'
+                ws = json.loads(reader.readline())['workspace']
+                assert ws['mode'] == 'read' and Path(ws['root']) == project.resolve()
+        assert '--tools' in run('ask', '--tools', 'full', '--session', sid, 'ignored', ok=False)['message']
+        project.rename(root / 'original')
+        project.mkdir()
+        assert 'replaced' in run('ask', '--session', sid, 'blocked', ok=False)['message']
+        assert len(gateway.requests) == 1
         run('server', 'stop')
         provider['model_metadata'].clear()
         source.write_text(json.dumps(settings))

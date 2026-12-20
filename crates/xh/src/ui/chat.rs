@@ -69,8 +69,19 @@ impl State {
                 format!("{connected} connected")
             };
             let mut line = Line::new(Tone::Accent, truncate_line(&format!("  {presence}"), width));
+            let scope = self
+                .workspace
+                .as_ref()
+                .map(|ws| {
+                    format!(
+                        "  ·  {}  ·  {}",
+                        ws.mode.label(),
+                        sanitize_inline(&ws.root.to_string_lossy())
+                    )
+                })
+                .unwrap_or_default();
             let details = format!(
-                "  ·  {}  ·  {}",
+                "{scope}  ·  {}  ·  {}",
                 sanitize_inline(&session.title),
                 sanitize_inline(&session.id)
             );

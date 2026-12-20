@@ -1,6 +1,8 @@
 //! One mailbox orders every change to a session. No network writer runs here.
 use crate::{
-    protocol::{Change, Event, MAX_TURNS, Route, Snapshot, Status, Turn, validate_prompt},
+    protocol::{
+        Change, Event, MAX_TURNS, Route, Snapshot, Status, Turn, Workspace, validate_prompt,
+    },
     provider::{Provider, Stream},
     store::Store,
 };
@@ -32,18 +34,20 @@ enum Command {
 #[derive(Clone)]
 pub(crate) struct Session {
     pub model: Option<String>,
+    pub workspace: Option<Workspace>,
     tx: mpsc::Sender<Command>,
     busy: Arc<AtomicBool>,
 }
 
 impl Session {
     pub async fn start(store: Store, id: String, provider: Provider) -> Result<Self> {
-        let route = store.route(&id).await?;
+        let (route, workspace) = store.binding(&id).await?;
         let model = route.as_ref().map(|r| r.model.clone());
         let state = store.load(&id).await?;
         let (tx, rx) = mpsc::channel(32);
         let busy = Arc::new(AtomicBool::new(has_work(&state)));
         let mut actor = Actor {
+            workspace: workspace.clone(),
             route,
             provider,
             store,
@@ -63,7 +67,12 @@ impl Session {
                 eprintln!("session {id} stopped: {error}");
             }
         });
-        Ok(Self { tx, busy, model })
+        Ok(Self {
+            tx,
+            busy,
+            model,
+            workspace,
+        })
     }
 
     async fn call<T>(&self, make: impl FnOnce(Answer<T>) -> Command) -> Result<T> {
@@ -107,6 +116,7 @@ impl Session {
 }
 
 struct Actor {
+    workspace: Option<Workspace>,
     provider: Provider,
     route: Option<Route>,
     store: Store,
@@ -146,6 +156,9 @@ impl Actor {
             self.provider.route() == self.route.as_ref(),
             "session belongs to another provider, restore its settings or use 'xh new'"
         );
+        if let Some(workspace) = &self.workspace {
+            workspace.verify()?;
+        }
         let turns = &self.state.turns;
         ensure!(
             turns.iter().filter(|t| t.status == Status::Queued).count() < MAX_QUEUED,
@@ -283,7 +296,7 @@ mod tests {
         let store = Store::open(dir.path().join("sessions.sqlite3"))
             .await
             .unwrap();
-        store.create(id, "test", None).await.unwrap();
+        store.create(id, "test", None, None).await.unwrap();
         let session = Session::start(store.clone(), id.to_owned(), Provider::default())
             .await
             .unwrap();

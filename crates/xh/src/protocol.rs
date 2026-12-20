@@ -1,7 +1,7 @@
 //! Shared by the service, the terminal and the line-oriented CLI.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{fmt, os::unix::fs::MetadataExt, path::PathBuf};
 
 /// A session is bound to a destination, never to credentials.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -9,6 +9,76 @@ use std::fmt;
 pub(crate) struct Route {
     pub endpoint: String,
     pub model: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ToolMode {
+    #[default]
+    Off,
+    Read,
+    Write,
+    Full,
+}
+
+impl ToolMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Workspace {
+    pub root: PathBuf,
+    pub mode: ToolMode,
+    device: u64,
+    inode: u64,
+}
+
+impl Workspace {
+    pub fn current(mode: ToolMode) -> Result<Option<Self>> {
+        if mode == ToolMode::Off {
+            return Ok(None);
+        }
+        let root = std::env::current_dir()?.canonicalize()?;
+        let meta = root.metadata()?;
+        let workspace = Self {
+            root,
+            mode,
+            device: meta.dev(),
+            inode: meta.ino(),
+        };
+        workspace.verify()?;
+        Ok(Some(workspace))
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        ensure!(
+            self.mode != ToolMode::Off
+                && self.root.is_absolute()
+                && self.root.parent().is_some()
+                && self.root.to_str().is_some(),
+            "choose a project directory or disable tools"
+        );
+        let meta = self
+            .root
+            .symlink_metadata()
+            .context("workspace unavailable")?;
+        ensure!(
+            meta.is_dir()
+                && self.root.canonicalize()? == self.root
+                && meta.dev() == self.device
+                && meta.ino() == self.inode,
+            "workspace moved or replaced, start a new session"
+        );
+        Ok(())
+    }
 }
 
 pub(crate) const MAX_PROMPT_BYTES: usize = 8192;
@@ -185,6 +255,8 @@ pub(crate) enum Request {
     Stop,
     Create {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<Workspace>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         route: Option<Route>,
         session: String,
         title: String,
@@ -239,7 +311,16 @@ impl Request {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Status | Self::Stop | Self::List => Ok(()),
-            Self::Create { session, title, .. } => {
+            Self::Create {
+                session,
+                title,
+                workspace,
+                route,
+            } => {
+                if let Some(ws) = workspace {
+                    ensure!(route.is_some(), "tools require a model provider");
+                    ws.verify()?;
+                }
                 ensure!(
                     !title.trim().is_empty()
                         && title.len() <= 256
@@ -301,6 +382,8 @@ pub(crate) enum Reply {
         event: Event,
     },
     Ready {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<Workspace>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         session: String,

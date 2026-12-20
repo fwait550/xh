@@ -77,8 +77,13 @@ impl Terminal {
         }
     }
 
-    pub(crate) fn set_model(&mut self, model: Option<String>) {
+    pub(crate) fn set_session(
+        &mut self,
+        model: Option<String>,
+        workspace: Option<crate::protocol::Workspace>,
+    ) {
         self.state.model = model;
+        self.state.workspace = workspace;
     }
 
     pub(crate) fn restore_draft(&mut self, text: String) {
@@ -92,6 +97,7 @@ struct State {
     transcript: transcript::Transcript,
     show_status: bool,
     model: Option<String>,
+    workspace: Option<crate::protocol::Workspace>,
     scroll_back: usize,
     max_scroll: usize,
     page: usize,
@@ -104,6 +110,7 @@ impl Default for State {
             transcript: transcript::Transcript::default(),
             show_status: false,
             model: None,
+            workspace: None,
             scroll_back: 0,
             max_scroll: 0,
             page: 1,
