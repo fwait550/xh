@@ -4,12 +4,13 @@ mod server;
 mod session;
 mod store;
 mod transport;
+mod ui;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
 use protocol::{Reply, Request, Status, safe_text, validate_prompt};
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     process::ExitCode,
 };
 use transport::{Profile, rpc};
@@ -20,7 +21,7 @@ use uuid::Uuid;
     name = "xh",
     version,
     about = "X Harness — shared terminal sessions with a simulated agent",
-    after_help = "Set XH_HOME to an absolute private directory to isolate another profile."
+    after_help = "Run xh new to create a session. The simulator echoes text locally.\nSet XH_HOME to an absolute private directory to isolate another profile."
 )]
 struct Cli {
     /// Print JSON. Watch commands emit one JSON object per line.
@@ -37,7 +38,7 @@ enum Command {
         #[arg(long, default_value = "New session")]
         title: String,
     },
-    /// List saved sessions, or attach to a specific ID.
+    /// Choose a saved session, or attach to a specific ID.
     Resume { session: Option<String> },
     /// Join a session. With --json, follow events without taking input.
     Attach {
@@ -127,6 +128,7 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    let interactive = !cli.json && io::stdin().is_terminal() && io::stdout().is_terminal();
     if cli.command.is_none() {
         Cli::command().print_help()?;
         return Ok(());
@@ -139,7 +141,7 @@ fn run(cli: Cli) -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    runtime.block_on(execute(cli, profile))
+    runtime.block_on(execute(cli, profile, interactive))
 }
 
 fn new_id() -> String {
@@ -157,7 +159,7 @@ async fn create(profile: &Profile, title: String) -> Result<String> {
     Ok(session)
 }
 
-async fn execute(cli: Cli, profile: Profile) -> Result<()> {
+async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
     let json = cli.json;
     let command = cli.command.context("missing command")?;
     let reply = match command {
@@ -187,7 +189,20 @@ async fn execute(cli: Cli, profile: Profile) -> Result<()> {
         } => {
             return client::attach(&profile, session, None, json).await;
         }
-        Command::Resume { session: None } => rpc(&profile, Request::List, true).await?,
+        Command::Resume { session: None } => {
+            let list = rpc(&profile, Request::List, true).await?;
+            if interactive && let Reply::Sessions { sessions } = &list {
+                ensure!(
+                    !sessions.is_empty(),
+                    "no saved sessions yet. Run 'xh new' to start one"
+                );
+                if let Some(id) = ui::pick(sessions).await? {
+                    client::attach(&profile, id, None, json).await?;
+                }
+                return Ok(());
+            }
+            list
+        }
         Command::Ask {
             session,
             prompt,
