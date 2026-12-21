@@ -4,9 +4,29 @@
 
 xh 支持 OpenAI 兼容的 Chat Completions 接口。没有配置文件时，底栏显示 `Simulated`，本地模拟器会分段回显输入，不发起模型请求。接入模型后，可以按会话启用文件工具、Shell、MCP、技能和子代理。
 
+## 安装
+
+从 [GitHub Releases](https://github.com/fwait550/xh/releases) 下载对应平台的 `.tar.gz` 和 `SHA256SUMS`。在下载目录核对文件的 SHA-256 值，解压后运行包内的 `xh --version`。例如，在 Linux x86_64 上检查 `v0.0.1` 的下载包可以运行以下命令。
+
+```sh
+name=xh-v0.0.1-x86_64-unknown-linux-gnu
+awk -v file="$name.tar.gz" '$2 == file' SHA256SUMS | sha256sum -c - &&
+  tar -xzf "$name.tar.gz" &&
+  "./$name/xh" --version
+```
+
+| 系统 | `uname -m` | 压缩包名称中的平台 |
+| --- | --- | --- |
+| Linux | `x86_64` | `x86_64-unknown-linux-gnu` |
+| Linux | `aarch64` | `aarch64-unknown-linux-gnu` |
+| macOS | `x86_64` | `x86_64-apple-darwin` |
+| macOS | `arm64` | `aarch64-apple-darwin` |
+
+Linux 包使用 glibc。macOS 可用 `shasum -a 256` 核对文件。将 `xh` 可执行文件放到 `PATH` 中的目录后，可以直接运行 `xh`。升级时，先保存各终端尚未发送的草稿，等任务结束后运行 `xh server stop`，再启动新版。
+
 ## 在两个终端试用
 
-在项目根目录使用 Rust 1.100 或更新的稳定版构建。编译内置 SQLite 还需要 C 编译器。当前已在 Linux x86_64 上验证。
+下面的例子从源码构建。在项目根目录使用 Rust 1.100 或更新的稳定版，编译内置 SQLite 还需要 C 编译器。使用下载包时，把命令中的 `./target/release/xh` 换成解压后的可执行文件路径。
 
 ```sh
 cargo build --release --locked
@@ -350,6 +370,19 @@ session=$("$xh_bin" new --detach --title script-demo)
 - `./target/release/xh server status` 查看状态，不会启动服务。
 - `./target/release/xh server stop` 在没有未完成任务时停止服务并断开所有订阅。先处理各终端的草稿。
 - `./target/release/xh server start --foreground` 在前台运行并显示启动错误。自动启动的服务在没有订阅、任务或请求约 60 秒后退出，前台模式会持续运行。
+
+## 发布版本
+
+日常开发使用 `dev`。发布前更新工作区 `Cargo.toml` 和 `Cargo.lock` 中的 xh 版本，完成验证后将该提交合入 `main`。可以在 GitHub Actions 的 [Release 工作流](.github/workflows/release.yml) 里选择 `main` 手动试跑。试跑只上传临时构建产物，普通分支推送不会触发发布。
+
+确认本地 `main` 和已推送的版本提交一致后，在该提交上创建并推送版本标签。例如发布 `0.0.1` 时运行以下命令。
+
+```sh
+git tag -a v0.0.1 main -m 'xh v0.0.1'
+git push origin refs/tags/v0.0.1
+```
+
+工作流检查标签是否匹配 `v` 加工作区版本，并确认提交在远端 `main` 的历史中。四个平台分别构建和解压验证，Linux x86_64 还运行格式、Clippy、Rust 测试和终端集成测试。全部通过后，工作流会再次核对标签和 `main`，再把四个压缩包和 `SHA256SUMS` 发布到同一个 GitHub Release。带预发布后缀的标签会生成预发布版。
 
 ## 验证
 
