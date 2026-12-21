@@ -17,7 +17,7 @@ concurrency:
 jobs:
   check:
     name: Check main and version
-    if: github.event_name != 'push' || (github.event.created && !github.event.deleted)
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -87,10 +87,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-15
-            target: aarch64-apple-darwin
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
     env:
       TAG: ${{ needs.check.outputs.tag }}
       TARGET: ${{ matrix.target }}
@@ -126,7 +124,30 @@ jobs:
             python3 -B "$suite" target/release/xh
             echo '::endgroup::'
           done
-      - name: Package and test the extracted binary
+      - name: Test Windows CLI and sessions
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo test --locked --test cli --test concurrent
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --bin xh -- tools::shell::windows::tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B tests/windows_smoke.py target/release/xh.exe
+      - name: Package and test the extracted Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "xh-$env:TAG-$env:TARGET"
+          New-Item -ItemType Directory -Path "dist/$name" -Force | Out-Null
+          Copy-Item target/release/xh.exe, README.md -Destination "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          Expand-Archive "dist/$name.zip" -DestinationPath "$env:RUNNER_TEMP/unpacked"
+          $binary = "$env:RUNNER_TEMP/unpacked/$name/xh.exe"
+          if ((& $binary --version) -ne "xh $($env:TAG.Substring(1))") { throw 'Wrong version' }
+          & $binary --help
+      - name: Package and test the extracted Linux binary
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -134,7 +155,7 @@ jobs:
           mkdir -p "dist/$name" "$RUNNER_TEMP/unpacked"
           install -m 755 target/release/xh "dist/$name/xh"
           install -m 644 README.md "dist/$name/README.md"
-          COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C dist "$name"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
           tar -xzf "dist/$name.tar.gz" -C "$RUNNER_TEMP/unpacked"
           binary="$RUNNER_TEMP/unpacked/$name/xh"
           test "$("$binary" --version)" = "xh ${TAG#v}"
@@ -142,7 +163,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xh-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
@@ -175,14 +198,14 @@ jobs:
           pattern: xh-*
           path: ${{ runner.temp }}/packages
           merge-multiple: true
-      - name: Create checksums and publish all four archives
+      - name: Create checksums and publish Linux and Windows archives
         working-directory: ${{ runner.temp }}/packages
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          archives=(xh-"$TAG"-{aarch64,x86_64}-{apple-darwin,unknown-linux-gnu}.tar.gz)
+          archives=(xh-"$TAG"-{aarch64,x86_64}-unknown-linux-gnu.tar.gz "xh-$TAG-x86_64-pc-windows-msvc.zip")
           for archive in "${archives[@]}"; do test -s "$archive"; done
           sha256sum "${archives[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
