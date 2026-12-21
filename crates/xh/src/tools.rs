@@ -42,7 +42,7 @@ impl Toolbox {
             catalog =
                 tokio::task::spawn_blocking(move || Catalog::load(&scope, &profile_dir)).await??;
             definitions = files::definitions(
-                matches!(ws.mode, ToolMode::Write | ToolMode::Full),
+                matches!(ws.mode, ToolMode::Edit | ToolMode::Full),
                 delegate,
                 false,
                 !catalog.skills.is_empty(),

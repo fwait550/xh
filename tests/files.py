@@ -178,7 +178,7 @@ def check(h):
          ('shell', {'command': 'touch denied-write-shell'})],
         'write-mode',
     ]
-    reply = h.run('ask', '--tools', 'write', 'write only')
+    reply = h.run('ask', '--tools', 'edit', 'edit only')
     reqs = h.requests[start:]
     assert len(reqs) == 2
     advertised = names(reqs[0])
@@ -194,7 +194,7 @@ def check(h):
         row = db.execute(
             'SELECT workspace FROM session_workspaces WHERE session=?', (reply['session'],)
         ).fetchone()
-    assert row and json.loads(row[0])['mode'] == 'write', row
+    assert row and json.loads(row[0])['mode'] == 'edit', row
 
     start = len(h.requests)
     h.script = [[('read', {'path': 'pixel.png'})], 'saw-image']
@@ -235,11 +235,11 @@ def settings_write(h):
             row = db.execute(
                 'SELECT workspace FROM session_workspaces WHERE session=?', (reply['session'],)
             ).fetchone()
-        assert row and json.loads(row[0])['mode'] == 'write', row
+        assert row and json.loads(row[0])['mode'] == 'edit', row
     finally:
         h.config.pop('tools', None)
         h.save()
-    print('PASS: settings.tools=write keeps the write permission name and enables edit')
+    print('PASS: old settings.tools=write maps to edit without enabling the write tool')
 
 
 def historical_write(h):

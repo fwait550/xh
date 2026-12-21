@@ -119,7 +119,7 @@ fn settings(dir: &Path) -> Result<Option<Settings>> {
             || ((settings.padding.is_some()
                 || settings.thinking_display.is_some()
                 || settings.theme.is_some())
-                && settings.tools == ToolMode::Off
+                && matches!(settings.tools, ToolMode::Read | ToolMode::Off)
                 && settings.mcp_servers.is_empty()),
         "invalid settings.json, expected a provider"
     );
@@ -177,11 +177,11 @@ pub(crate) fn session_settings(dir: &Path) -> Result<(Option<Route>, ToolMode)> 
     let Some(settings) = settings(dir)? else {
         return Ok((None, ToolMode::Off));
     };
-    let route = settings
-        .provider
-        .map(|provider| provider.config()?.0.route())
-        .transpose()?;
-    Ok((route, settings.tools))
+    let Some(provider) = settings.provider else {
+        // Display-only profiles can browse history without binding a project.
+        return Ok((None, ToolMode::Off));
+    };
+    Ok((Some(provider.config()?.0.route()?), settings.tools))
 }
 
 pub(crate) fn mcp_servers(dir: &Path) -> Result<crate::tools::mcp::Servers> {

@@ -122,6 +122,26 @@ def results(request):
     return [t['content'] for t in tools]
 
 
+def check_defaults(h):
+    for configured, flag, expected in [
+        (None, None, {'read'}),
+        ('edit', None, {'read', 'edit'}),
+        ('full', None, {'read', 'edit', 'shell'}),
+        ('full', 'read', {'read'}),
+        ('read', 'edit', {'read', 'edit'}),
+        ('read', 'full', {'read', 'edit', 'shell'}),
+    ]:
+        if configured is not None:
+            h.config['tools'] = configured
+            h.save()
+        h.script = ['scope checked']
+        h.run('ask', *(['--tools', flag] if flag else []), 'check scope')
+        assert names(h.requests[-1]) == expected, (configured, flag, names(h.requests[-1]))
+    h.config.pop('tools')
+    h.save()
+    print('PASS: default read, settings, and explicit per-session overrides')
+
+
 def check(h):
     file = h.root / 'notes.txt'
     command = 'printf "ran\\n" >> count; printf "shell-result"'
@@ -168,3 +188,4 @@ def check(h):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-tools-') as tmp, Harness(tmp) as harness:
         check(harness)
+        check_defaults(harness)

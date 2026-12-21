@@ -34,10 +34,13 @@ pub(crate) struct Model {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ToolMode {
-    #[default]
+    #[value(hide = true)]
     Off,
+    #[default]
     Read,
-    Write,
+    #[serde(alias = "write")]
+    #[value(alias = "write")]
+    Edit,
     Full,
 }
 
@@ -46,7 +49,7 @@ impl ToolMode {
         match self {
             Self::Off => "off",
             Self::Read => "read",
-            Self::Write => "write",
+            Self::Edit => "edit",
             Self::Full => "full",
         }
     }
@@ -1153,24 +1156,13 @@ mod tests {
         assert_eq!(safe_text("a\x1b[2J\r\u{9b}\n中"), "a�[2J��\n中");
     }
     #[test]
-    fn write_permission_name_stays_write() {
-        assert_eq!(ToolMode::Write.label(), "write");
-        assert_eq!(
-            serde_json::to_string(&ToolMode::Write).unwrap(),
-            "\"write\""
-        );
-        let mode: ToolMode = serde_json::from_str("\"write\"").unwrap();
-        assert_eq!(mode, ToolMode::Write);
-        let workspace = Workspace {
-            root: PathBuf::from("/tmp/project"),
-            mode: ToolMode::Write,
-            device: 1,
-            inode: 2,
-        };
-        let json = serde_json::to_value(&workspace).unwrap();
-        assert_eq!(json["mode"], "write");
-        let restored: Workspace = serde_json::from_value(json).unwrap();
-        assert_eq!(restored.mode, ToolMode::Write);
+    fn tools_default_to_read_and_old_write_workspaces_restore_as_edit() {
+        assert_eq!(ToolMode::default(), ToolMode::Read);
+        let stored = r#"{"root":"/tmp/project","mode":"write","device":1,"inode":2}"#;
+        let ws: Workspace = serde_json::from_str(stored).unwrap();
+        assert_eq!(ws.mode, ToolMode::Edit);
+        assert_eq!(ws.mode.label(), "edit");
+        assert_eq!(serde_json::to_value(ws).unwrap()["mode"], "edit");
     }
 
     #[test]

@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn read_pages_files_and_single_level_directories() -> Result<()> {
-        let (tmp, ws) = setup(ToolMode::Write)?;
+        let (tmp, ws) = setup(ToolMode::Edit)?;
         let root = &ws.root;
         assert_eq!(
             run(
@@ -635,7 +635,7 @@ mod tests {
 
     #[test]
     fn edit_keeps_executable_bits_without_copying_special_bits() -> Result<()> {
-        let (_tmp, ws) = setup(ToolMode::Write)?;
+        let (_tmp, ws) = setup(ToolMode::Edit)?;
         let path = ws.root.join("script");
         std::fs::write(&path, "before")?;
         std::fs::set_permissions(&path, Permissions::from_mode(0o1751))?;
@@ -646,7 +646,7 @@ mod tests {
 
     #[test]
     fn edit_is_atomic_preserves_mode_and_rejects_concurrent_changes() -> Result<()> {
-        let (_tmp, ws) = setup(ToolMode::Write)?;
+        let (_tmp, ws) = setup(ToolMode::Edit)?;
         let root = &ws.root;
         assert_eq!(
             run(&ws, "edit", json!({"path":"dir/note","content":"first"}))?,
@@ -720,7 +720,7 @@ mod tests {
 
     #[test]
     fn edit_preview_uses_real_before_and_after_content() -> Result<()> {
-        let (_tmp, ws) = setup(ToolMode::Write)?;
+        let (_tmp, ws) = setup(ToolMode::Edit)?;
         let created = run(
             &ws,
             "edit",
@@ -802,7 +802,7 @@ mod tests {
 
     #[test]
     fn edit_diff_degrades_for_binary_oversized_and_large_inputs() -> Result<()> {
-        let (_tmp, ws) = setup(ToolMode::Write)?;
+        let (_tmp, ws) = setup(ToolMode::Edit)?;
         std::fs::write(ws.root.join("binary"), [0u8, 1, 2])?;
         let binary = run(&ws, "edit", json!({"path":"binary","content":"text\n"}))?;
         let Output::Annotated(
@@ -871,7 +871,7 @@ mod tests {
 
     #[test]
     fn old_write_name_is_rejected_without_touching_files() -> Result<()> {
-        let (_tmp, ws) = setup(ToolMode::Write)?;
+        let (_tmp, ws) = setup(ToolMode::Edit)?;
         let error = run(&ws, "write", json!({"path":"old.txt","content":"no"}))
             .expect_err("old write name must fail");
         assert!(error.to_string().contains("invalid file tool arguments"));

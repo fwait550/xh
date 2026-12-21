@@ -40,7 +40,7 @@ struct Cli {
     /// Print JSON. Watch commands emit one JSON object per line.
     #[arg(long, global = true)]
     json: bool,
-    /// Access for a new session. Full permits unsandboxed shell and configured MCP servers.
+    /// Override settings.json for a new session (default read). Full enables unsandboxed shell and configured MCP servers.
     #[arg(long, global = true, value_enum)]
     tools: Option<ToolMode>,
     #[command(subcommand)]
