@@ -1,6 +1,7 @@
 /target/
 /tests/__pycache__/
 /.xh/
+/.worktree/
 .env
 .env.*
 !.env.example

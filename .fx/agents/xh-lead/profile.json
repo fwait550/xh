@@ -1,0 +1,4 @@
+{
+  "description": "xh 开发主代理，拆分任务、委派实现并独立审查和验收",
+  "model": "group/gpt-6.3-astra"
+}

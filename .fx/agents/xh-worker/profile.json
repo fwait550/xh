@@ -1,0 +1,5 @@
+{
+  "description": "xh 开发子代理，按分工实现、测试并向主代理汇报",
+  "model": "group/deepseek-flash",
+  "tools": ["*", "!subagent"]
+}
