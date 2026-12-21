@@ -149,6 +149,7 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<LocalStream>>
     {
         // CREATE_NO_WINDOW keeps a background daemon independent of the console.
         command.creation_flags(0x0800_0000);
+        windows::isolate_stdio()?;
         windows::system_environment(&mut command);
     }
     let config = crate::provider::launch_config(&profile.dir)?;
