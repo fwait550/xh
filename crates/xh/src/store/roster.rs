@@ -23,7 +23,7 @@ impl Member {
     fn new(
         key: String,
         profile: String,
-        notify: watch::Sender<()>,
+        notify: watch::Sender<bool>,
         restored_task: Option<String>,
     ) -> Self {
         Self {
@@ -41,7 +41,9 @@ pub(crate) struct Roster {
     session: String,
     store: Store,
     members: Arc<Mutex<BTreeMap<String, Member>>>,
-    updates: watch::Sender<()>,
+    // The watch value reports a blocked parent. Worker progress wakes the
+    // same viewers without changing the parent's state.
+    updates: watch::Sender<bool>,
 }
 
 /// The completion sender is dropped on every exit, including cancellation.
@@ -58,20 +60,40 @@ pub(crate) struct Ticket {
 }
 
 // This field drops after the stop receiver, so observers sample the new count.
-struct NotifyOnDrop(watch::Sender<()>);
+struct NotifyOnDrop(watch::Sender<bool>);
 impl Drop for NotifyOnDrop {
     fn drop(&mut self) {
-        self.0.send_replace(());
+        self.0.send_modify(|_| {});
+    }
+}
+
+// Only the parent turn enters a wait, never the tasks in its JoinSet.
+// Dropping the future on cancellation releases the indicator too.
+#[must_use]
+pub(crate) struct AgentWait(watch::Sender<bool>);
+
+impl Drop for AgentWait {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
     }
 }
 
 impl Roster {
-    pub fn subscribe(&self) -> watch::Receiver<()> {
+    pub fn wait_for_agent(&self) -> AgentWait {
+        self.updates.send_replace(true);
+        AgentWait(self.updates.clone())
+    }
+
+    pub fn parent_waiting(&self) -> bool {
+        *self.updates.borrow()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.updates.subscribe()
     }
     pub async fn load(store: &Store, session: &str) -> Result<Self> {
         let id = session.to_owned();
-        let updates = watch::channel(()).0;
+        let updates = watch::channel(false).0;
         let notify = updates.clone();
         let members = store
             .run(move |db| {
@@ -158,7 +180,7 @@ impl Roster {
             key: member.key.clone(),
             store: self.store.clone(),
         };
-        self.updates.send_replace(());
+        self.updates.send_modify(|_| {});
         Ok(ticket)
     }
     pub async fn observe(
@@ -201,7 +223,7 @@ impl Roster {
             }
         }
         if !matches!(op, AgentOp::Status) {
-            self.updates.send_replace(());
+            self.updates.send_modify(|_| {});
         }
         Ok(members
             .iter()
@@ -263,6 +285,35 @@ impl Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn parent_wait_survives_worker_notifications_and_clears_on_cancel() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(dir.path().join("state")).await?;
+        db.create("s", "example", None, None, None).await?;
+        let roster = Roster::load(&db, "s").await?;
+        let mut changes = roster.subscribe();
+        let active = roster.clone();
+        let parent = tokio::spawn(async move {
+            let _waiting = active.wait_for_agent();
+            std::future::pending::<()>().await;
+        });
+        changes.changed().await?;
+        assert!(roster.parent_waiting());
+        let ticket = roster.reserve("reader", None, "default").await?;
+        let run = ticket.start(&[], "task");
+        assert!(*changes.borrow_and_update());
+        drop(run);
+        drop(ticket);
+        assert!(*changes.borrow_and_update());
+        assert!(*roster.subscribe().borrow());
+        parent.abort();
+        assert!(parent.await.unwrap_err().is_cancelled());
+        assert!(changes.has_changed()?);
+        assert!(!roster.parent_waiting());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn worker_history_survives_the_old_byte_limit_and_restart() -> Result<()> {
         let dir = tempfile::tempdir()?;

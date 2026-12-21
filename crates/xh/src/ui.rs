@@ -298,7 +298,8 @@ impl Terminal {
         self.state.child_view.update(true, rows);
         self.state.child = Some(snapshot);
     }
-    pub(crate) fn agents(&mut self, agents: Vec<crate::protocol::AgentInfo>) {
+    pub(crate) fn agents(&mut self, agents: Vec<crate::protocol::AgentInfo>, parent_waiting: bool) {
+        self.state.parent_waiting = parent_waiting;
         self.state.switcher.refresh(&agents);
         let now = agents::now_ms();
         self.state.menu.live = agents
@@ -417,6 +418,7 @@ struct State {
     queue: queue::Queue,
     switcher: agents::Agents,
     roster: Vec<crate::protocol::AgentInfo>,
+    parent_waiting: bool,
     focus: Option<String>,
     drafts: Drafts,
     child: Option<Snapshot>,
@@ -454,6 +456,7 @@ impl State {
             queue: Default::default(),
             switcher: agents::Agents::default(),
             roster: vec![],
+            parent_waiting: false,
             focus: None,
             drafts: Default::default(),
             child: None,

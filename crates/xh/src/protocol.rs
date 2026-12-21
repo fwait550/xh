@@ -1023,6 +1023,8 @@ pub(crate) enum Reply {
         rows: Vec<crate::detail::Detail>,
     },
     Agents {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        parent_waiting: bool,
         agents: Vec<AgentInfo>,
     },
     Details {

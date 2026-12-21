@@ -41,6 +41,39 @@ def parallel(h):
     assert len(pair['tools']) == 2 and all(t['status'] == 'done' for t in pair['tools'])
 
 
+def cancel_wait(h):
+    started, release = threading.Event(), threading.Event()
+
+    def respond(body):
+        text = body['messages'][-1]['content']
+        if text == 'launch':
+            return [delegate(task='blocked')]
+        started.set()
+        assert release.wait(12)
+        return 'stale-result'
+
+    h.script = respond
+    sid = h.run('new')['session']
+    view = Terminal(h.env, 'attach', sid)
+    try:
+        view.wait('────')
+        view.send('launch\r')
+        assert started.wait(5)
+        view.wait_status('Waiting')
+        view.send('\x1b')
+        view.wait_status(None, 'Cancelled')
+        release.set()
+        h.script = ['fresh-answer']
+        view.send('fresh-question\r')
+        view.wait_status(None, 'fresh-answer', absent=('stale-result',))
+        assert [t['status'] for t in h.run('history', sid)['turns']] == ['cancelled', 'completed']
+        view.detach()
+    finally:
+        release.set()
+        view.close()
+    print('PASS: synchronous delegate wait clears on Esc and does not survive into the next turn')
+
+
 def check(h):
     sid = h.run('new', '--tools', 'full')['session']
     h.script = [[('shell', {'command': 'sleep 60 & echo $! > child.pid; wait'})]]
@@ -95,3 +128,5 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-progress-') as tmp, Harness(tmp) as harness:
         parallel(harness)
         check(harness)
+    with tempfile.TemporaryDirectory(prefix='xh-wait-') as tmp, Harness(tmp) as harness:
+        cancel_wait(harness)

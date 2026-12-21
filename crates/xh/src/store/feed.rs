@@ -24,7 +24,7 @@ pub(crate) struct View {
 #[derive(Clone)]
 pub(crate) struct Feed {
     view: watch::Sender<Option<View>>,
-    notify: watch::Sender<()>,
+    notify: watch::Sender<bool>,
     restored_task: Arc<Option<String>>,
 }
 
@@ -87,7 +87,7 @@ impl View {
     }
 }
 impl Feed {
-    pub fn new(notify: watch::Sender<()>, restored_task: Option<String>) -> Self {
+    pub fn new(notify: watch::Sender<bool>, restored_task: Option<String>) -> Self {
         Self {
             view: watch::channel(None).0,
             notify,
@@ -127,7 +127,7 @@ impl Feed {
             .turns
             .push(turn(id.clone(), task, "", Status::Running));
         self.view.send_replace(Some(view));
-        self.notify.send_replace(());
+        self.notify.send_modify(|_| {});
         Run {
             feed: self.clone(),
             id,
@@ -174,7 +174,7 @@ impl Run {
     ) -> bool {
         let changed = self.update(update);
         if changed {
-            self.feed.notify.send_replace(());
+            self.feed.notify.send_modify(|_| {});
         }
         changed
     }
@@ -330,8 +330,8 @@ mod tests {
         }
     }
 
-    fn feed() -> (Feed, watch::Receiver<()>) {
-        let (tx, rx) = watch::channel(());
+    fn feed() -> (Feed, watch::Receiver<bool>) {
+        let (tx, rx) = watch::channel(false);
         (Feed::new(tx, None), rx)
     }
 
@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn restored_task_and_task_summary_are_bounded_and_single_line() {
-        let (tx, _) = watch::channel(());
+        let (tx, _) = watch::channel(false);
         let feed = Feed::new(tx, summarize_task("restored task\nignored second"));
         assert_eq!(feed.task().as_deref(), Some("restored task"));
         assert!(feed.progress().is_none() && feed.started_at_ms().is_none());

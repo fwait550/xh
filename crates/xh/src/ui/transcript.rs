@@ -129,7 +129,7 @@ impl Transcript {
     }
     /// Compare the latest activity with the actual output boundary. A prior
     /// thought or a partial answer before steering must not label a new request.
-    pub(super) fn activity_label(&self, turn: &Turn, workers_active: bool) -> &'static str {
+    pub(super) fn activity_label(&self, turn: &Turn) -> &'static str {
         let input = turn.guidance.last().map(|g| g.at);
         let tool = turn
             .tools
@@ -149,10 +149,9 @@ impl Transcript {
         }
         // Keep Running between consecutive calls until the model produces
         // something new, including while waiting for a background report.
-        if workers_active
-            || turn
-                .visible_tools()
-                .any(|s| s.status == ToolStatus::Running)
+        if turn
+            .visible_tools()
+            .any(|s| s.status == ToolStatus::Running)
         {
             return "Running";
         }

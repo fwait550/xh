@@ -200,6 +200,7 @@ impl Children {
                 .await
         });
         let mut updates = self.updates.clone();
+        let waiting = self.roster.wait_for_agent();
         let result = tokio::select! {
             biased;
             answer=&mut job=>answer?,
@@ -210,6 +211,7 @@ impl Children {
                 return Ok(None);
             }
         };
+        drop(waiting);
         let mut notices = Vec::new();
         while let Some(notice) = self.mail.pop(None) {
             if self.valid_notice(&notice) {
@@ -348,6 +350,9 @@ impl Children {
         Ok(())
     }
     async fn wait_event(&mut self) -> Result<()> {
+        // Both an explicit wait and an implicit report join arrive here.
+        // A lone background command is still Running.
+        let _waiting = (!self.pending.is_empty()).then(|| self.roster.wait_for_agent());
         let mut updates = self.updates.clone();
         tokio::select! {
             biased;
@@ -489,8 +494,11 @@ impl Children {
             let content = self.progress.finish(step, result, None).await?;
             responses.push((position, tool_message(&call.id, content)));
         }
-        while let Some(done) = synchronous.join_next().await {
-            responses.push(done.map_err(|_| "subagent stopped")??);
+        if !synchronous.is_empty() {
+            let _waiting = self.roster.wait_for_agent();
+            while let Some(done) = synchronous.join_next().await {
+                responses.push(done.map_err(|_| "subagent stopped")??);
+            }
         }
         drop(sync_guard);
         responses.sort_by_key(|(i, _)| *i);

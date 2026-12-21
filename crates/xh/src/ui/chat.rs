@@ -249,8 +249,11 @@ impl State {
         let mut dot = None;
         if has_rules {
             let activity = session.running().map(|turn| {
-                let workers_active = self.focus.is_none() && self.roster.iter().any(|a| a.running);
-                transcript.activity_label(turn, workers_active)
+                if self.focus.is_none() && self.parent_waiting {
+                    "Waiting"
+                } else {
+                    transcript.activity_label(turn)
+                }
             });
             let (rule, column) = top_rule(width, border, activity, queued, &self.compaction);
             dot = column.map(|x| ((padding + x) as u16, lines.len() as u16));

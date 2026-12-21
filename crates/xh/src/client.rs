@@ -540,8 +540,11 @@ async fn conversation(
                 )
                 .await
                 {
-                    Ok(Reply::Agents { agents }) => {
-                        terminal.agents(agents);
+                    Ok(Reply::Agents {
+                        agents,
+                        parent_waiting,
+                    }) => {
+                        terminal.agents(agents, parent_waiting);
                         notice.clear();
                     }
                     Ok(_) => notice = "Unexpected agent control response".into(),
@@ -766,7 +769,10 @@ fn apply_frame(
 ) -> Result<()> {
     match frame {
         Reply::Snapshot { session } => *state = session,
-        Reply::Agents { agents } => terminal.agents(agents),
+        Reply::Agents {
+            agents,
+            parent_waiting,
+        } => terminal.agents(agents, parent_waiting),
         Reply::Details { reset, rows, .. } => terminal.details(reset, rows),
         Reply::Event { event, .. } => {
             state.apply(&event)?;

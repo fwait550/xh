@@ -69,22 +69,26 @@ def check(h, explicit, direct=False):
             view.wait('────')
         a.send('/agent dir-scout-2 scout-task-91\r' if direct else 'launch-main\r')
         assert child_started.wait(5)
+        marker = 'MAIN-WAIT'
+        if direct or explicit:
+            action = 'message' if direct else 'wait'
+            marker = f'agent dir-scout-2 · {action} · running'
         for view in (a, b):
-            view.wait_status('Running', 'agent dir-scout-2 · message · running' if direct else 'agent dir-scout-2 · wait · running' if explicit else 'MAIN-WAIT', absent=('HELLO', 'FINAL-OK-88'))
+            view.wait_status('Waiting', marker, absent=('HELLO', 'FINAL-OK-88'))
 
         # Plain Enter during the blocked implicit wait steers the running turn.
         a.send('你好\r')
         for view in (a, b):
             view.wait('你好')
         for view in (a, b):
-            view.wait('HELLO', absent=('FINAL-OK-88',))
+            view.wait_status('Waiting', 'HELLO', absent=('FINAL-OK-88',))
         assert not release.is_set()
         assert not unexpected, unexpected
 
         # Alt+Enter explicitly queues while running; both terminals see the queue.
         b.send('queued-task-73\x1b\r')
         for view in (a, b):
-            view.wait('queued-task-73', '1 queued', absent=('UNEXPECTED-QUEUED',))
+            view.wait_status('Waiting', 'queued-task-73', '1 queued', absent=('UNEXPECTED-QUEUED',))
         assert draft(b) == '', draft(b)
 
         # Alt+Up with an empty draft withdraws the last queued message without running it.
@@ -157,6 +161,55 @@ def generation(h):
     print('PASS: steering during generation, durable input, lost acknowledgement and branch before user update')
 
 
+def concurrent_output(h):
+    from timing import install, tool_call
+    from tools import MODEL
+    child, release, finish = (threading.Event() for _ in range(3))
+
+    def respond(body, emit):
+        if not can_delegate(body):
+            child.set()
+            assert release.wait(15)
+            emit({'content': 'worker-result'}, 'stop')
+        elif 'worker-result' in str(body['messages']):
+            emit({'content': 'combined-summary'}, 'stop')
+        elif body['messages'][-1]['role'] == 'tool':
+            assert child.wait(5)
+            emit({'content': 'parent-still-writing'})
+            assert finish.wait(15)
+            emit({}, 'stop')
+        else:
+            tool_call(emit, *delegate(action='message', name='reader', message='look'))
+
+    install(respond)
+    sid = h.run('new')['session']
+    a = Terminal(h.env, 'attach', sid)
+    late = None
+    try:
+        a.wait(MODEL)
+        a.send('start\r')
+        a.wait_status('Generating', 'parent-still-writing')
+        finish.set()
+        a.wait_status('Waiting', 'parent-still-writing')
+        late = Terminal(h.env, 'attach', sid)
+        late.wait_status('Waiting', 'parent-still-writing')
+        late.send('\x18\x1b[B\r')
+        late.wait_status('Working', '@reader', 'look')
+        late.send('\x18\x1b[A\r')
+        late.wait_status('Waiting', 'parent-still-writing')
+        release.set()
+        for view in (a, late):
+            view.wait_status(None, 'combined-summary')
+            view.detach()
+    finally:
+        finish.set()
+        release.set()
+        a.close()
+        if late:
+            late.close()
+    print('PASS: background delegation, active generation, waiting, late join and focused view')
+
+
 if __name__ == '__main__':
     for explicit in (True, False):
         with tempfile.TemporaryDirectory(prefix='xh-steer-') as tmp, Harness(tmp) as harness:
@@ -165,3 +218,5 @@ if __name__ == '__main__':
         check(harness, False, direct=True)
     with tempfile.TemporaryDirectory(prefix='xh-stream-') as tmp, Harness(tmp) as harness:
         generation(harness)
+    with tempfile.TemporaryDirectory(prefix='xh-parallel-') as tmp, Harness(tmp) as harness:
+        concurrent_output(harness)

@@ -1,10 +1,10 @@
 //! Exactly one service owns a profile. Only dispatch holds the registry lock,
 //! never a slow socket write or the execution of a turn.
 use crate::{
-    protocol::{Reply, Request},
+    protocol::{AgentOp, Reply, Request},
     provider::Provider,
     session::{Session, Subscription},
-    store::Store,
+    store::{Store, roster::Roster},
     transport::{Profile, read_request, send_reply, verify_peer},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -205,15 +205,9 @@ impl Hub {
                 let roster = self.session(&session).await?.session.roster.clone();
                 return Ok(Response::Observe(roster, name));
             }
-            Request::Agents { session, action } => Reply::Agents {
-                agents: self
-                    .session(&session)
-                    .await?
-                    .session
-                    .roster
-                    .control(&action)
-                    .await?,
-            },
+            Request::Agents { session, action } => {
+                agent_reply(&self.session(&session).await?.session.roster, &action).await?
+            }
             Request::Status => Reply::Server {
                 model: self.provider.route().map(|r| r.model.clone()),
                 running: true,
@@ -468,6 +462,13 @@ enum Response {
     Observe(crate::store::roster::Roster, String),
 }
 
+async fn agent_reply(roster: &Roster, action: &AgentOp) -> Result<Reply> {
+    Ok(Reply::Agents {
+        agents: roster.control(action).await?,
+        parent_waiting: roster.parent_waiting(),
+    })
+}
+
 impl Viewer {
     async fn stream(
         mut self,
@@ -493,12 +494,8 @@ impl Viewer {
             }
             if self.interactive {
                 roster.borrow_and_update();
-                let agents = self
-                    .session
-                    .roster
-                    .control(&crate::protocol::AgentOp::Status)
-                    .await?;
-                send_reply(io.get_mut(), &Reply::Agents { agents }).await?;
+                let agents = agent_reply(&self.session.roster, &AgentOp::Status).await?;
+                send_reply(io.get_mut(), &agents).await?;
                 send_reply(
                     io.get_mut(),
                     &Reply::Details {
@@ -547,7 +544,7 @@ impl Viewer {
                         Err(broadcast::error::RecvError::Lagged(_)) => break,
                         Err(broadcast::error::RecvError::Closed) => bail!("session stopped"),
                     },
-                    _=roster.changed(), if self.interactive=>Reply::Agents{agents:self.session.roster.control(&crate::protocol::AgentOp::Status).await?},
+                    _=roster.changed(), if self.interactive=>agent_reply(&self.session.roster, &AgentOp::Status).await?,
                     update=sub.updates.recv(), if self.interactive=>match update{
                         Ok(detail)=>Reply::Details{session:self.id.clone(),reset:false,rows:vec![detail]},
                         Err(broadcast::error::RecvError::Lagged(_))=>break,
