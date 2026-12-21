@@ -229,6 +229,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                         &servers,
                         &std::env::current_dir()?,
                         &mut definitions,
+                        |_| true,
                     )
                     .await?;
                     definitions

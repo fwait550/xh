@@ -147,7 +147,7 @@ impl Progress {
                     .map_err(|_| "Tool step was not committed".to_owned())
             }
             // Only the delegation itself belongs to the parent's history. All
-            // tools inside a read-only investigation belong to that worker.
+            // tools inside a delegated task belong to that worker.
             Sink::Worker(view) => {
                 if let Some(run) = view {
                     run.tool(&step);
@@ -212,13 +212,6 @@ impl Remote {
             .splitn(2, char::is_whitespace);
         let name = rest.next().unwrap_or_default();
         let task = rest.next().unwrap_or_default().trim();
-        // Direct delegation cannot start an MCP server or acquire the parent shell.
-        let workspace = workspace.map(|mut ws| {
-            if command == "/agent" {
-                ws.mode = crate::protocol::ToolMode::WORKER;
-            }
-            ws
-        });
         let mut tools = Toolbox::open(
             workspace,
             &self.profile,
@@ -293,6 +286,8 @@ impl Remote {
             }
             _ => (),
         }
+        // A direct /agent request only needs the worker's allowed servers.
+        tools.activate(None).await.map_err(|e| e.to_string())?;
         if let Some(prompt) = instructions {
             history.insert(0, json!({"role":"system","content":prompt}));
         }
@@ -489,13 +484,16 @@ impl Remote {
             mail,
             mut steer,
         } = runtime;
+        tools.activate(Some(name)).await?;
         let role = tools.catalog.agent_role(name).with_context(|| {
             format!("Saved agent profile '{name}' is unavailable. Restore the profile or start a worker with a new name.")
         })?;
-        let system = format!(
-            "{}\nYou are a read-only subagent. Do not delegate. Return your findings to the main agent.\nTo message the main agent, use read with an agent message addressed to parent. progress updates only your view; findings, blockers and questions reach the main agent, and a question waits for its reply.\n{role}",
-            tools.instructions().unwrap_or_default()
-        );
+        let mut system = tools.instructions().unwrap_or_default();
+        system.push_str("\nYou are a subagent. Use only the tools offered to you. Do not delegate. Return your results to the main agent.\n");
+        if tools.enabled("read") {
+            system.push_str("To message the main agent, use read with an agent message addressed to parent. progress updates only your view. Findings, blockers and questions reach the main agent. A question waits for its reply.\n");
+        }
+        system.push_str(role);
         let mut history = vec![json!({"role":"system","content":system})];
         for (question, answer) in previous {
             history.push(json!({"role":"user","content":question}));
@@ -538,7 +536,7 @@ impl Remote {
             let mut images = vec![];
             for call in response.calls {
                 ensure!(seen.insert(call.id.clone()), "duplicate subagent call");
-                let msg = if is_agent_call(&call) {
+                let msg = if tools.enabled("read") && is_agent_call(&call) {
                     progress
                         .mail(&mail, call)
                         .await

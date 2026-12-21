@@ -7,7 +7,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 if sys.argv[-1] != 'stdio':
-    from tools import Harness, names, results
+    from tools import Harness, can_delegate, delegate, names, results
 
 
 def reply(request):
@@ -91,6 +91,46 @@ def check(h, port):
     print('PASS: stdio + HTTP discovery, ping, pagination, session headers, SSE, tools/call, error and permissions')
 
 
+def agent_roles(h):
+    agents = h.root / '.xh' / 'agents'
+    agents.mkdir(parents=True)
+    (agents / 'limited.md').write_text('---\ntools: [read]\nmcp_servers: [web]\n---\nlimited-role')
+    (agents / 'offline.md').write_text('---\ntools: [read]\nmcp_servers: []\n---\noffline-role')
+    pipe, web = 'mcp__pipe__lookup_item', 'mcp__web__lookup_item'
+    parent = []
+    children = {}
+
+    def respond(body):
+        if can_delegate(body):
+            parent.append(body)
+            if len(parent) == 1:
+                return [delegate(action='message', name='inherited', message='inherit'),
+                        delegate(action='message', name='restricted', profile='limited', message='limited')]
+            return 'done' if all('report-' + t in str(body['messages']) for t in ('inherit', 'limited')) else 'working'
+        task = next(m['content'] for m in body['messages'] if m['role'] == 'user')
+        kids = children.setdefault(task, [])
+        kids.append(body)
+        return [(web, {'name': task}), (pipe, {'name': task})] if len(kids) == 1 else 'report-' + task
+
+    h.script = respond
+    sid = h.run('ask', '--mode', 'full', 'create workers')['session']
+    assert 'mode' not in next(t for t in parent[0]['tools'] if t['function']['name']=='read')['function']['parameters']['properties']['agent']['properties']
+    assert names(children['inherit'][0]) == {'read', 'edit', 'shell', pipe, web}
+    assert names(children['limited'][0]) == {'read', web}
+    assert results(children['inherit'][1]) == ['MCP says inherit'] * 2
+    web_result, denied = results(children['limited'][1])
+    assert web_result == 'MCP says limited' and 'not enabled' in denied
+    (h.root / 'mcp.pid').unlink()
+    h.run('ask', '--session', sid, '/agent offline offline')
+    assert names(children['offline'][0]) == {'read'}
+    assert all('not enabled' in t for t in results(children['offline'][1]))
+    assert not (h.root / 'mcp.pid').exists(), 'restricted direct worker started a blocked server'
+    h.run('ask', '--session', sid, '/agent helper direct')
+    assert names(children['direct'][0]) == {'read', 'edit', 'shell', pipe, web}
+    assert results(children['direct'][1]) == ['MCP says direct'] * 2
+    print('PASS: inherited MCP, role filters and rejected plain/forged calls')
+
+
 if __name__ == '__main__':
     if sys.argv[-1] == 'stdio':
         stdio()
@@ -99,5 +139,6 @@ if __name__ == '__main__':
             threading.Thread(target=http.serve_forever, daemon=True).start()
             try:
                 check(h, http.server_port)
+                agent_roles(h)
             finally:
                 http.shutdown()

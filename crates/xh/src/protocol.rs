@@ -45,7 +45,6 @@ pub(crate) enum ToolMode {
 }
 
 impl ToolMode {
-    pub const WORKER: Self = Self::Read;
     pub const CHOICES: [Self; 3] = [Self::Read, Self::Edit, Self::Full];
 
     pub fn parse_label(text: &str) -> Option<Self> {

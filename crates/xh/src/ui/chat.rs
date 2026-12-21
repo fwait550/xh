@@ -212,12 +212,22 @@ impl State {
                 format!("{connected} connected")
             };
             let mut line = Line::new(Tone::Accent, truncate_line(&presence, width));
-            let mode = if self.focus.is_some() {
-                ToolMode::WORKER
-            } else {
-                self.workspace.as_ref().map_or(ToolMode::Off, |ws| ws.mode)
-            };
-            let scope = if self.workspace.is_some() || self.model.is_some() {
+            let mode = self.workspace.as_ref().map_or(ToolMode::Off, |ws| ws.mode);
+            let profile = self
+                .focus
+                .as_ref()
+                .and_then(|name| self.roster.iter().find(|agent| &agent.name == name))
+                .map(|agent| agent.profile.as_str())
+                .filter(|profile| {
+                    !profile.is_empty() && *profile != crate::tools::DEFAULT_AGENT_PROFILE
+                });
+            let scope = if let Some(profile) = profile {
+                format!(
+                    "  ·  session {} · {}",
+                    mode.label(),
+                    sanitize_inline(profile)
+                )
+            } else if self.workspace.is_some() || self.model.is_some() {
                 format!("  ·  {}", mode.label())
             } else {
                 String::new()
@@ -236,6 +246,11 @@ impl State {
             if details.width() > remaining && remaining >= id.width() + 3 {
                 if remaining >= scope.width() + id.width() + 3 {
                     line.push(Tone::Muted, &scope);
+                } else if profile.is_some() {
+                    let short = format!(" · session {}", mode.label());
+                    if remaining >= short.width() + id.width() + 3 {
+                        line.push(Tone::Muted, &short);
+                    }
                 }
                 line.push(Tone::Muted, " · ");
                 line.push(Tone::Muted, &id);

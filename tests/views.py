@@ -125,8 +125,12 @@ def check_escape(h):
         view.wait('Agents 2', 'reader', 'Enter switch')
         view.send('\x1b[B\r')
         view.wait('@reader', 'inspect', 'Working')
+        view.send('/status\r')
+        view.wait('connected', ' ·  read', 'Working')
+        view.send('\x1b')
+        view.wait(absent=('connected',))
         view.send('/mode full\r')
-        view.wait('Select main to change tool mode', 'Working')
+        view.wait('Agent access follows its profile and session mode', 'Working')
         assert len(h.requests) == 1
         view.send('child-draft')
         view.wait('  child-draft')

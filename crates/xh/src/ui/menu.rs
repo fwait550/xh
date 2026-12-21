@@ -4,7 +4,7 @@ use crate::protocol::{AgentOp, Choice, Model, ToolMode};
 
 const FIXED_AGENT: &str = "Select main to change models or thinking level";
 
-const FIXED_TOOLS: &str = "Select main to change tool mode";
+const FIXED_TOOLS: &str = "Agent access follows its profile and session mode";
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keyboard shortcuts"),

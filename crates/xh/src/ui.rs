@@ -1839,10 +1839,20 @@ mod tests {
             "{status}"
         );
         state.focus = Some("reader".into());
-        state.child = Some(snap);
+        state.child = Some(snap.clone());
         let status = state.frame(&snapshot(vec![]), 2, "", 80, 24).text();
         assert!(
-            status.contains("2 connected  ·  read") && !status.contains("full"),
+            status.contains("2 connected  ·  full") && status.contains(&snap.id),
+            "{status}"
+        );
+        state.roster.push(crate::protocol::AgentInfo {
+            name: "reader".into(),
+            profile: "inspector".into(),
+            ..Default::default()
+        });
+        let status = state.frame(&snapshot(vec![]), 2, "", 80, 24).text();
+        assert!(
+            status.contains("session full · inspector") && status.contains(&snap.id),
             "{status}"
         );
     }

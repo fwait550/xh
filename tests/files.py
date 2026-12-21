@@ -294,7 +294,7 @@ def absolute_paths(h):
     calls.extend([('edit', {'path': str(outside / '.env'), 'content': 'bad'}),
                   ('edit', {'path': str(h.profile.resolve() / 'injected'), 'content': 'bad'})])
     for mode, prompt in [('read', 'inspect'), ('edit', 'inspect'), ('full', 'inspect'),
-                         ('full', '/agent scout collect')]:
+                         ('read', '/agent scout collect')]:
         keep.write_text('outside-absolute')
         created = outside / mode / ('worker' if prompt.startswith('/agent') else 'main') / 'new.txt'
         writes = [('edit', {'path': str(path), 'content': 'updated'}) for path in (keep, created)]
@@ -311,7 +311,7 @@ def absolute_paths(h):
         assert len(res) == len(calls) + 2 and all(r.startswith('Tool error') for r in res[4:-2]), res
         assert 'OUTSIDE_SECRET' not in json.dumps(last) and not (h.profile / 'injected').exists()
         assert (outside / '.env').read_text() == 'OUTSIDE_SECRET=hidden'
-        if mode in ('edit', 'full') and not prompt.startswith('/agent'):
+        if mode in ('edit', 'full'):
             assert all(r.startswith('Wrote') for r in res[-2:]), res
             assert created.read_text() == keep.read_text() == 'updated'
         else:

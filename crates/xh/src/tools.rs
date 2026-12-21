@@ -20,6 +20,7 @@ pub(crate) struct Toolbox {
     workspace: Option<Workspace>,
     profile_id: Option<(u64, u64)>,
     pub catalog: Arc<Catalog>,
+    servers: Arc<mcp::Servers>,
     mcp: mcp::Pool,
     pub delegate: bool,
 }
@@ -34,10 +35,9 @@ impl Toolbox {
         profile: &std::path::Path,
         delegate: bool,
     ) -> Result<Self> {
-        let mut definitions = Vec::new();
+        let mut servers = mcp::Servers::new();
         let mut catalog = Catalog::default();
         let mut profile_id = None;
-        let mut mcp = mcp::Pool::default();
         if let Some(ws) = &workspace {
             ws.verify()?;
             let profile_dir = profile.to_owned();
@@ -48,26 +48,50 @@ impl Toolbox {
                 Ok::<_, anyhow::Error>((catalog, Some((meta.dev(), meta.ino()))))
             })
             .await??;
-            definitions = files::definitions(
-                matches!(ws.mode, ToolMode::Edit | ToolMode::Full),
-                delegate,
-                false,
-                &catalog,
-            );
             if ws.mode == ToolMode::Full {
-                definitions.push(shell::definition());
-                let servers = crate::provider::mcp_servers(profile)?;
-                mcp = mcp::Pool::connect(&servers, &ws.root, &mut definitions).await?;
+                servers = crate::provider::mcp_servers(profile)?;
             }
         }
         Ok(Self {
-            definitions,
+            definitions: Vec::new(),
             delegate: delegate && workspace.is_some(),
             workspace,
             profile_id,
             catalog: Arc::new(catalog),
-            mcp,
+            servers: Arc::new(servers),
+            mcp: mcp::Pool::default(),
         })
+    }
+
+    // Only connect MCP after resolving the worker profile. Each worker owns its
+    // transport, so stopping it cannot cancel another worker's in-flight call.
+    pub async fn activate(&mut self, profile: Option<&str>) -> Result<()> {
+        let Some(ws) = &self.workspace else {
+            return Ok(());
+        };
+        ws.verify()?;
+        let access = self
+            .catalog
+            .access(profile.unwrap_or(DEFAULT_AGENT_PROFILE))?;
+        let edit = matches!(ws.mode, ToolMode::Edit | ToolMode::Full);
+        let mut definitions =
+            files::definitions(edit, self.delegate, profile.is_some(), &self.catalog);
+        if ws.mode == ToolMode::Full {
+            definitions.push(shell::definition());
+        }
+        definitions.retain(|definition| {
+            definition["function"]["name"]
+                .as_str()
+                .is_some_and(|name| access.tool(name))
+        });
+        if !self.servers.is_empty() {
+            self.mcp = mcp::Pool::connect(&self.servers, &ws.root, &mut definitions, |name| {
+                access.server(name)
+            })
+            .await?;
+        }
+        self.definitions = definitions;
+        Ok(())
     }
 
     pub fn instructions(&self) -> Option<String> {
@@ -76,21 +100,20 @@ impl Toolbox {
 
     pub fn child(&self) -> Result<Self> {
         ensure!(self.delegate, "subagent tool not enabled");
-        let mut scope = self.workspace.clone().context("tools disabled")?;
-        scope.mode = ToolMode::WORKER;
+        let scope = self.workspace.clone().context("tools disabled")?;
         scope.verify()?;
-        let definitions = files::definitions(false, false, true, &self.catalog);
         Ok(Self {
             workspace: Some(scope),
             profile_id: self.profile_id,
             delegate: false,
             catalog: self.catalog.clone(),
+            servers: self.servers.clone(),
             mcp: mcp::Pool::default(),
-            definitions,
+            definitions: Vec::new(),
         })
     }
 
-    fn enabled(&self, name: &str) -> bool {
+    pub fn enabled(&self, name: &str) -> bool {
         self.definitions
             .iter()
             .any(|d| d["function"]["name"] == name)
@@ -134,6 +157,9 @@ impl Toolbox {
                     )
                 })
                 .context("unknown skill");
+        }
+        if name == "shell" {
+            return self.shell_job(args).await.map(ToolOutput::Text);
         }
         if name.starts_with("mcp__") {
             return self.mcp.call(name, args).await.map(ToolOutput::Text);

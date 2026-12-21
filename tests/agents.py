@@ -1,4 +1,4 @@
-"""DeepSeek subagents get a fresh conversation, a role, and read-only tools."""
+"""DeepSeek subagents get a fresh conversation, a role, and the allowed tools."""
 import json
 import tempfile
 from tools import Harness, MODEL, names, results, delegate, can_delegate
@@ -33,7 +33,7 @@ def check_creation(h):
     error, = results(parent[1])
     assert 'unknown agent profile' in error and 'omit profile' in error.lower(), error
     assert [s['status'] for s in turn['tools']] == ['failed', 'done'] and turn['output'].endswith('received')
-    assert len(child) == 1 and names(child[0]) == {'read'} and not can_delegate(child[0])
+    assert len(child) == 1 and names(child[0]) == {'read', 'edit', 'shell'} and not can_delegate(child[0])
     assert 'inspect' in str(child[0]['messages'])
 
 
@@ -53,7 +53,7 @@ def check(h):
     (skills / 'SKILL.md').write_text('---\nname: demo\ndescription: skill-marker\n---\nprivate-skill-body')
     agents = h.root / '.xh' / 'agents'
     agents.mkdir()
-    (agents / 'reviewer.md').write_text('---\ndescription: review\nmodel: ignored\ntools: full\n---\nreviewer-marker')
+    (agents / 'reviewer.md').write_text('---\ndescription: review\nmodel: ignored\ntools: [read]\nmcp_servers: []\n---\nreviewer-marker')
     (h.root / 'notes.txt').write_text('note-marker')
     assert h.run('skills') == {'demo': {'description': 'skill-marker'}}
     assert h.run('agents') == {'reviewer': {'description': 'review'}}
@@ -110,6 +110,19 @@ def check(h):
     h.run('ask', '--session', sid, '/agent inspector follow-up')
     assert 'reviewer-marker' in h.requests[-1]['messages'][0]['content']
     assert 'first-report' in str(h.requests[-1]['messages'])
+    (agents / 'broken.md').write_text('---\ntools: [read, bogus]\n---\ninvalid')
+    (agents / 'none.md').write_text('---\ntools: []\nmcp_servers: []\n---\nno-tools')
+    h.script = [[delegate(action='message', name='invalid', profile='broken', message='check'),
+                 delegate(action='message', name='other', mode='full', message='escalate')], 'rejected']
+    before = len(h.requests)
+    h.run('ask', '--mode', 'read', 'reject invalid options')
+    assert len(h.requests) == before + 2
+    failed, bad_mode = results(h.requests[-1])
+    assert 'Invalid agent profile' in failed and 'invalid subagent arguments' in bad_mode
+    h.script = [[('read', {'path': 'notes.txt'}), ('shell', {'command': 'touch denied'})], 'no tools']
+    h.run('ask', '--mode', 'full', '/agent none check')
+    assert not names(h.requests[-2]) and all('not enabled' in r for r in results(h.requests[-1]))
+    assert not (h.root / 'denied').exists()
     print('PASS: AGENTS.md, skill discovery, direct invocation, isolated DeepSeek subagent and nested file read')
 
 

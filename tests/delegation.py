@@ -128,6 +128,92 @@ def stop(h):
         release.set()
 
 
+def mode_changes(h):
+    sid = h.run('new', '--mode', 'full')['session']
+    h.script = ['remember-this']
+    h.run('ask', '--session', sid, '/agent other original')
+    assert names(h.requests[-1]) == {'read', 'edit', 'shell'}
+    h.run('server', 'stop')
+    viewer = Terminal(h.env, 'attach', sid)
+    try:
+        viewer.wait('remember-this')
+        for mode, expected in [('read', {'read'}), ('edit', {'read', 'edit'}),
+                               ('full', {'read', 'edit', 'shell'})]:
+            viewer.send(f'/mode {mode}\r')
+            viewer.wait(f'Mode · {mode}')
+            h.script = ['reply-' + mode]
+            h.run('ask', '--session', sid, '/agent other next-' + mode)
+            assert names(h.requests[-1]) == expected and not can_delegate(h.requests[-1])
+            assert 'remember-this' in str(h.requests[-1]['messages'])
+        viewer.detach()
+    finally:
+        viewer.close()
+
+
+def inheritance(h):
+    (h.root / 'notes.txt').write_text('note-visible')
+    agents = h.root / '.xh' / 'agents'
+    agents.mkdir(parents=True)
+    (agents / 'inspector.md').write_text(
+        '---\ndescription: Read-only inspector\ntools: [read]\nmcp_servers: []\n---\n'
+        'inspector-body-marker\n'
+    )
+
+    def run(mode, name, child_calls, profile=None):
+        parent = []
+        def respond(body):
+            if not can_delegate(body):
+                return child_calls if body['messages'][-1]['role'] == 'user' else 'child-done'
+            parent.append(body)
+            if len(parent) == 1:
+                options = dict(action='message', name=name, message='role-task')
+                if profile:
+                    options['profile'] = profile
+                return [delegate(**options)]
+            if len(parent) == 2:
+                return [delegate(action='wait', name=name)]
+            return 'main-done'
+        start = len(h.requests)
+        h.script = respond
+        reply = h.run('ask', '--mode', mode, 'role check')
+        assert reply['turn']['output'] == 'main-done'
+        kids = [r for r in h.requests[start:] if not can_delegate(r)]
+        assert len(kids) == 2
+        return kids
+
+    kids = run('read', 'reader', [('read', {'path': 'notes.txt'}),
+                                  ('edit', {'path': 'read-write.txt', 'content': 'bad'})])
+    res = results(kids[1])
+    assert names(kids[0]) == {'read'} and not can_delegate(kids[0])
+    assert 'note-visible' in res[0] and res[1].startswith('Tool error')
+    assert not (h.root / 'read-write.txt').exists()
+
+    kids = run('edit', 'editor', [('edit', {'path': 'edit-child.txt', 'content': 'edit-value'}),
+                                  ('shell', {'command': 'touch edit-shell'})])
+    res = results(kids[1])
+    assert names(kids[0]) == {'read', 'edit'} and not can_delegate(kids[0])
+    assert res[0].startswith('Wrote') and res[1].startswith('Tool error')
+    assert (h.root / 'edit-child.txt').read_text() == 'edit-value'
+    assert not (h.root / 'edit-shell').exists()
+
+    kids = run('full', 'fuller', [('edit', {'path': 'full-child.txt', 'content': 'full-edit'}),
+                                  ('shell', {'command': 'printf full-shell > full-shell.txt'})])
+    assert names(kids[0]) == {'read', 'edit', 'shell'} and not can_delegate(kids[0])
+    assert (h.root / 'full-child.txt').read_text() == 'full-edit'
+    assert (h.root / 'full-shell.txt').read_text() == 'full-shell'
+
+    kids = run('full', 'scout', [('read', {'path': 'notes.txt'}),
+                                 ('edit', {'path': 'inspector-edit', 'content': 'no'}),
+                                 ('shell', {'command': 'touch inspector-shell'})],
+               profile='inspector')
+    res = results(kids[1])
+    assert names(kids[0]) == {'read'} and not can_delegate(kids[0])
+    assert 'note-visible' in res[0] and all(r.startswith('Tool error') for r in res[1:])
+    assert 'inspector-body-marker' in str(kids[0]['messages'][0])
+    assert not (h.root / 'inspector-edit').exists() and not (h.root / 'inspector-shell').exists()
+    print('PASS: subagent mode inheritance, editable/shell roles, role narrowing and no recursion')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-workers-') as tmp, Harness(tmp) as harness:
         configure(harness)
@@ -135,4 +221,6 @@ if __name__ == '__main__':
         simultaneous(harness)
         asynchronous(harness)
         stop(harness)
+        mode_changes(harness)
+        inheritance(harness)
         print('PASS: 10 parallel workers, parent overlap, FIFO, late reports, restart, stop and close')

@@ -1,5 +1,5 @@
 //! Project and profile instruction files. Only the catalog is sent by default.
-//! A document may supply instructions, never a command, model or capability.
+//! A role can narrow the session tools and MCP servers. It cannot grant extras.
 use super::files::open;
 use crate::protocol::Workspace;
 use anyhow::{Context as _, Result, ensure};
@@ -29,6 +29,77 @@ pub(crate) struct Document {
     pub description: String,
     #[serde(skip)]
     pub body: String,
+    #[serde(skip)]
+    access: Result<Access, &'static str>,
+}
+
+#[derive(Default)]
+pub(super) struct Access {
+    tools: Option<Vec<String>>,
+    servers: Option<Vec<String>>,
+}
+
+impl Access {
+    // An absent list inherits the session's choices. An empty list denies all.
+    fn allows(list: &Option<Vec<String>>, name: &str) -> bool {
+        list.as_ref()
+            .is_none_or(|entries| entries.iter().any(|entry| entry == "*" || entry == name))
+    }
+
+    pub fn tool(&self, name: &str) -> bool {
+        Self::allows(&self.tools, name)
+    }
+    pub fn server(&self, name: &str) -> bool {
+        Self::allows(&self.servers, name)
+    }
+
+    fn parse(header: &str) -> Result<Self, &'static str> {
+        let mut access = Self::default();
+        for line in header.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let list = match key.trim() {
+                "tools" => &mut access.tools,
+                "mcp_servers" => &mut access.servers,
+                _ => continue,
+            };
+            if list.is_some() {
+                return Err("duplicate tools or mcp_servers field");
+            }
+            let raw = value
+                .trim()
+                .strip_prefix('[')
+                .and_then(|v| v.strip_suffix(']'))
+                .ok_or("expected an inline list for tools or mcp_servers")?;
+            let mut names = Vec::new();
+            if !raw.trim().is_empty() {
+                for part in raw.split(',') {
+                    let part = part.trim();
+                    let name = part
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .or_else(|| part.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                        .unwrap_or(part);
+                    if name != "*"
+                        && (name.is_empty()
+                            || name.len() > 24
+                            || !name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+                    {
+                        return Err("invalid tool or MCP server name");
+                    }
+                    if key.trim() == "tools" && !matches!(name, "read" | "edit" | "shell" | "*") {
+                        return Err("tools must list read, edit or shell");
+                    }
+                    names.push(name.to_owned());
+                }
+            }
+            *list = Some(names);
+        }
+        Ok(access)
+    }
 }
 
 impl Document {
@@ -57,6 +128,11 @@ impl Document {
             }
         }
         Self {
+            access: if input.starts_with("---\n") && header.is_empty() && body == input {
+                Err("unclosed profile header")
+            } else {
+                Access::parse(header)
+            },
             description,
             body: body.trim().to_owned(),
         }
@@ -190,6 +266,26 @@ impl Catalog {
         }
     }
 
+    pub fn validate_profile(&self, profile: &str) -> Result<()> {
+        self.access(profile).map(drop)
+    }
+
+    pub(super) fn access(&self, profile: &str) -> Result<&Access> {
+        static INHERIT: Access = Access {
+            tools: None,
+            servers: None,
+        };
+        if profile == DEFAULT_AGENT_PROFILE {
+            return Ok(&INHERIT);
+        }
+        let doc = self.agents.get(profile).with_context(|| {
+            format!("Agent profile '{profile}' is unavailable. Restore it or use a new name.")
+        })?;
+        doc.access
+            .as_ref()
+            .map_err(|reason| anyhow::anyhow!("Invalid agent profile '{profile}': {reason}"))
+    }
+
     pub fn instructions(&self, delegate: bool) -> String {
         let mut prompt = self.rules.clone();
         let mut list = |label: &str, entries: &BTreeMap<String, Document>| {
@@ -218,6 +314,25 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_access_keeps_missing_and_empty_lists_distinct() {
+        let inherited = Access::parse("description: inherit").unwrap();
+        assert!(inherited.tool("shell") && inherited.server("local"));
+        let limited = Access::parse("tools: [read, 'edit']\nmcp_servers: [\"test\"]").unwrap();
+        assert!(limited.tool("read") && limited.tool("edit") && !limited.tool("shell"));
+        assert!(limited.server("test") && !limited.server("test_other"));
+        let none = Access::parse("tools: []\nmcp_servers: []").unwrap();
+        assert!(!none.tool("read") && !none.server("local"));
+        for bad in [
+            "tools: [write]",
+            "tools: read",
+            "mcp_servers: [",
+            "tools: []\ntools: [shell]",
+        ] {
+            assert!(Access::parse(bad).is_err());
+        }
+    }
     use crate::protocol::ToolMode;
     use std::{fs, os::unix::fs::symlink};
     #[test]

@@ -165,6 +165,7 @@ impl Children {
         name: &str,
         profile: Option<&str>,
         task: &str,
+        named_role: bool,
     ) -> Result<(Ticket, Toolbox)> {
         validate_prompt(task)?;
         let scope = tools.child()?;
@@ -175,11 +176,16 @@ impl Children {
                 scope.catalog.profile_names().join(", ")
             );
         }
-        let fallback = if scope.catalog.agents.contains_key(name) {
+        // /agent NAME and the task-only shorthand select a same-named role.
+        // An asynchronous message uses the name only as the worker identity.
+        let fallback = if named_role && scope.catalog.agents.contains_key(name) {
             name
         } else {
             DEFAULT_AGENT_PROFILE
         };
+        scope
+            .catalog
+            .validate_profile(profile.unwrap_or(fallback))?;
         let ticket = self.roster.reserve(name, profile, fallback).await?;
         Ok((ticket, scope))
     }
@@ -192,7 +198,7 @@ impl Children {
         name: &str,
         task: &str,
     ) -> Result<Option<String>> {
-        let (ticket, scope) = self.prepare(tools, name, None, task).await?;
+        let (ticket, scope) = self.prepare(tools, name, None, task, true).await?;
         let (attempt, mail, steer) = self.child_mail(name, false);
         let remote = self.remote.clone();
         let task = task.to_owned();
@@ -238,7 +244,7 @@ impl Children {
                 let name = name.context("missing agent name")?.to_owned();
                 let task = req.message.or(req.task).context("missing message")?;
                 let (ticket, scope) = self
-                    .prepare(tools, &name, req.profile.as_deref(), &task)
+                    .prepare(tools, &name, req.profile.as_deref(), &task, false)
                     .await?;
                 let (attempt, mail, steer) = self.child_mail(&name, true);
                 let remote = self.remote.clone();
@@ -462,9 +468,13 @@ impl Children {
                         }
                     }
                     let prepared = if let Some(name) = &agent {
-                        self.prepare(tools, name, profile.as_deref(), &task)
+                        self.prepare(tools, name, profile.as_deref(), &task, true)
                             .await
                             .map(|(t, s)| (Some(t), s))
+                    } else if profile.is_some() {
+                        Err(anyhow::anyhow!(
+                            "Specify a worker name when choosing a profile"
+                        ))
                     } else {
                         tools.child().map(|s| (None, s))
                     };

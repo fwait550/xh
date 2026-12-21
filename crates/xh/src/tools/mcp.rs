@@ -300,10 +300,14 @@ impl Pool {
         servers: &Servers,
         root: &Path,
         definitions: &mut Vec<Value>,
+        allowed: impl Fn(&str) -> bool,
     ) -> Result<Self> {
         ensure!(servers.len() <= 16, "too many MCP servers");
         let mut pool = Self::default();
         for (server, config) in servers {
+            if !allowed(server) {
+                continue;
+            }
             ensure!(
                 !server.is_empty()
                     && server.len() <= 24

@@ -60,8 +60,8 @@ pub(super) fn definitions(
             });
         }
         description.push_str(concat!(
-            r#" Or delegate a read-only investigation with {"agent":{"action":"message","name":"scout","message":"Find the entry point"}}."#,
-            " This starts a worker or queues work for an existing one and returns immediately. No setup is required.",
+            r#" Or delegate a task with {"agent":{"action":"message","name":"scout","message":"Find the entry point"}}."#,
+            " This starts a worker or queues work for an existing one and returns immediately. By default workers inherit your tools and MCP servers. Profiles can restrict access. Workers cannot delegate.",
             " Workers use DeepSeek Flash with persistent effort. Reports arrive automatically.",
             " Use reply to answer a waiting worker. Use steer to guide a running worker at its next safe boundary.",
             " Use wait for a message or report, status for progress, stop to cancel, and close to forget a worker."
