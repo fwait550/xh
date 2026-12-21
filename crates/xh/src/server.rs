@@ -495,6 +495,14 @@ impl Viewer {
                 .await?;
             }
             let connected = *self.updates.borrow_and_update();
+            // A saved choice is historical when the session has no usable provider.
+            let (model, effort) = if self.session.models.is_empty() {
+                (None, None)
+            } else if let Some(choice) = sub.choice {
+                (Some(choice.model), choice.effort)
+            } else {
+                (self.session.model.clone(), self.session.effort.clone())
+            };
             send_reply(
                 io.get_mut(),
                 &Reply::Ready {
@@ -502,15 +510,9 @@ impl Viewer {
                     large_images: true,
                     steering: true,
                     compaction: sub.compaction.clone(),
-                    model: sub
-                        .choice
-                        .as_ref()
-                        .map(|c| c.model.clone())
-                        .or_else(|| self.session.model.clone()),
+                    model,
                     models: self.session.models.clone(),
-                    effort: sub
-                        .choice
-                        .map_or_else(|| self.session.effort.clone(), |c| c.effort),
+                    effort,
                     workspace: self.session.workspace.clone(),
                     directory: self.session.directory.clone(),
                     session: self.id.clone(),

@@ -66,8 +66,19 @@ class Terminal:
 
 
 def check(home):
-    env = dict(HOME=home, XH_HOME=str(Path(home) / 'profile'), TERM='xterm-256color', LANG='C.UTF-8')
+    # Imported lazily: provider imports Terminal from this module.
+    from provider import Gateway, MODEL
+
+    profile = Path(home) / 'profile'
+    profile.mkdir(mode=0o700)
+    gateway = Gateway()
+    (profile / 'settings.json').write_text(json.dumps({'provider': {
+        'base_url': f'http://127.0.0.1:{gateway.port}/v1',
+        'model': MODEL,
+    }}))
+    env = dict(HOME=home, XH_HOME=str(profile), TERM='xterm-256color', LANG='C.UTF-8')
     clients = []
+    releases = []
 
     def terminal(*args, binary=BINARY):
         clients.append(Terminal(env, *args, binary=binary))
@@ -78,11 +89,26 @@ def check(home):
                                 check=True, timeout=6)
         return json.loads(result.stdout)
 
+    def hold(chunks):
+        gateway.configure('hold', chunks)
+        events = (gateway.first_delta, gateway.release, gateway.hold_done)
+        releases.append(events[1])
+        return events
+
+    def wait_status(predicate, message):
+        deadline = time.monotonic() + 6
+        while True:
+            status = run('server', 'status')
+            if predicate(status):
+                return status
+            assert time.monotonic() < deadline, f'{message}: {status}'
+
     try:
         a = terminal('new', '--title', 'shared-demo')
         version = 'v' + subprocess.check_output([BINARY, '--version'], env=env, text=True).split()[1]
-        a.wait(version, '────', absent=('connected', 'shared-demo', 'X Harness', '▄'))
+        a.wait(version, '────', MODEL, absent=('connected', 'shared-demo', 'X Harness', '▄'))
         assert a.screen.text().splitlines()[0].strip() == version
+        assert b'No model configured' not in a.seen
         a.send('/status\r')
         a.wait('1 connected', 'shared-demo')
         assert run('sessions')['sessions'] == []
@@ -103,34 +129,39 @@ def check(home):
         assert not run('history', sid)['turns']
         b.send('local-draft')
         b.wait('  local-draft', absent=('connected',))
+        first_delta, first_release, first_done = hold(['first-held-reply'])
         a.send('first-task-streaming\r')
+        assert first_delta.wait(5), 'gateway did not stream first reply'
         for view in [a, b]:
-            view.wait('  first-task-streaming\n\n\n  fir', 'Working')
+            view.wait('  first-task-streaming\n\n\n  first-held-reply', 'Working')
         assert b'local-draft' not in a.seen
         assert '  local-draft' in b.screen.text()
         assert b'\x1b[48;5;' in b.seen
-        b.send('\x15second-task\r')
+        second_delta, second_release, second_done = hold(['second-reply'])
+        b.send('\x15second-task\x1b\r')
         a.wait('  second-task', '○ Queued', '1 queued')
         b.send('\x03')
+        assert second_delta.wait(5), 'gateway did not stream queued second reply'
+        first_release.set()
+        assert first_done.wait(5), 'first held response did not finish'
         for view in [a, b]:
-            view.wait('  first-task-streaming', '× Cancelled', '  second-task', 'Working', absent=('○ Queued',))
+            view.wait('  first-task-streaming', 'first-held-reply', '× Cancelled',
+                      '  second-task', 'second-reply', 'Working', absent=('○ Queued',))
         b.send('/status\r')
         b.wait('2 connected')
         a.detach()
         b.wait('1 connected')
         b.detach()
-        # With no watchers, the accepted turn still has to complete exactly once.
-        deadline = time.monotonic() + 6
-        while time.monotonic() < deadline:
-            status = run('server', 'status')
-            if status['connected'] == 0 and status['busy'] == 0:
-                break
-            time.sleep(0.02)
-        else:
-            raise AssertionError('service did not finish unattended work')
+        # With no watchers, the accepted queued turn still completes exactly once.
+        before = wait_status(lambda s: s['connected'] == 0, 'clients did not detach')
+        assert before['busy'] == 1, before
+        second_release.set()
+        assert second_done.wait(5), 'second held response did not finish'
+        wait_status(lambda s: s['connected'] == 0 and s['busy'] == 0,
+                    'service did not finish unattended work')
         rows = run('history', sid)['turns']
         assert [t['status'] for t in rows] == ['cancelled', 'completed']
-        assert rows[1]['output'] == 'second-task'
+        assert [t['output'] for t in rows] == ['first-held-reply', 'second-reply']
         c = terminal('resume')
         c.wait('Resume session', 'Current folder', 'shared-demo', '0 connected')
         c.send('no-such-session')
@@ -138,7 +169,7 @@ def check(home):
         c.send('\x15SHARED')
         c.wait('shared-demo', 'SHARED', absent=('No matches',))
         c.send('\r')
-        c.wait('  second-task\n\n\n  second-task', absent=('Working', '2 turns'))
+        c.wait('  second-task\n\n\n  second-reply', absent=('Working', '2 turns'))
         # Queue input alongside each resize. Each draft must appear without
         # a later key waking the terminal reader.
         for width in range(65, 49, -1):
@@ -147,23 +178,28 @@ def check(home):
             c.process.send_signal(signal.SIGWINCH)
             c.send(f'\x15你好{width}')
             c.wait(f'  你好{width}')
+        gateway.configure('normal', ['third-reply'])
         c.send('\x15你好\r')
-        c.wait('  你好\n\n\n  你好', absent=('Working', 'Running'))
+        c.wait('  你好\n\n\n  third-reply', absent=('Working', 'Running'))
         c.detach()
-        assert len(run('history', sid)['turns']) == 3
+        rows = run('history', sid)['turns']
+        assert len(rows) == 3
+        assert [t['output'] for t in rows] == ['first-held-reply', 'second-reply', 'third-reply']
         run('server', 'stop')
         # Start a service owned by this terminal, then lose it mid-turn.
         # Replace a private copy while it runs, as a rebuild or upgrade can do.
         binary = Path(home) / 'xh'
         shutil.copy2(BINARY, binary)
         d = terminal('resume', sid, binary=binary)
-        d.wait('  你好\n\n\n  你好', '────', absent=('connected',))
+        d.wait('  你好\n\n\n  third-reply', '────', absent=('connected',))
         d.send('\x1b[5~')
         d.wait(version, 'first-task-streaming')
         d.send('\x1b[6~')
-        d.wait('  你好\n\n\n  你好', absent=(version,))
+        d.wait('  你好\n\n\n  third-reply', absent=(version,))
+        interrupted_delta, interrupted_release, interrupted_done = hold(['interrupted-partial'])
         d.send('interrupted-work\r')
-        d.wait('Working', '  interrupted-work\n\n\n  inter')
+        assert interrupted_delta.wait(5), 'gateway did not stream interrupted reply'
+        d.wait('Working', '  interrupted-work\n\n\n  interrupted-partial')
         d.send('private-text')
         d.wait('  private-text')
         replacement = Path(home) / 'next'
@@ -171,11 +207,15 @@ def check(home):
         os.replace(replacement, binary)
         old_pid = run('server', 'status')['pid']
         os.kill(old_pid, signal.SIGKILL)
-        d.wait('  interrupted-work', '! Interrupted', '  private-text', absent=('Working',))
+        interrupted_release.set()
+        assert interrupted_done.wait(5), 'interrupted held response did not finish'
+        d.wait('  interrupted-work', 'interrupted-partial', '! Interrupted', '  private-text',
+               absent=('Working',))
+        gateway.configure('normal', ['recovery-reply'])
         d.send('-kept')
         d.wait('  private-text-kept')
         d.send('\r')
-        d.wait('  private-text-kept\n\n\n  private-text-kept', absent=('Working',))
+        d.wait('  private-text-kept\n\n\n  recovery-reply', absent=('Working',))
         assert run('server', 'status')['pid'] != old_pid
         if sys.platform.startswith('linux'):
             assert not Path(f'/proc/{old_pid}').exists(), 'client did not reap old daemon'
@@ -188,15 +228,20 @@ def check(home):
         picker.check_restored()
         print('PASS: live stream, independent drafts, remote cancel, detach, replay, resize, Unicode and recovery')
     finally:
+        for release in releases:
+            release.set()
         for view in clients:
             view.close()
-        status = run('server', 'status')
-        if status['running']:
-            if status['busy']:
-                # Only the service in this freshly created test profile is ours.
-                os.kill(status['pid'], signal.SIGTERM)
-            else:
-                run('server', 'stop')
+        try:
+            status = run('server', 'status')
+            if status['running']:
+                if status['busy']:
+                    # Only the service in this freshly created test profile is ours.
+                    os.kill(status['pid'], signal.SIGTERM)
+                else:
+                    run('server', 'stop')
+        finally:
+            gateway.close()
 
 
 if __name__ == '__main__':

@@ -98,7 +98,7 @@ impl State {
                     .iter()
                     .filter(|turn| turn.status == Status::Queued)
                     .count(),
-                model: Some(self.model.as_deref().unwrap_or("Simulated")),
+                model: Some(self.model.as_deref().unwrap_or(crate::provider::NO_MODEL)),
                 effort: self.effort.as_deref(),
             };
             let height = max_menu
@@ -378,7 +378,7 @@ impl State {
         let label = if let Some(name) = &self.focus {
             format!("@{} · {AGENT_MODEL}", sanitize_inline(name))
         } else {
-            sanitize_inline(self.model.as_deref().unwrap_or("Simulated"))
+            sanitize_inline(self.model.as_deref().unwrap_or(crate::provider::NO_MODEL))
         };
         let effort = self.display_effort().unwrap_or_default();
         let level_width = if effort.is_empty() {

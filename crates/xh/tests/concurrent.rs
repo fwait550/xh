@@ -1,3 +1,4 @@
+mod support;
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -5,6 +6,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::Barrier;
 use std::thread;
+use support::{Loopback, Reply};
 use tempfile::TempDir;
 
 fn xh(home: &Path, args: &[&str]) -> Output {
@@ -52,9 +54,11 @@ impl Drop for TestHome {
 #[test]
 fn concurrent_new_and_idempotent_ask_share_one_service() {
     const N: usize = 6;
+    let model = Loopback::start([Reply::Complete("known concurrent reply")]);
     let dir = tempfile::tempdir().expect("create XH_HOME");
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod XH_HOME");
     let mut home = TestHome(dir, None);
+    model.configure(home.0.path());
 
     let news = concurrent(home.0.path(), &[&["new", "--json"][..]; N]);
     let mut ids = HashSet::new();
@@ -93,6 +97,22 @@ fn concurrent_new_and_idempotent_ask_share_one_service() {
         assert_eq!(reply["turn"]["prompt"], "hello");
     }
 
+    let completion = json(&xh(
+        home.0.path(),
+        &[
+            "ask",
+            "--session",
+            &session,
+            "--request-id",
+            "duplicate",
+            "--json",
+            "hello",
+        ],
+    ));
+    assert_eq!(completion["turn"]["status"], "completed");
+    assert_eq!(completion["turn"]["output"], "known concurrent reply");
+    assert_eq!(model.request_count(), 1);
+
     let history = || json(&xh(home.0.path(), &["history", "--json", &session]));
     let saved = json(&xh(home.0.path(), &["sessions", "--json"]));
     assert_eq!(saved["sessions"].as_array().unwrap().len(), 1);
@@ -101,6 +121,7 @@ fn concurrent_new_and_idempotent_ask_share_one_service() {
     assert_eq!(first["turns"].as_array().expect("turns").len(), 1);
     assert_eq!(first["turns"][0]["id"], "duplicate");
     assert_eq!(first["turns"][0]["prompt"], "hello");
+    assert_eq!(first["turns"][0]["output"], "known concurrent reply");
 
     let mut conflict = ask.clone();
     *conflict.last_mut().expect("prompt") = "goodbye";

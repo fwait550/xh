@@ -127,10 +127,10 @@ class Gateway:
         with self.lock:
             self.mode = mode
             self.chunks = list(chunks)
-        if mode == 'hold':
-            self.first_delta.clear()
-            self.hold_done.clear()
-            self.release.clear()
+            if mode == 'hold':
+                self.first_delta = threading.Event()
+                self.release = threading.Event()
+                self.hold_done = threading.Event()
 
     def close(self):
         self.release.set()
@@ -195,7 +195,7 @@ def check(home, binary):
         viewer = Terminal(env, 'attach', session, binary=binary)
         try:
             viewer.wait(MODEL, '────')
-            assert b'Simulated' not in viewer.seen, 'first frame used the wrong model label'
+            assert b'No model configured' not in viewer.seen, 'first frame used the wrong model label'
             viewer.send('/status\r')
             viewer.wait('1 connected', MODEL)
             assert not gateway.requests
@@ -337,8 +337,92 @@ def check(home, binary):
             gateway.close()
 
 
+def check_missing_model(home, binary):
+    profile = Path(home)
+    env = dict(HOME=home, XH_HOME=home, TERM='xterm-256color', LANG='C.UTF-8')
+
+    def run(*args):
+        return subprocess.run([binary, *args], env=env, capture_output=True, timeout=6)
+
+    def reject(*args):
+        result = run('ask', *args, 'unsent-private-text')
+        assert result.returncode != 0 and not result.stdout, (args, result.returncode)
+        assert b'unsent-private-text' not in result.stderr
+        if '--json' in args:
+            assert json.loads(result.stderr)['type'] == 'error'
+        assert b'No model' in result.stderr and b'settings.json' in result.stderr
+
+    try:
+        reject()
+        reject('--json', '--detach')
+        assert not (profile / 'sessions.sqlite3').exists()
+        (profile / 'settings.json').write_text('{"padding":0}')
+        sid = json.loads(run('new', '--json').stdout)['session']
+        assert b'No model' in run('server', 'status').stdout
+        reject('--session', sid, '--json')
+        for op in ('submit', 'steer'):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(5)
+                client.connect(str(profile / 'xh.sock'))
+                message = dict(op=op, route=None, session=sid, id=op, prompt='unsent-private-text')
+                client.sendall(json.dumps(message).encode() + b'\n')
+                reply = json.loads(client.makefile('rb').readline())
+                assert reply['type'] == 'error' and 'No model' in reply['message'], reply
+        viewer = Terminal(env, 'attach', sid, binary=binary)
+        try:
+            viewer.wait('No model', '────')
+            viewer.send('keep-my-draft\r')
+            viewer.wait('settings.json', 'keep-my-draft', absent=('Working', 'Queued'))
+            viewer.send('-still-here')
+            viewer.wait('keep-my-draft-still-here')
+            viewer.send('\x1b\r')
+            viewer.wait('settings.json', 'keep-my-draft-still-here', absent=('Working', 'Queued'))
+            from images import png_bytes
+            picture = profile / 'sample.png'
+            picture.write_bytes(png_bytes((12, 34, 56)))
+            viewer.send(f'\x15/image {picture}\r')
+            viewer.wait('[Image #1]', absent=('settings.json',))
+            viewer.send('caption\r')
+            viewer.wait('settings.json', '[Image #1]', 'caption', absent=('Working', 'Queued'))
+            viewer.detach()
+        finally:
+            viewer.close()
+        assert json.loads(run('history', sid, '--json').stdout)['turns'] == []
+        assert json.loads(run('sessions', '--json').stdout)['sessions'] == []
+        # A later configuration must never send an unbound session to a new destination.
+        run('server', 'stop').check_returncode()
+        gateway = Gateway()
+        try:
+            config = {'provider': {'base_url': f'http://127.0.0.1:{gateway.port}/v1', 'model': MODEL}}
+            (profile / 'settings.json').write_text(json.dumps(config))
+            result = run('ask', '--session', sid, 'old session', '--json')
+            assert result.returncode != 0 and b'xh new' in result.stderr
+            assert not gateway.requests
+            gateway.configure(chunks=['answer from configured provider'])
+            fresh = json.loads(run('ask', '--json', 'new question').stdout)
+            assert fresh['turn']['output'] == 'answer from configured provider'
+            assert len(gateway.requests) == 1
+            (profile / 'settings.json').unlink()
+            reject('--session', fresh['session'], '--json')
+            run('server', 'stop').check_returncode()
+            viewer = Terminal(env, 'attach', fresh['session'], binary=binary)
+            try:
+                viewer.wait('answer from configured provider', 'No model configured', absent=(MODEL,))
+                viewer.detach()
+            finally:
+                viewer.close()
+            assert len(gateway.requests) == 1
+        finally:
+            gateway.close()
+        print('PASS: missing model rejects CLI, socket and terminal sends, keeps drafts and history')
+    finally:
+        run('server', 'stop')
+
+
 def main():
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/xh').resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix='xh-unconfigured-') as home:
+        check_missing_model(home, binary)
     with tempfile.TemporaryDirectory(prefix='xh-provider-') as home:
         check(home, binary)
 

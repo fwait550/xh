@@ -1,5 +1,6 @@
 //! Exercise the actual socket protocol, durable state and executable in a
 //! private profile. No test relies on another user's daemon or credentials.
+mod support;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -8,6 +9,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+use support::{Loopback, Reply};
 
 struct Profile(tempfile::TempDir);
 
@@ -110,7 +112,9 @@ fn stop_releases_profile_before_acknowledging_even_with_a_partial_request() {
 
 #[test]
 fn two_subscribers_share_order_and_resume_exactly_after_a_cursor() {
+    let model = Loopback::start([Reply::Complete("known shared reply")]);
     let profile = Profile::new();
+    model.configure(profile.0.path());
     let created = profile.run(&["new", "--title", "shared"]);
     let id = created["session"].as_str().unwrap();
     let mut a = profile.watch(id, None);
@@ -149,17 +153,21 @@ fn two_subscribers_share_order_and_resume_exactly_after_a_cursor() {
     }
     assert_eq!(again.read()["seq"], seq);
     let result = profile.submit(id, "a", prompt);
-    assert_eq!(result["turn"]["output"], prompt);
+    assert_eq!(result["turn"]["output"], "known shared reply");
     let history = profile.run(&["history", id]);
     assert_eq!(history["turns"].as_array().unwrap().len(), 1);
     assert_eq!(history["turns"][0]["status"], "completed");
+    assert_eq!(history["turns"][0]["output"], "known shared reply");
+    assert_eq!(model.request_count(), 1);
     drop(again);
     drop(a);
 }
 
 #[test]
 fn a_failed_start_keeps_the_queue_busy_and_recovers_without_a_viewer() {
+    let model = Loopback::start([Reply::Complete("known recovered reply")]);
     let profile = Profile::new();
+    model.configure(profile.0.path());
     let created = profile.run(&["new"]);
     let id = created["session"].as_str().unwrap();
     let db = rusqlite::Connection::open(profile.0.path().join("sessions.sqlite3")).unwrap();
@@ -190,12 +198,18 @@ fn a_failed_start_keeps_the_queue_busy_and_recovers_without_a_viewer() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let history = profile.run(&["history", id]);
-    assert_eq!(history["turns"][0]["output"], "unattended");
+    assert_eq!(history["turns"][0]["output"], "known recovered reply");
+    assert_eq!(model.request_count(), 1);
 }
 
 #[test]
 fn failed_delta_is_interrupted_without_stranding_other_work() {
+    let model = Loopback::start([
+        Reply::Complete("discarded known reply"),
+        Reply::Complete("known safe reply"),
+    ]);
     let profile = Profile::new();
+    model.configure(profile.0.path());
     let created = profile.run(&["new"]);
     let id = created["session"].as_str().unwrap();
     // A trigger in this disposable database fails exactly the first job's output.
@@ -227,12 +241,18 @@ fn failed_delta_is_interrupted_without_stranding_other_work() {
         done[0]["error"]
     );
     assert_eq!(history["turns"][0]["output"], "");
-    assert_eq!(history["turns"][1]["output"], "safe queue");
+    assert_eq!(history["turns"][1]["output"], "known safe reply");
+    assert_eq!(model.request_count(), 2);
 }
 
 #[test]
 fn crash_preserves_partial_output_and_restarts_only_the_queue() {
+    let model = Loopback::start([
+        Reply::Partial("known partial reply"),
+        Reply::Complete("known queued reply"),
+    ]);
     let profile = Profile::new();
+    model.configure(profile.0.path());
     let mut child = profile
         .command()
         .args(["server", "start", "--foreground"])
@@ -256,6 +276,7 @@ fn crash_preserves_partial_output_and_restarts_only_the_queue() {
             break event;
         }
     };
+    assert_eq!(partial["text"], "known partial reply");
     assert!(
         !profile
             .command()
@@ -296,17 +317,20 @@ fn crash_preserves_partial_output_and_restarts_only_the_queue() {
     let history = profile.run(&["history", id]);
     let rows = history["turns"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
-    assert!(
-        rows[0]["output"]
-            .as_str()
-            .unwrap()
-            .starts_with(partial["text"].as_str().unwrap())
-    );
-    assert_eq!(rows[1]["output"], "durable queue");
+    assert_eq!(rows[0]["output"], "known partial reply");
+    assert_eq!(rows[1]["output"], "known queued reply");
+    assert_eq!(model.request_count(), 2);
     assert_eq!(
         profile.submit(id, "a", "important unfinished work")["turn"]["status"],
         "interrupted"
     );
     assert_eq!(profile.run(&["server", "stop"])["running"], false);
-    assert_eq!(resumed.read()["type"], "closing");
+    loop {
+        let frame = resumed.read();
+        match frame["type"].as_str().unwrap() {
+            "ready" | "presence" => continue,
+            "closing" => break,
+            other => panic!("unexpected frame {other}: {frame}"),
+        }
+    }
 }

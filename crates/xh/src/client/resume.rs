@@ -29,7 +29,7 @@ impl Attached {
         let start = NewSession {
             session: session.clone(),
             title: crate::protocol::DEFAULT_TITLE.into(),
-            route: crate::provider::expected_route(&profile.dir)?,
+            route: crate::provider::session_settings(&profile.dir)?.0,
             workspace,
             directory,
             choice: current.choice.clone(),

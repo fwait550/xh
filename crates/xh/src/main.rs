@@ -8,6 +8,9 @@ mod raster;
 mod server;
 mod session;
 mod store;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 mod theme;
 mod tools;
 mod transport;
@@ -31,7 +34,7 @@ use uuid::Uuid;
     name = "xh",
     version,
     about = "X Harness — shared terminal sessions",
-    after_help = "Run xh in a terminal to begin a new session. Configure an OpenAI-compatible model in ~/.xh/settings.json. Without this file xh echoes input locally.\nSet XH_HOME to an absolute private directory to isolate another profile."
+    after_help = "Run xh in a terminal to begin a new session. Configure a provider in ~/.xh/settings.json to send messages. You can browse history without a model.\nSet XH_HOME to an absolute private directory to isolate another profile."
 )]
 struct Cli {
     /// Print JSON. Watch commands emit one JSON object per line.
@@ -329,6 +332,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                         },
                         cli.tools,
                     )?;
+                    start.route.as_ref().context(provider::CONFIGURE_MODEL)?;
                     client::create(&profile, start).await?
                 }
             };
@@ -399,7 +403,7 @@ fn print_reply(reply: &Reply, json: bool) -> Result<()> {
             } => writeln!(
                 out,
                 "running · pid {pid} · {connected} connected · {busy} busy · {}",
-                safe_text(model.as_deref().unwrap_or("Simulated"))
+                safe_text(model.as_deref().unwrap_or(provider::NO_MODEL))
             )?,
             Reply::Server { .. } => writeln!(out, "stopped")?,
             Reply::Created { session } => writeln!(out, "{session}")?,

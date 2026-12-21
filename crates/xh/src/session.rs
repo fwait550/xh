@@ -329,7 +329,7 @@ impl Actor {
         Ok(draft)
     }
     async fn select(&mut self, choice: Choice) -> Result<()> {
-        self.provider.check(self.route.as_ref())?;
+        self.provider.bound(self.route.as_ref())?;
         self.provider.validate_choice(&choice)?;
         if self.state.choice.as_ref() != Some(&choice) {
             self.publish(Change::Selected { choice }).await?;
@@ -338,6 +338,7 @@ impl Actor {
     }
 
     async fn submit(&mut self, id: String, prompt: String, images: Vec<ImageData>) -> Result<Turn> {
+        self.provider.bound(self.route.as_ref())?;
         let prompt = validate_prompt_with_images(&prompt, images.len())?;
         let decoded = images
             .iter()
@@ -361,10 +362,6 @@ impl Actor {
             }
             return Ok(existing);
         }
-        ensure!(
-            self.provider.route() == self.route.as_ref(),
-            "session belongs to another provider, restore its settings or use 'xh new'"
-        );
         if let Some(workspace) = &self.workspace {
             workspace.verify()?;
         }
@@ -394,6 +391,7 @@ impl Actor {
         id: String,
         prompt: String,
     ) -> Result<()> {
+        self.provider.bound(self.route.as_ref())?;
         if self.store.guided(&self.state.id, &id, &prompt).await? {
             return Ok(());
         }
@@ -405,7 +403,7 @@ impl Actor {
             return Ok(());
         }
         let direct = |s: &str| matches!(s.split_whitespace().next(), Some("/agent" | "/skill"));
-        let stream = active.filter(|_| self.route.is_some() && !direct(&prompt));
+        let stream = active.filter(|_| !direct(&prompt));
         if let (Some(current), Some(st)) = (self.state.running(), stream.as_ref()) {
             ensure!(
                 current.guidance.len() + st.pending.len() < 64
@@ -539,17 +537,9 @@ impl Actor {
 
     async fn start_compaction(&mut self, automatic: bool) -> Result<bool> {
         ensure!(self.job.is_none(), "Compaction already running");
-        ensure!(
-            self.provider.route() == self.route.as_ref(),
-            "session belongs to another provider, restore its settings or use 'xh new'"
-        );
-        ensure!(
-            self.provider.route().is_some(),
-            "No model configured for compaction"
-        );
-        if let Some(choice) = &self.state.choice {
-            self.provider.validate_choice(choice)?;
-        }
+        let target = self
+            .provider
+            .target(self.route.as_ref(), self.state.choice.as_ref())?;
         if automatic {
             // Queued turns wait behind an automatic compaction; only a running
             // turn prevents evaluating usage after the previous completion.
@@ -592,12 +582,7 @@ impl Actor {
             }
         };
         let model = self.active_model().to_owned();
-        let stream = self.provider.start_compaction(
-            self.route.as_ref(),
-            self.state.choice.as_ref(),
-            plan.previous_summary,
-            plan.chunks,
-        );
+        let stream = target.start_compaction(plan.previous_summary, plan.chunks);
         let id = self.next_job;
         self.next_job = self.next_job.wrapping_add(1).max(1);
         self.job = Some(CompactionJob {
@@ -854,10 +839,19 @@ impl Actor {
                 // Only send a request after its start is durable. A replacement
                 // actor interrupts running work instead of reissuing the POST.
                 // Main-model context comes from the active branch, not the UI page.
+                let target = match self
+                    .provider
+                    .target(self.route.as_ref(), self.state.turns[index].choice.as_ref())
+                {
+                    Ok(target) => target,
+                    Err(error) => {
+                        self.interrupt(id, &error.to_string()).await?;
+                        continue;
+                    }
+                };
                 let model_context = self.store.model_context(&self.state.id, &id, false).await?;
                 active = Some(
-                    self.provider.start(
-                        self.route.as_ref(),
+                    target.start(
                         self.workspace.clone(),
                         self.roster.clone(),
                         crate::provider::History {
@@ -984,23 +978,33 @@ impl Actor {
 mod tests {
     use super::*;
     use crate::protocol::{Change, Status};
+    use crate::support::{Loopback, Reply};
     use std::time::Duration;
 
-    async fn setup(id: &str) -> (tempfile::TempDir, Store, Session) {
+    async fn setup<const N: usize>(
+        id: &str,
+        script: [Reply; N],
+    ) -> (tempfile::TempDir, Store, Session, Loopback) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("sessions.sqlite3"))
             .await
             .unwrap();
-        store.create(id, "test", None, None, None).await.unwrap();
-        let session = Session::start(store.clone(), id.to_owned(), Provider::default())
+        let model = Loopback::start(script);
+        model.configure(dir.path());
+        let provider = Provider::load(dir.path(), false).unwrap();
+        store
+            .create(id, "test", provider.route(), None, None)
             .await
             .unwrap();
-        (dir, store, session)
+        let session = Session::start(store.clone(), id.to_owned(), provider)
+            .await
+            .unwrap();
+        (dir, store, session, model)
     }
 
     #[tokio::test]
-    async fn streams_prompt_echo_persisted_before_broadcast() {
-        let (_dir, store, session) = setup("s1").await;
+    async fn streams_model_reply_persisted_before_broadcast() {
+        let (_dir, store, session, model) = setup("s1", [Reply::Complete("你好，终端")]).await;
         let mut sub = session.subscribe(None, false).await.unwrap();
         assert!(sub.snapshot.is_some());
         assert!(sub.replay.is_empty());
@@ -1026,8 +1030,7 @@ mod tests {
                         unreachable!()
                     }
                     Change::Queued { .. } => {}
-                    Change::Usage { .. } => panic!("simulator has no usage"),
-                    Change::Tool { .. } => panic!("the simulator should never use tools"),
+                    Change::Usage { .. } | Change::Tool { .. } => unreachable!(),
                     Change::Started { id } => assert_eq!(id, "a"),
                     Change::Delta { id, text } => {
                         assert_eq!(id, "a");
@@ -1044,17 +1047,18 @@ mod tests {
         })
         .await;
         assert!(finished.is_ok(), "stream did not finish in time");
-        assert_eq!(output, "你好，世界");
+        assert_eq!(output, "你好，终端");
+        assert_eq!(model.request_count(), 1);
 
         let saved = store.turn("s1", "a").await.unwrap().unwrap();
         assert_eq!(saved.status, Status::Completed);
-        assert_eq!(saved.output, "你好，世界");
+        assert_eq!(saved.output, output);
         session.shutdown().await;
     }
 
     #[tokio::test]
     async fn submit_is_idempotent_and_queue_is_bounded() {
-        let (_dir, _store, session) = setup("s2").await;
+        let (_dir, _store, session, _model) = setup("s2", []).await;
         let first = session.submit("t0".into(), "one".into()).await.unwrap();
         let again = session.submit("t0".into(), "one".into()).await.unwrap();
         assert_eq!(first.id, again.id);
@@ -1083,7 +1087,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_only_affects_named_turn() {
-        let (_dir, store, session) = setup("s3").await;
+        let (_dir, store, session, _model) = setup("s3", []).await;
         session.submit("a".into(), "first".into()).await.unwrap();
         let cancelled = session.cancel("a".into()).await.unwrap();
         assert_eq!(cancelled.status, Status::Cancelled);
@@ -1101,7 +1105,14 @@ mod tests {
 
     #[tokio::test]
     async fn image_turns_clear_pending_and_reject_oversize() {
-        let (_dir, store, session) = setup("img").await;
+        let (_dir, store, session, model) = setup(
+            "img",
+            [
+                Reply::Complete("image received"),
+                Reply::Complete("text received"),
+            ],
+        )
+        .await;
         let image = ImageData::from_bytes(&crate::raster::test_png()).unwrap();
         let mut sub = session.subscribe(None, false).await.unwrap();
         let turn = session
@@ -1131,7 +1142,7 @@ mod tests {
         assert_eq!(store.turn_image_count("img", "a").await.unwrap(), 0);
         assert_eq!(
             store.turn("img", "a").await.unwrap().unwrap().output,
-            "[Image #1] look"
+            "image received"
         );
 
         // Literal placeholder-looking text must still run without an image payload.
@@ -1160,8 +1171,9 @@ mod tests {
         assert!(finished.is_ok());
         assert_eq!(
             store.turn("img", "lit").await.unwrap().unwrap().output,
-            "[Image #1] literal"
+            "text received"
         );
+        assert_eq!(model.request_count(), 2);
 
         let mut big = ImageData::from_bytes(&crate::raster::test_png()).unwrap();
         big.data = "A".repeat(crate::raster::MAX_ENCODED_BYTES + 4);
@@ -1172,6 +1184,55 @@ mod tests {
         assert!(err.to_string().contains("5 MiB"));
         assert!(store.turn("img", "big").await.unwrap().is_none());
         session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unconfigured_session_rejects_new_work_and_interrupts_a_saved_queue() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("sessions.sqlite3")).await?;
+        store.create("old", "test", None, None, None).await?;
+        store
+            .append(
+                "old",
+                &Event {
+                    seq: 1,
+                    change: Change::Queued {
+                        id: "queued".into(),
+                        prompt: "old prompt".into(),
+                    },
+                },
+            )
+            .await?;
+        let session = Session::start(store.clone(), "old".into(), Provider::default()).await?;
+        let mut sub = session.subscribe(None, false).await?;
+        let mut snapshot = sub.snapshot.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !snapshot.turns[0].status.is_finished() {
+                snapshot.apply(&sub.events.recv().await.unwrap()).unwrap();
+            }
+        })
+        .await?;
+        let saved = store.turn("old", "queued").await?.unwrap();
+        assert_eq!(saved.status, Status::Interrupted);
+        assert_eq!(saved.prompt, "old prompt");
+        assert!(saved.output.is_empty());
+        assert_eq!(
+            saved.error.as_deref(),
+            Some(crate::provider::CONFIGURE_MODEL)
+        );
+        assert!(!session.is_busy());
+        let image = ImageData::from_bytes(&crate::raster::test_png())?;
+        let error = session
+            .submit_images("photo".into(), "".into(), vec![image])
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::provider::CONFIGURE_MODEL);
+        assert!(store.turn("old", "photo").await?.is_none());
+        assert!(store.pending_images("old", "photo").await?.is_empty());
+        assert!(session.compact().await.is_err());
+        assert_eq!(store.load("old").await?, snapshot);
+        session.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1232,7 +1293,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_replays_or_falls_back_to_snapshot() {
-        let (_dir, _store, session) = setup("s4").await;
+        let (_dir, _store, session, _model) = setup("s4", []).await;
         let full = session.subscribe(None, false).await.unwrap();
         assert_eq!(full.snapshot.unwrap().id, "s4");
         assert!(full.replay.is_empty());
@@ -1250,7 +1311,7 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_reader_does_not_block_publication_and_recovers_from_disk() {
-        let (_dir, store, session) = setup("slow").await;
+        let (_dir, store, session, _model) = setup("slow", []).await;
         let mut stalled = session.subscribe(None, false).await.unwrap();
         let mut live = session.subscribe(None, false).await.unwrap();
         let mut view = live.snapshot.take().unwrap();
@@ -1295,7 +1356,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_finishes_pending_writes_and_rejects_new_work() {
-        let (_dir, store, session) = setup("s5").await;
+        let (_dir, store, session, _model) = setup("s5", []).await;
         session.submit("a".into(), "keep me".into()).await.unwrap();
         assert!(session.is_busy());
         session.shutdown().await;

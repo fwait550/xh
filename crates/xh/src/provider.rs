@@ -188,8 +188,12 @@ pub(crate) fn mcp_servers(dir: &Path) -> Result<crate::tools::mcp::Servers> {
     Ok(settings(dir)?.map(|s| s.mcp_servers).unwrap_or_default())
 }
 
-pub(crate) fn expected_route(dir: &Path) -> Result<Option<Route>> {
-    Ok(session_settings(dir)?.0)
+pub(crate) const NO_MODEL: &str = "No model configured";
+pub(crate) const CONFIGURE_MODEL: &str =
+    "No model configured. Set provider in settings.json before sending a message.";
+
+pub(crate) fn configured_route(dir: &Path) -> Result<Route> {
+    session_settings(dir)?.0.context(CONFIGURE_MODEL)
 }
 
 // Never copy the shell environment wholesale or use a configured name as
@@ -251,7 +255,7 @@ pub(crate) fn configure_child(dir: &Path, cmd: &mut Command) -> Result<()> {
 }
 
 #[derive(Clone)]
-struct Remote {
+pub(crate) struct Remote {
     auto_compact: bool,
     profile: std::path::PathBuf,
     client: Client,
@@ -363,11 +367,37 @@ impl Provider {
         Ok(())
     }
 
+    /// Session creation and history browsing may run without a model. A send
+    /// must always have a destination, including queued work from a prior run.
+    pub fn bound(&self, saved: Option<&Route>) -> Result<&Arc<Remote>> {
+        let remote = self.0.as_ref().context(CONFIGURE_MODEL)?;
+        let saved = saved
+            .context("This session has no model. Use /new or 'xh new' to start a new session.")?;
+        ensure!(
+            saved == &remote.route,
+            "session belongs to another provider, restore its settings or use 'xh new'"
+        );
+        Ok(remote)
+    }
+
+    pub fn target(&self, saved: Option<&Route>, choice: Option<&Choice>) -> Result<Arc<Remote>> {
+        let remote = self.bound(saved)?;
+        let Some(choice) = choice else {
+            return Ok(Arc::clone(remote));
+        };
+        self.validate_choice(choice)?;
+        let mut selected = (**remote).clone();
+        selected.route.model.clone_from(&choice.model);
+        selected.effort.clone_from(&choice.effort);
+        Ok(Arc::new(selected))
+    }
+}
+
+impl Remote {
     /// Snapshot the context at the start of execution, after the previous
     /// turn has committed and before any future queued prompts are eligible.
     pub fn start(
-        &self,
-        saved: Option<&Route>,
+        self: Arc<Self>,
         workspace: Option<Workspace>,
         roster: crate::store::roster::Roster,
         history: History<'_>,
@@ -376,54 +406,17 @@ impl Provider {
         let id = current.turn.id.clone();
         let (tx, rx) = mpsc::channel(8);
         let (wake, updates) = tokio::sync::watch::channel(false);
-        let task = if saved != self.route() {
-            tokio::spawn(async move {
-                let _ = tx
-                    .send(Output::Finished(Err(
-                        "Session provider changed. Restore its settings or start a new session"
-                            .into(),
-                    )))
-                    .await;
-            })
-        } else if let Some(remote) = self.0.clone() {
-            let input = agent::messages(
-                history.previous,
-                current.turn,
-                history.details,
-                history.summary,
-                &current.images,
-            );
-            let selected = current
-                .turn
-                .choice
-                .as_ref()
-                .map(|choice| {
-                    self.validate_choice(choice)?;
-                    let mut selected = (*remote).clone();
-                    selected.route.model.clone_from(&choice.model);
-                    selected.effort.clone_from(&choice.effort);
-                    Ok::<_, anyhow::Error>(Arc::new(selected))
-                })
-                .transpose();
-            tokio::spawn(async move {
-                let result = match selected {
-                    Ok(choice) => {
-                        choice
-                            .unwrap_or(remote)
-                            .complete(input, workspace, roster, &tx, updates)
-                            .await
-                    }
-                    Err(error) => Err(error.to_string()),
-                };
-                let _ = tx.send(Output::Finished(result)).await;
-            })
-        } else {
-            let prompt = current.turn.prompt.clone();
-            tokio::spawn(async move {
-                simulate(&prompt, &tx).await;
-                let _ = tx.send(Output::Finished(Ok(()))).await;
-            })
-        };
+        let input = agent::messages(
+            history.previous,
+            current.turn,
+            history.details,
+            history.summary,
+            &current.images,
+        );
+        let task = tokio::spawn(async move {
+            let result = self.complete(input, workspace, roster, &tx, updates).await;
+            let _ = tx.send(Output::Finished(result)).await;
+        });
         Stream {
             id,
             rx,
@@ -495,25 +488,6 @@ impl Drop for Stream {
         // Cancel the HTTP read even when the upstream has stopped sending.
         self.task.abort();
     }
-}
-
-async fn simulate(prompt: &str, tx: &mpsc::Sender<Output>) {
-    let mut rest = prompt;
-    let size = rest.len().div_ceil(12);
-    let mut chunks = Vec::with_capacity(12);
-    while !rest.is_empty() {
-        let (head, tail) = rest.split_at(rest.ceil_char_boundary(size));
-        chunks.push(head);
-        rest = tail;
-    }
-    let step = Duration::from_millis(1200) / (chunks.len() as u32 + 1);
-    for text in chunks {
-        tokio::time::sleep(step).await;
-        if tx.send(Output::Text(text.to_owned())).await.is_err() {
-            break;
-        }
-    }
-    tokio::time::sleep(step).await;
 }
 
 #[cfg(test)]

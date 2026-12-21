@@ -1529,7 +1529,7 @@ mod tests {
         state.scroll_up(usize::MAX);
         let top = state.frame(&history, 1, "", 80, 12);
         assert_eq!(top.lines[0].text.trim(), version);
-        assert!(text.contains("Simulated"));
+        assert!(text.contains("No model configured"));
         assert!(!text.contains("Type a message"));
         assert!(
             frame.lines[frame.cursor.unwrap().1 as usize]
@@ -1587,7 +1587,7 @@ mod tests {
         let joined = frame.text();
         assert!(!joined.contains("sess-42"));
         assert!(!joined.contains("connected"));
-        assert!(joined.contains("Simulated"));
+        assert!(joined.contains("No model configured"));
         assert!(!joined.contains("demo"));
         assert!(!joined.contains("3 turns"));
         assert!(joined.contains("Working · 1 queued"));
@@ -1609,19 +1609,19 @@ mod tests {
     }
 
     #[test]
-    fn simulated_mode_is_independent_of_title() {
-        let sim = Snapshot {
+    fn unconfigured_model_is_independent_of_title() {
+        let unconfigured = Snapshot {
             choice: None,
-            id: "sim-1".to_string(),
-            title: "模拟模式".to_string(),
+            id: "no-model".to_string(),
+            title: "历史会话".to_string(),
             seq: 0,
             turns: Vec::new(),
         };
         let mut state = State::default();
-        let frame = state.frame(&sim, 0, "", 80, 6);
+        let frame = state.frame(&unconfigured, 0, "", 80, 6);
         let joined = frame.text();
-        assert!(joined.contains("Simulated"));
-        assert!(!joined.contains("模拟模式"));
+        assert!(joined.contains("No model configured"));
+        assert!(!joined.contains("历史会话"));
 
         let live = Snapshot {
             choice: None,
@@ -1631,7 +1631,7 @@ mod tests {
             turns: Vec::new(),
         };
         let frame = state.frame(&live, 0, "", 80, 6);
-        assert!(frame.text().contains("Simulated"));
+        assert!(frame.text().contains("No model configured"));
     }
 
     #[test]

@@ -28,7 +28,7 @@ pub(crate) async fn create(profile: &Profile, start: NewSession) -> Result<Strin
 }
 
 async fn select_model(profile: &Profile, session: &str, choice: Choice) -> Result<Choice> {
-    let route = crate::provider::expected_route(&profile.dir)?.context("No model configured")?;
+    let route = crate::provider::configured_route(&profile.dir)?;
     let request = Request::Select {
         session: session.to_owned(),
         route,
@@ -57,7 +57,7 @@ async fn submit_images(
     images: Vec<ImageData>,
 ) -> Result<Turn> {
     let request = Request::Submit {
-        route: crate::provider::expected_route(&profile.dir)?,
+        route: Some(crate::provider::configured_route(&profile.dir)?),
         session: session.into(),
         id: id.into(),
         prompt,
@@ -593,7 +593,7 @@ async fn conversation(
                             session: session.clone(),
                             id: id.clone(),
                             prompt: prompt.clone(),
-                            route: crate::provider::expected_route(&profile.dir)?,
+                            route: Some(crate::provider::configured_route(&profile.dir)?),
                         };
                         let ack = rpc(profile, req, true).await?;
                         ensure!(

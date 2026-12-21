@@ -1,7 +1,7 @@
 //! Dedicated summarization requests. They use the session's current model and
 //! reasoning level, never pass tools, never write to the transcript, and roll
 //! a summary through bounded transcript parts when history exceeds 128 KiB.
-use super::{Provider, Remote, chat::Destination};
+use super::{Remote, chat::Destination};
 use crate::compaction::{MAX_SUMMARY_BYTES, chunk_messages, trim_summary};
 use std::sync::Arc;
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -39,52 +39,17 @@ impl Drop for CompactStream {
     }
 }
 
-impl Provider {
+impl Remote {
     pub(crate) fn start_compaction(
-        &self,
-        saved: Option<&crate::protocol::Route>,
-        choice: Option<&crate::protocol::Choice>,
+        self: Arc<Self>,
         previous: Option<String>,
         chunks: Vec<String>,
     ) -> CompactStream {
         let (tx, rx) = mpsc::channel(8);
-        let task = if saved != self.route() {
-            tokio::spawn(async move {
-                let _ = tx
-                    .send(CompactOutput::Finished(Err(
-                        "Session provider changed. Restore its settings or start a new session"
-                            .into(),
-                    )))
-                    .await;
-            })
-        } else if let Some(remote) = self.0.clone() {
-            let selected = choice
-                .map(|choice| {
-                    self.validate_choice(choice)?;
-                    let mut selected = (*remote).clone();
-                    selected.route.model.clone_from(&choice.model);
-                    selected.effort.clone_from(&choice.effort);
-                    Ok::<_, anyhow::Error>(Arc::new(selected))
-                })
-                .transpose();
-            tokio::spawn(async move {
-                let result = match selected {
-                    Ok(target) => {
-                        summarize_chunks(target.unwrap_or(remote), previous, &chunks, &tx).await
-                    }
-                    Err(error) => Err(error.to_string()),
-                };
-                let _ = tx.send(CompactOutput::Finished(result)).await;
-            })
-        } else {
-            tokio::spawn(async move {
-                let _ = tx
-                    .send(CompactOutput::Finished(Err(
-                        "No model configured for compaction".into(),
-                    )))
-                    .await;
-            })
-        };
+        let task = tokio::spawn(async move {
+            let result = summarize_chunks(self, previous, &chunks, &tx).await;
+            let _ = tx.send(CompactOutput::Finished(result)).await;
+        });
         CompactStream { rx, task }
     }
 }
