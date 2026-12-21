@@ -279,8 +279,40 @@ def historical_write(h):
     print('PASS: old sessions keep historical write name while new calls require edit')
 
 
+def absolute_reads(h):
+    root = h.root.resolve()
+    outside = root.parent / 'outside'
+    outside.mkdir()
+    (root / 'in.txt').write_text('inside-absolute')
+    keep = outside / 'out.txt'
+    keep.write_text('outside-absolute')
+    (outside / '.env').write_text('OUTSIDE_SECRET=hidden')
+    (outside / 'out.png').write_bytes(png_bytes())
+    uri = 'data:image/png;base64,' + base64.b64encode(png_bytes()).decode()
+    paths = (root / 'in.txt', keep, outside, outside / 'out.png', outside / '.env',
+             h.profile.resolve() / 'settings.json')
+    calls = [('read', {'path': str(path)}) for path in paths]
+    calls.append(('edit', {'path': str(keep), 'content': 'overwritten'}))
+    for mode, prompt in [('read', 'inspect'), ('edit', 'inspect'), ('full', 'inspect'),
+                         ('read', '/agent scout collect')]:
+        h.script = [calls, 'done']
+        reply = h.run('ask', '--tools', mode, prompt)
+        first, last = h.requests[-2:]
+        assert reply['turn']['output'] == 'done'
+        if prompt.startswith('/agent'):
+            assert names(first) == {'read'}
+        res = results(last)
+        assert 'inside-absolute' in res[0] and 'outside-absolute' in res[1], res
+        assert 'out.txt' in res[2] and '.env' not in res[2], res
+        check_image_request(last, uri)
+        assert len(res) == len(calls) and all(r.startswith('Tool error') for r in res[4:]), res
+        assert 'OUTSIDE_SECRET' not in json.dumps(last) and keep.read_text() == 'outside-absolute'
+    print('PASS: absolute reads across modes and workers, protected paths and relative-only edits')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-files-') as tmp, Harness(tmp) as harness:
         check(harness)
         settings_write(harness)
         historical_write(harness)
+        absolute_reads(harness)

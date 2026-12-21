@@ -1,4 +1,4 @@
-//! Resolve each workspace component against a directory descriptor without following links.
+//! Resolve paths from open directory descriptors without following links.
 use super::function;
 use crate::{detail::Preview, protocol::Workspace};
 use anyhow::{Context, Result, bail, ensure};
@@ -33,7 +33,7 @@ pub(crate) enum Output {
 }
 
 pub(super) fn definitions(can_edit: bool, delegate: bool, mail: bool, skills: bool) -> Vec<Value> {
-    let path = json!({"type":"string","description":"Workspace-relative path"});
+    let path = json!({"type":"string","description":"Absolute path or path relative to the session directory. Use an absolute path outside the project, without .. or symlinks."});
     let mut properties = json!({"path":path,"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}});
     let mut description = String::from(
         "Read a file, an image (PNG/JPEG/GIF/WebP), or a directory listing with path. Use . for the project root. Lines start at 1. Up to 200 per call.",
@@ -70,7 +70,7 @@ pub(super) fn definitions(can_edit: bool, delegate: bool, mail: bool, skills: bo
         tools.push(function(
             "edit",
             "Create or replace a UTF-8 file, creating missing parent directories.",
-            json!({"path":path,"content":{"type":"string"}}),
+            json!({"path":{"type":"string","description":"Relative path inside the session directory"},"content":{"type":"string"}}),
             &["path", "content"],
         ));
     }
@@ -118,19 +118,28 @@ fn allowed(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-fn components(path: &str) -> Result<Vec<&str>> {
+fn components(path: &str, absolute_read: bool) -> Result<Vec<&str>> {
     ensure!(!path.is_empty() && path.len() <= 4096, "invalid path");
     let mut parts = Vec::new();
     for piece in Path::new(path).components() {
         match piece {
             Component::CurDir => (),
+            Component::RootDir if absolute_read => (),
             Component::Normal(name) => {
                 let name = name.to_str().context("invalid path")?;
                 ensure!(allowed(name), "protected path");
                 parts.push(name);
             }
-            _ => bail!("use a relative path inside the workspace"),
+            Component::ParentDir => bail!("parent components (..) are not supported"),
+            _ => bail!("use a relative path inside the workspace for edits"),
         }
+    }
+    // Virtual files can look regular and expose live process data.
+    if absolute_read {
+        ensure!(
+            !matches!(parts.first(), Some(&"proc" | &"sys" | &"dev")),
+            "protected path"
+        );
     }
     ensure!(parts.len() <= 64, "path too deep");
     Ok(parts)
@@ -344,16 +353,35 @@ impl Drop for EditLock<'_> {
     }
 }
 
-pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output> {
+pub(super) fn execute(
+    ws: &Workspace,
+    profile: Option<(u64, u64)>,
+    name: &str,
+    args: Value,
+) -> Result<Output> {
     let request: Request = serde_json::from_value(json!({"name":name,"args":args}))
         .context("invalid file tool arguments")?;
     let path = match &request {
         Request::Read { path, .. } | Request::Edit { path, .. } => path.as_str(),
     };
-    let mut parts = components(path)?;
-    let leaf = parts.pop();
     let edit_mode = matches!(request, Request::Edit { .. });
+    let absolute_read = !edit_mode && Path::new(path).is_absolute();
+    let mut parts = components(path, absolute_read)?;
+    let leaf = parts.pop();
     let mut dir = ws.open_root()?;
+    if absolute_read {
+        dir = File::open("/")?;
+    }
+    // A custom XH_HOME need not be named .xh. Check the opened directory,
+    // including the final component of a directory listing.
+    let check_profile = |file: &File| -> Result<()> {
+        if let Some(id) = profile {
+            let meta = file.metadata()?;
+            ensure!((meta.dev(), meta.ino()) != id, "protected path");
+        }
+        Ok(())
+    };
+    check_profile(&dir)?;
     for part in &parts {
         if edit_mode {
             match fs::mkdirat(&dir, *part, Mode::from_raw_mode(0o755)) {
@@ -362,6 +390,7 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output>
             }
         }
         dir = open(&dir, part, true)?;
+        check_profile(&dir)?;
     }
 
     match &request {
@@ -405,6 +434,9 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output>
                 None => dir,
             };
             let directory = file.metadata()?.is_dir();
+            if directory {
+                check_profile(&file)?;
+            }
             read(&file, directory, start, end)
         }
     }
@@ -432,7 +464,7 @@ mod tests {
     }
 
     fn run(ws: &Workspace, name: &str, args: Value) -> Result<Output> {
-        execute(ws, name, args)
+        execute(ws, None, name, args)
     }
 
     fn no_temp(dir: &Path) -> Result<bool> {
@@ -549,9 +581,14 @@ mod tests {
         symlink(tmp.path(), root.join("escape"))?;
         symlink(root.join("dir/note"), root.join("note_link"))?;
         std::fs::hard_link(root.join(".env"), root.join("link"))?;
+        assert!(components("/", true)?.is_empty());
+        assert!(run(&ws, "edit", json!({"path":"/", "content":"bad"})).is_err());
         for path in [
             "..",
-            "/",
+            "/../",
+            "/proc",
+            "/sys",
+            "/dev",
             "escape/note",
             ".env",
             ".git/config",
@@ -567,6 +604,43 @@ mod tests {
             "1\tdir/\n2\tmany\n"
         );
         assert!(!tmp.path().join("note").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn absolute_reads_keep_path_guards_and_never_authorize_edits() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Full)?;
+        let parent = ws.root.parent().unwrap();
+        let file = parent.join("note");
+        std::fs::write(&file, "first\nsecond")?;
+        assert_eq!(
+            text(run(&ws, "read", json!({"path":file, "start_line":2}))?),
+            "2\tsecond\n"
+        );
+        for target in [&file, &ws.root.join("new")] {
+            assert!(run(&ws, "edit", json!({"path":target,"content":"bad"})).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&file)?, "first\nsecond");
+        assert!(!ws.root.join("new").exists());
+        symlink(&file, parent.join("alias"))?;
+        symlink(parent, parent.join("linked"))?;
+        std::fs::write(parent.join(".env.local"), "hidden")?;
+        std::fs::create_dir(parent.join(".ssh"))?;
+        std::fs::write(parent.join(".ssh/config"), "hidden")?;
+        for name in [
+            "alias",
+            "linked/note",
+            ".env.local",
+            ".ssh/config",
+            "work/../note",
+        ] {
+            assert!(
+                run(&ws, "read", json!({"path":parent.join(name)})).is_err(),
+                "{name}"
+            );
+        }
+        std::fs::hard_link(&file, parent.join("other"))?;
+        assert!(run(&ws, "read", json!({"path":file})).is_err());
         Ok(())
     }
 
