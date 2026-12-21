@@ -150,7 +150,7 @@ def check(home):
         second_delta, second_release, second_done = hold(['second-reply'])
         b.send('\x15second-task\x1b\r')
         a.wait('  second-task', '○ Queued', '1 queued')
-        b.send('\x03')
+        b.send('\x1b')
         assert second_delta.wait(5), 'gateway did not stream queued second reply'
         first_release.set()
         assert first_done.wait(5), 'first held response did not finish'

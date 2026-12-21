@@ -305,10 +305,10 @@ def test_manual_progress_cancel_failure(h):
         a.send('/compact\r')
         gw.wait_compactions(1)
         for view in (a, b):
-            view.wait('Compacting', 'Summarizing', '20%', 'Ctrl+C to cancel')
+            view.wait('Compacting', 'Summarizing', '20%', 'Esc to cancel')
         # A terminal joining mid-compaction receives the current state in Ready.
         late = Terminal(h.env, 'attach', sid, size=(32, 120))
-        late.wait('Compacting', 'Summarizing', '20%', 'Ctrl+C to cancel')
+        late.wait('Compacting', 'Summarizing', '20%', 'Esc to cancel')
         # Manual compaction is not a user turn and sends no ordinary prompt.
         assert len(gw.normal_requests) == 5
         assert h.rpc(op='history', session=sid)['turns'] == baseline_history
@@ -355,10 +355,12 @@ def test_manual_progress_cancel_failure(h):
         a.send('/compact\r')
         gw.wait_compactions(2)
         for view in (a, b):
-            view.wait('Summarizing', '20%', 'Ctrl+C to cancel')
-        b.send('\x1b')
+            view.wait('Summarizing', '20%', 'Esc to cancel')
+        b.send('local-draft\x03!')
+        b.wait('Summarizing', '  !', absent=('local-draft',))
+        b.send('\x15\x1b')
         for view in (a, b):
-            view.wait_status(None, 'Compaction cancelled', '20%', absent=('Ctrl+C to cancel',))
+            view.wait_status(None, 'Compaction cancelled', '20%', absent=('Esc to cancel',))
         h.wait_idle()
         gate.set()
         # Release any late provider completion, then verify no late write won.
@@ -378,7 +380,7 @@ def test_manual_progress_cancel_failure(h):
         a.send('/compact\r')
         gw.wait_compactions(3)
         for view in (a, b):
-            view.wait_status(None, 'Compaction failed', '500', absent=('Ctrl+C to cancel',))
+            view.wait_status(None, 'Compaction failed', '500', absent=('Esc to cancel',))
         h.wait_idle()
         gw.reset_compaction_config()
         gw.script = ['answer eleven']
@@ -402,7 +404,7 @@ def test_manual_progress_cancel_failure(h):
         a.send('/compact\r')
         gw.wait_compactions(4)
         for view in (a, b):
-            view.wait_status(None, 'Compaction failed', absent=('Ctrl+C to cancel',))
+            view.wait_status(None, 'Compaction failed', absent=('Esc to cancel',))
         h.wait_idle()
         db = sqlite3.connect(h.profile / 'sessions.sqlite3')
         try:
@@ -443,11 +445,11 @@ def test_chunked_summary_progress_and_budget(h):
         a.send('/compact\r')
         gw.wait_compactions(1)
         for view in (a, b):
-            view.wait('Summarizing', '20%', '2 parts', 'Ctrl+C to cancel')
+            view.wait('Summarizing', '20%', '2 parts', 'Esc to cancel')
         first_gate.set()
         gw.wait_compactions(2)
         for view in (a, b):
-            view.wait('Summarizing', '50%', '1/2 parts', 'Ctrl+C to cancel')
+            view.wait('Summarizing', '50%', '1/2 parts', 'Esc to cancel')
         second_gate.set()
         for view in (a, b):
             view.wait_status(None, 'Compaction complete', '100%')

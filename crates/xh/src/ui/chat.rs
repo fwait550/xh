@@ -49,7 +49,9 @@ impl State {
             );
         }
         let editor = &self.editor;
-        let notice = if editor.limit_hit {
+        let notice = if self.exit_until.is_some() {
+            "Press Ctrl+C again to exit".to_owned()
+        } else if editor.limit_hit {
             format!(
                 "Input clipped at {MAX_PROMPT_BYTES} bytes. Edit before sending or Ctrl+U to clear."
             )

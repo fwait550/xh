@@ -1,6 +1,6 @@
 //! Selection is local to the current terminal and uses the visible, unstyled text.
 use super::Line;
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::event::{Event, KeyEventKind, MouseButton, MouseEventKind};
 use std::{
     ops::Range,
     time::{Duration, Instant},
@@ -131,9 +131,11 @@ impl Selection {
                     return Outcome::Pass;
                 }
                 if self.span.is_some()
-                    && key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char('c' | 'C'))
+                    && (super::plain_ctrl_c(*key) || super::shifted_ctrl(*key, 'c'))
                 {
+                    if key.kind != KeyEventKind::Press {
+                        return Outcome::Handled;
+                    }
                     let result = self.copy(lines);
                     self.clear();
                     return result;

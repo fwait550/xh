@@ -19,7 +19,8 @@ impl Terminal {
             };
             let event = match next {
                 super::input::InputEvent::Event(event) => event,
-                super::input::InputEvent::ImageTooLarge
+                super::input::InputEvent::Selection
+                | super::input::InputEvent::ImageTooLarge
                 | super::input::InputEvent::ImagePasteFailed
                 | super::input::InputEvent::Image(_) => {
                     continue;

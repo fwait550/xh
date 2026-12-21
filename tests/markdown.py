@@ -40,6 +40,16 @@ def check_selection(h):
         assert drag_copy(view, (top + 1, 0), (bottom - 1, 11)) == '\n'.join(code)
         assert b'\x1b[7m' in view.seen
         assert drag_copy(view, (bottom, 4), (top, 2)) == '\n'.join(block)
+        for shortcut in ('\x03', '\x1b[99;6u', '\x1b[99:67;6u'):
+            view.send('draft')
+            view.wait('  draft')
+            assert drag_copy(view, (top + 1, 6), (top + 1, 9)) == 'echo'
+            view.seen = b''
+            view.send(shortcut + '!')
+            view.wait('  draft!', absent=('again to exit',))
+            assert OSC52.findall(view.seen) == [base64.b64encode(b'echo')]
+            view.send('\x03')
+            view.wait(absent=('  draft!',))
         view.seen = b''
         view.send(mouse(0, top + 1, 7) + mouse(0, top + 1, 7, 'm') + 'click-check')
         view.wait('click-check')

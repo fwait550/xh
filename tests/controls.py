@@ -74,7 +74,7 @@ def check_newlines(h, raw):
     v = Terminal(env, 'attach', sid)
     try:
         v.wait(MODEL, '────')
-        assert b'\x1b[>1u' in v.seen, 'request distinct modified keys'
+        assert b'\x1b[>3u' in v.seen, 'request distinct modified keys and repeat events'
         h.script = ['multiline-ok']
         v.send('first行\x1b[D\x1b[13;2u第二\x1b[F\x0athird')
         v.wait('  first\n  第二行\n  third')
@@ -92,9 +92,62 @@ def check_newlines(h, raw):
     print('PASS: Shift+Enter and Ctrl+J edit multiline drafts', 'raw' if raw else 'local')
 
 
+def check_ctrl_c(h, raw):
+    env = dict(h.env, SSH_TTY='/dev/pts/test') if raw else h.env
+    sid = h.run('new')['session']
+    a, b = (Terminal(env, 'attach', sid) for _ in range(2))
+    hint = 'Press Ctrl+C again to exit'
+
+    def hold(body):
+        h.started.set()
+        assert h.release.wait(15)
+        return 'task-reply'
+
+    try:
+        for view in (a, b):
+            view.wait(MODEL, '────')
+        h.script = hold
+        b.send('running-task\r')
+        assert h.started.wait(5)
+        a.wait_status('Working', 'running-task')
+        a.send('keep-shift\x1b[99;6u!\x1b[99:67;6u?')
+        a.wait_status('Working', '  keep-shift!?')
+        a.send('\x03')
+        a.wait_status('Working', 'running-task', absent=('  keep-shift!?', hint))
+        a.send('\x1b[99;5u')
+        a.wait_status('Working', hint)
+        a.wait_status('Working', absent=(hint,))
+        a.send('\x03')
+        a.wait_status('Working', hint)
+        a.send('draft')
+        a.wait_status('Working', '  draft', absent=(hint,))
+        a.send('\x1b[99;5u')
+        a.wait_status('Working', absent=('  draft', hint))
+        a.send('\x03')
+        a.wait_status('Working', hint)
+        a.send('\x1b[99;5u')
+        a.wait('Detached.')
+        assert a.process.wait(timeout=3) == 0
+        a.check_restored()
+        b.send('/status\r')
+        b.wait_status('Working', '1 connected', 'running-task')
+        h.release.set()
+        b.wait_status(None, 'task-reply')
+        turn, = h.run('history', sid)['turns']
+        assert turn['status'] == 'completed' and turn['output'] == 'task-reply'
+        b.detach()
+    finally:
+        h.release.set()
+        a.close()
+        b.close()
+    print('PASS: Ctrl+C clears or detaches one viewer without cancelling work', 'raw' if raw else 'local')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-keys-') as tmp, Harness(tmp) as harness:
         check(harness)
     for raw in (False, True):
         with tempfile.TemporaryDirectory(prefix='xh-lines-') as tmp, Harness(tmp) as harness:
             check_newlines(harness, raw)
+        with tempfile.TemporaryDirectory(prefix='xh-interrupt-') as tmp, Harness(tmp) as harness:
+            check_ctrl_c(harness, raw)

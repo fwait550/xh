@@ -140,7 +140,7 @@ def check(h):
         text, images = parts(h.requests[-1]['messages'][-1])
         assert images == [uris[3]], (text, images)
 
-        # Ctrl+U clears text and image attachments; numbering starts again.
+        # Ctrl+C and Ctrl+U clear text and image attachments. Numbering starts again.
         set_clipboard(1)
         view.send('\x16')
         wait_composer(view, '[Image #1]')
@@ -149,8 +149,9 @@ def check(h):
         wait_composer(view, '[Image #2]')
         view.send('with-text')
         wait_composer(view, 'with-text')
-        view.send('\x15')
-        pump(view, lambda: composer(view) == '', 'Ctrl+U clears draft')
+        view.send('\x03')
+        pump(view, lambda: composer(view) == '', 'Ctrl+C clears draft and attachments')
+        assert 'again to exit' not in view.screen.text()
         set_clipboard(4)
         view.send('\x16')
         wait_composer(view, '[Image #1]')

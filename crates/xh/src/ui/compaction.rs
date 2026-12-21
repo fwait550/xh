@@ -59,10 +59,10 @@ pub(super) fn top_rule(
         ));
     }
     let candidates = [
-        format!("{with_parts} · Esc or Ctrl+C to cancel"),
-        format!("{active_name} {percent}% · {phase} · Ctrl+C"),
-        format!("{active_name} {percent}% · Ctrl+C"),
-        format!("{percent}% · Ctrl+C"),
+        format!("{with_parts} · Esc to cancel"),
+        format!("{active_name} {percent}% · {phase} · Esc"),
+        format!("{active_name} {percent}% · Esc"),
+        format!("{percent}% · Esc"),
         format!("{active_name} {percent}%"),
     ];
     let available = width.saturating_sub(6);
@@ -104,9 +104,7 @@ mod tests {
         };
         let (text, dot) = frame_text(&state, 100);
         assert!(dot.is_some());
-        assert!(
-            text.contains("Compacting · Summarizing 35% · 1/4 parts · Esc or Ctrl+C to cancel")
-        );
+        assert!(text.contains("Compacting · Summarizing 35% · 1/4 parts · Esc to cancel"));
         let state = CompactionState {
             automatic: true,
             ..state
@@ -114,7 +112,7 @@ mod tests {
         let (text, _) = frame_text(&state, 100);
         assert!(text.contains("Auto-compacting"));
         let (text, _) = frame_text(&state, 26);
-        assert!(text.contains("Ctrl+C") && text.contains("35%"));
+        assert!(text.contains("Esc") && text.contains("35%"));
     }
 
     #[test]

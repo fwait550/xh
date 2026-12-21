@@ -36,6 +36,7 @@ const MAX_CSI_BYTES: usize = 64;
 
 pub(super) enum InputEvent {
     Event(Event),
+    Selection,
     Image(Vec<u8>),
     ImageTooLarge,
     ImagePasteFailed,

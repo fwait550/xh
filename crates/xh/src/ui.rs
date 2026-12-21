@@ -48,6 +48,7 @@ const IMAGE_PASTE_HINT: &str = "Image paste unavailable · use /image";
 const MAX_INLINE_CHARS: usize = 256;
 const MAX_COMPOSER_LINES: usize = 5;
 const SCROLL_STEP: usize = 3;
+const EXIT_CONFIRMATION: std::time::Duration = std::time::Duration::from_secs(2);
 const ACTIVITY_DOT: &str = "•";
 const BLINK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -122,6 +123,10 @@ impl Terminal {
                     && self.state.roster.iter().any(|agent| agent.running);
             let next = tokio::select! {
                 result=self.screen.next_event()=>result?,
+                _=input::wait_until(self.state.exit_until)=>{
+                    self.state.exit_until = None;
+                    return Ok(Action::Redraw);
+                }
                 _=input::wait_until(self.state.clear_compaction_at)=>{
                     self.compaction(crate::protocol::CompactionState::idle());
                     return Ok(Action::Redraw);
@@ -132,6 +137,13 @@ impl Terminal {
                 return Ok(Action::Detach);
             };
             let event = match next {
+                input::InputEvent::Selection => {
+                    self.state.last_escape = None;
+                    if self.state.exit_until.take().is_some() {
+                        return Ok(Action::Redraw);
+                    }
+                    continue;
+                }
                 input::InputEvent::Image(bytes) => {
                     if !std::mem::take(&mut self.expecting_image)
                         || self.tree.is_some()
@@ -172,6 +184,8 @@ impl Terminal {
                 return Ok(action);
             }
             if is_ctrl_v(&event) && !self.state.queue.is_open() && !self.state.switcher.is_open() {
+                self.state.exit_until = None;
+                self.state.last_escape = None;
                 if self.state.focus.is_some() {
                     return Ok(self.state.hint("Images are not supported in agent view"));
                 }
@@ -180,6 +194,10 @@ impl Terminal {
                     continue;
                 }
                 return Ok(Action::PasteImage(crate::clipboard::Source::Clipboard));
+            }
+            if matches!(&event, Event::Key(key) if plain_ctrl_c(*key) && key.kind == KeyEventKind::Press)
+            {
+                self.expecting_image = false;
             }
             let click = matches!(&event, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)));
             if let Some(action) = self.state.input(event, main) {
@@ -415,6 +433,7 @@ struct State {
     editor: Editor,
     images: Vec<ImageData>,
     last_escape: Option<std::time::Instant>,
+    exit_until: Option<std::time::Instant>,
     queue: queue::Queue,
     switcher: agents::Agents,
     roster: Vec<crate::protocol::AgentInfo>,
@@ -453,6 +472,7 @@ impl State {
             editor: Editor::default(),
             images: Vec::new(),
             last_escape: None,
+            exit_until: None,
             queue: Default::default(),
             switcher: agents::Agents::default(),
             roster: vec![],
@@ -516,7 +536,33 @@ impl State {
         }
     }
     fn input(&mut self, event: Event, main: &Snapshot) -> Option<Action> {
-        match event {
+        if let Event::Key(key) = &event
+            && plain_ctrl_c(*key)
+            && !self.queue.is_open()
+            && !self.switcher.is_open()
+        {
+            if key.kind != KeyEventKind::Press {
+                return None;
+            }
+            self.last_escape = None;
+            self.menu.reset();
+            self.show_status = false;
+            if !self.editor.text.is_empty() || !self.images.is_empty() {
+                return Some(self.clear_draft());
+            }
+            let now = std::time::Instant::now();
+            if self.exit_until.is_some_and(|end| now < end) {
+                return Some(Action::Detach);
+            }
+            self.exit_until = Some(now + EXIT_CONFIRMATION);
+            return Some(Action::Redraw);
+        }
+        let dismiss_exit = match &event {
+            Event::Key(key) => key.kind != KeyEventKind::Release,
+            Event::Paste(_) | Event::Mouse(_) | Event::FocusLost => true,
+            _ => false,
+        } && self.exit_until.take().is_some();
+        let action = match event {
             Event::Key(key) => self.handle_key(key, main),
             Event::Paste(_) | Event::Mouse(_) if self.queue.is_open() => None,
             Event::Mouse(mouse) => match mouse.kind {
@@ -565,7 +611,16 @@ impl State {
             }
             Event::Resize(_, _) => Some(Action::Redraw),
             _ => None,
-        }
+        };
+        action.or_else(|| dismiss_exit.then_some(Action::Redraw))
+    }
+
+    fn clear_draft(&mut self) -> Action {
+        self.show_status = false;
+        self.exit_until = None;
+        self.editor.clear();
+        self.images.clear();
+        Action::Redraw
     }
 
     fn handle_key(&mut self, key: KeyEvent, main: &Snapshot) -> Option<Action> {
@@ -682,15 +737,9 @@ impl State {
                     return Some(self.toggle_detail(false));
                 }
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'p') => return Some(self.next_model()),
-                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') => {
-                    return Some(self.cancel_action());
-                }
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') => return Some(Action::Detach),
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'u') => {
-                    self.show_status = false;
-                    self.editor.clear();
-                    self.images.clear();
-                    return Some(Action::Redraw);
+                    return Some(self.clear_draft());
                 }
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'a') => {
                     return self.editor.move_home().then_some(Action::Redraw);
@@ -1050,7 +1099,11 @@ impl Screen {
             DisableLineWrap,
             EnableMouseCapture,
             EnableBracketedPaste,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+            // Holding Ctrl+C must not count as two presses on capable terminals.
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+            ),
             Hide
         )
         .context("enter terminal screen")?;
@@ -1095,6 +1148,10 @@ impl Screen {
                 self.draw(frame)?;
             }
             match action {
+                selection::Outcome::Pass if matches!(event, Event::Key(key) if shifted_ctrl(key, 'c')) =>
+                {
+                    return Ok(Some(input::InputEvent::Selection));
+                }
                 selection::Outcome::Pass => return Ok(Some(input::InputEvent::Event(event))),
                 selection::Outcome::Handled => (),
                 selection::Outcome::Copy(text) => {
@@ -1107,6 +1164,7 @@ impl Screen {
                             (!crate::clipboard::copy_text(&text).await).then_some(text)
                         });
                     }
+                    return Ok(Some(input::InputEvent::Selection));
                 }
             }
         }
@@ -1258,6 +1316,17 @@ impl Drop for Screen {
         let _ = self.stdout.flush();
         let _ = terminal::disable_raw_mode();
     }
+}
+
+fn plain_ctrl_c(key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL
+}
+
+fn shifted_ctrl(key: KeyEvent, letter: char) -> bool {
+    // CSI u with an alternate key code folds Shift into the uppercase letter.
+    matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&letter)
+        && (key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+            || key.modifiers == KeyModifiers::CONTROL && c.is_ascii_uppercase()))
 }
 
 fn is_ctrl_v(event: &Event) -> bool {
@@ -1511,11 +1580,36 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_cancels_without_losing_draft_and_ctrl_d_detaches() {
+    fn ctrl_c_clears_drafts_before_confirming_exit_on_empty_input() {
+        let mut state = State::default();
+        state.editor.restore("/draft\nsecond line".into());
+        state
+            .add_image(
+                ImageData::from_bytes(&crate::raster::test_png()).unwrap(),
+                None,
+            )
+            .unwrap();
+        state.editor.limit_hit = true;
+        let active = snapshot(vec![turn("id", "task", "partial", Status::Running)]);
+        let press = ctrl('c');
+        let hint = "Press Ctrl+C again to exit";
+        assert_eq!(state.input(press.clone(), &active), Some(Action::Redraw));
+        assert!(state.editor.text.is_empty() && state.images.is_empty());
+        assert!(state.editor.thumbnails.is_empty() && !state.editor.limit_hit);
+        assert!(!state.frame(&active, 1, "", 80, 24).text().contains(hint));
+        assert_eq!(state.input(press.clone(), &active), Some(Action::Redraw));
+        assert!(state.frame(&active, 1, "", 80, 24).text().contains(hint));
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            let key = KeyEvent::new_with_kind(KeyCode::Char('c'), KeyModifiers::CONTROL, kind);
+            assert_eq!(state.input(Event::Key(key), &active), None);
+        }
+        assert_eq!(state.input(press, &active), Some(Action::Detach));
+    }
+
+    #[test]
+    fn ctrl_d_detaches_and_navigation_preserves_the_draft() {
         let mut state = State::default();
         state.editor.restore("draft".to_string());
-        assert_eq!(state.handle_event(ctrl('c')), Some(Action::Cancel));
-        assert_eq!(state.editor.text, "draft");
         assert_eq!(state.handle_event(ctrl('d')), Some(Action::Detach));
         assert_eq!(state.editor.text, "draft");
 
@@ -1647,7 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_command_is_local_and_ctrl_c_cancels_compaction() {
+    fn compact_command_is_local_and_escape_cancels_compaction() {
         let mut state = State::default();
         state.editor.restore("/compact".into());
         assert_eq!(
@@ -1662,8 +1756,7 @@ mod tests {
         );
         assert_eq!(state.editor.text, "/compact extra");
 
-        // Compaction is session-global, so Ctrl+C cancels it even while the
-        // composer is viewing an agent.
+        // Escape cancels session compaction even in a focused agent view.
         state.focus = Some("checker".into());
         state.compaction = crate::protocol::CompactionState {
             started_at_ms: None,
@@ -1673,17 +1766,24 @@ mod tests {
             message: Some("1/4 parts".into()),
         };
         assert!(state.compaction.is_active());
-        assert_eq!(state.handle_event(ctrl('c')), Some(Action::Cancel));
+        assert_eq!(state.handle_event(ctrl('c')), Some(Action::Redraw));
+        assert!(state.editor.text.is_empty());
+        assert_eq!(state.handle_event(key(KeyCode::Esc)), Some(Action::Cancel));
         let snap = snapshot(vec![turn("a", "question", "answer", Status::Completed)]);
         let frame = state.frame(&snap, 1, "", 100, 24);
         assert_frame_safe(&frame, 100, 24);
         assert!(frame.text().contains("Compacting · Summarizing 35%"));
-        assert!(frame.text().contains("Ctrl+C to cancel"));
+        assert!(frame.text().contains("Esc to cancel"));
 
         // A focused agent's own stop action is unchanged once compaction ends.
         state.compaction = crate::protocol::CompactionState::idle();
+        state.roster.push(crate::protocol::AgentInfo {
+            name: "checker".into(),
+            running: true,
+            ..Default::default()
+        });
         assert_eq!(
-            state.handle_event(ctrl('c')),
+            state.handle_event(key(KeyCode::Esc)),
             Some(Action::Agents(crate::protocol::AgentOp::Stop(
                 "checker".into()
             )))
