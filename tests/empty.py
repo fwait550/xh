@@ -66,7 +66,7 @@ def check(h):
         a.send('\x1b[Z')
         a.wait(' · low', absent=(' · persistent',))
         for table, column in (('sessions', 'id'), ('session_choices', 'session'),
-                              ('session_models', 'session'), ('turns', 'session')):
+                              ('session_routes', 'session'), ('turns', 'session')):
             assert db_rows(h, f'SELECT count(*) FROM {table} WHERE {column}=?', (direct,)) == [(0,)]
         assert all(direct.encode() not in p.read_bytes() for p in h.profile.rglob('*') if p.is_file())
         assert not h.requests

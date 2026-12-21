@@ -30,7 +30,7 @@ def render(h, sid, **overrides):
 
 
 def check(h):
-    h.config['provider']['reasoning_effort'] = 'persistent'
+    h.config['effort'] = 'persistent'
     h.save()
     (h.root / 'item').write_text('private body')
     h.script = [[('read', {'path': 'item'}), ('read', {'path': 'absent'})], '`sample-code`']

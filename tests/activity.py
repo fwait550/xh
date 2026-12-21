@@ -15,7 +15,8 @@ def check(h):
     (root / 'config.rs').write_text('const OLD: usize = 2;\nfn main() {}\n')
     sid = h.run('new', '--tools', 'full')['session']
     h.script = [[('read', {'path': 'reader.rs'})],
-                [('edit', {'path': 'config.rs', 'content': 'const NEW: usize = 3;\nfn main() {}\n'})],
+                [('edit', {'path': 'config.rs', 'old_string': 'const OLD: usize = 2;',
+                          'new_string': 'const NEW: usize = 3;'})],
                 [('shell', {'command': 'printf test-passed'})], 'completed-work']
     h.run('ask', '--session', sid, 'inspect')
     (root / 'config.rs').write_text('unrelated-newer-version')
@@ -62,7 +63,11 @@ def check(h):
     assert len(h.requests) == original_calls
     for data in [json.dumps(h.run('history', sid)).encode(), *(p.read_bytes() for p in h.profile.glob('sessions.sqlite3*'))]:
         assert all(tag not in data for tag in (b'const OLD', b'const NEW', b'run();', PRIVATE.encode()))
-    assert 'const OLD' not in json.dumps(h.requests)
+    for request in h.requests:
+        for message in request['messages']:
+            if message['role'] == 'tool':
+                result = json.dumps(message, ensure_ascii=False)
+                assert 'const OLD' not in result and 'const NEW' not in result, message
     print('PASS: chronological tool and thought tree, preserved folds, independent viewers, edit snapshot and privacy')
 
 

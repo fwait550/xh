@@ -1,6 +1,7 @@
 """Timing probes over the protocol: thinking segments, tools, background shell, cancel, reconnect."""
 import json
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
@@ -181,13 +182,31 @@ def main_stream(h):
         assert len(results) == 1
         assert results[0]['started_ms'] == calls[0]['started_ms']
         assert results[0]['elapsed_ms'] >= 70, results
-        history = json.dumps(h.run('history', sid))
-        assert 'started_ms' not in history and 'elapsed_ms' not in history
+        # Aggregate turn time is durable. Detail clocks and thinking text remain private.
+        def check_private_timing(record):
+            stats = record.pop('stats', None)
+            if stats is not None:
+                assert stats == turn['stats'] and stats['elapsed_ms'] >= 70
+                assert 'started_ms' not in json.dumps(stats)
+            payload = json.dumps(record)
+            assert 'started_ms' not in payload and 'elapsed_ms' not in payload
+            assert 'thought-one' not in payload
+
+        history = h.run('history', sid)['turns']
+        assert history[-1]['stats'] == turn['stats']
+        for entry in history:
+            check_private_timing(entry)
         requests = json.dumps(h.requests)
         assert 'started_ms' not in requests and 'elapsed_ms' not in requests
+        with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
+            for (payload,) in db.execute('SELECT payload FROM events WHERE session=?', (sid,)):
+                event = json.loads(payload)
+                check_private_timing(event.get('change', event))
+            for (tools,) in db.execute('SELECT tools FROM turns WHERE session=?', (sid,)):
+                assert 'started_ms' not in tools and 'elapsed_ms' not in tools
         for db in h.profile.glob('sessions.sqlite3*'):
             data = db.read_bytes()
-            assert b'started_ms' not in data and b'elapsed_ms' not in data
+            assert b'started_ms' not in data and b'thought-one' not in data
     finally:
         view.close()
     print('PASS: main thinking chunks aggregate and tool result shares its call start')
@@ -205,7 +224,7 @@ def background_reconnect(h):
 
     install(respond)
     sid = h.run('new', '--tools', 'full')['session']
-    route = {'model': MODEL, 'endpoint': h.url + '/chat/completions'}
+    route = {'provider': 'lab', 'model': MODEL, 'endpoint': h.url + '/chat/completions'}
     first = Viewer(h, sid)
     second = None
     try:
@@ -292,7 +311,7 @@ def child_timing(h):
             if 'child-final' in str(body['messages']):
                 emit({'content': 'parent-final'}, 'stop')
             else:
-                tool_call(emit, 'read', {'agent': {'name': 'reader', 'task': 'child-task'}})
+                tool_call(emit, 'subagent', {'name': 'reader', 'task': 'child-task'})
             return
         if any(m['role'] == 'tool' for m in body['messages'][-1:]):
             emit({'content': 'child-final'}, 'stop')
@@ -326,19 +345,19 @@ def child_timing(h):
                 parent_step[0] += 1
                 step = parent_step[0]
                 if step == 1:
-                    tool_call(emit, 'read', {'agent': {'action': 'message', 'name': 'stopper',
-                                                       'message': 'stop-task'}})
+                    tool_call(emit, 'subagent', {'action': 'message', 'name': 'stopper',
+                                                 'message': 'stop-task'})
                 elif step == 2:
-                    tool_call(emit, 'read', {'agent': {'action': 'wait', 'name': 'stopper'}})
+                    tool_call(emit, 'subagent', {'action': 'wait', 'name': 'stopper'})
                 elif step == 3:
                     assert 'question-stop-marker' in str(body['messages']), body['messages']
-                    tool_call(emit, 'read', {'agent': {'action': 'stop', 'name': 'stopper'}})
+                    tool_call(emit, 'subagent', {'action': 'stop', 'name': 'stopper'})
                 else:
                     assert 'stop completed for stopper' in str(body['messages']), body['messages']
                     emit({'content': 'stop-parent-done'}, 'stop')
                 return
-            tool_call(emit, 'read', {'agent': {'action': 'message', 'name': 'parent',
-                                               'kind': 'question', 'message': 'question-stop-marker'}})
+            tool_call(emit, 'subagent', {'action': 'message', 'name': 'parent',
+                                         'kind': 'question', 'message': 'question-stop-marker'})
         install(stop_respond)
         turn2 = h.run('ask', '--session', sid, 'child-stop')['turn']
         assert turn2['output'] == 'stop-parent-done', turn2

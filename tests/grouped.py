@@ -31,21 +31,22 @@ def grouped_card(h):
     sid = h.run('new', '--tools', 'full')['session']
     h.script = [[('read', {'path': 'notes.txt', 'start_line': 2, 'end_line': 4}),
                  ('read', {'path': 'docs'}),
-                 ('edit', {'path': 'log', 'content': 'first\nsecond'}),
+                 ('write', {'path': 'log', 'content': 'first\nsecond'}),
                  ('shell', {'command': 'seq 101 112'}),
                  ('shell', {'command': 'printf oops >&2; exit 7'})], 'finished-reply']
     view = Terminal(h.env, 'attach', sid, size=(78, 110))
     try:
         view.wait('────')
         view.send('inspect\r')
-        view.wait('finished-reply', '▾ Read 1 file', 'List 1 directory', 'Edit 1 file',
-                  'Run 2 commands', '1 failed', 'read notes.txt:2-4', 'read docs/',
-                  '22 files', '+2', 'shell seq 101 112', 'failed', 'oops',
-                  absent=('entry-00', 'line-one', 'secret-body-marker', '· done'))
+        view.wait('finished-reply', '▾ Read 1 file', 'List 1 directory', 'Write 1 file',
+                  'Run 2 commands', '1 failed', 'read notes.txt:2-4',
+                  'read docs/', '22 files', 'write log', '+2',
+                  'shell seq 101 112', 'failed', 'oops',
+                  absent=('entry-00', 'line-one', 'secret-body-marker', 'first', 'second', '· done'))
         raw = [line.rstrip() for line in view.screen.text().splitlines()]
         header = next(i for i, line in enumerate(raw) if '▾ Read 1 file' in line)
         expected = ['├─ Thinking…', '├─ read notes.txt:2-4  3 lines',
-                    '├─ read docs/  22 files', '├─ edit log  +2',
+                    '├─ read docs/  22 files', '├─ write log  +2',
                     '├─ shell seq 101 112  112', '└─ shell printf oops', '   exit code: 7', '   oops']
         for i, marker in enumerate(expected, 1):
             assert marker in raw[header + i], raw

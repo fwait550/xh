@@ -1,10 +1,12 @@
 """A terminal can follow a named worker without switching another viewer."""
 import re
+import signal
 import tempfile
+import termios
 import threading
 from terminal import Terminal
 from models import configure
-from tools import Harness, MODEL, delegate, can_delegate
+from tools import Harness, MODEL, OTHER, delegate, can_delegate
 
 
 def check(h):
@@ -45,7 +47,7 @@ def check(h):
         a.wait(' · low')
         b.wait(' · low')
         a.send('main-draft\x18')
-        a.wait('Agents 2', 'main', '└─ reader', 'inspect', 'working ', 'deepseek-flash persistent', 'Enter switch', absent=('default',))
+        a.wait('Agents 2', 'main', '└─ reader', 'inspect', 'working ', MODEL.rsplit('/', 1)[-1] + ' persistent', 'Enter switch', absent=('default',))
         elapsed = re.search(r'working (\d+)s', a.screen.text())
         assert elapsed, a.screen.text()
         a.wait(absent=(elapsed.group(0),))
@@ -67,7 +69,7 @@ def check(h):
         a.wait('Select main', 'worker-draft', 'persistent')
         b.send('local-draft\x0f')
         b.wait('main-only', 'local-draft', MODEL, ' · low', 'Input', 'Report from reader',
-               absent=('unique-preview-marker', 'example-2', 'notes.txt', 'read · done'))
+               absent=('unique-preview-marker', OTHER.rsplit('/', 1)[-1], 'notes.txt', 'read · done'))
         b.send('\x0f')
         b.wait('main-only', absent=('worker-history', 'Input', 'unique-preview-marker'))
         a.send('\x18\x1b[A\r')
@@ -102,6 +104,10 @@ def check(h):
 
 def check_escape(h):
     configure(h)
+    agents = h.root / '.xh' / 'agents'
+    agents.mkdir(parents=True)
+    (agents / 'reader.md').write_text(
+        '---\ndescription: Reader role\ntools: [read]\nmcp_servers: []\n---\nreader-role')
     started, release = threading.Event(), threading.Event()
 
     def respond(body):
@@ -115,7 +121,7 @@ def check_escape(h):
         return 'child-done'
 
     h.script = respond
-    sid = h.run('new', '--tools', 'read')['session']
+    sid = h.run('new', '--title', 'Main status title', '--tools', 'read')['session']
     view = Terminal(h.env, 'attach', sid, size=(44, 120))
     try:
         view.wait('────', MODEL)
@@ -126,7 +132,19 @@ def check_escape(h):
         view.send('\x1b[B\r')
         view.wait('@reader', 'inspect', 'Working')
         view.send('/status\r')
-        view.wait('connected', ' ·  read', 'Working')
+        view.wait('1 connected', 'session read · reader', 'Main status title', sid, 'Working')
+        row = next(line for line in view.screen.text().splitlines() if '1 connected' in line)
+        assert re.findall(r'\b[0-9a-f]{32}\b', row) == [sid], row
+        view.screen.resize(12, 50)
+        termios.tcsetwinsize(view.slave, (12, 50))
+        view.process.send_signal(signal.SIGWINCH)
+        view.wait('1 connected', sid)
+        narrow = next(line for line in view.screen.text().splitlines() if '1 connected' in line)
+        assert sid in narrow, narrow
+        view.screen.resize(44, 120)
+        termios.tcsetwinsize(view.slave, (44, 120))
+        view.process.send_signal(signal.SIGWINCH)
+        view.wait('1 connected', 'session read · reader', sid)
         view.send('\x1b')
         view.wait(absent=('connected',))
         view.send('/mode full\r')

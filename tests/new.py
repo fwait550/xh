@@ -5,7 +5,7 @@ import threading
 
 from models import configure
 from terminal import Terminal
-from tools import Harness, MODEL
+from tools import Harness, MODEL, OTHER
 
 
 def current_id(view):
@@ -92,9 +92,9 @@ def check_workspace(h):
     try:
         a.wait(MODEL, 'persistent')
         a.send('\x10')
-        a.wait('group/example-2', ' · low')
+        a.wait(OTHER, ' · low')
         a.send('/new\r')
-        a.wait('New session started', 'group/example-2', ' · low')
+        a.wait('New session started', OTHER, ' · low')
         fresh, status = current_id(a)
         assert sid != fresh and ' ·  read' in status
         assert str(root.resolve()) in a.screen.text().splitlines()[-2]

@@ -82,10 +82,13 @@ def check(home):
     profile = Path(home) / 'profile'
     profile.mkdir(mode=0o700)
     gateway = Gateway()
-    (profile / 'settings.json').write_text(json.dumps({'provider': {
+    (profile / 'settings.json').write_text(json.dumps({
+        'provider': 'lab', 'model': MODEL, 'mode': 'read',
+    }))
+    (profile / 'models.json').write_text(json.dumps({'providers': {'lab': {
         'base_url': f'http://127.0.0.1:{gateway.port}/v1',
-        'model': MODEL,
-    }}))
+        'model_metadata': {MODEL: {'reasoning_efforts': {}}},
+    }}}))
     env = dict(HOME=home, XH_HOME=str(profile), TERM='xterm-256color', LANG='C.UTF-8')
     clients = []
     releases = []

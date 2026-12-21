@@ -133,7 +133,7 @@ def check(h):
     # A top-level padding value moves both margins to the terminal edges.
     h.run('server', 'stop')
     h.config['padding'] = 0
-    h.config['provider']['context_window'] = 10000
+    h.providers['lab']['model_metadata'][MODEL]['context_window'] = 10000
     h.save()
     sid = h.run('new', '--tools', 'read')['session']
     view = Terminal(h.env, 'attach', sid)
@@ -154,7 +154,7 @@ def check(h):
         assert reply == message + 3 and lines[message - 1:message + 3] == ['', 'zero', '', '']
         assert lines[reply + 1] == '' and lines[reply + 2].startswith('────')
         assert lines[-2] == str(h.root.resolve())
-        assert lines[-1].startswith('— / 10,000') and lines[-1].endswith(MODEL)
+        assert lines[-1].startswith('— / 10,000') and lines[-1].endswith(MODEL + ' · persistent')
         # The three full-width rows share the same background, with no bold prompt.
         runs = re.findall(rb'\x1b\[([0-9;]*48;5;[0-9]+)m(.*?)\x1b\[0m', view.seen)
         style = next(style for style, row in runs if row.strip() == b'zero')

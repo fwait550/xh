@@ -1,16 +1,15 @@
 """Exercise actual terminal keys, colors and two clients against a loopback model."""
 import tempfile
 import re
-import tools
 from models import configure
 from terminal import Terminal
-from tools import Harness, MODEL
+from tools import Harness, MODEL, OTHER
 
 
 def check(h):
     configure(h)
     sid = h.run('new', '--tools', 'read')['session']
-    other = 'group/example-2'
+    other = OTHER
     a, b = (Terminal(h.env, 'attach', sid) for _ in range(2))
     try:
         for view in a, b:
@@ -51,7 +50,7 @@ def check(h):
             view.wait(other, absent=(MODEL, 'Tab complete'))
         assert '  beta' in b.screen.text() and not h.requests
         assert not h.run('history', sid)['turns']
-        tools.MODEL = other
+        h.models = {other}
         h.script = ['second-model']
         b.send('\r')
         for view in a, b:
@@ -60,7 +59,7 @@ def check(h):
         a.detach()
         b.detach()
     finally:
-        tools.MODEL = MODEL
+        h.models = {MODEL}
         a.close()
         b.close()
     print('PASS: slash completion, direct Ctrl+P wrap, /model picker, Shift+Tab colors, shared selection and local drafts')

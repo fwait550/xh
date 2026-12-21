@@ -67,7 +67,7 @@ def check(h):
     with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
         assert not db.execute('PRAGMA foreign_key_check').fetchall()
         assert db.execute('SELECT id FROM sessions').fetchall() == [(a,)]
-        for table in ('turns', 'events', 'agents', 'session_choices', 'session_models', 'session_workspaces', 'parents', 'heads'):
+        for table in ('turns', 'events', 'agents', 'session_choices', 'session_routes', 'session_workspaces', 'parents', 'heads'):
             assert db.execute(f'SELECT count(*) FROM {table} WHERE session=?', (b,)).fetchone() == (0,)
     assert h.run('history', b, success=False)['type'] == 'error'
     assert h.run('sessions')['sessions'][0]['directory'] == str(h.root.resolve())

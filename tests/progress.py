@@ -6,7 +6,7 @@ import threading
 import time
 
 from terminal import Terminal
-from tools import Harness, results, delegate, can_delegate
+from tools import Harness, MODEL, results, delegate, can_delegate
 
 
 def parallel(h):
@@ -80,8 +80,8 @@ def check(h):
     a = Terminal(h.env, 'attach', sid)
     b = Terminal(h.env, 'attach', sid)
     try:
-        a.wait('group/deepseek-flash')
-        b.wait('group/deepseek-flash')
+        a.wait(MODEL)
+        b.wait(MODEL)
         a.send('local-draft')
         b.send('start shell\r')
         for view in a, b:

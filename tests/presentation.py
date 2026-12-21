@@ -83,10 +83,11 @@ def other_tools(h):
     (skill / 'SKILL.md').write_text('---\ndescription: demo description\n---\nprivate-skill-body')
     (h.root / 'looks-like-list').write_text('file-looking.txt\nfolder/\n')
     (h.root / 'icon.png').write_bytes(png_bytes((1, 2, 3)))
-    h.script = [[('read', {'skill': 'demo'}), ('read', {'path': 'looks-like-list'}),
+    h.script = [[('skill', {'name': 'demo'}), ('read', {'path': 'looks-like-list'}),
                  ('read', {'path': 'icon.png'}),
-                 ('edit', {'path': 'log', 'content': 'hide-this\nsecond'}),
-                 ('edit', {'path': 'log', 'content': 'replacement'}),
+                 ('write', {'path': 'log', 'content': 'hide-this\nsecond'}),
+                 ('edit', {'path': 'log', 'old_string': 'hide-this\nsecond',
+                           'new_string': 'replacement'}),
                  ('shell', {'command': 'seq 101 112'}),
                  ('shell', {'command': 'printf oops >&2; exit 7'})], 'all-finished']
     sid = h.run('new', '--tools', 'full')['session']
@@ -94,7 +95,7 @@ def other_tools(h):
     view = Terminal(h.env, 'attach', sid, size=(66, 96))
     try:
         view.wait('all-finished', 'skill demo', 'demo description', 'read looks-like-list',
-                  'read icon.png', 'image/png', 'edit log', '+2', '+1 -2',
+                  'read icon.png', 'image/png', 'write log', 'edit log', '+2', '+1 -2',
                   'shell seq 101 112', 'exit code: 7', 'failed',
                   absent=('file-looking.txt', 'hide-this', 'replacement', 'private-skill-body', '· done'))
         lines = [s.strip().removeprefix('│  ') for s in view.screen.text().splitlines()]
@@ -105,6 +106,149 @@ def other_tools(h):
     finally:
         view.close()
     print('PASS: skill, ordinary text, image, create/update and bounded shell previews')
+
+
+def search_tools(h):
+    (h.root / 'alpha.txt').write_text('line-one\nneedle secret-body\nline-three\n')
+    (h.root / 'beta.rs').write_text('needle-one\nplain\nneedle-two\n')
+    src = h.root / 'src'
+    src.mkdir()
+    (src / 'a.rs').write_text('plain-a\n')
+    (src / 'b.rs').write_text('plain-b\n')
+    sid = h.run('new', '--tools', 'read')['session']
+    h.script = [[('grep', {'pattern': 'needle', 'include': '*.txt'}),
+                 ('grep', {'pattern': 'needle', 'path': '.'}),
+                 ('grep', {'pattern': 'needle', 'include': 'alpha.txt', 'context_lines': 1}),
+                 ('glob', {'pattern': 'alpha*.txt'}),
+                 ('glob', {'pattern': '**/*.rs'})], 'search-finished']
+    reply = h.run('ask', '--session', sid, 'search')
+    assert [s['status'] for s in reply['turn']['tools']] == ['done'] * 5
+    view = Terminal(h.env, 'attach', sid, size=(64, 120))
+    try:
+        hidden = ('secret-body', 'needle-one', 'needle-two', 'line-one', 'line-three',
+                  'beta.rs', 'beta', 'a.rs', 'b.rs', 'Input', 'Result', '· done')
+        view.wait('search-finished', '▾ Search 5 queries',
+                  'grep needle · *.txt  1 line in 1 file',
+                  'grep needle  3 lines in 2 files',
+                  'grep needle · alpha.txt  1 line in 1 file',
+                  'glob alpha*.txt  1 file', 'glob **/*.rs  3 files', absent=hidden)
+        click(view, 'grep needle · *.txt')
+        view.wait('Input', 'Result', 'secret-body', 'needle', absent=('· done',))
+        click(view, 'grep needle · *.txt')
+        view.wait('grep needle · *.txt  1 line in 1 file',
+                  absent=('secret-body', 'Input', 'Result'))
+        click(view, 'grep needle · alpha.txt')
+        view.wait('alpha.txt-1-line-one', 'alpha.txt:2:needle secret-body', 'alpha.txt-3-line-three', 'Input', 'Result')
+        click(view, 'grep needle · alpha.txt')
+        view.wait('grep needle · alpha.txt  1 line in 1 file',
+                  absent=('line-one', 'line-three'))
+        click(view, 'glob **/*.rs')
+        view.wait('Input', 'Result', 'beta.rs', 'src/a.rs', 'src/b.rs')
+        click(view, 'glob **/*.rs')
+        view.wait('glob **/*.rs  3 files',
+                  absent=('a.rs', 'b.rs', 'beta.rs', 'Input', 'Result'))
+        view.send('\x0f')
+        view.wait('secret-body', 'needle-one', 'needle-two', 'beta.rs', 'src/a.rs')
+        view.send('\x0f')
+        view.wait('glob **/*.rs  3 files', absent=hidden)
+        view.detach()
+    finally:
+        view.close()
+    print('PASS: grep and glob counts, context lines, headings, expansion and hidden match bodies')
+
+
+def file_ops(h):
+    for name, old in [('alpha.txt', 'old-alpha-secret'), ('beta.txt', 'old-beta-secret')]:
+        (h.root / name).write_text(f'keep\n{old}\n')
+    (h.root / 'gone.txt').write_text('remove-me\n')
+    sid = h.run('new', '--tools', 'full')['session']
+    h.script = [[('stat', {'path': 'alpha.txt'}),
+                 ('move', {'path': 'gone.txt', 'destination': 'renamed.txt'}),
+                 ('delete', {'path': 'renamed.txt'}),
+                 ('edit', {'files': [
+                     {'path': 'alpha.txt', 'edits': [
+                         {'old_string': 'old-alpha-secret', 'new_string': 'new-alpha-secret'}]},
+                     {'path': 'beta.txt', 'edits': [
+                         {'old_string': 'old-beta-secret', 'new_string': 'new-beta-secret'}]}]})],
+                'ops-finished']
+    reply = h.run('ask', '--session', sid, 'operate')
+    assert [s['status'] for s in reply['turn']['tools']] == ['done'] * 4
+    assert not (h.root / 'gone.txt').exists() and not (h.root / 'renamed.txt').exists()
+    assert 'new-alpha-secret' in (h.root / 'alpha.txt').read_text()
+    assert 'new-beta-secret' in (h.root / 'beta.txt').read_text()
+    view = Terminal(h.env, 'attach', sid, size=(110, 100))
+    try:
+        hidden = ('old-alpha-secret', 'old-beta-secret', 'new-alpha-secret', 'new-beta-secret',
+                  'Input', 'Result', '· done')
+        view.wait('ops-finished', 'stat alpha.txt', 'move gone.txt → renamed.txt',
+                  'delete renamed.txt', 'edit 2 files', '2 files · +2 -2', absent=hidden)
+        stat_line = next(s for s in view.screen.text().splitlines() if 'stat alpha.txt' in s)
+        assert 'file ·' in stat_line and 'mode 0644' in stat_line, stat_line
+        click(view, 'stat alpha.txt')
+        view.wait('line_endings', 'Input', 'Result', absent=('old-alpha-secret',))
+        click(view, 'stat alpha.txt')
+        click(view, 'edit 2 files')
+        view.wait('alpha.txt  +1 -1', 'beta.txt  +1 -1',
+                  '-   2  old-alpha-secret', '+   2  new-alpha-secret',
+                  '-   2  old-beta-secret', '+   2  new-beta-secret', absent=('Input',))
+        click(view, 'edit 2 files')
+        view.wait('2 files · +2 -2', absent=('old-alpha-secret', 'new-alpha-secret'))
+        view.detach()
+    finally:
+        view.close()
+    print('PASS: stat metadata, move source to destination, delete path and batch edit diffs')
+
+
+def search_modes(h):
+    (h.root / 'alpha.txt').write_text('line-one\nneedle secret-body\nneedle-again-secret\n')
+    (h.root / 'beta.txt').write_text('needle beta-secret\nplain\n')
+    sid = h.run('new', '--tools', 'read')['session']
+    h.script = [[('grep', {'pattern': 'needle', 'mode': 'count'}),
+                 ('grep', {'pattern': 'needle', 'mode': 'files_with_matches'}),
+                 ('glob', {'pattern': '*.txt', 'mode': 'count'})], 'modes-finished']
+    reply = h.run('ask', '--session', sid, 'search modes')
+    assert [s['status'] for s in reply['turn']['tools']] == ['done'] * 3
+    view = Terminal(h.env, 'attach', sid, size=(110, 120))
+    try:
+        hidden = ('secret-body', 'beta-secret', 'needle-again-secret', 'alpha.txt', 'beta.txt',
+                  'Input', 'Result', '· done')
+        view.wait('modes-finished', '▾ Search 3 queries',
+                  'grep needle · count  3 lines in 2 files',
+                  'grep needle · files_with_matches  3 lines in 2 files',
+                  'glob *.txt · count  2 files', absent=hidden)
+        click(view, 'grep needle · count')
+        view.wait('alpha.txt', 'beta.txt', 'Input', 'Result',
+                  absent=('secret-body', 'beta-secret', 'needle-again-secret'))
+        click(view, 'grep needle · count')
+        view.wait('grep needle · count  3 lines in 2 files',
+                  absent=('alpha.txt', 'beta.txt', 'Input', 'Result'))
+        click(view, 'grep needle · files_with_matches')
+        view.wait('alpha.txt', 'beta.txt', 'Input', 'Result',
+                  absent=('secret-body', 'beta-secret', 'needle-again-secret'))
+        click(view, 'grep needle · files_with_matches')
+        view.wait('glob *.txt · count  2 files', absent=('alpha.txt', 'beta.txt'))
+        view.detach()
+    finally:
+        view.close()
+    print('PASS: grep and glob count/files modes keep real totals and raw expanded results')
+
+
+def large_write(h):
+    content = 'x' * (70 * 1024)
+    sid = h.run('new', '--tools', 'full')['session']
+    h.script = [[('write', {'path': 'big.txt', 'content': content})], 'big-finished']
+    reply = h.run('ask', '--session', sid, 'write big')
+    assert [s['status'] for s in reply['turn']['tools']] == ['done']
+    assert (h.root / 'big.txt').read_text() == content
+    view = Terminal(h.env, 'attach', sid, size=(64, 100))
+    try:
+        view.wait('big-finished', 'write big.txt', absent=('xxxxxxxx', 'Input'))
+        click(view, 'write big.txt')
+        view.wait('Diff preview truncated', absent=('Input', 'Result'))
+        view.detach()
+    finally:
+        view.close()
+    print('PASS: oversized write title keeps its path and expanded preview stays bounded')
 
 
 def long_preview(h):
@@ -133,4 +277,9 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-present-') as tmp, Harness(tmp) as harness:
         check(harness)
         other_tools(harness)
+        search_tools(harness)
+        file_ops(harness)
+        large_write(harness)
         long_preview(harness)
+    with tempfile.TemporaryDirectory(prefix='xh-modes-') as tmp, Harness(tmp) as harness:
+        search_modes(harness)
