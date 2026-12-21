@@ -118,9 +118,7 @@ def long_preview(h):
         view.send('draft')
         view.wait('draft')
         click(view, 'read long')
-        view.wait('file-line-')
-        text = view.screen.text()
-        assert 'file-line-000' in text and 'read long' in text and 'Jump to latest' in text, text
+        view.wait('file-line-000', 'read long', 'Jump to latest')
         view.send('\x1b[1;5F')
         view.wait('file-line-149', 'final-reply', 'draft', absent=('Jump to latest',))
         click(view, 'file-line-149')
