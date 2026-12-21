@@ -96,7 +96,9 @@ def check(h):
             view.screen.resize(*size)
             termios.tcsetwinsize(view.slave, size)
             view.process.send_signal(signal.SIGWINCH)
-            view.wait('draft-edit', 'Working')
+            # The resize itself repaints the whole rule and may deliver more
+            # than one SIGWINCH. Measure a cycle after the first dark frame.
+            view.wait('draft-edit', rule=r'──   Working ─+')
             check_pulse(view)
         view.send('\x1b')
         view.wait_status(None, 'Cancelled', 'draft-edit')
