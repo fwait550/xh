@@ -373,7 +373,7 @@ session=$("$xh_bin" new --detach --title script-demo)
 
 ## 发布版本
 
-日常开发使用 `dev`。发布前更新工作区 `Cargo.toml` 和 `Cargo.lock` 中的 xh 版本，完成验证后将该提交合入 `main`。可以在 GitHub Actions 的 [Release 工作流](.github/workflows/release.yml) 里选择 `main` 手动试跑。试跑只上传临时构建产物，普通分支推送不会触发发布。
+日常开发使用 `dev`。发布前更新工作区 `Cargo.toml` 和 `Cargo.lock` 中的 xh 版本，完成验证后将该提交合入 `main`。可以在 GitHub Actions 的 [Release 工作流](.github/workflows/release.yml) 里选择 `main` 手动试跑。也可以运行 `gh api --method POST repos/fwait550/xh/dispatches -f event_type=check-main` 检查 `main`。试跑只上传临时构建产物，普通分支推送不会触发发布。
 
 确认本地 `main` 和已推送的版本提交一致后，在该提交上创建并推送版本标签。例如发布 `0.0.1` 时运行以下命令。
 

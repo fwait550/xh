@@ -5,7 +5,7 @@ on:
     tags: ['v*']
   workflow_dispatch:
   repository_dispatch:
-    types: [release-tag]
+    types: [release-tag, check-main]
 
 permissions:
   contents: read
@@ -32,16 +32,17 @@ jobs:
         shell: bash
         env:
           REQUESTED_TAG: ${{ github.event.client_payload.tag }}
+          DISPATCH_ACTION: ${{ github.event.action }}
         run: |
           set -euo pipefail
           commit=$(git rev-parse HEAD)
-          case "$GITHUB_EVENT_NAME" in
-            push) tag=${GITHUB_REF#refs/tags/} ;;
-            repository_dispatch)
+          case "$GITHUB_EVENT_NAME:$DISPATCH_ACTION" in
+            push:*) tag=${GITHUB_REF#refs/tags/} ;;
+            repository_dispatch:release-tag)
               test "$GITHUB_REF" = refs/heads/main
               tag=$REQUESTED_TAG
               ;;
-            workflow_dispatch)
+            workflow_dispatch:*|repository_dispatch:check-main)
               if [[ $GITHUB_REF != refs/heads/main ]]; then
                 echo '::error::Choose main to run a build without publishing.'
                 exit 1
@@ -50,7 +51,7 @@ jobs:
               ;;
             *) exit 1 ;;
           esac
-          if [[ $GITHUB_EVENT_NAME != workflow_dispatch ]]; then
+          if [[ $GITHUB_EVENT_NAME == push || $GITHUB_EVENT_NAME:$DISPATCH_ACTION == repository_dispatch:release-tag ]]; then
             if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
               echo '::error::Expected a version tag.'
               exit 1
@@ -149,7 +150,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [check, build]
-    if: (github.event_name == 'push' && github.ref_type == 'tag') || github.event_name == 'repository_dispatch'
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'repository_dispatch' && github.event.action == 'release-tag')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
