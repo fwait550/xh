@@ -2,19 +2,36 @@
 use super::{Tool, function};
 use crate::{detail::Preview, protocol::Workspace};
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(unix)]
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fmt::Write as _,
-    fs::{File, Permissions},
-    io::{Read, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    fs::File,
+    io::Read,
     path::{Component, Path},
 };
+#[cfg(unix)]
+use std::{
+    fs::Permissions,
+    io::Write,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+};
+#[cfg(unix)]
 use uuid::Uuid;
 
+#[cfg(unix)]
 mod batch;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{apply as apply_batch, delete, move_file, mutate};
+#[cfg(unix)]
+use {
+    batch::apply as apply_batch,
+    ops::{delete, move_file},
+};
 mod edit;
 mod edit_diff;
 mod guard;
@@ -29,6 +46,15 @@ const MAX_FILE: u64 = 1024 * 1024;
 const MAX_TEXT: usize = 48 * 1024;
 const MAX_ENTRIES: usize = 4000;
 const MAX_LINES: usize = 200;
+const MAX_FILES: usize = 32;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileEdit {
+    path: String,
+    edits: Vec<Replacement>,
+    edit_range: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Output {
@@ -103,7 +129,7 @@ pub(super) fn definitions(can_edit: bool) -> Vec<Tool> {
             json!({
                 "path":path, "old_string":old, "new_string":new, "replace_all":all,
                 "edit_range":range, "edits":edits,
-                "files":{"type":"array","minItems":1,"maxItems":batch::MAX_FILES,"items":{
+                "files":{"type":"array","minItems":1,"maxItems":MAX_FILES,"items":{
                     "type":"object","additionalProperties":false,"required":["path","edits"],
                     "properties":{"path":path,"edits":edits,"edit_range":range}
                 }}
@@ -180,7 +206,7 @@ enum Request {
         include_ignored: bool,
     },
     Edit {
-        files: Option<Vec<batch::FileEdit>>,
+        files: Option<Vec<FileEdit>>,
         path: Option<String>,
         old_string: Option<String>,
         new_string: Option<String>,
@@ -200,13 +226,28 @@ fn root_path() -> String {
 
 fn check_profile(file: &File, profile: Option<(u64, u64)>) -> Result<()> {
     if let Some(id) = profile {
-        let meta = file.metadata()?;
-        ensure!((meta.dev(), meta.ino()) != id, "protected path");
+        ensure!(identity(file)? != id, "protected path");
     }
     Ok(())
 }
 
+#[cfg(unix)]
+fn identity(file: &File) -> Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+#[cfg(windows)]
+use crate::winfs::id as identity;
+
 fn allowed(name: &str) -> bool {
+    #[cfg(windows)]
+    let lowered = name.to_ascii_lowercase();
+    #[cfg(windows)]
+    let name = lowered.as_str();
+    #[cfg(windows)]
+    if !crate::winfs::valid_name(name) {
+        return false;
+    }
     !matches!(
         name,
         ".git"
@@ -230,6 +271,15 @@ fn allowed(name: &str) -> bool {
 
 pub(super) fn components(path: &str) -> Result<Vec<&str>> {
     ensure!(!path.is_empty() && path.len() <= MAX_PATH, "invalid path");
+    #[cfg(windows)]
+    if Path::new(path).has_root()
+        || matches!(
+            Path::new(path).components().next(),
+            Some(Component::Prefix(_))
+        )
+    {
+        crate::winfs::drive_root(Path::new(path))?;
+    }
     let mut parts = Vec::new();
     for piece in Path::new(path).components() {
         match piece {
@@ -240,10 +290,14 @@ pub(super) fn components(path: &str) -> Result<Vec<&str>> {
                 parts.push(name);
             }
             Component::ParentDir => bail!("parent components (..) are not supported"),
+            #[cfg(unix)]
             Component::Prefix(_) => bail!("invalid path prefix"),
+            #[cfg(windows)]
+            Component::Prefix(_) => (),
         }
     }
     // Virtual files can look regular and expose live process data.
+    #[cfg(unix)]
     if Path::new(path).is_absolute() {
         ensure!(
             !matches!(parts.first(), Some(&"proc" | &"sys" | &"dev")),
@@ -254,6 +308,19 @@ pub(super) fn components(path: &str) -> Result<Vec<&str>> {
     Ok(parts)
 }
 
+#[cfg(windows)]
+pub(super) use crate::winfs::open_child as open;
+
+#[cfg(windows)]
+fn single_link(file: &File, _: &std::fs::Metadata) -> Result<bool> {
+    Ok(winx::winapi_util::file::information(file)?.number_of_links() == 1)
+}
+#[cfg(unix)]
+fn single_link(_: &File, meta: &std::fs::Metadata) -> Result<bool> {
+    Ok(meta.nlink() == 1)
+}
+
+#[cfg(unix)]
 pub(super) fn open(parent: &File, name: &str, directory: bool) -> Result<File> {
     let kind =
         FileType::from_raw_mode(fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode);
@@ -365,7 +432,33 @@ struct DirectoryEntries {
     truncated: bool,
 }
 
+#[cfg(windows)]
+fn directory_entries(file: &File, skip: usize, limit: usize) -> Result<DirectoryEntries> {
+    let mut entries = DirectoryEntries::default();
+    for entry in std::fs::read_dir(crate::winfs::path(file)?)?.skip(skip) {
+        if entries.scanned == limit {
+            entries.truncated = true;
+            break;
+        }
+        entries.scanned += 1;
+        let Ok(name) = entry?.file_name().into_string() else {
+            continue;
+        };
+        if !allowed(&name) {
+            continue;
+        }
+        match open(file, &name, false) {
+            Ok(child) if child.metadata()?.is_dir() => entries.names.push(format!("{name}/")),
+            Ok(_) => entries.names.push(name),
+            Err(_) => entries.unreadable += 1,
+        }
+    }
+    entries.names.sort_unstable();
+    Ok(entries)
+}
+
 // A trailing slash marks directories and keeps the order of full paths stable.
+#[cfg(unix)]
 fn directory_entries(file: &File, mut skip: usize, limit: usize) -> Result<DirectoryEntries> {
     let mut entries = DirectoryEntries::default();
     for entry in Dir::read_from(file)? {
@@ -481,6 +574,7 @@ fn preview_text(file: &File) -> Option<String> {
     String::from_utf8(data).ok()
 }
 
+#[cfg(unix)]
 fn write_file(
     parent: &File,
     name: &str,
@@ -554,7 +648,11 @@ fn open_parent<'a>(
     let leaf = parts.pop();
     let mut dir = if Path::new(path).is_absolute() {
         ws.verify()?;
-        File::open("/")?
+        #[cfg(unix)]
+        let root = File::open("/")?;
+        #[cfg(windows)]
+        let root = crate::winfs::open_dir(&crate::winfs::drive_root(Path::new(path))?)?;
+        root
     } else {
         ws.open_root()?
     };
@@ -562,6 +660,17 @@ fn open_parent<'a>(
     check_profile(&dir, profile)?;
     for part in &parts {
         dir = match open(&dir, part, true) {
+            #[cfg(windows)]
+            Err(e) if create_dirs && crate::winfs::missing(&e) => {
+                let child = crate::winfs::path(&dir)?.join(part);
+                if let Err(err) = std::fs::create_dir(child)
+                    && err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(err.into());
+                }
+                open(&dir, part, true)?
+            }
+            #[cfg(unix)]
             Err(e)
                 if create_dirs
                     && e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
@@ -591,6 +700,7 @@ fn open_source(ws: &Workspace, profile: Option<(u64, u64)>, path: &str) -> Resul
 
 // Lock the original inode while building a replacement. The final identity
 // check detects a renamed target. New paths use atomic create-if-absent.
+#[cfg(unix)]
 fn mutate(
     ws: &Workspace,
     profile: Option<(u64, u64)>,
@@ -653,8 +763,8 @@ pub(super) fn execute(
         })?;
     match request {
         Request::Stat { path } => ops::stat(ws, profile, &path),
-        Request::Move { path, destination } => ops::move_file(ws, profile, &path, &destination),
-        Request::Delete { path } => ops::delete(ws, profile, &path),
+        Request::Move { path, destination } => move_file(ws, profile, &path, &destination),
+        Request::Delete { path } => delete(ws, profile, &path),
         Request::Write { path, content } => {
             ensure!(
                 content.len() <= MAX_FILE as usize && !content.contains('\0'),
@@ -670,7 +780,7 @@ pub(super) fn execute(
             replace_all: None,
             edits: None,
             edit_range: None,
-        } => batch::apply(ws, profile, files),
+        } => apply_batch(ws, profile, files),
         Request::Edit { files: Some(_), .. } => bail!("files must be supplied alone"),
         Request::Edit {
             files: None,
@@ -786,7 +896,7 @@ pub(super) fn execute(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::protocol::ToolMode;

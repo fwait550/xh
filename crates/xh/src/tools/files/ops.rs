@@ -3,24 +3,32 @@
 //! Paths are resolved relative to open directory descriptors without following
 //! links. Mutations only touch existing single-link regular files and never
 //! overwrite a destination or delete recursively.
-use super::{EditLock, MAX_FILE, Output, check_profile, edit, image_mime, open, open_parent};
-use crate::protocol::{ToolMode, Workspace};
-use anyhow::{Context, Result, bail, ensure};
-use rustix::fs::{self, AtFlags, FileType, RenameFlags};
+use super::{MAX_FILE, Output, edit, image_mime};
+use crate::protocol::Workspace;
+use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
     fs::{File, Metadata},
     io::Read,
-    os::unix::fs::MetadataExt,
+};
+#[cfg(unix)]
+use {
+    super::{EditLock, check_profile, open, open_parent},
+    crate::protocol::ToolMode,
+    anyhow::{Context, bail, ensure},
+    rustix::fs::{self, AtFlags, FileType, RenameFlags},
+    std::os::unix::fs::MetadataExt,
 };
 
 const STAT_HEAD: u64 = 12;
 const STAT_SAMPLE: u64 = 64 * 1024;
 
-fn modified_ms(meta: &Metadata) -> i64 {
-    meta.mtime()
-        .saturating_mul(1000)
-        .saturating_add(meta.mtime_nsec() / 1_000_000)
+fn modified_ms(meta: &Metadata) -> Result<i64> {
+    let millis = match meta.modified()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i128,
+        Err(e) => -(e.duration().as_nanos().div_ceil(1_000_000) as i128),
+    };
+    Ok(i64::try_from(millis)?)
 }
 
 fn line_endings(text: &str) -> &'static str {
@@ -96,15 +104,23 @@ pub(super) fn stat(ws: &Workspace, profile: Option<(u64, u64)>, path: &str) -> R
         "path": path,
         "kind": kind,
         "bytes": meta.len(),
-        "mode": format!("{:04o}", meta.mode() & 0o7777),
-        "modified_ms": modified_ms(&meta),
+        "modified_ms": modified_ms(&meta)?,
     });
+    #[cfg(unix)]
+    {
+        value["mode"] = json!(format!("{:04o}", meta.mode() & 0o7777));
+    }
+    #[cfg(windows)]
+    {
+        value["readonly"] = json!(meta.permissions().readonly());
+    }
     if meta.is_file() {
         inspect_file(&file, &meta, &mut value)?;
     }
     Ok(Output::Text(serde_json::to_string(&value)?))
 }
 
+#[cfg(unix)]
 fn require_edit(ws: &Workspace) -> Result<()> {
     ensure!(
         matches!(ws.mode, ToolMode::Edit | ToolMode::Full),
@@ -113,6 +129,7 @@ fn require_edit(ws: &Workspace) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn open_existing_file(
     dir: &File,
     name: &str,
@@ -136,6 +153,7 @@ fn open_existing_file(
     Ok(file)
 }
 
+#[cfg(unix)]
 fn ensure_no_destination(dir: &File, name: &str) -> Result<()> {
     match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Err(rustix::io::Errno::NOENT) => Ok(()),
@@ -146,6 +164,7 @@ fn ensure_no_destination(dir: &File, name: &str) -> Result<()> {
 
 // Re-open the path immediately before committing and require the same inode
 // with unchanged metadata. The caller holds the original file's EditLock.
+#[cfg(unix)]
 fn verify_unchanged(
     dir: &File,
     name: &str,
@@ -168,6 +187,7 @@ fn verify_unchanged(
     Ok(())
 }
 
+#[cfg(unix)]
 pub(super) fn move_file(
     ws: &Workspace,
     profile: Option<(u64, u64)>,
@@ -214,6 +234,7 @@ pub(super) fn move_file(
     Ok(Output::Text(format!("Moved {path} to {destination}")))
 }
 
+#[cfg(unix)]
 pub(super) fn delete(ws: &Workspace, profile: Option<(u64, u64)>, path: &str) -> Result<Output> {
     require_edit(ws)?;
     let (dir, leaf) = open_parent(ws, profile, path, false)?;
@@ -231,7 +252,7 @@ pub(super) fn delete(ws: &Workspace, profile: Option<(u64, u64)>, path: &str) ->
     Ok(Output::Text(format!("Deleted {path}")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{

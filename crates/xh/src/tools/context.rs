@@ -3,6 +3,7 @@
 use super::files::open;
 use crate::protocol::{ApprovalPolicy, ReportPolicy, Workspace};
 use anyhow::{Context as _, Result, ensure};
+#[cfg(unix)]
 use rustix::fs::Dir;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -345,6 +346,9 @@ impl Document {
     }
 }
 
+#[cfg(windows)]
+use crate::winfs::missing;
+#[cfg(unix)]
 fn missing(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<rustix::io::Errno>()
@@ -397,9 +401,14 @@ fn scan(
         }
     }
     let mut names = BTreeSet::new();
-    for entry in Dir::read_from(&dir)? {
-        let entry = entry?;
-        let Ok(name) = entry.file_name().to_str() else {
+    #[cfg(unix)]
+    let entries_iter = Dir::read_from(&dir)?
+        .map(|entry| entry.map(|e| e.file_name().to_str().ok().map(str::to_owned)));
+    #[cfg(windows)]
+    let entries_iter = std::fs::read_dir(crate::winfs::path(&dir)?)?
+        .map(|entry| entry.map(|e| e.file_name().into_string().ok()));
+    for entry in entries_iter {
+        let Some(name) = entry? else {
             continue;
         };
         if name.len() <= 67
@@ -408,7 +417,7 @@ fn scan(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
         {
-            names.insert(name.to_owned());
+            names.insert(name);
             if names.len() > 512 {
                 names.pop_last();
             }
@@ -470,7 +479,11 @@ impl Catalog {
         let dir = ws.open_root()?;
         let mut catalog = Self::default();
         let home = if profile.exists() && profile != ws.root {
-            Some(File::open(profile)?)
+            #[cfg(unix)]
+            let home = File::open(profile)?;
+            #[cfg(windows)]
+            let home = crate::winfs::open_dir(profile)?;
+            Some(home)
         } else {
             None
         };
@@ -601,7 +614,7 @@ impl Catalog {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::protocol::ToolMode;

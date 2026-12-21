@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     hash::{DefaultHasher, Hash, Hasher},
-    os::unix::fs::MetadataExt,
 };
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -60,10 +59,8 @@ impl Search {
         let meta = root.metadata()?;
         let mut key = DefaultHasher::new();
         (
-            meta.dev(),
-            meta.ino(),
-            meta.mtime(),
-            meta.mtime_nsec(),
+            super::super::identity(root)?,
+            meta.modified()?,
             &self.display_root,
             self.mode,
             self.case_insensitive,

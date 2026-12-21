@@ -12,8 +12,8 @@
 //! and refuses to overwrite a target that another process replaced after it
 //! was committed.
 use super::{
-    MAX_FILE, Output, Replacement, check_profile, edit, edit_diff, guard, open, open_parent,
-    preview_text,
+    FileEdit, MAX_FILE, MAX_FILES, Output, Replacement, check_profile, edit, edit_diff, guard,
+    open, open_parent, preview_text,
 };
 use crate::{
     detail::Preview,
@@ -21,7 +21,6 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
-use serde::Deserialize;
 use std::{
     collections::HashSet,
     fs::{File, Metadata, Permissions},
@@ -29,16 +28,6 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
 };
 use uuid::Uuid;
-
-pub(super) const MAX_FILES: usize = 32;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct FileEdit {
-    pub path: String,
-    pub edits: Vec<super::Replacement>,
-    pub edit_range: Option<String>,
-}
 
 pub(super) fn apply(
     ws: &Workspace,
@@ -285,8 +274,7 @@ fn path_matches(dir: &File, name: &str, expected: &Metadata) -> bool {
 }
 
 fn exchange(dir: &File, old: &str, new: &str) -> rustix::io::Result<()> {
-    // rustix maps RenameFlags::EXCHANGE to RENAME_EXCHANGE on Linux and to
-    // RENAME_SWAP on Apple platforms; both atomically swap two existing names.
+    // Both names remain available for rollback after RENAME_EXCHANGE.
     fs::renameat_with(dir, old, dir, new, RenameFlags::EXCHANGE)
 }
 

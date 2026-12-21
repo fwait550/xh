@@ -11,7 +11,6 @@ use std::{
     fs::File,
     io::Read,
     ops::Range,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 use walk::{Cursor, Position};
@@ -421,7 +420,7 @@ impl Search {
                 return Ok(());
             }
         };
-        if !meta.is_file() || meta.nlink() != 1 {
+        if !meta.is_file() || !super::single_link(file, &meta)? {
             return Ok(());
         }
         if self.grep.is_none() {
@@ -656,7 +655,13 @@ pub(super) fn run(
     let parts = super::components(path)?;
     let absolute = Path::new(path).is_absolute();
     let mut display_root = if absolute {
-        "/".to_owned()
+        #[cfg(windows)]
+        let root = crate::winfs::drive_root(Path::new(path))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        #[cfg(unix)]
+        let root = "/".to_owned();
+        root
     } else {
         String::new()
     };
@@ -664,7 +669,7 @@ pub(super) fn run(
     super::check_profile(root, profile)?;
     let meta = root.metadata()?;
     ensure!(
-        meta.is_dir() || meta.is_file() && meta.nlink() == 1,
+        meta.is_dir() || meta.is_file() && super::single_link(root, &meta)?,
         "linked or special file"
     );
     let is_glob = matches!(query, Query::Glob { .. });
@@ -785,5 +790,5 @@ fn join_path(root: &str, relative: &str) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
