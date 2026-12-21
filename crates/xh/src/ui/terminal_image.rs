@@ -26,10 +26,12 @@
 //!   buffered. A requested text stream supersedes a PNG fallback.
 //!
 //! This layer is meant to sit in front of keyboard decoding. It does not by
-//! itself replace crossterm's `EventStream`: its private parser consumes bytes
-//! from `/dev/tty`, so a raw reader cannot run beside it without stealing or
-//! reordering bytes. Integrate this module only in an input owner that sends
-//! every raw byte through [`PasteReader::feed`]/[`PasteReader::poll`] first.
+//! itself replace crossterm's `EventStream`: on Unix SSH sessions its private
+//! parser consumes bytes from the raw terminal descriptor, so it cannot run
+//! beside `EventStream` without stealing or reordering bytes. Integrate this
+//! module only in an input owner that sends every raw byte through
+//! [`PasteReader::feed`]/[`PasteReader::poll`] first. Windows uses the
+//! crossterm `EventStream` path directly.
 //!
 //! Ctrl+V asks only for PNG. A forwarded Ctrl+Shift+V also accepts plain text.
 //! Never expose clipboard contents in diagnostics.

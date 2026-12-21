@@ -1,28 +1,41 @@
 //! Terminal input owner for the SSH raw-input path.
 //!
-//! It owns a nonblocking terminal descriptor (never the inherited stdin flags),
-//! decodes the keys, SGR mouse, bracketed paste and resize signals used by xh,
-//! and routes every raw byte through the OSC 5522 image reader before decoding.
-//! Non-SSH sessions keep crossterm's `EventStream` unchanged.
+//! On Unix, SSH sessions use a nonblocking terminal descriptor (never the
+//! inherited stdin flags), decode the keys, SGR mouse, bracketed paste and
+//! resize signals used by xh, and route every raw byte through the OSC 5522
+//! image reader before decoding. Local Unix sessions and Windows keep
+//! crossterm's `EventStream` unchanged.
 
-use super::terminal_image::{Config, Outcome, PasteReader};
+#![cfg_attr(all(not(unix), not(test)), allow(dead_code))]
+
+use super::terminal_image::Outcome;
+#[cfg(unix)]
+use super::terminal_image::{Config, PasteReader};
 use anyhow::{Context, Result};
 use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
 use futures_core::Stream;
+#[cfg(unix)]
 use rustix::fs::{Mode, OFlags, open};
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::fs::File;
 use std::future::poll_fn;
+#[cfg(unix)]
 use std::io::{self, Read};
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
+#[cfg(unix)]
 use tokio::io::unix::AsyncFd;
+#[cfg(unix)]
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::{clipboard::MAX_TEXT_PASTE_BYTES, raster::MAX_SOURCE_BYTES};
+#[cfg(unix)]
 const ESCAPE_TIMEOUT: Duration = Duration::from_millis(50);
 const PASTE_END: &[u8] = b"\x1b[201~";
 /// Base64 encoding overhead of a full source image, plus data-URL prefix and
@@ -42,31 +55,35 @@ pub(super) enum InputEvent {
 
 pub(super) enum Input {
     Crossterm(EventStream),
+    #[cfg(unix)]
     Raw(Box<RawInput>),
 }
 
 impl Input {
     pub(super) fn open() -> Result<Self> {
-        if std::env::vars_os().any(|(key, value)| {
-            matches!(
-                key.to_str(),
-                Some("SSH_CONNECTION" | "SSH_CLIENT" | "SSH_TTY")
-            ) && !value.is_empty()
-        }) {
-            Ok(Self::Raw(Box::new(RawInput::open()?)))
-        } else {
-            Ok(Self::Crossterm(EventStream::new()))
+        #[cfg(unix)]
+        if is_ssh_session() {
+            return Ok(Self::Raw(Box::new(RawInput::open()?)));
         }
+        Ok(Self::Crossterm(EventStream::new()))
     }
 
     pub(super) fn is_remote(&self) -> bool {
-        matches!(self, Self::Raw(_))
+        match self {
+            Self::Crossterm(_) => false,
+            #[cfg(unix)]
+            Self::Raw(_) => true,
+        }
     }
 
     pub(super) fn begin_paste(&mut self, prefer_text: bool) -> Option<&'static [u8]> {
         match self {
+            Self::Crossterm(_) => {
+                let _ = prefer_text;
+                None
+            }
+            #[cfg(unix)]
             Self::Raw(raw) => raw.paste.begin(raw.now_ms(), prefer_text).ok(),
-            Self::Crossterm(_) => None,
         }
     }
 
@@ -77,11 +94,23 @@ impl Input {
                 .transpose()
                 .context("read terminal input")
                 .map(|event| event.map(InputEvent::Event)),
+            #[cfg(unix)]
             Self::Raw(raw) => raw.next().await,
         }
     }
 }
 
+#[cfg(unix)]
+fn is_ssh_session() -> bool {
+    std::env::vars_os().any(|(key, value)| {
+        matches!(
+            key.to_str(),
+            Some("SSH_CONNECTION" | "SSH_CLIENT" | "SSH_TTY")
+        ) && !value.is_empty()
+    })
+}
+
+#[cfg(unix)]
 pub(super) struct RawInput {
     fd: AsyncFd<File>,
     winch: Signal,
@@ -92,6 +121,7 @@ pub(super) struct RawInput {
     decoder_deadline: Option<Instant>,
 }
 
+#[cfg(unix)]
 impl RawInput {
     fn open() -> Result<Self> {
         let file = open_terminal().context("open terminal input")?;
@@ -209,6 +239,7 @@ impl RawInput {
     }
 }
 
+#[cfg(unix)]
 enum Wake {
     Read(io::Result<usize>),
     WouldBlock,
@@ -224,6 +255,7 @@ pub(super) async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
+#[cfg(unix)]
 fn open_terminal() -> io::Result<File> {
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     let mut last = None;

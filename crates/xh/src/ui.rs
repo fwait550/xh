@@ -10,11 +10,14 @@ mod picker;
 mod pictures;
 mod queue;
 mod selection;
+#[cfg_attr(not(unix), allow(dead_code))]
 mod terminal_image;
 mod text;
 mod tool_card;
 mod transcript;
 mod tree;
+#[cfg(windows)]
+mod windows;
 
 pub(crate) use picker::{Pick, Picker};
 
@@ -22,14 +25,19 @@ use crate::theme::{Palette, Tone};
 use crate::tools::DEFAULT_AGENT_PROFILE;
 use line::Line;
 use std::io::{self, IsTerminal, Write};
+#[cfg(unix)]
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use anyhow::{Context, Result};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers, MouseEventKind,
+};
+#[cfg(unix)]
+use crossterm::event::{
+    EnableBracketedPaste, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     self, BeginSynchronizedUpdate, Clear, ClearType, DisableLineWrap, EnableLineWrap,
@@ -1144,6 +1152,43 @@ fn sanitize_input(raw: &str) -> String {
         .collect()
 }
 
+struct Signals {
+    #[cfg(unix)]
+    terminate: Signal,
+    #[cfg(unix)]
+    hangup: Signal,
+    #[cfg(windows)]
+    windows: windows::Signals,
+}
+
+impl Signals {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            terminate: signal(SignalKind::terminate())?,
+            #[cfg(unix)]
+            hangup: signal(SignalKind::hangup())?,
+            #[cfg(windows)]
+            windows: windows::Signals::new()?,
+        })
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.terminate.recv() => {}
+                _ = self.hangup.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        }
+        #[cfg(windows)]
+        {
+            self.windows.recv().await;
+        }
+    }
+}
+
 struct Screen {
     stdout: io::Stdout,
     input: input::Input,
@@ -1155,8 +1200,7 @@ struct Screen {
     animation: tokio::time::Interval,
     dot_visible: bool,
     palette: Palette,
-    terminate: Signal,
-    hangup: Signal,
+    signals: Signals,
 }
 
 impl Screen {
@@ -1164,8 +1208,7 @@ impl Screen {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             anyhow::bail!("xh requires an interactive terminal");
         }
-        let terminate = signal(SignalKind::terminate())?;
-        let hangup = signal(SignalKind::hangup())?;
+        let signals = Signals::new()?;
         let mut animation = tokio::time::interval(BLINK_INTERVAL);
         animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let input = input::Input::open().context("open terminal input")?;
@@ -1181,9 +1224,9 @@ impl Screen {
             animation,
             dot_visible: true,
             palette,
-            terminate,
-            hangup,
+            signals,
         };
+        #[cfg(unix)]
         crossterm::execute!(
             screen.stdout,
             EnterAlternateScreen,
@@ -1198,6 +1241,18 @@ impl Screen {
             Hide
         )
         .context("enter terminal screen")?;
+        #[cfg(windows)]
+        {
+            crossterm::execute!(
+                screen.stdout,
+                EnterAlternateScreen,
+                DisableLineWrap,
+                EnableMouseCapture,
+                Hide
+            )
+            .context("enter terminal screen")?;
+            windows::enable_bracketed_paste(&mut screen.stdout)?;
+        }
         Ok(screen)
     }
 
@@ -1208,9 +1263,7 @@ impl Screen {
                     self.blink_dot()?;
                     continue;
                 }
-                _ = self.terminate.recv() => return Ok(None),
-                _ = self.hangup.recv() => return Ok(None),
-                _ = tokio::signal::ctrl_c() => return Ok(None),
+                _ = self.signals.recv() => return Ok(None),
                 result = self.copies.join_next(), if !self.copies.is_empty() => {
                     if let Some(Ok(Some(text))) = result {
                         self.copy_osc52(&text)?;
@@ -1412,10 +1465,11 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = crossterm::execute!(self.stdout, PopKeyboardEnhancementFlags);
         let _ = crossterm::execute!(
             self.stdout,
             Show,
-            PopKeyboardEnhancementFlags,
             DisableBracketedPaste,
             DisableMouseCapture,
             EnableLineWrap,
