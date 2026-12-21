@@ -21,6 +21,10 @@ use uuid::Uuid;
 
 type Id = (u64, u64);
 
+// Windows replacement needs all xh handles to the destination closed. Serialize
+// the final check and rename across sessions, including rollback and move/delete.
+static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Version {
     id: Id,
@@ -171,11 +175,14 @@ pub(super) fn mutate(
     create: bool,
     transform: impl FnOnce(Option<&str>) -> Result<String>,
 ) -> Result<Output> {
-    let target = Target::resolve(ws, profile, path, create)?;
-    let _lock = target.lock()?;
+    let mut target = Target::resolve(ws, profile, path, create)?;
+    let lock = target.lock()?;
     let before = target.file.as_ref().and_then(preview_text);
     let content = transform(before.as_deref())?;
     let staged = target.stage(path.to_owned(), &content, before.as_deref())?;
+    let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    drop(lock);
+    drop(target.file.take());
     staged.publish(&target)?;
     Ok(Output::Annotated(
         format!("Wrote {} bytes", content.len()),
@@ -202,7 +209,7 @@ pub(super) fn apply(ws: &Workspace, profile: Option<Id>, files: Vec<FileEdit>) -
         );
         targets.push(target);
     }
-    let _locks = targets
+    let locks = targets
         .iter()
         .map(Target::lock)
         .collect::<Result<Vec<_>>>()?;
@@ -223,6 +230,11 @@ pub(super) fn apply(ws: &Workspace, profile: Option<Id>, files: Vec<FileEdit>) -
     }
     // Preserve the original inode under a private name. An ordinary rename
     // replaces the target in one operation, without a missing-file window.
+    let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    drop(locks);
+    for target in &mut targets {
+        drop(target.file.take());
+    }
     let mut backups = Vec::new();
     for (target, change) in targets.iter().zip(&staged) {
         let result = (|| -> Result<()> {
@@ -286,6 +298,7 @@ pub(super) fn move_file(
 ) -> Result<Output> {
     let source = Target::resolve(ws, profile, path, false)?;
     let _lock = source.lock()?;
+    let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
     let (dir, leaf) = open_parent(ws, profile, destination, false)?;
     let dest = winfs::path(&dir)?.join(leaf.context("move requires a destination file path")?);
     source.verify(source.before.context("missing source")?)?;
@@ -301,6 +314,7 @@ pub(super) fn move_file(
 pub(super) fn delete(ws: &Workspace, profile: Option<Id>, path: &str) -> Result<Output> {
     let target = Target::resolve(ws, profile, path, false)?;
     let _lock = target.lock()?;
+    let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
     target.verify(target.before.context("missing file")?)?;
     fs::remove_file(&target.path)?;
     Ok(Output::Text(format!("Deleted {path}")))
