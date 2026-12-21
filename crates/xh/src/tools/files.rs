@@ -7,9 +7,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fmt::Write as _,
-    fs::File,
+    fs::{File, Permissions},
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path},
 };
 use uuid::Uuid;
@@ -303,7 +303,7 @@ fn write_file(
         file.write_all(content.as_bytes())?;
         if let Some(meta) = &expected {
             ensure!(meta.is_file(), "expected an existing regular file");
-            fs::fchmod(&file, Mode::from_raw_mode(meta.mode() & 0o777))?;
+            file.set_permissions(Permissions::from_mode(meta.mode() & 0o777))?;
         }
         file.sync_all()?;
         if let Some(existing) = expected {
@@ -414,7 +414,7 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output>
 mod tests {
     use super::*;
     use crate::protocol::ToolMode;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     fn setup(mode: ToolMode) -> Result<(tempfile::TempDir, Workspace)> {
         let tmp = tempfile::tempdir()?;
@@ -630,6 +630,17 @@ mod tests {
         assert_eq!(names(false), ["read"]);
         assert_eq!(names(true), ["read", "edit"]);
         assert!(!names(true).iter().any(|name| name == "write"));
+        Ok(())
+    }
+
+    #[test]
+    fn edit_keeps_executable_bits_without_copying_special_bits() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Write)?;
+        let path = ws.root.join("script");
+        std::fs::write(&path, "before")?;
+        std::fs::set_permissions(&path, Permissions::from_mode(0o1751))?;
+        run(&ws, "edit", json!({"path":"script","content":"after"}))?;
+        assert_eq!(std::fs::metadata(path)?.mode() & 0o7777, 0o751);
         Ok(())
     }
 
