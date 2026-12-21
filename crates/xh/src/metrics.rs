@@ -1,0 +1,699 @@
+//! Shared request budget and counters for one turn. Counts only; no paths or content.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+const KNOWN_TOOLS: &[&str] = &[
+    "read", "stat", "grep", "glob", "edit", "write", "move", "delete", "shell", "skill", "subagent",
+];
+const NANOS_PER_MS: u128 = 1_000_000;
+
+fn tool_key(name: &str) -> &str {
+    if name.starts_with("mcp__") {
+        "mcp"
+    } else if KNOWN_TOOLS.contains(&name) {
+        name
+    } else {
+        "other"
+    }
+}
+
+fn sat_usize(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+fn now_ns(started: Instant) -> u128 {
+    started.elapsed().as_nanos()
+}
+
+fn ns_to_ms(ns: u128) -> u64 {
+    u64::try_from(ns / NANOS_PER_MS).unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct Stats {
+    pub max_requests: Option<u32>,
+    pub requests: u64,
+    pub worker_requests: u64,
+    pub failed_requests: u64,
+    pub request_bytes: u64,
+    pub peak_request_bytes: u64,
+    pub model_ms: u64,
+    pub elapsed_ms: u64,
+    pub tokens: Option<u64>,
+    pub usage_reports: u64,
+    pub tool_calls: u64,
+    pub worker_tools: u64,
+    pub failed_tools: u64,
+    pub tool_ms: u64,
+    #[serde(default)]
+    pub first_tool_ms: Option<u64>,
+    #[serde(default)]
+    pub first_delegation_ms: Option<u64>,
+    #[serde(default)]
+    pub first_edit_ms: Option<u64>,
+    pub tools: BTreeMap<String, u64>,
+    pub compacted_bytes: u64,
+    pub duplicate_results: u64,
+}
+
+impl fmt::Display for Stats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let main = self.requests.saturating_sub(self.worker_requests);
+        let budget = match self.max_requests {
+            Some(max) => format!("{}/{}", self.requests, max),
+            None => format!("{}/unlimited", self.requests),
+        };
+        let tokens = match self.tokens {
+            Some(tokens) if self.usage_reports < self.requests => format!(
+                "{tokens} (usage reported for {}/{} requests)",
+                self.usage_reports, self.requests
+            ),
+            Some(tokens) => tokens.to_string(),
+            None => "unavailable".to_owned(),
+        };
+        write!(
+            f,
+            "requests {} (main {}, worker {}), failed requests {}, budget {}, tools {} (worker {}, failed {}), peak request {} B, compacted {} B ({} duplicates), elapsed {} ms, model {} ms, tool {} ms, tokens {}",
+            self.requests,
+            main,
+            self.worker_requests,
+            self.failed_requests,
+            budget,
+            self.tool_calls,
+            self.worker_tools,
+            self.failed_tools,
+            self.peak_request_bytes,
+            self.compacted_bytes,
+            self.duplicate_results,
+            self.elapsed_ms,
+            self.model_ms,
+            self.tool_ms,
+            tokens,
+        )
+    }
+}
+
+/// O(1) in-flight sum: count and sum of monotonic start offsets in nanoseconds.
+#[derive(Default)]
+struct Active {
+    count: u64,
+    start_sum_ns: u128,
+}
+
+impl Active {
+    fn start(&mut self, offset_ns: u128) {
+        self.count = self.count.saturating_add(1);
+        self.start_sum_ns = self.start_sum_ns.saturating_add(offset_ns);
+    }
+
+    fn stop(&mut self, offset_ns: u128) {
+        self.count = self.count.saturating_sub(1);
+        self.start_sum_ns = self.start_sum_ns.saturating_sub(offset_ns);
+    }
+
+    fn partial_ms(&self, now_ns: u128) -> u64 {
+        if self.count == 0 {
+            return 0;
+        }
+        let total = u128::from(self.count)
+            .saturating_mul(now_ns)
+            .saturating_sub(self.start_sum_ns);
+        ns_to_ms(total)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Meter {
+    inner: Arc<Mutex<Inner>>,
+}
+
+struct Inner {
+    stats: Stats,
+    started: Instant,
+    finished: bool,
+    active_requests: Active,
+    active_tools: Active,
+}
+
+impl Meter {
+    pub fn new(max_requests: Option<u32>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                stats: Stats {
+                    max_requests,
+                    ..Stats::default()
+                },
+                started: Instant::now(),
+                finished: false,
+                active_requests: Active::default(),
+                active_tools: Active::default(),
+            })),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Live view: completed counts plus total requests, with in-flight time included.
+    pub fn snapshot(&self) -> Stats {
+        let inner = self.lock();
+        let mut stats = inner.stats.clone();
+        if inner.finished {
+            return stats;
+        }
+        let now = now_ns(inner.started);
+        stats.elapsed_ms = ns_to_ms(now);
+        stats.model_ms = stats
+            .model_ms
+            .saturating_add(inner.active_requests.partial_ms(now));
+        stats.tool_ms = stats
+            .tool_ms
+            .saturating_add(inner.active_tools.partial_ms(now));
+        stats
+    }
+
+    /// Terminal view: in-flight requests and tools become cancelled failures.
+    /// Late guard exits after finalization are ignored, so repeated calls are stable.
+    pub fn final_stats(&self) -> Stats {
+        let mut inner = self.lock();
+        if inner.finished {
+            return inner.stats.clone();
+        }
+        inner.finished = true;
+        let now = now_ns(inner.started);
+        let active_requests = std::mem::take(&mut inner.active_requests);
+        let active_tools = std::mem::take(&mut inner.active_tools);
+        let stats = &mut inner.stats;
+        stats.model_ms = stats
+            .model_ms
+            .saturating_add(active_requests.partial_ms(now));
+        stats.tool_ms = stats.tool_ms.saturating_add(active_tools.partial_ms(now));
+        stats.failed_requests = stats.failed_requests.saturating_add(active_requests.count);
+        stats.failed_tools = stats.failed_tools.saturating_add(active_tools.count);
+        stats.elapsed_ms = ns_to_ms(now);
+        stats.clone()
+    }
+
+    pub fn remaining(&self) -> Option<u32> {
+        let inner = self.lock();
+        inner.stats.max_requests.map(|max| {
+            let used = u32::try_from(inner.stats.requests).unwrap_or(u32::MAX);
+            max.saturating_sub(used)
+        })
+    }
+
+    pub fn request(&self, worker: bool, encoded_bytes: usize) -> Result<RequestGuard, String> {
+        let mut inner = self.lock();
+        if inner.finished {
+            return Err("Turn already ended".into());
+        }
+        if let Some(max) = inner.stats.max_requests
+            && inner.stats.requests >= u64::from(max)
+        {
+            return Err(format!(
+                "Model request budget exhausted: limit {max} requests"
+            ));
+        }
+        let offset_ns = now_ns(inner.started);
+        let stats = &mut inner.stats;
+        stats.requests = stats.requests.saturating_add(1);
+        if worker {
+            stats.worker_requests = stats.worker_requests.saturating_add(1);
+        }
+        let bytes = sat_usize(encoded_bytes);
+        stats.request_bytes = stats.request_bytes.saturating_add(bytes);
+        stats.peak_request_bytes = stats.peak_request_bytes.max(bytes);
+        inner.active_requests.start(offset_ns);
+        Ok(RequestGuard {
+            meter: self.clone(),
+            offset_ns,
+            done: false,
+        })
+    }
+
+    pub fn delegated(&self) {
+        let mut inner = self.lock();
+        if !inner.finished {
+            let offset = ns_to_ms(now_ns(inner.started));
+            inner.stats.first_delegation_ms.get_or_insert(offset);
+        }
+    }
+
+    pub fn tool(&self, worker: bool, name: &str) -> Result<ToolGuard, String> {
+        let mut inner = self.lock();
+        if inner.finished {
+            return Err("Turn already ended".into());
+        }
+        let offset_ns = now_ns(inner.started);
+        let stats = &mut inner.stats;
+        stats.tool_calls = stats.tool_calls.saturating_add(1);
+        if worker {
+            stats.worker_tools = stats.worker_tools.saturating_add(1);
+        }
+        let offset_ms = ns_to_ms(offset_ns);
+        stats.first_tool_ms.get_or_insert(offset_ms);
+        if matches!(name, "edit" | "write" | "move" | "delete") {
+            stats.first_edit_ms.get_or_insert(offset_ms);
+        }
+        let count = stats.tools.entry(tool_key(name).to_owned()).or_default();
+        *count = count.saturating_add(1);
+        inner.active_tools.start(offset_ns);
+        Ok(ToolGuard {
+            meter: self.clone(),
+            offset_ns,
+            done: false,
+        })
+    }
+
+    pub fn compact(&self, saved: usize, duplicates: usize) {
+        let mut inner = self.lock();
+        if inner.finished {
+            return;
+        }
+        let stats = &mut inner.stats;
+        stats.compacted_bytes = stats.compacted_bytes.saturating_add(sat_usize(saved));
+        stats.duplicate_results = stats
+            .duplicate_results
+            .saturating_add(sat_usize(duplicates));
+    }
+}
+
+pub(crate) struct RequestGuard {
+    meter: Meter,
+    offset_ns: u128,
+    done: bool,
+}
+
+impl RequestGuard {
+    fn settle(&mut self, tokens: Option<u64>, failed: bool) {
+        self.done = true;
+        let mut inner = self.meter.lock();
+        if inner.finished {
+            return;
+        }
+        let now = now_ns(inner.started);
+        inner.active_requests.stop(self.offset_ns);
+        let stats = &mut inner.stats;
+        stats.model_ms = stats
+            .model_ms
+            .saturating_add(ns_to_ms(now.saturating_sub(self.offset_ns)));
+        if failed {
+            stats.failed_requests = stats.failed_requests.saturating_add(1);
+        } else if let Some(tokens) = tokens {
+            stats.tokens = Some(stats.tokens.unwrap_or(0).saturating_add(tokens));
+            stats.usage_reports = stats.usage_reports.saturating_add(1);
+        }
+    }
+
+    pub fn finish(mut self, tokens: Option<u64>) {
+        self.settle(tokens, false);
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            self.settle(None, true);
+        }
+    }
+}
+
+pub(crate) struct ToolGuard {
+    meter: Meter,
+    offset_ns: u128,
+    done: bool,
+}
+
+impl ToolGuard {
+    fn settle(&mut self, success: bool) {
+        self.done = true;
+        let mut inner = self.meter.lock();
+        if inner.finished {
+            return;
+        }
+        let now = now_ns(inner.started);
+        inner.active_tools.stop(self.offset_ns);
+        let stats = &mut inner.stats;
+        stats.tool_ms = stats
+            .tool_ms
+            .saturating_add(ns_to_ms(now.saturating_sub(self.offset_ns)));
+        if !success {
+            stats.failed_tools = stats.failed_tools.saturating_add(1);
+        }
+    }
+
+    pub fn finish(mut self, success: bool) {
+        self.settle(success);
+    }
+}
+
+impl Drop for ToolGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            self.settle(false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn budget_requests_and_usage() {
+        let meter = Meter::new(Some(2));
+        assert_eq!(meter.remaining(), Some(2));
+        meter.request(false, 100).unwrap().finish(Some(50));
+        let second = meter.request(true, 250).unwrap();
+        assert_eq!(meter.remaining(), Some(0));
+
+        let err = meter.request(false, 300).err().unwrap();
+        assert!(err.contains("Model request budget exhausted"));
+        assert!(err.contains('2'));
+
+        let stats = meter.snapshot();
+        assert_eq!(stats.requests, 2);
+        assert_eq!(stats.worker_requests, 1);
+        assert_eq!(stats.failed_requests, 0);
+        assert_eq!(stats.request_bytes, 350);
+        assert_eq!(stats.peak_request_bytes, 250);
+        assert_eq!(stats.tokens, Some(50));
+        assert_eq!(stats.usage_reports, 1);
+
+        second.finish(None);
+        let stats = meter.snapshot();
+        assert_eq!(stats.tokens, Some(50));
+        assert_eq!(stats.usage_reports, 1);
+
+        let zero = Meter::new(Some(0));
+        assert_eq!(zero.remaining(), Some(0));
+        assert!(zero.request(false, 1).err().unwrap().contains('0'));
+
+        let unlimited = Meter::new(None);
+        assert_eq!(unlimited.remaining(), None);
+        unlimited.request(false, 10).unwrap().finish(None);
+        assert_eq!(unlimited.snapshot().requests, 1);
+    }
+
+    #[test]
+    fn concurrent_requests_respect_budget() {
+        const THREADS: usize = 8;
+        const ATTEMPTS: usize = 40;
+        const BUDGET: u32 = 17;
+        let meter = Meter::new(Some(BUDGET));
+        let barrier = Barrier::new(THREADS);
+        let accepted: usize = thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|id| {
+                    let meter = meter.clone();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let mut accepted = 0;
+                        for attempt in 0..ATTEMPTS {
+                            match meter.request(id % 2 == 0, attempt) {
+                                Ok(guard) => {
+                                    accepted += 1;
+                                    guard.finish(Some(1));
+                                }
+                                Err(err) => {
+                                    assert!(err.contains("Model request budget exhausted"))
+                                }
+                            }
+                        }
+                        accepted
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(accepted, BUDGET as usize);
+        let stats = meter.snapshot();
+        assert_eq!(stats.requests, u64::from(BUDGET));
+        assert_eq!(meter.remaining(), Some(0));
+        assert_eq!(stats.usage_reports, u64::from(BUDGET));
+        assert_eq!(stats.tokens, Some(u64::from(BUDGET)));
+        assert_eq!(stats.failed_requests, 0);
+        assert!(stats.request_bytes > 0);
+        assert!(stats.worker_requests <= stats.requests);
+    }
+
+    #[test]
+    fn snapshot_includes_inflight_and_final_stats_cancels_them() {
+        let meter = Meter::new(None);
+        meter.request(false, 10).unwrap().finish(Some(7));
+        let request = meter.request(true, 20).unwrap();
+        let tool = meter.tool(true, "read").unwrap();
+        thread::sleep(Duration::from_millis(2));
+
+        let live = meter.snapshot();
+        assert_eq!(live.requests, 2);
+        assert_eq!(live.worker_requests, 1);
+        assert_eq!(live.failed_requests, 0);
+        assert_eq!(live.tool_calls, 1);
+        assert_eq!(live.failed_tools, 0);
+        assert_eq!(live.tokens, Some(7));
+        assert_eq!(live.usage_reports, 1);
+        assert!(live.model_ms >= 1);
+        assert!(live.tool_ms >= 1);
+
+        let final_stats = meter.final_stats();
+        assert_eq!(final_stats.requests, 2);
+        assert_eq!(final_stats.failed_requests, 1);
+        assert_eq!(final_stats.failed_tools, 1);
+        assert!(final_stats.model_ms >= live.model_ms);
+        assert!(final_stats.tool_ms >= live.tool_ms);
+
+        // Guards exiting after finalization must not change terminal counts.
+        request.finish(Some(100));
+        tool.finish(true);
+        assert!(meter.request(false, 1).is_err());
+        assert!(meter.tool(true, "edit").is_err());
+        meter.delegated();
+        meter.compact(100, 1);
+        thread::sleep(Duration::from_millis(2));
+        assert_eq!(meter.snapshot(), final_stats);
+        assert_eq!(meter.final_stats(), final_stats);
+    }
+
+    #[test]
+    fn request_drop_counts_failure_once() {
+        let meter = Meter::new(None);
+        meter.request(false, 5).unwrap().finish(Some(3));
+        drop(meter.request(true, 5).unwrap());
+        let guard = meter.request(false, 5).unwrap();
+        thread::sleep(Duration::from_millis(2));
+        guard.finish(None);
+        let stats = meter.snapshot();
+        assert_eq!(stats.requests, 3);
+        assert_eq!(stats.failed_requests, 1);
+        assert_eq!(stats.usage_reports, 1);
+        assert_eq!(stats.tokens, Some(3));
+        assert!(stats.model_ms >= 1);
+        assert!(stats.elapsed_ms >= stats.model_ms);
+    }
+
+    #[test]
+    fn counters_saturate() {
+        let meter = Meter::new(None);
+        {
+            let mut inner = meter.lock();
+            inner.stats.model_ms = u64::MAX;
+            inner.stats.failed_requests = u64::MAX;
+            inner.stats.request_bytes = u64::MAX;
+            inner.stats.tokens = Some(u64::MAX - 2);
+            inner.stats.usage_reports = u64::MAX;
+            inner.stats.tool_ms = u64::MAX;
+            inner.stats.failed_tools = u64::MAX;
+            inner.stats.compacted_bytes = u64::MAX - 3;
+            inner.stats.duplicate_results = u64::MAX;
+        }
+        meter.request(false, 1).unwrap().finish(Some(10));
+        let guard = meter.request(false, usize::MAX).unwrap();
+        assert_eq!(meter.snapshot().model_ms, u64::MAX);
+        let tool = meter.tool(false, "read").unwrap();
+        assert_eq!(meter.snapshot().tool_ms, u64::MAX);
+        meter.compact(usize::MAX, usize::MAX);
+        let stats = meter.final_stats();
+        assert_eq!(stats.model_ms, u64::MAX);
+        drop(guard);
+        drop(tool);
+        assert_eq!(stats.request_bytes, u64::MAX);
+        assert_eq!(stats.tokens, Some(u64::MAX));
+        assert_eq!(stats.usage_reports, u64::MAX);
+        assert_eq!(stats.failed_requests, u64::MAX);
+        assert_eq!(stats.tool_ms, u64::MAX);
+        assert_eq!(stats.failed_tools, u64::MAX);
+        assert_eq!(stats.compacted_bytes, u64::MAX);
+        assert_eq!(stats.duplicate_results, u64::MAX);
+    }
+
+    #[test]
+    fn tools_are_bucketed_and_counted() {
+        let meter = Meter::new(None);
+        meter.tool(false, "read").unwrap().finish(true);
+        meter.tool(false, "shell").unwrap().finish(false);
+        meter
+            .tool(true, "mcp__server__search")
+            .unwrap()
+            .finish(true);
+        meter.tool(true, "mcp__other").unwrap().finish(true);
+        meter.tool(false, "forged_name").unwrap().finish(true);
+        meter.tool(true, "read").unwrap().finish(true);
+        drop(meter.tool(true, "edit").unwrap());
+        let stats = meter.snapshot();
+        assert_eq!(stats.tool_calls, 7);
+        assert_eq!(stats.worker_tools, 4);
+        assert_eq!(stats.failed_tools, 2);
+        assert_eq!(stats.tools.get("read"), Some(&2));
+        assert_eq!(stats.tools.get("shell"), Some(&1));
+        assert_eq!(stats.tools.get("mcp"), Some(&2));
+        assert_eq!(stats.tools.get("other"), Some(&1));
+        assert_eq!(stats.tools.get("edit"), Some(&1));
+        assert_eq!(stats.tools.len(), 5);
+        assert!(!stats.tools.contains_key("forged_name"));
+    }
+
+    #[test]
+    fn concurrent_tools_are_counted() {
+        const THREADS: usize = 8;
+        const CALLS: usize = 48;
+        let meter = Meter::new(None);
+        let barrier = Barrier::new(THREADS);
+        thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|id| {
+                    let meter = meter.clone();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        for call in 0..CALLS {
+                            let name = match call % 4 {
+                                0 => "read",
+                                1 => "mcp__demo__run",
+                                2 => "forged",
+                                _ => "shell",
+                            };
+                            let guard = meter.tool(id % 2 == 0, name).unwrap();
+                            match call % 3 {
+                                0 => guard.finish(true),
+                                1 => guard.finish(false),
+                                _ => drop(guard),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        let stats = meter.snapshot();
+        let total = (THREADS * CALLS) as u64;
+        assert_eq!(stats.tool_calls, total);
+        assert_eq!(stats.worker_tools, total / 2);
+        assert_eq!(stats.tools.values().sum::<u64>(), total);
+        assert_eq!(stats.tools.get("read"), Some(&(total / 4)));
+        assert_eq!(stats.tools.get("mcp"), Some(&(total / 4)));
+        assert_eq!(stats.tools.get("other"), Some(&(total / 4)));
+        assert_eq!(stats.tools.get("shell"), Some(&(total / 4)));
+        assert!(!stats.tools.contains_key("forged"));
+        let failures_per_group = (CALLS * 2 / 3) as u64;
+        assert_eq!(stats.failed_tools, failures_per_group * THREADS as u64);
+    }
+
+    #[test]
+    fn compaction_json_and_display() {
+        let meter = Meter::new(Some(10));
+        meter.request(false, 120).unwrap().finish(Some(40));
+        meter.request(true, 300).unwrap().finish(None);
+        drop(meter.request(false, 80).unwrap());
+        meter.tool(false, "read").unwrap().finish(true);
+        drop(meter.tool(true, "shell").unwrap());
+        meter.compact(64, 1);
+        meter.compact(36, 2);
+        let stats = meter.snapshot();
+        assert_eq!(stats.compacted_bytes, 100);
+        assert_eq!(stats.duplicate_results, 3);
+
+        let line = stats.to_string();
+        assert!(!line.contains('\n'));
+        assert!(line.contains("requests 3 (main 2, worker 1)"));
+        assert!(line.contains("failed requests 1"));
+        assert!(line.contains("budget 3/10"));
+        assert!(line.contains("tools 2 (worker 1, failed 1)"));
+        assert!(line.contains("peak request 300 B"));
+        assert!(line.contains("compacted 100 B (3 duplicates)"));
+        assert!(line.contains("elapsed "));
+        assert!(line.contains("tokens 40 (usage reported for 1/3 requests)"));
+
+        let missing = Meter::new(None).snapshot().to_string();
+        assert!(missing.contains("budget 0/unlimited"));
+        assert!(missing.contains("tokens unavailable"));
+
+        let full = Stats {
+            max_requests: None,
+            requests: 1,
+            usage_reports: 1,
+            tokens: Some(9),
+            ..Stats::default()
+        };
+        assert!(full.to_string().ends_with("tokens 9"));
+
+        let json = serde_json::to_string(&stats).unwrap();
+        let restored: Stats = serde_json::from_str(&json).unwrap();
+        assert_eq!(stats, restored);
+    }
+
+    #[test]
+    fn first_activity_timestamps() {
+        let meter = Meter::new(None);
+        let empty = meter.snapshot();
+        assert_eq!(empty.first_tool_ms, None);
+        assert_eq!(empty.first_delegation_ms, None);
+        assert_eq!(empty.first_edit_ms, None);
+
+        thread::sleep(Duration::from_millis(2));
+        meter.tool(false, "read").unwrap().finish(true);
+        thread::sleep(Duration::from_millis(2));
+        meter.tool(false, "write").unwrap().finish(true);
+        thread::sleep(Duration::from_millis(2));
+        meter.tool(true, "subagent").unwrap().finish(true);
+        assert!(meter.snapshot().first_delegation_ms.is_none());
+        meter.delegated();
+
+        let stats = meter.snapshot();
+        let first_tool = stats.first_tool_ms.unwrap();
+        let first_edit = stats.first_edit_ms.unwrap();
+        let first_delegation = stats.first_delegation_ms.unwrap();
+        assert!(first_tool >= 1);
+        assert!(first_edit >= first_tool);
+        assert!(first_delegation >= first_edit);
+
+        for tool in ["edit", "move", "delete", "subagent"] {
+            meter.tool(true, tool).unwrap().finish(true);
+        }
+        meter.delegated();
+        let later = meter.snapshot();
+        assert_eq!(later.first_tool_ms, Some(first_tool));
+        assert_eq!(later.first_edit_ms, Some(first_edit));
+        assert_eq!(later.first_delegation_ms, Some(first_delegation));
+
+        let mut json = serde_json::to_value(&stats).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        for key in ["first_tool_ms", "first_delegation_ms", "first_edit_ms"] {
+            assert!(fields.remove(key).is_some());
+        }
+        let restored: Stats = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.first_tool_ms, None);
+        assert_eq!(restored.first_delegation_ms, None);
+        assert_eq!(restored.first_edit_ms, None);
+    }
+}
