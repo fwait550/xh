@@ -2,14 +2,14 @@
 
 在同一台机器上，多个终端可以一起操作一个会话。任一终端都能提交和取消任务，其他终端会实时看到队列、输出和执行结果。所有终端断开后，后台继续处理已接收的任务。
 
-xh 支持 OpenAI 兼容的 Chat Completions 接口。发送消息前请先[接入模型](#接入模型)。接入后可以按会话启用文件工具、Shell、MCP、技能和子代理。
+xh 支持 `openai-completion`、`openai-responses`、`anthropic-messages` 和 `google-gemini`。发送消息前请先[接入模型](#接入模型)。接入后可以按会话启用文件工具、Shell、MCP、技能和子代理。
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/fwait550/xh/releases) 下载对应平台的 `.tar.gz` 和 `SHA256SUMS`。在下载目录核对文件的 SHA-256 值，解压后运行包内的 `xh --version`。例如，在 Linux x86_64 上检查 `v0.0.1` 的下载包可以运行以下命令。
+从 [GitHub Releases](https://github.com/fwait550/xh/releases) 下载对应平台的 `.tar.gz` 和 `SHA256SUMS`。在下载目录核对文件的 SHA-256 值，解压后运行包内的 `xh --version`。例如，在 Linux x86_64 上检查 `v0.0.2` 的下载包可以运行以下命令。
 
 ```sh
-name=xh-v0.0.1-x86_64-unknown-linux-gnu
+name=xh-v0.0.2-x86_64-unknown-linux-gnu
 awk -v file="$name.tar.gz" '$2 == file' SHA256SUMS | sha256sum -c - &&
   tar -xzf "$name.tar.gz" &&
   "./$name/xh" --version
@@ -63,6 +63,7 @@ cargo build --release --locked
 | Ctrl+C | 有选区时复制。输入框有内容时清空当前草稿和图片。空输入框中按一次显示退出提示，两秒内再按一次退出当前客户端，已提交的任务继续执行 |
 | Ctrl+U | 清空本地草稿和图片 |
 | `/status` | 在当前终端查看会话的连接数、工具模式、名称和 ID，按 Esc 或继续输入可收起 |
+| `/stats` | 查看当前任务的共享请求数、工具次数和耗时。空闲时显示最近有统计的任务 |
 | `/` | 显示命令建议。继续输入可过滤，用 ↑ ↓ 选择，Tab 补全，Enter 使用，Esc 收起 |
 | Ctrl+P | 按顺序切到下一个模型，末尾回到第一个。输入 `/model` 并按 Enter 才会打开模型列表 |
 | Shift+Tab | 循环切换当前模型支持的思考等级。输入框上下两条线与底栏等级同步换色，底栏的颜色更柔和。可用 `/effort` 直接选择 |
@@ -77,6 +78,7 @@ cargo build --release --locked
 | Ctrl+O 或 `/tools details` | 同时展开或收起当前视图的所有工具详情，清除单独切换的状态 |
 | Ctrl+X、空输入框按 ↓ 或 `/agents` | 打开代理列表，预览主代理和子代理的工作 |
 | `/stop NAME`、`/close NAME` | 停止指定代理，或关闭并清除该代理的独立历史 |
+| `/approve NAME ID`、`/deny NAME ID` | 仅批准或拒绝指定子代理的一次待审批操作 |
 | `/tree` 或空闲时在空输入框连按两次 Esc | 在主对话中打开会话树，选择消息或工具节点 |
 | `/skills` | 浏览可用技能并补全名称 |
 | 方向键 ↑ ↓、Page Up、Page Down 或滚轮 | 在当前终端滚动记录。菜单打开后方向键用于选择，空输入框按 ↓ 打开代理列表 |
@@ -104,7 +106,7 @@ cargo build --release --locked
 
 超出发送限制的 GIF 或动图需要先准备较小的副本。解码前还会检查原图单边尺寸、总像素和内存用量。单边超过 16,384 像素、超过 33,554,432 像素或需要超过 128 MiB 解码缓冲区的图片会被拒绝。服务商可能另有更小的限制。
 
-如果发送时看到 `Older xh server`，当前服务仍在使用旧版。先把各终端未发送的草稿另存，退出客户端，再执行 `xh server stop` 并重新打开 `xh`。
+客户端在新建会话、提交任务和打开交互终端前检查后台协议。即使 `xh --version` 相同，工具接口也可能随开发构建改变。若看到 `Incompatible xh server`，请先等任务结束，另存各终端未发送的草稿并退出客户端，再执行 `xh server stop` 并重新打开 `xh`。协议不匹配时仍可用 `xh server status`、`xh history` 和 `xh cancel` 查询或处理已有任务。
 
 本机 Wayland 使用 `wl-paste`，X11 使用 `xclip`，macOS 使用 `pngpaste`。经 SSH 粘贴需要本地终端允许 OSC 5522 读取 PNG，且中间的终端复用器能传递请求。若不支持，可将文件放在运行 xh 的机器上，使用 `/image PATH`。
 
@@ -124,18 +126,21 @@ cargo build --release --locked
 
 单击标题可以把整组收成一行。再次单击后，之前打开的详情仍会展开。单击某个工具或某段思考只切换这一项。Ctrl+O 控制工具，Ctrl+T 控制思考。每个终端和代理视图各自管理展开状态。
 
-空间足够时，右侧显示本次操作的耗时。思考从收到第一段思考文本开始计时。整组耗时从最早一项开始，直到最后一项结束，并行执行的时间只算一次。后台命令沿用启动时的计时。服务重启后，已结束的操作不再显示耗时。
+空间足够时，右侧显示本次操作的耗时。思考从收到第一段思考文本开始计时。整组耗时从最早一项开始，直到最后一项结束，并行执行的时间只算一次。后台命令沿用启动时的计时。服务重启后不再显示单次操作的临时计时，整轮统计仍可通过 `/stats` 或 `xh history --stats` 查看。
 
 | 调用 | 默认显示 | 单击展开 |
 |---|---|---|
 | `read` 文件 | 路径、请求范围和返回行数 | 本次读取的内容和行号。Rust、Zig、JavaScript、TypeScript、Python 和 Go 支持基础语法高亮 |
 | `read` 目录 | 路径及本页目录和文件数 | 本次返回的目录条目 |
 | `read` 图片 | 类型、尺寸和字节数 | 当时读到的图片预览，原文件变化后也不会重读 |
-| `edit` | 路径及可用的增删行数 | 本次写入前后的差异和行号。长差异会标明截断，无法生成差异时可查看调用参数和结果 |
+| `grep`、`glob` | 查询、命中行数或文件数，截断时显示省略号 | 匹配行及上下文或文件列表 |
+| `stat` | 路径、类型、大小、权限及可用的行数 | JSON 元数据 |
+| `edit`、`write` | 路径或文件数及可用的增删行数 | 按文件显示差异和行号，截断时标明。大型调用的参数预览最多显示前 64 KiB |
+| `move`、`delete` | 移动的源和目标或删除路径 | 调用参数和操作结果 |
 | `shell` | 命令、运行状态、成功输出的末行或错误摘要 | 命令参数、退出状态、本次保留的标准输出和标准错误 |
 | 技能、子代理、MCP | 技能名称和说明、代理名称和操作，或服务器和工具名称 | 本次调用的参数和结果 |
 
-同一会话的终端都能看到预览，包括命令和部分输出。分享屏幕时请留意这些内容。原始思考、工具参数和结果只在活动会话内存中保留有限预览，合计最多 512 KiB。详情过期或服务重启后仍有工具名称和状态，展开会提示 `Details unavailable`，不会重跑工具。图片缩略图和编辑差异也计入这个预算。旧会话中的 `write` 记录按原名显示。新调用使用 `edit`。
+同一会话的终端都能看到预览，包括命令和部分输出。分享屏幕时请留意这些内容。原始思考、工具参数和结果只在活动会话内存中保留有限预览，合计最多 512 KiB。详情过期或服务重启后仍有工具名称和状态，展开会提示 `Details unavailable`，不会重跑工具。图片缩略图和编辑差异也计入这个预算。
 
 ### 新建、查找、切换和删除会话
 
@@ -163,7 +168,7 @@ cargo build --release --locked
 
 本机优先用 `wl-copy`（Wayland）、`xclip` 或 `xsel`（X11）、`pbcopy`（macOS）。通过 SSH 运行或本机工具不可用时，xh 通过 OSC 52 请求终端写入剪贴板，需要终端支持并允许该操作。部分终端也支持按住 Shift 拖动来使用终端原生选区。
 
-底栏第一行显示项目目录。下一行右侧显示模型和思考等级，左侧显示最近一次模型请求的 token 用量、当前模型的上下文窗口及占比，例如 `2,500 / 10,000 (25%)`。用量来自服务商返回的 `usage`，各轮请求独立计算。主代理和子代理分别显示。服务商未返回计数或切换模型后尚未收到新数据时，用 `—` 表示未知。没有窗口信息或终端空间不足时隐藏此项。Magpie 从模型目录读取 `context_window`。直连服务可在 `provider` 内设置该字段，单位为 token。界面分页不限制发送给模型的历史长度。
+底栏第一行显示项目目录。下一行右侧显示模型和思考等级，左侧显示最近一次模型请求的 token 用量、当前模型的上下文窗口及占比，例如 `2,500 / 10,000 (25%)`。用量来自服务商返回的 `usage`，各轮请求独立计算。主代理和子代理分别显示。服务商未返回计数或切换模型后尚未收到新数据时，用 `—` 表示未知。没有窗口信息或终端空间不足时隐藏此项。在 `models.json` 中为每个模型设置 `context_window`，单位为 token。界面分页不限制发送给模型的历史长度。
 
 ### 自定义主题
 
@@ -204,7 +209,7 @@ cargo build --release --locked
 
 按 Ctrl+X，或在空输入框按 ↓。列表中 `main` 是主代理，运行中的子代理排在空闲代理前面。每行显示任务摘要、状态、运行时间、等待消息数、模型、思考等级和自定义角色。窄屏优先保留任务和状态。用 ↑ ↓ 预览任务、回复和工具调用，Page Up 和 Page Down 翻页。输入名称、角色或任务关键词可以过滤列表。按 Enter 留在所选对话，按 Esc 清除搜索后再按一次返回原对话。没有搜索词时按一次 Esc 即可返回。
 
-主对话显示委派和汇报。子代理内部的工具步骤、参数和结果只在其工作视图中展示。切换视图只影响当前终端，每个代理都保留独立草稿。在子代理视图发送普通消息相当于 `/agent NAME 消息`，新消息会进入会话队列。子代理固定使用 DeepSeek Flash 的 `persistent` 等级。切回 `main` 后可以调整主模型和思考等级。
+主对话显示委派和汇报。子代理的工具步骤、参数和结果可在其工作视图中查看。开启主代理审批时，待审操作的参数还会发送给主模型。切换视图只影响当前终端，每个代理都保留独立草稿。在子代理视图发送普通消息相当于 `/agent NAME 消息`，新消息会进入会话队列。底栏显示该代理实际使用的模型和思考等级。切回 `main` 后可以调整主模型和思考等级，已创建的子代理保持原选择。
 
 ### 从会话树继续
 
@@ -220,65 +225,112 @@ cargo build --release --locked
 
 如果没有配置模型，底栏显示 `No model configured`。你仍可以浏览历史和编辑草稿。按 Enter 或 Alt+Enter 时，xh 会提示你配置模型，保留草稿和图片，消息不会入队。`xh ask` 会返回错误。保存配置后，先另存未发送的草稿，退出旧客户端，运行 `xh server stop`，再用 `xh new` 创建会话。
 
-### 使用 fx 配置中的 Magpie
+### 配置连接和模型
 
-如果 fx 已配置本机 Magpie，以下内容可直接保存为 xh 的 `settings.json`。
+在 `settings.json` 同目录创建 `models.json`。`providers` 的键是自定义连接名。下面的地址、模型 ID 和能力仅为示例，请按实际服务填写。xh 不读取其他程序的模型配置。
 
 ```json
 {
-  "provider": {
-    "source": "fx",
-    "model": "group/deepseek-flash"
-  },
+  "providers": {
+    "local": {
+      "protocol": "openai-completion",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "default_model": "demo/planner",
+      "model_metadata": {
+        "demo/planner": {
+          "context_window": 131072,
+          "supports_vision": true,
+          "default_effort": "high",
+          "reasoning_efforts": {
+            "low": {"reasoning_effort": "low"},
+            "high": {"reasoning_effort": "high"}
+          }
+        },
+        "demo/worker": {}
+      }
+    },
+    "remote": {
+      "protocol": "openai-responses",
+      "base_url": "https://api.example.com/v1",
+      "api_key_env": "XH_API_KEY",
+      "model_metadata": {"example-model": {}}
+    }
+  }
+}
+```
+
+在 `settings.json` 中选择默认连接和模型。`model` 是完整的模型 ID，名称中的 `/` 会原样保留。省略 `model` 时使用连接的 `default_model`。两项都省略时，使用目录中按 ID 排序的第一个模型。若使用自动发现，建议指定默认模型，避免刷新目录后改变选择。
+
+```json
+{
+  "provider": "local",
+  "model": "demo/planner",
+  "effort": "high",
   "mode": "read",
-  "padding": 2
+  "padding": 0
 }
 ```
 
-xh 从 `FX_HOME` 或默认的 `~/.fx` 读取 `settings.json`。如果 `fx status --json` 中的 `fx_home` 指向另一个目录，在 `provider` 内加上 `"fx_home": "/absolute/path/to/fx-profile"`。这个字段优先于 `FX_HOME`。
+| `protocol` | 在 `base_url` 后追加的路径 | 设置 `api_key_env` 后的认证方式 |
+| --- | --- | --- |
+| `openai-completion`（默认） | `/chat/completions` | `Authorization` 中的 Bearer 令牌 |
+| `openai-responses` | `/responses` | `Authorization` 中的 Bearer 令牌 |
+| `anthropic-messages` | `/messages` | `x-api-key`，另带 `anthropic-version` |
+| `google-gemini` | `/models/模型名:streamGenerateContent?alt=sse` | `x-goog-api-key` |
 
-这个入口只支持本机、无需额外认证的 Magpie Chat Completions 网关。新会话默认使用 `group/deepseek-flash` 和 `persistent`。Ctrl+P 和 `/model` 从同一 Magpie 服务商的模型目录中选择。子代理始终使用 `group/deepseek-flash` 和 `persistent`。如果 fx 的模型目录没有这一档，xh 会给出错误。切换 fx 当前使用的模型不会改变 xh 的选择。xh 不会写入 fx 的配置、会话或密钥。
+对于 Gemini，请填写不带 `models/` 的模型名。`base_url` 包含服务要求的版本前缀。远程地址需要 HTTPS。本机 `localhost`、`127.0.0.1` 和 `[::1]` 可用 HTTP。请求不跟随重定向。
 
-### 直接配置 OpenAI 兼容接口
-
-以下示例假设本机已有兼容服务监听 8080 端口，模型 ID 是 `smollm2`。xh 不会安装或启动模型服务。
-
-```json
-{
-  "provider": {
-    "base_url": "http://127.0.0.1:8080/v1",
-    "model": "smollm2"
-  }
-}
-```
-
-使用需要 Bearer 认证的服务时，填写服务商提供的 API 根地址和模型 ID，将 `api_key_env` 设为保存密钥的环境变量名。以下地址和模型名是占位符。
-
-```json
-{
-  "provider": {
-    "base_url": "https://api.example.com/v1",
-    "model": "your-model-id",
-    "api_key_env": "XH_API_KEY"
-  }
-}
-```
-
-- xh 在 `base_url` 后追加 `/chat/completions`。远程地址需要 HTTPS。本机的 `localhost`、`127.0.0.1` 和 `[::1]` 可用 HTTP。请求不跟随重定向。
+- `model_metadata` 中每个模型可设置 `context_window`、`max_output_tokens`、`supports_tool_use` 和 `supports_vision`。后两项默认启用。设为 `false` 可禁用工具或拒绝图片请求。`openai-completion` 默认发送流式用量参数，连接上设 `stream_usage: false` 即可省略。设 `send_tool_choice: false` 可以省略显式工具选择。
+- `reasoning_efforts` 按声明顺序列出 `/effort` 选项，值是对应协议的思考参数。`openai-responses` 可用 `{"reasoning":{"effort":"high"}}`，`anthropic-messages` 可用 `{"thinking":{"type":"enabled","budget_tokens":1024}}`，Gemini 可用 `{"generationConfig":{"thinkingConfig":{"thinkingBudget":1024}}}`。这些设置不能替换消息、工具或模型。省略 `effort` 会使用该模型的 `default_effort`，两项都未设置则不额外发送思考参数。
+- `xh providers` 列出连接。`xh models` 列出模型，用 `--provider local` 限定连接。`xh doctor models` 在本地校验当前选择及认证配置。这些命令均支持 `--json`。
+- 如需获取目录，将连接的 `fetch_models` 设为 `true`，再运行 `xh models refresh --provider local` 请求该连接的 `/models`。省略 `--provider` 会刷新所有已启用的连接。所有请求成功后一次性更新 `models-cache.json`，并通知正在运行的后台和已连接会话加载新目录。执行中的模型请求沿用原来的连接与认证。后台未运行时只写缓存，不主动启动。连接配置发生变化或当前默认模型无法继续使用时，后台保留原目录并提示原因。请核对配置，等任务结束后再重启服务。
+- 对 `openai-completion` 和 `openai-responses`，刷新目录时会按服务给出的顺序读取 `reasoning_levels`，缺少该字段时读取 `supported_reasoning_levels` 里的 `effort`。xh 分别把等级作为 `reasoning_effort` 和 `reasoning.effort` 发送。模型上手工填写的 `reasoning_efforts` 优先，填 `{}` 可禁用。希望跟随网关时请省略该字段。
+- 若只想刷新 `model_metadata` 中已列出的模型，可在连接中同时设置 `"fetch_models": true` 和 `"only_configured_models": true`。用 `xh models --provider local --json` 检查各模型当前的等级。
+- 交互中用 `/provider` 选择连接，会打开一个不携带原历史的新会话。`/model` 或 Ctrl+P 在当前连接内切换模型。
 - 在启动服务的终端导出指定的环境变量。自动启动的服务空闲退出后，下次启动仍需要该变量。不要把密钥放进 JSON、URL 或会话。配置错误和服务异常都会报错。
 - 更换地址、模型或密钥前，先等任务结束并处理各终端的草稿，再运行 `xh server stop`。该命令会断开当前 `XH_HOME` 中的所有订阅。下一次启动时加载新配置。`xh server status` 可查看运行中的服务使用的模型。
-- 会话绑定创建时的服务地址和配置中的默认模型。手动选择只影响该会话。改变配置中的地址或默认模型后可以查看旧会话，继续发送需要恢复原配置。若要使用新的配置，请运行 `xh new`。未绑定模型的旧会话可以查看历史。新配置不会将这些历史发送给模型。
+- 会话绑定创建时的连接名、请求地址和默认模型。`/new` 沿用当前连接和模型。更换配置中的默认连接、地址或默认模型后，原会话仍可查看。要在其中继续发送，请恢复原配置。使用新配置时直接运行 `xh` 开始新会话。
 - 发送时，服务读取当前分支的有效摘要和此后的已完成问答，包括追加的用户消息。没有摘要时会带上这个分支的全部已完成问答。取消和中断的任务不进入上下文。单次回复上限为 64 KiB，按 JSON 转义后的文本长度计算。超限或断流会保留已保存的部分并显示中断原因。
 
+这版只读取上面的独立连接配置。旧版 `provider` 对象和 `source` 字段不再支持。更新时请保留原有的模式、主题等个人设置，单独填写 `models.json`，并把 `settings.json` 的 `provider` 改成连接名。旧版会话没有新的连接绑定，只能查看历史。
+
 保存配置后，用 `xh ask "请写一句简短的问候"` 测试。交互界面的底栏会显示当前会话的模型 ID。远程调用可能产生费用。
+
+### 请求预算与统计
+
+可给一次 `ask` 设置模型请求上限，主代理和所有子代理共用这份额度。`--stats` 在标准错误中输出单行统计，标准输出仍是回答正文。加 `--json` 时直接读取 `turn.stats`，不需要再加 `--stats`。
+
+```sh
+xh ask --mode full --max-requests 20 --stats '修复失败的测试并验证'
+xh history SESSION_ID --stats
+xh history SESSION_ID --json
+```
+
+也可以在用户的 `settings.json` 顶层配置 `"max_requests": 40`，重启后台后生效。只接受正整数。命令行和配置同时指定时，以较小值为准。缺省时不额外限制请求次数。预算随排队任务保存，新一轮单独计数。给运行中的任务追加消息会沿用本轮预算。对同一 `--request-id` 重试不会再次执行已经接受的请求。
+
+一次请求在发送前占用一个名额，连接失败、取消、用户追加消息导致的中断都会占用名额。接近上限时，模型会收到收尾提示。用尽后如仍需请求模型，任务会中断并报告 `Model request budget exhausted`。已经执行的工具可能已产生实际改动，请核对结果再继续。有上限的轮次结束后跳过额外的自动摘要请求，手动 `/compact` 属于独立操作。预算限制请求次数，不限制单次请求的 token 数或费用。
+
+运行中可用 `/stats` 或从另一个终端执行 `xh history SESSION_ID --stats` 查看进度。查询统计不会调用模型。任务终态统计与结果一起保存，服务异常退出前尚未结算的任务可能没有统计。JSON 包含以下字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `requests`、`worker_requests`、`failed_requests`、`max_requests` | 请求总数、其中的子代理请求数、失败或被取消的请求数、共享上限 |
+| `request_bytes`、`peak_request_bytes` | 实际编码的 JSON 请求体累计字节与单次峰值，不含 HTTP 头 |
+| `tokens`、`usage_reports` | 有用量回报的请求的 token 总和及回报次数。没有回报时 `tokens` 为空，`turn.context_tokens` 仍表示主代理最近一次请求的上下文用量 |
+| `tool_calls`、`worker_tools`、`failed_tools`、`tools` | 工具总次数、其中的子代理调用次数、失败次数和按名称汇总的次数。MCP 统一记作 `mcp` |
+| `elapsed_ms`、`model_ms`、`tool_ms` | 本轮执行耗时、各请求耗时之和、各工具耗时之和。并行任务与委派等待会重叠，三者不能相加 |
+| `first_tool_ms`、`first_delegation_ms`、`first_edit_ms` | 从本轮开始到首次调用工具、接受委派、尝试文件修改的时间。未发生时为空 |
+| `compacted_bytes`、`duplicate_results` | 缩短旧工具结果时移除的文本字节和折叠的重复结果数，不代表实际节省的 token 或费用 |
 
 ### 会话压缩
 
 在主对话空闲时输入 `/compact`。至少有三轮已完成的问答时，xh 用当前模型和思考等级总结早期内容，保留最近两轮原文。历史很长时会拆成多次请求，逐段更新摘要。压缩不启用工具，会产生模型用量。输入框上边框显示准备、生成摘要和保存阶段，以及进度、分片和耗时。百分比按实际阶段和已完成的分片推进。其他终端也能看到进度。结束后上边框恢复为横线，成功提示在边框上方短暂显示，失败或取消时会显示原因或进度。按 Esc 可取消，仍在队列中的任务会在压缩结束后继续。
 
-默认开启自动压缩。主代理完成一轮后，若使用量达到模型上下文窗口的 80%，xh 会尝试压缩。优先采用服务商报告的用量，缺少用量时估算文本 token。没有窗口信息时可手动压缩。为避免连续触发，已有摘要时至少再积累三轮。要关闭自动压缩，在用户 `settings.json` 顶层设置 `"auto_compact": false` 并重启服务。
+默认开启自动压缩。主代理完成未设请求上限的一轮后，若使用量达到模型上下文窗口的 80%，xh 会尝试压缩。优先采用服务商报告的用量，缺少用量时估算文本 token。没有窗口信息时可手动压缩。为避免连续触发，已有摘要时至少再积累三轮。要关闭自动压缩，在用户 `settings.json` 顶层设置 `"auto_compact": false` 并重启服务。
 
 原始问答和 `/tree` 分支仍保留在 SQLite 中。摘要只用于它所覆盖的分支前缀，切换到更早的节点或其他分支时不会带入后续内容。压缩失败、取消或服务中断时，上一次成功的摘要仍可使用。摘要可能遗漏细节，必要时可以回到原记录核对。终端和 `history` 的 64 条分页只影响显示。很长的单轮工具执行仍可能触及服务商上限。
+
+单轮任务中，xh 在每个代理下一次请求前整理较早的 `read`、`stat`、`grep`、`glob` 和 `shell` 成功结果。最近一批结果和小于 256 字节的短输出保持原样。工具、参数和返回内容都相同的较大结果会折叠旧副本。其余较早的结果按 48 KiB 的原文预算保留，优先保护最近两份不同结果。超出的旧内容用首尾节选或简短标记替代。工具错误、文件变更结果、用户消息和协议回放保持原样。这项整理不额外请求模型，不跳过实际工具执行，也不会回写终端详情或替换历史问答。
 
 ## 启用工具
 
@@ -286,8 +338,8 @@ xh 从 `FX_HOME` 或默认的 `~/.fx` 读取 `settings.json`。如果 `fx status
 
 | 模式 | 允许的操作 |
 | --- | --- |
-| `read` | 用 `read` 读文件、目录和图片，加载项目指令和技能。模型目录含 DeepSeek Flash 时可委派只读任务 |
-| `edit` | 增加 `edit`，创建或整体覆盖 UTF-8 文件，自动创建缺失的父目录 |
+| `read` | 用 `read` 查看文件、目录和图片，`stat` 查元数据，`grep` 搜内容，`glob` 找文件。支持项目指令、技能和只读委派 |
+| `edit` | 增加 `edit` 局部修改、`write` 新建或整体覆盖、`move` 移动和 `delete` 删除单个普通文件 |
 | `full` | 增加 `shell`，并启用用户另行配置的外部 MCP 工具 |
 
 ```sh
@@ -296,18 +348,62 @@ xh new --mode edit --title '更新文档'
 xh new --mode full --title '修改并测试'
 ```
 
-在主对话中输入 `/mode` 并按 Enter，用 ↑ ↓ 选择模式，按 Enter 确认。也可以直接输入 `/mode edit`。切换只影响当前会话，所有接入该会话的终端都会同步更新。下一条消息使用新模式，恢复会话时保留上次选择。任务正在运行、排队或压缩时，需要等会话空闲后再切换。子代理的工具范围由当前会话模式和角色共同决定。
+在主对话中输入 `/mode` 并按 Enter，用 ↑ ↓ 选择模式，按 Enter 确认。也可以直接输入 `/mode edit`。切换只影响当前会话，所有接入该会话的终端都会同步更新。下一条消息使用新模式，恢复会话时保留上次选择。任务正在运行、排队或压缩时，需要等会话空闲后再切换。子代理的工具范围受当前会话模式、角色和创建时的权限上限共同约束。
 
 用 `/status` 查看当前模式和项目目录。修改配置文件不会改变已有会话的权限。`/new` 沿用所在会话的模式。在 shell 里直接启动 `xh` 会重新读取默认配置。旧的 `--tools`、`/tools` 和 `settings.json` 顶层的 `tools` 仍可使用。新旧配置项只写一个。旧的 `write` 权限按 `edit` 读取。需要完全关闭工具时，可在启动时指定 `--mode off`。如果会话绑定的目录被移走或替换，请在正确的位置新建会话。
 
-**只在信任的目录启用工具。** 允许的工具可自动运行，文件和工具结果会传给模型。`full` 中的 Shell 以当前用户身份运行，没有文件系统或网络沙箱，能访问项目以外的位置。MCP 服务器也有自己的权限。不要在不可信项目中启用 `full`。
+**只在信任的目录启用工具。** 允许的工具可自动运行，文件和工具结果会传给模型。`full` 中的 Shell 默认以当前用户身份运行，能访问网络和项目外的位置。Linux 可单独启用 Shell 沙箱。文件工具仍可使用绝对路径，MCP 服务器也有自己的权限。不要在不可信项目中启用 `full`。
 
 - 主代理和子代理只要能使用 `read`，就可以通过绝对路径读取项目外的普通文件、目录和图片，无需逐次确认。相对路径以会话目录为起点，路径不能包含 `..`。文件工具跳过软链接、硬链接、特殊文件及 `.git`、`.xh`、`.fx`、`.env*` 等受保护路径。绝对路径也不能进入 `/proc`、`/sys`、`/dev` 或当前 xh 配置目录。按文件名过滤无法识别任意文件中的敏感内容。读取文本和写入新内容的上限均为 1 MiB。读取图片的限制见[添加图片](#添加图片)。
-- `read` 使用 `path` 指定文件或目录，`.` 表示会话根目录。目录只列出下一层，最多扫描 4,000 项。文本和目录支持从 1 开始的 `start_line` 和 `end_line`，每页最多 200 行。图片支持 PNG、JPEG、GIF 和 WebP，模型需要具备图像输入能力。图片内容会发送给服务商，不保存在工具历史中。
-- `edit` 使用 `path` 和 `content`。`edit` 和 `full` 模式可用绝对路径在项目外创建或覆盖文件，自动创建缺少的父目录，无需逐次确认。更新已有文件时需提供完整的新内容。`read` 模式没有写入权限。
-- `shell` 用 `/bin/sh` 在会话目录执行，使用精简环境，`HOME` 指向会话目录。默认超时 120 秒，上限 600 秒。标准输出和标准错误各保留前 30 KiB。取消或超时会终止该进程组，主动脱离进程组的程序可能继续运行。取消不会撤销已经发生的修改。
+- `read` 使用 `path` 指定文件或目录，`.` 表示会话根目录。目录只列出下一层，最多扫描 4,000 项。文本和目录支持从 1 开始的 `start_line` 和 `end_line`，每页最多 200 行。读取很长的单行时，按截断提示用 `start_line` 和 `start_column` 续读。列号从 1 开始，按 Unicode 字符计数。空文件、超过文件末尾和 CRLF 换行都有单独提示，混合换行文件会列出本页哪些行以 CRLF 结束。图片支持 PNG、JPEG、GIF 和 WebP，模型需要具备图像输入能力。图片内容会发送给服务商，不保存在工具历史中。
+- `stat` 用 `path` 查看普通文件或目录的类型、字节数、八进制权限和修改时间。1 MiB 以内的 UTF-8 文本还会报告行数、换行格式和文件末尾是否换行。大文件只采样，看到 `truncated` 时请勿把缺失行数当成零。
+- `glob` 按 `pattern` 查找文件。`grep` 在文本文件中按 `pattern` 搜索，默认匹配字面量。可用 `include` 限定文件、`context_lines` 显示前后各 0 到 5 行、`case_insensitive` 忽略大小写、`regex` 启用正则。二者都可用 `path` 指定搜索起点，默认从会话目录开始。没有 `/` 的文件模式按文件名递归匹配，含 `/` 的模式匹配相对搜索起点的路径。
+- `grep` 用 `路径:行号:内容` 标出命中行，用 `路径-行号-内容` 标出上下文。命中长行时优先保留匹配附近约 4 KiB 的片段。搜索从 `path` 开始逐层读取 `.gitignore`，支持嵌套规则和 `!`，默认跳过 `target`、`node_modules`、`build` 等构建和缓存目录。`include_ignored: true` 可纳入这些路径，`exclude` 可以再排除符合 glob 的文件和目录。受保护路径和链接始终跳过。
+- `grep` 的 `mode` 可选 `matches`（默认，按命中行）、`files_with_matches`（只列路径）、`count`（逐文件报告命中行数和扫描总计）。`glob` 支持 `matches` 和 `count`。`limit` 为 1 到 200，`offset` 从 0 开始。每页最多显示 200 行、约 48 KiB，上下文不计入匹配数。
+- 每次最多扫描 20,000 个新目录项，`grep` 最多检查 2,000 个文件、32 MiB 内容。若结果带 `next_offset`，把值填入 `offset` 继续。若同时带 `next_cursor`，还要把它复制到 `cursor`，后续翻页保持游标直到收到新值。`glob` 计数只需游标。`partial` 表示扫描尚未完成。续查期间请保持路径、搜索条件及文件树不变。超大目录逐段排序，文件变化后请重新搜索。
+- `edit` 精确替换已有 UTF-8 文件中的文本。`old_string` 不能是空串，默认必须唯一，可以补充上下文消除歧义。`new_string` 为空时删除匹配的内容。`replace_all: true` 替换所有不重叠的匹配。可用 `edits` 数组一次提交同一文件的 1 到 100 项修改，所有匹配基于原文，任一项不匹配或范围冲突时整批取消。文件统一使用 CRLF 换行时，`edit` 会自动适配按 LF 输入的文本。混合换行的文件按原样匹配。
+- 调用 `read` 时传 `for_edit: true` 可取得 `edit_range`。可指定 `start_line`、`end_line` 选择几行。省略结束行时只包含该页完整显示的行。不能与 `start_column` 同用。把返回的 `edit_range` 原样传给同一路径的 `edit`，匹配范围就限定在这些行。文件内容在读取后发生变化时，需重新读取。匹配文本不含行号。
+- `edit` 也可单独传 `files` 数组。每项含 `path`、`edits` 和可选 `edit_range`，一次最多修改 32 个已有文件，合计最多 100 项替换。先锁定、校验和暂存所有文件，再按文件原子交换。普通错误会倒序回滚已交换的文件。其他进程能看到中间状态，进程崩溃或断电可能留下部分修改。遇到外部并发更改，回滚会保留备份并提示路径，请手动核对 `.xh-tmp-*` 文件。
+- `move` 用 `path` 和 `destination` 在同一文件系统中移动或重命名一个普通文件，目标父目录必须存在，目标路径必须空闲。`delete` 用 `path` 删除一个普通文件，不支持递归或回收站。这两项也接受绝对路径，按需收紧角色权限。
+- `write` 用 `path` 和完整 `content` 创建文件或有意整体覆盖，自动创建缺少的父目录。修改已有大文件请用 `edit`，文件和编辑结果上限为 1 MiB。`edit` 和 `write` 对已有文件分别加锁，在提交前检查文件是否变化，保留普通权限位，并用临时文件原子替换。同目录不同文件可以并行修改。新建文件默认仅当前用户可读写。
+- 一次模型回复中，`write` 的单次 JSON 参数上限为 2 MiB，其余工具为 64 KiB。整批参数合计上限为 4 MiB，原生协议回放上限为 10 MiB。JSON 转义也占空间。超过参数或回放上限时整批调用都不会执行，请分轮处理。多个独立调用通过准入后仍分别执行，相关编辑需要统一校验时请使用一次 `edit` 的 `files` 数组。
+- `shell` 在会话目录启动独立进程。默认超时 120 秒，上限 600 秒，包含启动环境的准备时间。标准输出和标准错误各保留前 30 KiB。取消或超时会终止该进程组，主动脱离进程组的程序可能继续运行。取消不会撤销已经发生的修改。
 - 两个终端会同步显示工具名和状态。`xh history ID --json` 可查看 `turns[].tools`。模型的工具参数、原始结果和推理字段不会作为工具记录保存。模型最终回复里引用的内容仍会随回复保存。
 - 执行不会因固定的轮数或工具调用次数而结束。模型请求受服务商的上下文窗口和传输限制约束。工具进度保留最近 256 条记录，并保留仍在执行的步骤。
+
+主代理和子代理会收到与实际权限匹配的工具指引，优先使用专用工具处理文件，把 `shell` 留给编译、测试、Git 和系统操作。这些提示不能阻止 Shell 写文件。若要限制子代理只能做局部修改，可在 `edit` 模式下指定 `tools: [read, grep, glob, edit]` 和 `mcp_servers: []`。新权限对新建的子代理生效，已保存的权限上限不会自动扩大。
+
+例如，下面是一次查找和一次批量修改的工具参数。`grep` 返回带行号的结果，`edit` 使用文件中的原始文本。
+
+```json
+{"pattern":"let timeout", "path":"src", "include":"*.rs", "context_lines":2}
+```
+
+```json
+{
+  "path": "src/main.rs",
+  "edits": [
+    {"old_string": "let timeout = 30;", "new_string": "let timeout = 60;"},
+    {"old_string": "let retries = 3;", "new_string": "let retries = 5;"}
+  ]
+}
+```
+
+### Shell 环境
+
+`full` 会话使用创建它的客户端环境。从其他模式首次切换到 `full` 时，使用执行切换的客户端环境。主代理和拥有 `shell` 权限的子代理都在会话目录执行命令，保留客户端的 `HOME` 和 `ZDOTDIR`。其他终端接入或提交消息不会替换这套环境。服务重启后，原会话第一次提交消息时重新绑定环境。服务意外退出后自动恢复的排队任务若尚未绑定环境，调用 Shell 会得到明确的错误。
+
+模型用 Shell 做简单的目录列表、文件读取或搜索时，xh 会在成功结果后给出相应专用工具的参数示例。`rustfmt --check`、`cargo fmt -- --check` 或 Prettier 检查报告格式差异时，xh 会提示模型在授权范围内使用格式化器并复测。这些提示不会替换命令、自动改写文件或跳过审批。
+
+**Shell 完整继承客户端导出的变量，包括密钥和令牌。** 客户端通过仅当前用户可访问的本地套接字传递环境，xh 将其保存在服务内存中。服务内部的模型连接信息不额外注入 Shell。命令打印的内容会返回给模型，也可能被其他终端看到。请避免在共享会话中打印敏感值。stdio MCP 仍使用精简环境和服务器配置中的 `env`。
+
+在 Linux 的 `settings.json` 顶层设置 `"shell_sandbox": true` 后重启后台，可让主代理和子代理的 Shell 都经过 `/usr/bin/bwrap`。默认值为 `false`。启用时，Shell 启动和命令执行都使用临时 HOME、系统 PATH、独立的进程和网络命名空间。项目目录可写，已有的顶层 `.git`、`.xh`、`.fx` 只读。宿主的用户启动脚本、环境变量和安装在个人目录中的工具不可用。`profile: clean` 同样受隔离。缺少 bubblewrap、无法创建命名空间或目录不安全时命令失败，不回退到普通 Shell。沙箱只作用于 Shell，不隔离文件工具或 MCP。
+
+沙箱关闭时，默认优先使用系统账户登记的登录 Shell。如果不可用，依次尝试客户端的 `SHELL` 和系统路径中的可用 Shell。也可以在 `settings.json` 顶层设置 `"shell_path": "/bin/zsh"`，重启服务后生效。支持绝对路径指向的 `zsh`、`bash` 和 `sh`。
+
+- 默认 `profile` 为 `user`。首次运行时，Zsh 以交互式登录模式读取 `.zshenv`、`.zprofile`、`.zshrc` 和 `.zlogin`，支持绝对路径的 `ZDOTDIR`。Bash 以非交互式登录模式读取登录配置，需要 `.bashrc` 时可在 `.bash_profile` 中加载它。`sh` 直接以 `-c` 执行。
+- Bash 和 Zsh 缓存导出变量、别名、函数和部分 Shell 选项。常用启动文件或绝对路径的 `BASH_ENV` 文件发生变化时，下次调用会重新加载。环境和工作目录相同的会话可以复用快照。每条命令独立执行，`cd` 和 `export` 只影响本次命令。采集启动配置最多等待 10 秒，最多读取 8 MiB，失败时会报告错误并跳过本次命令。
+- 模型调用 `shell` 时可以传 `{"command":"cargo --version","reload":true}` 强制重新读取启动配置。例如，修改了 `.zshrc` 间接加载的脚本后可以这样刷新。`{"command":"cargo --version","profile":"clean"}` 跳过用户启动文件，保留客户端导出的变量。`clean` 不能和 `reload: true` 同用。
 
 ## 项目指令、技能和子代理
 
@@ -318,7 +414,7 @@ xh new --mode full --title '修改并测试'
 | 技能 | `.xh/skills/NAME/SKILL.md` 或 `.agents/skills/NAME/SKILL.md` | `$XH_HOME/skills/NAME/SKILL.md` |
 | 子代理 | `.xh/agents/NAME.md` | `$XH_HOME/agents/NAME.md` |
 
-同名项目定义优先。`xh skills` 和 `xh agents` 列出当前目录下可见的定义，不调用模型。模型先收到技能名称和说明，再按需给 `read` 传入 `skill` 参数加载正文。也可以在会话中直接输入 `/skill NAME 任务`。例如，创建 `.xh/skills/review/SKILL.md` 后，输入 `/skill review 检查最近的改动`。
+同名项目定义优先。`xh skills` 和 `xh agents` 列出当前目录下可见的定义，不调用模型。模型先收到技能名称和说明，再按需调用独立的 `skill` 工具，用 `{"name":"review"}` 加载正文。也可以在会话中直接输入 `/skill NAME 任务`。例如，创建 `.xh/skills/review/SKILL.md` 后，输入 `/skill review 检查最近的改动`。
 
 ```md
 ---
@@ -328,15 +424,51 @@ description: 检查修改是否有遗漏的调用方或测试。
 先列出修改涉及的公开接口。检查各个调用方，并给出文件路径和行号。
 ```
 
-服务商目录包含 `group/deepseek-flash` 时，可直接输入 `/agent reader 读取 README.md 并总结测试步骤`。首次使用的名字会创建独立对话。如果有对应的 `reader.md`，就使用它的角色指令，否则使用默认角色。再次向同名代理分配工作会沿用上下文。每个代理的已完成问答独立保存在本会话的 SQLite 数据库中。主会话的 `/compact` 不改写子代理的历史。空闲代理不占用运行任务。
+### 配置子代理
 
-主模型可通过 `read` 的 `agent` 参数异步委派，例如 `{"agent":{"action":"message","name":"reader","message":"查找入口"}}`。`name` 是自取的代理名，首次派发无需预先定义角色。只有存在自定义角色时，工具才会列出可选的 `profile` 参数。创建时可以指定列表中的角色，主模型发送 `message` 时省略角色，新的子代理会使用内置 `default`。给已创建的代理发后续消息时省略 `profile`，它会沿用原角色和历史。无效角色会在创建前返回错误，不会发起子代理模型请求。
+在 `settings.json` 中将 `subagent` 与 `provider` 并列。以下配置使用上面的 `local` 连接，让 `demo/planner` 负责派工和验收，`demo/worker` 执行分配的任务。保存后重启服务，更换主模型时新建会话。
 
-委派后主模型可以继续自己的工作。报告会在后续模型请求中送达。如果主模型已经回答，等待中的报告到达后，它会在同一任务内继续处理。`wait` 可以等待指定代理，`status` 可按 `name` 查询当前阶段、工具计数、最近一次工具、上下文用量和最近活动时间。状态中不含思考原文、工具参数和原始结果。
+```json
+{
+  "provider": "local",
+  "model": "demo/planner",
+  "subagent": {
+    "model": "demo/worker",
+    "report": "final",
+    "approval": "parent",
+    "quiet_seconds": 120
+  }
+}
+```
+
+省略 `subagent` 时，子代理继承当前主模型和思考等级。指定不同模型时，可以设置 `subagent.effort`，或使用目标模型的默认等级。只有用户在 `settings.json` 中显式设置 `subagent.provider` 才会把子任务发往另一个连接，例如 `"subagent": {"provider":"remote","model":"example-model"}`。若指定了不同的连接并省略 `subagent.model`，默认使用该连接的 `default_model`，未配置时按连接的模型目录选取首个模型。该服务将收到任务、项目指令及允许的工具结果，请先确认它可以处理这些数据。角色文件和模型调用只能在指定连接内选择模型。委派需要启用工具，每次子代理请求都会产生额外用量。
+
+直接输入 `/agent reader 读取 README.md 并总结测试步骤` 可以与子代理对话，通常会直接显示它的回复。后台意外退出后，如果第一条消息是 `/agent NAME`，会先按原顺序执行当前分支中该代理尚未开始的任务。已开始并中断的操作不会自动重跑。首次使用时优先选同名的 `reader.md`，没有该角色时使用内置 `default`。主模型通过独立的 `subagent` 工具异步委派，首次创建时可以附带长期指令和角色。例如下面的调用使用后文的 `inspector` 角色。
+
+```json
+{
+  "action": "message",
+  "name": "reader",
+  "profile": "inspector",
+  "instructions": "每次给出文件路径和行号。",
+  "message": "查找配置入口。",
+  "message_id": "inspect-config-1"
+}
+```
+
+`name` 标识子代理。异步创建时省略 `profile` 会使用 `default`。`model`、`effort`、`report` 优先采用创建参数，其次采用角色文件头，最后采用全局设置。`instructions` 追加到角色指令中。创建后沿用生效的设置和独立历史，后续只传 `action`、`name`、`message` 和可选的 `message_id`。同一代理用相同 ID 重发相同任务不会再次执行，换任务需换 ID。`/compact` 不改写子代理历史。技能加载和代理通信分别使用独立的 `skill` 和 `subagent` 工具。
+
+主代理委派时，可附上当前子任务明确提及的文件定位信息。命名子代理成功完成后会保存最近最多 16 条工作记录，包括相对路径、请求的阅读范围、修改类型和能识别的单条校验命令的成败。同名代理返修或服务重启后可以复用这些线索。每次提供给模型的摘要按当前工具权限筛选，最多 2 KiB。工作记录不保存文件正文、完整命令、工具返回值或模型思考。路径和校验结果描述的是当时的状态，继续修改之前仍需核对当前文件。关闭子代理后重建同名代理不会获得旧记录。
+
+主代理的系统指令要求它明确分工、审查实际改动、独立测试并在必要时退回修正。这个流程依赖模型执行，用户可以在代理列表和工具详情中核对结果。
+
+如果任务范围清楚、无需追问或等待主代理审批，主模型可以用 `{"name":"reader","task":"查找配置入口。"}` 同步委派。子代理的结果直接随此次工具调用返回，省去单独请求 `wait` 的步骤。需要并行处理其他工作时，用上面的 `action: message` 异步委派。
+
+异步委派后主模型可以继续自己的工作。报告会在后续模型请求中送达。如果主模型已经回答，等待中的报告到达后，它会在同一任务内继续处理。`wait` 可以等待指定代理，`status` 可按 `name` 查询当前阶段、工具计数、最近一次工具、上下文用量和最近活动时间。状态中不含思考原文、工具参数和原始结果。
 
 #### 限制子代理的工具
 
-默认情况下，子代理继承主会话当前模式下可用的工具和 MCP 服务器。`full` 允许子代理写文件、执行没有沙箱的 Shell 命令并调用 MCP。`profile` 可以进一步限制权限。在 `.xh/agents/inspector.md` 或 `$XH_HOME/agents/inspector.md` 中写入下面的内容，即可用 `/agent inspector 检查入口` 启动只读代理。
+默认情况下，子代理继承主会话当前模式下可用的工具和 MCP 服务器。`full` 允许子代理修改文件、执行 Shell 命令并调用 MCP，Shell 隔离设置与主代理一致。`profile` 可以进一步限制权限。在 `.xh/agents/inspector.md` 或 `$XH_HOME/agents/inspector.md` 中写入下面的内容，即可用 `/agent inspector 检查入口` 启动只读代理。
 
 ```md
 ---
@@ -347,15 +479,25 @@ mcp_servers: []
 列出入口、调用方和证据所在的文件。
 ```
 
-`tools` 和 `mcp_servers` 分开限制，使用单行列表。省略一项会继承该项，`[]` 表示全部禁用。`tools` 可列出 `read`、`edit`、`shell`，`mcp_servers` 填写已配置的服务器名称。角色不能增加会话没有的权限。仅限制 `tools` 时，继承的 MCP 服务器仍可能提供写入工具。保留 `shell` 也允许通过命令修改文件。
+`tools` 和 `mcp_servers` 分开限制，使用单行列表。省略一项会继承该项，`[]` 表示全部禁用。`tools` 可列出 `read`、`stat`、`grep`、`glob`、`edit`、`write`、`move`、`delete`、`shell`、`skill`、`subagent`。每项独立授权。需要读取文件并加载技能的角色可写 `tools: [read, skill]`。`mcp_servers` 填写服务器名称。`*` 表示全部，排除项优先，例如 `tools: [*, !shell]`。仅限制文件工具时，Shell 和 MCP 仍可能修改文件。
 
-同名子代理沿用已保存的角色名。每次新任务按当时的会话模式和角色文件确定权限，切换主会话模式后无需重新创建子代理。在子代理视图中用 `/status` 查看会话模式和自定义角色名。模型可以指定 `profile`，不能直接传入 `mode` 或 `tools` 提权。
+创建时保存角色来源、工具和 MCP 服务器的权限上限。每次任务还受当前会话模式和角色限制。收紧权限会生效，放宽配置不能突破创建时的上限。角色丢失、无效或同名角色来源变化时会报错。需要更换配置时使用新名字，或用 `/close NAME` 清除旧代理及历史后重新创建。
 
-拥有 `read` 的子代理可向 `parent` 发送 `progress`、`finding`、`blocked` 或 `question`。普通进度可以通过 `status` 查询，不会单独触发主模型请求。重要发现、阻塞和提问会唤醒等待中的主代理。主代理用 `reply` 回答指定代理的提问，用 `steer` 修正当前异步任务，用 `message` 给同名代理安排下一项任务。直接使用 `/agent` 时没有可等待的父模型回复，子代理应把问题写进最终报告。
+#### 审批与汇报
 
-`stop` 取消该代理的当前工作和排队消息，保留已完成的问答。`close` 同时删除独立历史，之后可以用相同名字重新创建。主对话中已显示的回复仍保留。
+`approval` 可在全局或角色中指定。`auto` 沿用默认的自动执行，`parent` 由主代理逐次批准，`user` 只允许用户决定。按创建时和当前配置中最严格的要求处理。审批覆盖子代理的 `edit`、`write`、`move`、`delete`、`shell` 和 MCP 工具调用。它不会扩大工具权限，也不限制主代理自身。直接 `/agent` 和同步任务没有可等待的主代理，开启审批时由用户决定。开启审批后，省略名称的同步任务会获得独立的 `sync-…` 名称，方便在代理列表查看、批准或拒绝该次操作。
 
-不同名称可以并行，同名消息按顺序处理。每个会话最多保留 256 个打开的代理，每个代理最多有 64 条消息等待处理。没有单轮累计委派次数限制。子代理不能递归委派。每次子代理模型请求都会产生额外用量。
+在 Ctrl+X 代理列表中进入待审批代理，展开工具调用核对参数。输入 `/approve ` 或 `/deny ` 后，选中待处理的代理，按 Tab 补全名称和请求 ID，再按 Enter 确认。也可以直接输入 `/approve NAME ID` 或 `/deny NAME ID`。主代理在允许时可用 `approve` 或 `deny` 并传入 `name` 和 `approval_id`。请求 ID 仅对该次调用有效，过期、停止、关闭或服务重启后失效。等待超过 120 秒会拒绝执行。主代理审批时会收到待审操作的参数，避免在命令中写入敏感值。
+
+`report` 默认为 `final`，主代理委派的任务结束后汇报。`every_turn` 还会把直接对话的结果在下一轮主代理请求时送达。`never` 省略异步成功报告，失败或中断仍会通知。`quiet_seconds` 默认 120，设为 0 关闭静默提醒。主代理等待时，子代理的 Shell 长时间没有输出会提醒一次，命令继续运行。
+
+拥有 `subagent` 的子代理可向 `parent` 发送 `progress`、`finding`、`blocked` 或 `question`。普通进度可以通过 `status` 查询，不会单独触发主模型请求。重要发现、阻塞和提问会唤醒等待中的主代理。主代理用 `reply` 回答指定代理的提问，用 `steer` 修正当前异步任务，用 `message` 给同名代理安排下一项任务。直接使用 `/agent` 时没有可等待的父模型回复，子代理应把问题写进最终报告。
+
+`stop` 取消该代理的当前工作和排队消息，保留已完成的问答。`close` 同时删除独立历史，之后可以用相同名字重新创建。主代理可以用 `{"action":"close","agents":["reader","tester"]}` 批量关闭，名称重复或有代理未打开时整批不执行。主对话中已显示的回复仍保留。
+
+不同名称可以并行，同名消息按顺序处理。每个会话最多保留 256 个打开的代理，每个代理最多有 64 条消息等待处理。没有单轮累计委派次数限制。子代理不能递归委派。
+
+具名代理的任务、设置、已完成问答和待送达的报告保存在会话的 SQLite 数据库中。服务中断后，在原分支下一轮可委派的主模型请求中，xh 会续接尚未开始的任务并补发待交付报告。已经开始的任务标记为中断，主代理需要先检查可能发生的修改。主代理完成该轮后才确认报告已送达，期间再次中断可能收到带相同 `report_id` 的报告。已取消的工作不会自动重跑。
 
 ## MCP
 
@@ -363,7 +505,8 @@ mcp_servers: []
 
 ```json
 {
-  "provider": {"source": "fx"},
+  "provider": "local",
+  "model": "demo/planner",
   "mode": "read",
   "mcp_servers": {
     "local": {"command": "/absolute/path/to/server", "args": ["--stdio"]},
@@ -405,15 +548,28 @@ session=$("$xh_bin" new --detach --title script-demo)
 - `./target/release/xh server stop` 在没有未完成任务时停止服务并断开所有订阅。先处理各终端的草稿。
 - `./target/release/xh server start --foreground` 在前台运行并显示启动错误。自动启动的服务在没有订阅、任务或请求约 60 秒后退出，前台模式会持续运行。
 
-## 发布版本
+## 开发流程
 
-日常开发使用 `dev`。发布前更新工作区 `Cargo.toml` 和 `Cargo.lock` 中的 xh 版本，完成验证后将该提交合入 `main`。可以在 GitHub Actions 的 [Release 工作流](.github/workflows/release.yml) 里选择 `main` 手动试跑。也可以运行 `gh api --method POST repos/fwait550/xh/dispatches -f event_type=check-main` 检查 `main`。试跑只上传临时构建产物，普通分支推送不会触发发布。
+仓库根目录保留在 `main`，日常开发在 `.worktree/dev` 的 `dev` 分支进行。其他开发分支从 `dev` 分出，放在仓库根目录下的 `.worktree/<分支名>`。
 
-确认本地 `main` 和已推送的版本提交一致后，在该提交上创建并推送版本标签。例如发布 `0.0.1` 时运行以下命令。
+在仓库根目录用 `git worktree list` 查看已有工作树。若 `dev` 尚未检出，用 `git worktree add .worktree/dev dev` 创建工作树。之后可从仓库根目录运行以下命令启动 fx。
 
 ```sh
-git tag -a v0.0.1 main -m 'xh v0.0.1'
-git push origin refs/tags/v0.0.1
+cd .worktree/dev
+fx --profile xh-lead
+```
+
+主代理 `xh-lead`（`group/gpt-6.3-astra`）把实现和测试分配给 `xh-worker`（`group/deepseek-flash`），再亲自审查改动、运行检查。分工和验收要求见 [AGENTS.md](AGENTS.md)。这些角色只用于开发本项目，xh 的模型配置见[接入模型](#接入模型)。
+
+## 发布版本
+
+仅在发布时将 `dev` 合入 `main` 并推送版本标签。先在 `dev` 更新工作区 `Cargo.toml` 和 `Cargo.lock` 中的 xh 版本，完成[验证](#验证)后合入并推送 `main`。可以在 GitHub Actions 的 [Release 工作流](.github/workflows/release.yml) 里选择 `main` 手动试跑。也可以运行 `gh api --method POST repos/fwait550/xh/dispatches -f event_type=check-main` 检查 `main`。试跑只上传临时构建产物，普通分支推送不会触发发布。
+
+确认本地 `main` 和已推送的版本提交一致后，在该提交上创建并推送版本标签。例如发布 `0.0.2` 时运行以下命令。
+
+```sh
+git tag -a v0.0.2 main -m 'xh v0.0.2'
+git push origin refs/tags/v0.0.2
 ```
 
 工作流检查标签是否匹配 `v` 加工作区版本，并确认提交在远端 `main` 的历史中。四个平台分别构建和解压验证，Linux x86_64 还运行格式、Clippy、Rust 测试和终端集成测试。全部通过后，工作流会再次核对标签和 `main`，再把四个压缩包和 `SHA256SUMS` 发布到同一个 GitHub Release。带预发布后缀的标签会生成预发布版。
@@ -421,7 +577,7 @@ git push origin refs/tags/v0.0.1
 如果版本标签已推送但没有触发构建，先检查 Actions 和 Releases，确认没有运行中的任务或已发布的同名版本。可以通过 GitHub 的 `repository_dispatch` 事件补跑一次。工作流会从原标签指向的提交构建，并再次检查它属于 `main`。下面的命令需要对仓库有内容写入权限。
 
 ```sh
-gh api --method POST repos/fwait550/xh/dispatches -f event_type=release-tag -f 'client_payload[tag]=v0.0.1'
+gh api --method POST repos/fwait550/xh/dispatches -f event_type=release-tag -f 'client_payload[tag]=v0.0.2'
 ```
 
 ## 验证
@@ -435,9 +591,21 @@ cargo test --workspace --all-targets --locked
 cargo build --release --locked
 python3 -B tests/terminal.py target/release/xh
 python3 -B tests/provider.py target/release/xh
-python3 -B tests/magpie.py target/release/xh
+python3 -B tests/connections.py target/release/xh
+python3 -B tests/registry.py target/release/xh
+python3 -B tests/model_commands.py target/release/xh
+python3 -B tests/protocols.py target/release/xh
 python3 -B tests/tools.py target/release/xh
+python3 -B tests/metrics.py target/release/xh
+python3 -B tests/live_stats.py target/release/xh
+python3 -B tests/efficiency.py target/release/xh
+python3 -B tests/efficiency.py --benchmark target/release/xh
+python3 -B tests/shell.py target/release/xh
 python3 -B tests/agents.py target/release/xh
+python3 -B tests/subagent_settings.py target/release/xh
+python3 -B tests/agent_approval.py target/release/xh
+python3 -B tests/agent_reports.py target/release/xh
+python3 -B tests/agent_recovery.py target/release/xh
 python3 -B tests/mcp.py target/release/xh
 python3 -B tests/progress.py target/release/xh
 python3 -B tests/delegation.py target/release/xh
@@ -478,3 +646,5 @@ python3 -B tests/unbounded.py target/release/xh
 ```
 
 这些测试使用临时目录和本地模拟网关，覆盖排队撤回、执行中追加消息、压缩和恢复、大图粘贴与展开、模型流式响应、工具与思考的顺序和计时、编辑差异、图片读取、并行委派、代理视图、会话新建、切换和删除、运行指示器、会话树、Markdown 表格、思考和工具折叠、滚动跳转、终端配色、上下文统计、MCP、断流和跨终端取消。测试不会调用真实模型。
+
+`tests/efficiency.py --benchmark` 用本地模拟网关执行固定的 17 次模型请求，包括 15 次文件读取和一次实际编辑。它按网关收到的请求体原始字节报告单次峰值和累计大小。对比不同版本时，使用同一份脚本，分别传入对应的 `xh` 二进制路径。这个基准能衡量重复工具结果带来的传输开销，无法预测实际模型会调用多少次工具。
