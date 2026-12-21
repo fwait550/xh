@@ -69,9 +69,11 @@ pub(crate) enum Action {
     Navigate(u64, String),
     Select(crate::protocol::Choice),
     SetTools(crate::protocol::ToolMode),
+    Provider(String),
     Agents(crate::protocol::AgentOp),
     Compact,
     Cancel,
+    Stats,
     Detach,
     Redraw,
 }
@@ -111,7 +113,11 @@ impl Terminal {
         self.screen.draw(frame)
     }
 
-    pub(crate) async fn next_action(&mut self, main: &Snapshot) -> Result<Action> {
+    pub(crate) async fn next_action(
+        &mut self,
+        main: &Snapshot,
+        notice: &mut String,
+    ) -> Result<Action> {
         loop {
             let transcript = if self.state.focus.is_some() {
                 &self.state.child_view
@@ -192,6 +198,12 @@ impl Terminal {
                 }
                 input::InputEvent::Event(event) => event,
             };
+            // Dismiss transient command feedback on input, never on timer ticks.
+            if matches!(&event, Event::Paste(_))
+                || matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press)
+            {
+                notice.clear();
+            }
             if let Some(tree) = &mut self.tree {
                 let action = match tree.handle(event) {
                     None => continue,
@@ -245,8 +257,12 @@ impl Terminal {
     pub(crate) fn switch(&mut self, old: &str, new: &str, created: bool) {
         // Only local drafts and viewport offsets survive a switch. All model,
         // catalog, tool, and agent state comes from the destination subscription.
+        let providers = std::mem::take(&mut self.state.menu.providers);
+        let provider = self.state.provider.take();
         let next = State::new(self.state.padding, self.state.thinking_display);
         let mut state = std::mem::replace(&mut self.state, next);
+        self.state.menu.providers = providers;
+        self.state.provider = provider;
         self.state.just_created = created;
         state.drafts.insert(
             state.focus,
@@ -296,6 +312,10 @@ impl Terminal {
         self.state.directory = directory;
     }
 
+    pub(crate) fn set_providers(&mut self, providers: Vec<String>, active: Option<String>) {
+        self.state.menu.providers = providers;
+        self.state.provider = active.filter(|name| !name.is_empty());
+    }
     pub(crate) fn tools_changed(&mut self, workspace: crate::protocol::Workspace) {
         if self.state.focus.is_none() {
             self.state.menu.hint = format!("Mode · {}", workspace.mode.label());
@@ -308,6 +328,9 @@ impl Terminal {
         self.state.model = Some(choice.model.clone());
         self.state.effort.clone_from(&choice.effort);
         self.state.menu.reset();
+    }
+    pub(crate) fn show_stats(&mut self, summary: &str) {
+        self.state.menu.hint = summary.to_owned();
     }
     pub(crate) fn compaction(&mut self, state: crate::protocol::CompactionState) {
         self.state.clear_compaction_at = (state.phase
@@ -343,22 +366,7 @@ impl Terminal {
         self.state.child = Some(snapshot);
     }
     pub(crate) fn agents(&mut self, agents: Vec<crate::protocol::AgentInfo>, parent_waiting: bool) {
-        self.state.parent_waiting = parent_waiting;
-        self.state.switcher.refresh(&agents);
-        let now = agents::now_ms();
-        self.state.menu.live = agents
-            .iter()
-            .map(|a| {
-                let mut label = agents::state_text(a, now);
-                if !a.profile.is_empty() && a.profile != DEFAULT_AGENT_PROFILE {
-                    label.push_str(" · ");
-                    label.push_str(&sanitize_inline(&a.profile));
-                }
-                (a.name.clone(), label)
-            })
-            .collect();
-        self.state.roster = agents;
-        self.state.change_focus();
+        self.state.agents(agents, parent_waiting);
     }
     pub(crate) fn set_catalog(&mut self, catalog: crate::tools::Catalog) {
         let menu = &mut self.state.menu;
@@ -447,6 +455,17 @@ impl Terminal {
 
 type Drafts = std::collections::HashMap<Option<String>, (Editor, Vec<ImageData>, usize, usize)>;
 
+pub(crate) fn stats_summary(stats: &crate::metrics::Stats) -> String {
+    let limit = stats
+        .max_requests
+        .map(|cap| format!("/{cap}"))
+        .unwrap_or_default();
+    format!(
+        "requests {}{limit} · tools {} · elapsed {}ms",
+        stats.requests, stats.tool_calls, stats.elapsed_ms
+    )
+}
+
 #[derive(Debug)]
 struct State {
     padding: usize,
@@ -459,6 +478,7 @@ struct State {
     switcher: agents::Agents,
     roster: Vec<crate::protocol::AgentInfo>,
     parent_waiting: bool,
+    approval_hint: String,
     focus: Option<String>,
     drafts: Drafts,
     child: Option<Snapshot>,
@@ -467,9 +487,12 @@ struct State {
     menu: menu::Menu,
     transcript: transcript::Transcript,
     show_status: bool,
+    session_running: bool,
+    last_stats: Option<String>,
     just_created: bool,
     directory: Option<std::path::PathBuf>,
     model: Option<String>,
+    provider: Option<String>,
     workspace: Option<crate::protocol::Workspace>,
     compaction: crate::protocol::CompactionState,
     clear_compaction_at: Option<std::time::Instant>,
@@ -498,6 +521,7 @@ impl State {
             switcher: agents::Agents::default(),
             roster: vec![],
             parent_waiting: false,
+            approval_hint: String::new(),
             focus: None,
             drafts: Default::default(),
             child: None,
@@ -506,9 +530,12 @@ impl State {
             menu: menu::Menu::default(),
             transcript: transcript::Transcript::new(thinking_display),
             show_status: false,
+            session_running: false,
+            last_stats: None,
             just_created: false,
             directory: None,
             model: None,
+            provider: None,
             workspace: None,
             compaction: crate::protocol::CompactionState::idle(),
             clear_compaction_at: None,
@@ -521,6 +548,47 @@ impl State {
 }
 
 impl State {
+    fn record_stats(&mut self, session: &Snapshot) {
+        self.session_running = session.running().is_some();
+        self.last_stats = session
+            .turns
+            .iter()
+            .rev()
+            .find(|turn| turn.status.is_finished() && turn.stats.is_some())
+            .and_then(|turn| turn.stats.as_deref())
+            .map(stats_summary);
+    }
+    fn agents(&mut self, agents: Vec<crate::protocol::AgentInfo>, parent_waiting: bool) {
+        self.parent_waiting = parent_waiting;
+        self.switcher.refresh(&agents);
+        let now = agents::now_ms();
+        self.menu.live = agents
+            .iter()
+            .map(|a| {
+                let mut label = agents::state_text(a, now);
+                if !a.profile.is_empty() && a.profile != DEFAULT_AGENT_PROFILE {
+                    label.push_str(" · ");
+                    label.push_str(&sanitize_inline(&a.profile));
+                }
+                (a.name.clone(), label)
+            })
+            .collect();
+        self.menu.approvals = agents.iter().filter_map(agents::approval_entries).collect();
+        let pending = agents.iter().filter(|a| a.approval.is_some()).count();
+        self.approval_hint = agents
+            .iter()
+            .find_map(agents::approval_hint)
+            .map(|hint| {
+                if pending > 1 {
+                    format!("{hint} · +{} more", pending - 1)
+                } else {
+                    hint
+                }
+            })
+            .unwrap_or_default();
+        self.roster = agents;
+        self.change_focus();
+    }
     fn open_agents(&mut self) -> Action {
         self.show_status = false;
         self.menu.reset();
@@ -1422,6 +1490,8 @@ mod tests {
             boundary: None,
             context_tokens: None,
             choice: None,
+            max_requests: None,
+            stats: None,
             id: id.to_string(),
             prompt: prompt.to_string(),
             output: output.to_string(),
@@ -1770,6 +1840,84 @@ mod tests {
     }
 
     #[test]
+    fn provider_command_lists_completes_and_starts_a_new_session() {
+        let snap = snapshot(vec![]);
+        let mut state = State::default();
+        state.menu.providers = vec!["local".into(), "work".into()];
+        state.provider = Some("work".into());
+
+        state.editor.restore("/pro".into());
+        assert_eq!(state.handle_event(key(KeyCode::Tab)), Some(Action::Redraw));
+        assert_eq!(state.editor.text, "/provider ");
+        let frame = state.frame(&snap, 1, "", 100, 24);
+        assert_frame_safe(&frame, 100, 24);
+        let text = frame.text();
+        assert!(
+            text.contains("local") && text.contains("work") && text.contains("current"),
+            "{text}"
+        );
+        assert_eq!(state.handle_event(key(KeyCode::Tab)), Some(Action::Redraw));
+        assert_eq!(state.editor.text, "/provider local");
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Provider("local".into()))
+        );
+
+        state.menu.reset();
+        state.editor.restore("/provider".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "/provider ");
+        assert_eq!(state.handle_event(key(KeyCode::Down)), Some(Action::Redraw));
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Provider("work".into()))
+        );
+        assert!(state.editor.text.is_empty());
+
+        state.editor.restore("/provider missing".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "/provider missing");
+        assert!(state.menu.hint.contains("Unknown provider"));
+
+        state.editor.restore("/provider a b".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "/provider a b");
+        assert!(state.menu.hint.contains("Use /provider NAME"));
+
+        state.focus = Some("worker".into());
+        state.editor.restore("/provider work".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert!(state.menu.hint.contains("Select main"));
+        state.focus = None;
+
+        state.menu.hint.clear();
+        state.show_status = true;
+        let status = state.frame(&snap, 1, "", 80, 24).text();
+        assert!(status.contains("1 connected  ·  work"), "{status}");
+        let mut empty = State::default();
+        assert_eq!(empty.slash("/provider".into()), Action::Redraw);
+        assert!(empty.menu.hint.contains("No providers"));
+        for width in [1, 5, 10, 20, 40, 80] {
+            for height in [1, 2, 3, 5, 10, 24] {
+                let frame = state.frame(&snap, 1, "", width, height);
+                assert_frame_safe(&frame, width, height);
+            }
+        }
+    }
+
+    #[test]
     fn compact_command_is_local_and_escape_cancels_compaction() {
         let mut state = State::default();
         state.editor.restore("/compact".into());
@@ -1839,8 +1987,12 @@ mod tests {
             "{status}"
         );
         state.focus = Some("reader".into());
-        state.child = Some(snap.clone());
-        let status = state.frame(&snapshot(vec![]), 2, "", 80, 24).text();
+        let mut child = snapshot(vec![]);
+        child.id = "internal-agent-id".into();
+        child.title.clear();
+        state.child = Some(child);
+        let status = state.frame(&snap, 2, "", 80, 24).text();
+        assert!(!status.contains("internal-agent-id"));
         assert!(
             status.contains("2 connected  ·  full") && status.contains(&snap.id),
             "{status}"
@@ -1850,10 +2002,81 @@ mod tests {
             profile: "inspector".into(),
             ..Default::default()
         });
-        let status = state.frame(&snapshot(vec![]), 2, "", 80, 24).text();
+        let status = state.frame(&snap, 2, "", 80, 24).text();
         assert!(
             status.contains("session full · inspector") && status.contains(&snap.id),
             "{status}"
+        );
+    }
+
+    #[test]
+    fn stats_command_shows_latest_finished_turn_with_statistics() {
+        let mut state = State::default();
+        assert_eq!(state.slash("/stats".into()), Action::Redraw);
+        assert!(state.menu.hint.contains("No completed turn statistics"));
+        let stats = crate::metrics::Stats {
+            requests: 1,
+            tool_calls: 2,
+            elapsed_ms: 34,
+            ..Default::default()
+        };
+        let expected = "requests 1 · tools 2 · elapsed 34ms".to_string();
+        let mut older = turn("older", "question", "answer", Status::Completed);
+        older.stats = Some(Box::new(stats));
+        let snap = snapshot(vec![
+            older,
+            turn("latest", "question", "answer", Status::Completed),
+        ]);
+        let frame = state.frame(&snap, 1, "", 80, 24);
+        assert_frame_safe(&frame, 80, 24);
+        state.menu.hint.clear();
+        assert_eq!(state.slash("/stats".into()), Action::Redraw);
+        assert_eq!(state.menu.hint, expected);
+        let frame = state.frame(&snap, 1, "", 80, 24);
+        assert_frame_safe(&frame, 80, 24);
+        let narrow = state.frame(&snap, 1, "", 40, 24).text();
+        assert!(
+            narrow.contains("requests 1")
+                && narrow.contains("tools 2")
+                && narrow.contains("elapsed 34ms"),
+            "{narrow}"
+        );
+        for width in [1, 5, 10, 20, 40, 80] {
+            for height in [1, 2, 3, 8, 24] {
+                let frame = state.frame(&snap, 1, "", width, height);
+                assert_frame_safe(&frame, width, height);
+            }
+        }
+
+        let mut active = State::default();
+        let running_snap = snapshot(vec![turn("run", "question", "", Status::Running)]);
+        let frame = active.frame(&running_snap, 1, "", 80, 24);
+        assert_frame_safe(&frame, 80, 24);
+        assert_eq!(active.slash("/stats".into()), Action::Stats);
+        assert_eq!(
+            stats_summary(&crate::metrics::Stats {
+                requests: 2,
+                tool_calls: 3,
+                elapsed_ms: 5,
+                ..Default::default()
+            }),
+            "requests 2 · tools 3 · elapsed 5ms"
+        );
+
+        state.menu.hint.clear();
+        state.editor.restore("/status".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        let frame = state.frame(&snap, 1, "", 80, 24);
+        assert_frame_safe(&frame, 80, 24);
+        assert!(frame.text().contains("1 connected"));
+        state.editor.restore("/".into());
+        let menu = state.frame(&snap, 1, "", 120, 30).text();
+        assert!(
+            menu.contains("/stats") && menu.contains("latest completed turn"),
+            "{menu}"
         );
     }
 
@@ -2447,6 +2670,7 @@ mod tests {
             task: Some("Review parser".into()),
             started_at_ms: Some(now.saturating_sub(39_000)),
             progress: Some(crate::protocol::AgentProgress::default()),
+            ..Default::default()
         };
         let mut state = State {
             model: Some("group/example-2".into()),
@@ -2474,13 +2698,7 @@ mod tests {
         for expected in ["main", "current main task", "example-2 low"] {
             assert!(menu[2].text.contains(expected), "{:?}", menu[2].text);
         }
-        for expected in [
-            "reviewer",
-            "Review parser",
-            "working",
-            "deepseek-flash",
-            "review",
-        ] {
+        for expected in ["reviewer", "Review parser", "working", "unknown", "review"] {
             assert!(menu[3].text.contains(expected), "{:?}", menu[3].text);
         }
         assert!(
@@ -2524,6 +2742,175 @@ mod tests {
         assert!(!menu[2].text.contains("older question"));
         state.handle_event(key(KeyCode::Esc));
         assert_eq!(state.editor.text, "draft");
+    }
+
+    #[test]
+    fn approval_commands_show_request_details_and_route_through_agents_action() {
+        use crate::protocol::{AgentApproval, AgentInfo, AgentOp};
+        let agent = |name: &str, approval: Option<AgentApproval>| AgentInfo {
+            name: name.into(),
+            running: true,
+            approval,
+            ..Default::default()
+        };
+        let approval = AgentApproval {
+            id: "req-123".into(),
+            tool: "shell".into(),
+            summary: "Run cargo test".into(),
+            user_only: true,
+        };
+        let mut state = State::default();
+        state.agents(
+            vec![
+                agent("reviewer", Some(approval.clone())),
+                agent("helper", None),
+            ],
+            false,
+        );
+        let hint = state.approval_hint.clone();
+        assert!(
+            hint.contains("req-123")
+                && hint.contains("shell")
+                && hint.contains("Run cargo test")
+                && hint.contains("arguments")
+        );
+        assert!(state.menu.approvals.iter().any(|(name, desc)| {
+            name == "reviewer" && desc.contains("shell") && desc.contains("req-123")
+        }));
+        let snap = snapshot(vec![]);
+        let frame = state.frame(&snap, 1, "", 160, 24);
+        assert_frame_safe(&frame, 160, 24);
+        assert!(frame.text().contains("req-123"));
+
+        state.editor.restore("/approve reviewer".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert!(
+            state.menu.hint.contains("req-123")
+                && state.menu.hint.contains("shell")
+                && state.menu.hint.contains("Run cargo test")
+                && state.menu.hint.contains("arguments")
+        );
+        assert_eq!(state.editor.text, "/approve reviewer ");
+
+        state.editor.restore("/approve reviewer wrong".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert!(state.menu.hint.contains("does not match"));
+        assert_eq!(state.editor.text, "/approve reviewer wrong");
+
+        for (command, op) in [
+            (
+                "/approve reviewer req-123",
+                AgentOp::Approve {
+                    name: "reviewer".into(),
+                    id: "req-123".into(),
+                },
+            ),
+            (
+                "/deny reviewer req-123",
+                AgentOp::Deny {
+                    name: "reviewer".into(),
+                    id: "req-123".into(),
+                },
+            ),
+        ] {
+            state.editor.restore(command.into());
+            assert_eq!(
+                state.handle_event(key(KeyCode::Enter)),
+                Some(Action::Agents(op))
+            );
+        }
+
+        state.editor.restore("/approve helper req-123".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert!(state.menu.hint.contains("no pending approval"));
+        assert_eq!(state.editor.text, "/approve helper req-123");
+
+        state.editor.restore("/approve ".into());
+        assert_eq!(state.handle_event(key(KeyCode::Tab)), Some(Action::Redraw));
+        assert_eq!(state.editor.text, "/approve reviewer req-123");
+        let mut next = approval;
+        next.id = "req-456".into();
+        state.agents(vec![agent("reviewer", Some(next))], false);
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert!(state.menu.hint.contains("does not match"));
+
+        state.agents(vec![agent("reviewer", None)], false);
+        assert!(state.approval_hint.is_empty());
+    }
+
+    #[test]
+    fn focused_agent_footer_and_context_use_actual_model_and_effort() {
+        use crate::protocol::{AgentInfo, Model};
+        let now = agents::now_ms();
+        let mut reviewer = AgentInfo {
+            name: "reviewer".into(),
+            running: true,
+            model: Some("group/example-2".into()),
+            effort: Some("high".into()),
+            context_window: Some(200_000),
+            started_at_ms: Some(now.saturating_sub(5_000)),
+            ..Default::default()
+        };
+        reviewer.progress = Some(crate::protocol::AgentProgress::default());
+        let mut state = State {
+            model: Some("group/deepseek-flash".into()),
+            effort: Some("persistent".into()),
+            focus: Some("reviewer".into()),
+            ..State::default()
+        };
+        state.menu.models = vec![
+            Model {
+                id: "group/deepseek-flash".into(),
+                efforts: vec!["persistent".into()],
+                context_window: Some(100_000),
+            },
+            Model {
+                id: "group/example-2".into(),
+                efforts: vec!["high".into()],
+                context_window: Some(999_999),
+            },
+        ];
+        state.roster = vec![reviewer.clone()];
+        let mut child = snapshot(vec![turn("t", "review", "done", Status::Completed)]);
+        child.turns[0].context_tokens = Some(50_000);
+        state.child = Some(child);
+        let frame = state.frame(&snapshot(vec![]), 1, "", 120, 24);
+        assert_frame_safe(&frame, 120, 24);
+        let text = frame.text();
+        assert!(text.contains("@reviewer · group/example-2"), "{text}");
+        assert!(text.contains("50,000 / 200,000 (25%)"), "{text}");
+        assert!(!text.contains("999,999"), "{text}");
+        assert!(text.contains("high"), "{text}");
+
+        state.provider = Some("work".into());
+        reviewer.provider = Some("other".into());
+        state.roster = vec![reviewer.clone()];
+        let frame = state.frame(&snapshot(vec![]), 1, "", 120, 24);
+        let text = frame.text();
+        assert!(text.contains("@reviewer · other/group/example-2"), "{text}");
+
+        reviewer.model = None;
+        reviewer.effort = None;
+        reviewer.context_window = None;
+        reviewer.provider = None;
+        state.provider = None;
+        state.roster = vec![reviewer];
+        let frame = state.frame(&snapshot(vec![]), 1, "", 120, 24);
+        let text = frame.text();
+        assert!(text.contains("@reviewer · unknown"), "{text}");
+        assert!(!text.contains("persistent"), "{text}");
     }
 
     #[test]

@@ -4,7 +4,8 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use std::{path::Path, process::ExitStatus};
 use tokio::process::{Child, Command};
 
-pub(super) fn command(program: &str, root: &Path) -> Command {
+/// Stdio MCP uses a minimal environment plus its explicit server settings.
+pub(super) fn mcp_command(program: &str, root: &Path) -> Command {
     let mut command = Command::new(program);
     command
         .current_dir(root)

@@ -1,9 +1,11 @@
 //! The session owns one roster. Idle agents retain text on disk, not a worker.
 use super::{
     Store,
+    approval::Approvals,
     feed::{Feed, Run, View, summarize_task},
+    work::{self, Admission, Settings},
 };
-use crate::protocol::{AgentInfo, AgentOp, validate_id};
+use crate::protocol::{AgentInfo, AgentOp, ReportPolicy, validate_id};
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 use std::{collections::BTreeMap, sync::Arc};
@@ -12,7 +14,15 @@ use tokio::sync::{Mutex, oneshot, watch};
 pub(crate) const MAX_OPEN: usize = 256;
 const MAX_WAITING: usize = 64;
 
+#[derive(Default)]
+struct Current {
+    id: Option<String>,
+    state: Option<String>,
+}
+
 struct Member {
+    settings: Option<Settings>,
+    current: Arc<std::sync::Mutex<Current>>,
     feed: Feed,
     key: String,
     profile: String,
@@ -27,6 +37,8 @@ impl Member {
         restored_task: Option<String>,
     ) -> Self {
         Self {
+            settings: None,
+            current: Default::default(),
             key,
             profile,
             stop: watch::channel(()).0,
@@ -38,6 +50,8 @@ impl Member {
 
 #[derive(Clone)]
 pub(crate) struct Roster {
+    pub approvals: Approvals,
+    parent: String,
     session: String,
     store: Store,
     members: Arc<Mutex<BTreeMap<String, Member>>>,
@@ -49,6 +63,10 @@ pub(crate) struct Roster {
 /// The completion sender is dropped on every exit, including cancellation.
 /// Jobs for other names never wait on this chain.
 pub(crate) struct Ticket {
+    pub work_id: String,
+    pub report_id: String,
+    pub duplicate: bool,
+    current: Arc<std::sync::Mutex<Current>>,
     feed: Feed,
     pub profile: String,
     pub stop: watch::Receiver<()>,
@@ -79,6 +97,54 @@ impl Drop for AgentWait {
 }
 
 impl Roster {
+    pub fn for_turn(mut self, id: &str) -> Self {
+        self.parent = id.to_owned();
+        self
+    }
+    pub async fn recovery(&self, direct: Option<&str>) -> Result<work::Recovery> {
+        self.store
+            .recovery(
+                self.session.clone(),
+                self.parent.clone(),
+                direct.map(str::to_owned),
+            )
+            .await
+    }
+    pub async fn saved(&self, name: &str) -> Option<(String, Option<Settings>)> {
+        self.members
+            .lock()
+            .await
+            .get(name)
+            .map(|m| (m.profile.clone(), m.settings.clone()))
+    }
+    pub async fn refresh_after_interrupt(&self, parent: &str) -> Result<()> {
+        let (session, parent) = (self.session.clone(), parent.to_owned());
+        let changes = self
+            .store
+            .run(move |db| {
+                let mut statement = db.prepare(
+                    "SELECT a.name, w.work_id, w.state FROM agents a JOIN agent_work w USING(agent_id)
+                     WHERE a.session=? AND w.parent_turn=? AND w.state IN ('cancelled','interrupted')",
+                )?;
+                let rows = statement.query_map(params![session, parent], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<(String, String, String)>>>()?)
+            })
+            .await?;
+        let members = self.members.lock().await;
+        for (name, id, state) in changes {
+            if let Some(m) = members.get(&name) {
+                let mut current = m.current.lock().unwrap();
+                if current.id.as_ref() == Some(&id) {
+                    current.state = Some(state);
+                }
+            }
+        }
+        self.updates.send_modify(|_| {});
+        Ok(())
+    }
+
     pub fn wait_for_agent(&self) -> AgentWait {
         self.updates.send_replace(true);
         AgentWait(self.updates.clone())
@@ -97,91 +163,166 @@ impl Roster {
         let notify = updates.clone();
         let members = store
             .run(move |db| {
-                let mut query =
-                    db.prepare("SELECT name,agent_id,profile,coalesce(substr(json_extract(history,'$[#-1][0]'),1,160),'') FROM agents WHERE session=?")?;
-                Ok(query
-                    .query_map([id], |r| {
-                        let history: String = r.get(3)?;
-                        Ok((
-                            r.get(0)?,
-                            Member::new(
-                                r.get(1)?,
-                                r.get(2)?,
-                                notify.clone(),
-                                summarize_task(&history),
-                            ),
-                        ))
-                    })?
-                    .collect::<rusqlite::Result<_>>()?)
+                let mut query = db.prepare(
+                    "SELECT a.name, a.agent_id, a.profile,
+                            coalesce(substr(w.task,1,160), substr(json_extract(a.history,'$[#-1][0]'),1,160), ''),
+                            s.settings, w.work_id, w.state
+                     FROM agents a LEFT JOIN agent_settings s USING(agent_id)
+                     LEFT JOIN agent_work w ON w.rowid=(SELECT max(rowid) FROM agent_work WHERE agent_id=a.agent_id)
+                     WHERE a.session=?",
+                )?;
+                let mut rows = query.query([id])?;
+                let mut members = BTreeMap::new();
+                while let Some(row) = rows.next()? {
+                    let task: String = row.get(3)?;
+                    let mut member = Member::new(row.get(1)?, row.get(2)?, notify.clone(), summarize_task(&task));
+                    let settings: Option<String> = row.get(4)?;
+                    member.settings = settings.as_deref().map(serde_json::from_str).transpose()?;
+                    *member.current.lock().unwrap() = Current { id: row.get(5)?, state: row.get(6)? };
+                    members.insert(row.get(0)?, member);
+                }
+                Ok(members)
             })
             .await?;
         Ok(Self {
+            approvals: Approvals::new(updates.clone()),
+            parent: String::new(),
             session: session.into(),
             store: store.clone(),
             members: Arc::new(Mutex::new(members)),
             updates,
         })
     }
-    pub async fn reserve(
-        &self,
-        name: &str,
-        profile: Option<&str>,
-        fallback: &str,
-    ) -> Result<Ticket> {
+    pub async fn admit(&self, name: &str, profile: &str, request: Admission) -> Result<Ticket> {
         validate_id(name)?;
+        validate_id(&request.message_id)?;
         let mut members = self.members.lock().await;
-        if !members.contains_key(name) {
+        if let Some(member) = members.get(name) {
+            ensure!(
+                member.profile == profile,
+                "profile is fixed until the agent is closed"
+            );
+            ensure!(
+                member.stop.receiver_count() <= MAX_WAITING,
+                "queue_full: {name} has {MAX_WAITING} messages waiting"
+            );
+        } else {
             ensure!(
                 members.len() < MAX_OPEN,
                 "session has {MAX_OPEN} open agents, close one or reuse a name"
             );
-            let profile = profile.unwrap_or(fallback).to_owned();
-            let id = crate::new_id();
-            let (session, user) = (self.session.clone(), name.to_owned());
-            let notify = self.updates.clone();
-            let member = self
-                .store
-                .run(move |db| {
-                    // A cancelled caller can lose its acknowledgement after INSERT.
-                    // Recover the same durable identity on a subsequent message.
-                    if db.execute(
-                        "INSERT INTO agents(session,name,agent_id,profile) VALUES (?1,?2,?3,?4) ON CONFLICT(session,name) DO NOTHING",
-                        params![session, user, id, profile],
-                    )?==0 {
-                        let (id, profile, history): (String, String, String) = db.query_row(
-                            "SELECT agent_id,profile,coalesce(substr(json_extract(history,'$[#-1][0]'),1,160),'') FROM agents WHERE session=? AND name=?",
-                            params![session, user],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )?;
-                        return Ok(Member::new(id, profile, notify, summarize_task(&history)));
-                    }
-                    Ok(Member::new(id, profile, notify, None))
-                })
-                .await?;
-            members.insert(name.into(), member);
         }
-        let member = members.get_mut(name).context("agent unavailable")?;
-        ensure!(
-            profile.is_none_or(|p| p == member.profile),
-            "profile is fixed until the agent is closed"
-        );
-        ensure!(
-            member.stop.receiver_count() <= MAX_WAITING,
-            "queue_full: {name} has {MAX_WAITING} messages waiting"
-        );
+        let (session, user, role) = (self.session.clone(), name.to_owned(), profile.to_owned());
+        let parent = self.parent.clone();
+        let (key, settings, receipt) = self
+            .store
+            .run(move |db| {
+                let tx = db.transaction()?;
+                // spawn_blocking may finish after the caller is cancelled. Do
+                // not create an orphan task after its parent has already ended.
+                if !parent.is_empty() {
+                    let running: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE session=? AND id=? AND status='running')",
+                        params![session, parent], |row| row.get(0),
+                    )?;
+                    ensure!(running, "parent turn ended");
+                }
+                // An interrupted caller may have lost an acknowledgement. The
+                // identity, immutable settings and queued task commit together.
+                tx.execute(
+                    "INSERT OR IGNORE INTO agents(session,name,agent_id,profile) VALUES (?,?,?,?)",
+                    params![session, user, crate::new_id(), role],
+                )?;
+                let (key, saved): (String, String) = tx.query_row(
+                    "SELECT agent_id,profile FROM agents WHERE session=? AND name=?",
+                    params![session, user],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                ensure!(role == saved, "profile is fixed until the agent is closed");
+                tx.execute(
+                    "INSERT OR IGNORE INTO agent_settings(agent_id,settings) VALUES (?,?)",
+                    params![key, serde_json::to_string(&request.settings)?],
+                )?;
+                let stored: String = tx.query_row(
+                    "SELECT settings FROM agent_settings WHERE agent_id=?",
+                    [&key],
+                    |r| r.get(0),
+                )?;
+                ensure!(
+                    serde_json::from_str::<Settings>(&stored)? == request.settings,
+                    "agent settings changed, retry with the saved settings"
+                );
+                let receipt = work::admit(&tx, &key, &parent, &request)?;
+                tx.commit()?;
+                Ok((key, request.settings, receipt))
+            })
+            .await?;
+        let work::Receipt {
+            work_id,
+            report_id,
+            duplicate,
+        } = receipt;
+        let member = members
+            .entry(name.into())
+            .or_insert_with(|| Member::new(key, profile.into(), self.updates.clone(), None));
+        member.settings = Some(settings);
+        if !duplicate && member.stop.receiver_count() == 0 {
+            *member.current.lock().unwrap() = Current {
+                id: Some(work_id.clone()),
+                state: Some("queued".into()),
+            };
+        }
         let (done, tail) = oneshot::channel();
         let ticket = Ticket {
+            work_id,
+            report_id,
+            duplicate,
+            current: member.current.clone(),
             feed: member.feed.clone(),
             _notify: NotifyOnDrop(self.updates.clone()),
             profile: member.profile.clone(),
             stop: member.stop.subscribe(),
-            previous: member.tail.replace(tail),
+            previous: if duplicate {
+                None
+            } else {
+                member.tail.replace(tail)
+            },
             _done: done,
             key: member.key.clone(),
             store: self.store.clone(),
         };
         self.updates.send_modify(|_| {});
         Ok(ticket)
+    }
+    #[cfg(test)]
+    async fn reserve(&self, name: &str, profile: Option<&str>, fallback: &str) -> Result<Ticket> {
+        self.admit(
+            name,
+            profile.unwrap_or(fallback),
+            Admission {
+                task: "test".into(),
+                message_id: crate::new_id(),
+                resume: false,
+                settings: Settings {
+                    route: crate::protocol::Route {
+                        provider: "lab".into(),
+                        selected_from: None,
+                        endpoint: "https://example.org".into(),
+                        model: "test".into(),
+                    },
+                    context_window: None,
+                    choice: crate::protocol::Choice {
+                        model: "test".into(),
+                        effort: None,
+                    },
+                    instructions: None,
+                    access: Default::default(),
+                    report: Default::default(),
+                    approval: Default::default(),
+                },
+            },
+        )
+        .await
     }
     pub async fn observe(
         &self,
@@ -195,32 +336,72 @@ impl Roster {
         let saved = if rx.borrow().is_none() {
             Some(View::history(
                 &key,
-                &history(&self.store, key.clone()).await?,
+                &history(&self.store, key.clone()).await?.0,
             ))
         } else {
             None
         };
         Ok((rx, saved))
     }
+    pub async fn close_many(&self, names: &[String]) -> Result<()> {
+        ensure!(
+            !names.is_empty() && names.len() <= MAX_OPEN,
+            "expected one or more agents"
+        );
+        let mut members = self.members.lock().await;
+        let mut ids = std::collections::BTreeSet::new();
+        for name in names {
+            let member = members.get(name).context("agent is not open")?;
+            ensure!(ids.insert(member.key.clone()), "duplicate agent name");
+        }
+        self.store
+            .run(move |db| {
+                let tx = db.transaction()?;
+                for id in ids {
+                    ensure!(
+                        tx.execute("DELETE FROM agents WHERE agent_id=?", [id])? == 1,
+                        "agent closed"
+                    );
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        for name in names {
+            members.remove(name);
+            self.approvals.cancel(name);
+        }
+        self.updates.send_modify(|_| {});
+        Ok(())
+    }
+
     pub async fn control(&self, op: &AgentOp) -> Result<Vec<AgentInfo>> {
+        if let AgentOp::Close(name) = op {
+            self.close_many(std::slice::from_ref(name)).await?;
+        }
         let mut members = self.members.lock().await;
         match op {
             AgentOp::Status => (),
+            AgentOp::Approve { name, id } | AgentOp::Deny { name, id } => {
+                self.approvals
+                    .decide(name, id, matches!(op, AgentOp::Approve { .. }), true)?;
+            }
             AgentOp::Stop(name) => {
                 let member = members.get_mut(name).context("agent is not open")?;
+                let key = member.key.clone();
                 member.stop = watch::channel(()).0;
+                self.approvals.cancel(name);
                 member.tail = None;
+                self.store.run(move |db| {
+                    db.execute("UPDATE agent_work SET state='cancelled',report=NULL WHERE agent_id=? AND state IN ('queued','running','waiting_for_approval','waiting_for_reply')", [key])?;
+                    Ok(())
+                }).await?;
+                let mut current = member.current.lock().unwrap();
+                if matches!(current.state.as_deref(), Some("queued" | "running")) {
+                    current.state = Some("cancelled".into());
+                }
             }
-            AgentOp::Close(name) => {
-                let key = members.get(name).context("agent is not open")?.key.clone();
-                self.store
-                    .run(move |db| {
-                        db.execute("DELETE FROM agents WHERE agent_id=?", [key])?;
-                        Ok(())
-                    })
-                    .await?;
-                members.remove(name);
-            }
+            AgentOp::Close(_) => (),
         }
         if !matches!(op, AgentOp::Status) {
             self.updates.send_modify(|_| {});
@@ -229,56 +410,124 @@ impl Roster {
             .iter()
             .map(|(name, m)| {
                 let count = m.stop.receiver_count();
+                let current = m.current.lock().unwrap();
+                let progress = m.feed.progress();
+                let state = match progress.as_ref().map(|p| p.phase) {
+                    Some(crate::protocol::AgentPhase::WaitingForApproval) => {
+                        Some("waiting_for_approval".into())
+                    }
+                    Some(crate::protocol::AgentPhase::WaitingForReply) => {
+                        Some("waiting_for_reply".into())
+                    }
+                    _ => current.state.clone(),
+                };
                 AgentInfo {
+                    provider: m.settings.as_ref().map(|s| s.route.provider.clone()),
+                    context_window: m.settings.as_ref().and_then(|s| s.context_window),
+                    model: m.settings.as_ref().map(|s| s.choice.model.clone()),
+                    effort: m.settings.as_ref().and_then(|s| s.choice.effort.clone()),
+                    report: m
+                        .settings
+                        .as_ref()
+                        .map_or(ReportPolicy::Final, |s| s.report),
+                    work_id: current.id.clone(),
+                    state,
+                    approval: self.approvals.get(name),
                     name: name.clone(),
                     profile: m.profile.clone(),
                     running: count > 0,
                     queued: count.saturating_sub(1),
                     task: m.feed.task(),
                     started_at_ms: m.feed.started_at_ms(),
-                    progress: m.feed.progress(),
+                    progress,
                 }
             })
             .collect())
     }
 }
 
-async fn history(store: &Store, key: String) -> Result<Vec<(String, String)>> {
+type WorkerHistory = (Vec<(String, String)>, Option<String>);
+
+async fn history(store: &Store, key: String) -> Result<WorkerHistory> {
     store
         .run(move |db| {
-            let json: String =
-                db.query_row("SELECT history FROM agents WHERE agent_id=?", [key], |r| {
-                    r.get(0)
-                })?;
-            Ok(serde_json::from_str(&json)?)
+            let (json, notes): (String, Option<String>) = db.query_row(
+                "SELECT history,handoff FROM agents WHERE agent_id=?",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((serde_json::from_str(&json)?, notes))
         })
         .await
 }
 impl Ticket {
-    pub async fn history(&self) -> Result<Vec<(String, String)>> {
+    pub async fn history(&self) -> Result<WorkerHistory> {
         history(&self.store, self.key.clone()).await
     }
     pub fn start(&self, previous: &[(String, String)], task: &str) -> Run {
         self.feed.start(&self.key, previous, task)
     }
-    /// Save every completed exchange. Only the viewer paginates these pairs.
-    pub async fn save(self, history: Vec<(String, String)>) -> Result<()> {
+    pub fn work(&self) -> work::Work {
+        work::Work::new(self.store.clone(), self.work_id.clone())
+    }
+
+    pub async fn begin(&self) -> Result<()> {
+        self.work().transition("queued", "running").await?;
+        *self.current.lock().unwrap() = Current {
+            id: Some(self.work_id.clone()),
+            state: Some("running".into()),
+        };
+        Ok(())
+    }
+
+    /// A stop or close must never commit into a new incarnation of a worker.
+    pub async fn finish(
+        &self,
+        history: Option<WorkerHistory>,
+        report: Option<String>,
+        defer: bool,
+    ) -> Result<()> {
         let key = self.key.clone();
-        let stop = self.stop;
+        let stop = self.stop.clone();
+        let id = self.work_id.clone();
+        let state = if history.is_some() {
+            "completed"
+        } else {
+            "failed"
+        };
         self.store
             .run(move |db| {
-                // Never write a stale worker's reply into a reopened identity.
+                let tx = db.transaction()?;
                 ensure!(stop.has_changed().is_ok(), "agent stopped");
-                ensure!(
-                    db.execute(
-                        "UPDATE agents SET history=?1 WHERE agent_id=?2",
-                        params![serde_json::to_string(&history)?, key]
-                    )? == 1,
-                    "agent closed"
-                );
+                let changed = tx.execute(
+                    "UPDATE agent_work SET state=?2,report=?3,
+                 delivery=CASE WHEN ?4 OR ?3 IS NULL THEN NULL ELSE parent_turn END
+                 WHERE work_id=?1 AND state='running'",
+                    params![id, state, report, defer],
+                )?;
+                ensure!(changed == 1, "agent stopped");
+                if let Some((history, notes)) = history {
+                    let changed = tx.execute(
+                        "UPDATE agents SET history=?1,handoff=?3 WHERE agent_id=?2",
+                        params![serde_json::to_string(&history)?, key, notes],
+                    )?;
+                    ensure!(changed == 1, "agent closed");
+                }
+                tx.commit()?;
                 Ok(())
             })
-            .await
+            .await?;
+        let mut current = self.current.lock().unwrap();
+        if current.id.as_deref() == Some(&self.work_id) {
+            current.state = Some(state.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn save(self, history: Vec<(String, String)>) -> Result<()> {
+        self.begin().await?;
+        self.finish(Some((history, None)), None, false).await
     }
 }
 
@@ -337,7 +586,8 @@ mod tests {
             .reserve("worker", None, "default")
             .await?
             .history()
-            .await?;
+            .await?
+            .0;
         assert_eq!(saved.len(), expected.len());
         assert!(saved == expected);
         Ok(())
@@ -375,7 +625,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(fresh.history().await?.is_empty());
+        assert!(fresh.history().await?.0.is_empty());
         Ok(())
     }
 }

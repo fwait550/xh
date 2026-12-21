@@ -200,7 +200,7 @@ fn model_context(
         WHERE c.session=? AND c.cutoff LIKE '%:a' AND t.status='completed' AND t.ordinal<=?
         ORDER BY t.ordinal DESC LIMIT 1",params![session,end],|row|Ok((row.get::<_,i64>(0)?,SummaryRecord{cutoff:row.get(1)?,summary:row.get(2)?,model:row.get(3)?,covered_turns:row.get(4)?}))).optional()?;
     let (start, summary) = best.map_or((0, None), |(ordinal, record)| (ordinal, Some(record)));
-    let turns=db.prepare_cached("SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance
+    let turns=db.prepare_cached("SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats
         FROM turns WHERE session=? AND ordinal>? AND ordinal<=? AND status='completed' ORDER BY ordinal")?
         .query_map(params![session,start,end],read_turn)?.collect::<rusqlite::Result<_>>()?;
     Ok(ModelContext { summary, turns })
@@ -220,6 +220,7 @@ mod tests {
         let queued = next(Change::Queued {
             id: id.into(),
             prompt: format!("question {id}"),
+            max_requests: None,
         });
         store.append(session, &queued).await.unwrap();
         let started = next(Change::Started { id: id.into() });
@@ -257,6 +258,7 @@ mod tests {
             id: id.into(),
             status: Status::Completed,
             error: None,
+            stats: None,
         });
         store.append(session, &finished).await.unwrap();
     }
@@ -371,6 +373,7 @@ mod tests {
                     change: Change::Queued {
                         id: id.into(),
                         prompt: format!("question {id}"),
+                        max_requests: None,
                     },
                 },
             )
@@ -406,6 +409,7 @@ mod tests {
                 change: Change::Queued {
                     id: "q3".into(),
                     prompt: "question q3".into(),
+                    max_requests: None,
                 },
             },
         )

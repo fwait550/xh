@@ -1,27 +1,49 @@
-//! A profile selects one OpenAI-compatible endpoint. Only the daemon owns the
-//! HTTP client. The persisted route and socket messages contain no credentials.
+//! A service owns one HTTP client. Sessions and workers pin a named destination.
 mod agent;
-mod chat;
+mod anthropic;
 mod compact;
-mod magpie;
-pub(crate) use compact::{CompactOutput, CompactStream};
-pub(crate) use magpie::{EFFORT as AGENT_EFFORT, MODEL as AGENT_MODEL};
+mod completion;
+mod gemini;
+pub(crate) mod manage;
+pub(crate) mod message;
+mod registry;
+mod responses;
 pub(crate) mod sse;
-mod wire;
+mod stream;
+mod transport;
+mod worker;
+pub(crate) use compact::{CompactOutput, CompactStream};
 
 use crate::protocol::{Choice, ImageData, Model, Route, ToolMode, ToolStep, Turn, Workspace};
-use anyhow::{Context, Result, ensure};
-use reqwest::{Client, Url, header::HeaderValue};
-use serde::Deserialize;
-use std::{env, fs, io, path::Path, sync::Arc, time::Duration};
-use tokio::{process::Command, sync::mpsc};
+use anyhow::{Context, Result, bail, ensure};
+use registry::{Definition, Metadata, Registry};
+use reqwest::{Client, header::HeaderMap};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{self, Read},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::mpsc;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    provider: Option<Source>,
+    provider: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    shell_path: Option<std::path::PathBuf>,
+    #[serde(default)]
+    shell_sandbox: bool,
+    #[serde(default)]
+    subagent: worker::Subagent,
     padding: Option<u16>,
     auto_compact: Option<bool>,
+    max_requests: Option<u32>,
     thinking_display: Option<ThinkingDisplay>,
     theme: Option<crate::theme::Theme>,
     #[serde(default, alias = "tools")]
@@ -30,98 +52,29 @@ struct Settings {
     mcp_servers: crate::tools::mcp::Servers,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Source {
-    Fx(magpie::Reference),
-    Direct(Config),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    base_url: String,
-    model: String,
-    api_key_env: Option<String>,
-    reasoning_effort: Option<String>,
-    context_window: Option<u64>,
-}
-
-impl Config {
-    fn route(&self) -> Result<Route> {
-        let base = self.base_url.trim_end_matches('/');
-        ensure!(
-            base.len() <= 2048 && !base.chars().any(char::is_whitespace),
-            "invalid provider.base_url"
-        );
-        let url = Url::parse(base).map_err(|_| anyhow::anyhow!("invalid provider.base_url"))?;
-        ensure!(
-            url.has_host()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "provider.base_url must not contain credentials, a query or a fragment"
-        );
-        let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-        ensure!(
-            url.scheme() == "https" || (url.scheme() == "http" && local),
-            "use HTTPS for providers outside localhost"
-        );
-        ensure!(
-            !self.model.is_empty()
-                && self.model.len() <= 256
-                && !self
-                    .model
-                    .chars()
-                    .any(|c| c.is_control() || c.is_whitespace()),
-            "provider.model must be a model ID of 1 to 256 bytes"
-        );
-        if let Some(name) = &self.api_key_env {
-            ensure!(
-                !name.is_empty()
-                    && name.len() <= 128
-                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    && !name.as_bytes()[0].is_ascii_digit(),
-                "provider.api_key_env must name an environment variable"
-            );
-        }
-        if let Some(effort) = &self.reasoning_effort {
-            ensure!(
-                !effort.is_empty()
-                    && effort.len() <= 32
-                    && effort
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-                "invalid provider.reasoning_effort"
-            );
-        }
-        Ok(Route {
-            endpoint: format!("{}/chat/completions", url.as_str().trim_end_matches('/')),
-            model: self.model.clone(),
-        })
-    }
-}
-
 fn settings(dir: &Path) -> Result<Option<Settings>> {
-    let path = dir.join("settings.json");
-    let data = match fs::read(path) {
+    let data = match fs::read(dir.join("settings.json")) {
         Ok(data) => data,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).context("cannot read xh settings.json"),
     };
-    // Do not include a malformed field's contents in startup diagnostics.
     let settings: Settings = serde_json::from_slice(&data).map_err(|e| anyhow::anyhow!(
-        "invalid settings.json at line {}, column {}. Check provider, mode and display settings. Theme colors use #RRGGBB.",e.line(),e.column()
+        "invalid settings.json at line {}, column {}. Use a provider name from models.json. Theme colors use #RRGGBB.",e.line(),e.column()
     ))?;
     ensure!(
         settings.provider.is_some()
-            || ((settings.padding.is_some()
-                || settings.thinking_display.is_some()
-                || settings.theme.is_some())
+            || (settings.model.is_none()
+                && settings.effort.is_none()
+                && (settings.padding.is_some()
+                    || settings.thinking_display.is_some()
+                    || settings.theme.is_some())
                 && matches!(settings.mode, ToolMode::Read | ToolMode::Off)
                 && settings.mcp_servers.is_empty()),
         "invalid settings.json, expected a provider"
+    );
+    ensure!(
+        settings.max_requests != Some(0),
+        "max_requests must be positive"
     );
     Ok(Some(settings))
 }
@@ -157,31 +110,10 @@ pub(crate) fn display_settings(dir: &Path) -> Result<DisplaySettings> {
     })
 }
 
-impl Source {
-    fn config(self) -> Result<(Config, Vec<Model>)> {
-        match self {
-            Self::Fx(reference) => reference.load(),
-            Self::Direct(config) => {
-                let model = Model {
-                    id: config.model.clone(),
-                    efforts: config.reasoning_effort.iter().cloned().collect(),
-                    context_window: config.context_window,
-                };
-                Ok((config, vec![model]))
-            }
-        }
-    }
-}
-
-pub(crate) fn session_settings(dir: &Path) -> Result<(Option<Route>, ToolMode)> {
-    let Some(settings) = settings(dir)? else {
-        return Ok((None, ToolMode::Off));
-    };
-    let Some(provider) = settings.provider else {
-        // Display-only profiles can browse history without binding a project.
-        return Ok((None, ToolMode::Off));
-    };
-    Ok((Some(provider.config()?.0.route()?), settings.mode))
+pub(crate) fn shell_settings(dir: &Path) -> Result<(Option<std::path::PathBuf>, bool)> {
+    Ok(settings(dir)?
+        .map(|s| (s.shell_path, s.shell_sandbox))
+        .unwrap_or_default())
 }
 
 pub(crate) fn mcp_servers(dir: &Path) -> Result<crate::tools::mcp::Servers> {
@@ -192,80 +124,188 @@ pub(crate) const NO_MODEL: &str = "No model configured";
 pub(crate) const CONFIGURE_MODEL: &str =
     "No model configured. Set provider in settings.json before sending a message.";
 
+pub(crate) fn session_settings(dir: &Path) -> Result<(Option<Route>, ToolMode)> {
+    let Some(settings) = settings(dir)?.filter(|s| s.provider.is_some()) else {
+        return Ok((None, ToolMode::Off));
+    };
+    let registry = Registry::load(dir)?;
+    Ok((Some(settings.route(&registry, None)?), settings.mode))
+}
+
 pub(crate) fn configured_route(dir: &Path) -> Result<Route> {
     session_settings(dir)?.0.context(CONFIGURE_MODEL)
 }
 
-// Never copy the shell environment wholesale or use a configured name as
-// a process control variable. Freeze the URL and key together before spawn.
-const CHILD_ROUTE: &str = "XH_SERVER_ROUTE";
-const CHILD_KEY: &str = "XH_SERVER_CREDENTIAL";
+pub(crate) fn named_route(dir: &Path, name: &str) -> Result<Route> {
+    settings(dir)?
+        .context(CONFIGURE_MODEL)?
+        .route(&Registry::load(dir)?, Some(name))
+}
 
-#[derive(serde::Serialize, Deserialize)]
-struct Connection {
-    auto_compact: bool,
+impl Settings {
+    fn route(&self, registry: &Registry, name: Option<&str>) -> Result<Route> {
+        let selected = self.provider.as_deref().context(CONFIGURE_MODEL)?;
+        let name = name.unwrap_or(selected);
+        let def = registry
+            .providers
+            .get(name)
+            .context("unknown provider in models.json")?;
+        let model = if name == selected {
+            self.model.as_deref()
+        } else {
+            None
+        };
+        let mut route = def.route(name, model)?;
+        route.selected_from = (name != selected).then(|| selected.into());
+        Ok(route)
+    }
+}
+
+// The launching client freezes the normalized configured registry, cache
+// snapshot and matching keys together. Only the private child pipe carries
+// secrets, never a session, RPC, or command line.
+#[derive(Serialize, Deserialize)]
+struct Launch {
+    registry: Registry,
+    #[serde(default)]
+    cache: Value,
     route: Route,
     effort: Option<String>,
-    models: Vec<Model>,
+    configured_model: Option<String>,
+    configured_effort: Option<String>,
+    subagent: worker::Subagent,
+    auto_compact: bool,
+    max_requests: Option<u32>,
+    keys: BTreeMap<String, String>,
 }
 
-fn resolve(dir: &Path) -> Result<Option<(Connection, Option<String>)>> {
-    let Some(settings) = settings(dir)? else {
+fn resolve(dir: &Path) -> Result<Option<Launch>> {
+    let Some(settings) = settings(dir)?.filter(|s| s.provider.is_some()) else {
         return Ok(None);
     };
-    let Some(provider) = settings.provider else {
-        return Ok(None);
-    };
-    let auto_compact = settings.auto_compact.unwrap_or(true);
-    let (settings, models) = provider.config()?;
-    let route = settings.route()?;
-    let key = settings
-        .api_key_env
-        .map(|name| {
-            let value = env::var(&name)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .with_context(|| format!("set {name} before starting xh"))?;
-            ensure!(
-                value.bytes().all(|b| b.is_ascii_graphic()),
-                "invalid API key in {name}"
-            );
-            Ok::<_, anyhow::Error>(value)
-        })
-        .transpose()?;
-    Ok(Some((
-        Connection {
-            auto_compact,
-            route,
-            effort: settings.reasoning_effort,
-            models,
-        },
-        key,
-    )))
-}
-
-pub(crate) fn configure_child(dir: &Path, cmd: &mut Command) -> Result<()> {
-    if let Some((route, key)) = resolve(dir)? {
-        cmd.env(CHILD_ROUTE, serde_json::to_string(&route)?);
-        if let Some(key) = key {
-            cmd.env(CHILD_KEY, key);
+    let registry = Registry::configured(dir)?;
+    let cache = Registry::cache(dir, &registry)?;
+    let mut loaded = registry.clone();
+    loaded.apply_cache(&cache)?;
+    let route = settings.route(&loaded, None)?;
+    let def = &loaded.providers[&route.provider];
+    let choice = def.choose(&route.model, settings.effort.as_deref())?;
+    let subagent = settings.subagent;
+    let worker = subagent.provider.as_deref().unwrap_or(&route.provider);
+    let worker_def = loaded
+        .providers
+        .get(worker)
+        .context("unknown subagent.provider")?;
+    let worker_model = subagent.model_for(&route, worker_def)?;
+    worker_def.choose(worker_model, subagent.effort.as_deref())?;
+    let mut keys = BTreeMap::new();
+    for (name, provider) in &loaded.providers {
+        if let Some(var) = &provider.api_key_env
+            && let Ok(value) = env::var(var)
+        {
+            keys.insert(name.clone(), value);
         }
     }
+    for name in [route.provider.as_str(), worker] {
+        loaded.providers[name].headers_for(keys.get(name).map(String::as_str))?;
+    }
+    Ok(Some(Launch {
+        registry,
+        cache,
+        route,
+        effort: choice.effort,
+        configured_model: settings.model,
+        configured_effort: settings.effort,
+        subagent,
+        auto_compact: settings.auto_compact.unwrap_or(true),
+        max_requests: settings.max_requests,
+        keys,
+    }))
+}
+
+fn check_models(dir: &Path) -> Result<()> {
+    resolve(dir)?.context(CONFIGURE_MODEL)?;
     Ok(())
+}
+
+const MAX_LAUNCH: u64 = 16 * 1024 * 1024;
+pub(crate) fn launch_config(dir: &Path) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(&resolve(dir)?)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_LAUNCH,
+        "model configuration too large"
+    );
+    Ok(bytes)
+}
+
+fn is_loopback_http(base_url: &str) -> bool {
+    registry::base_url(base_url).is_ok_and(|url| url.starts_with("http://"))
+}
+
+fn http_client(without_system_ca: bool) -> Result<Client> {
+    let builder = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(600))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
+    let builder = if without_system_ca {
+        // A loopback-only HTTP client can run on hosts without a CA bundle.
+        // An empty trust store keeps any unexpected HTTPS connection closed.
+        builder.tls_certs_only([])
+    } else {
+        builder
+    };
+    builder.build().context("failed to initialize model client")
+}
+
+struct Connection {
+    definition: Definition,
+    headers: Option<HeaderMap>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Remote {
+    snapshot: Arc<Registry>,
+    configured_model: Option<String>,
+    configured_effort: Option<String>,
     auto_compact: bool,
+    max_requests: Option<u32>,
     profile: std::path::PathBuf,
     client: Client,
     route: Route,
-    auth: Option<HeaderValue>,
     effort: Option<String>,
-    models: Vec<Model>,
+    subagent: worker::Subagent,
+    connections: Arc<BTreeMap<String, Connection>>,
+}
+
+impl Remote {
+    fn connection(&self) -> &Connection {
+        &self.connections[&self.route.provider]
+    }
+    fn metadata(&self) -> &Metadata {
+        &self.connection().definition.model_metadata[&self.route.model]
+    }
+    fn select(&self, name: &str, choice: &Choice) -> Result<Self> {
+        let conn = self.connections.get(name).context("unknown provider")?;
+        ensure!(
+            conn.headers.is_some(),
+            "provider credentials unavailable, set the configured key and restart xh"
+        );
+        let selected = conn
+            .definition
+            .choose(&choice.model, choice.effort.as_deref())?;
+        let route = conn.definition.route(name, Some(&selected.model))?;
+        Ok(Self {
+            route,
+            effort: selected.effort,
+            ..self.clone()
+        })
+    }
 }
 
 pub(crate) struct TurnInput<'a> {
+    pub shell: Option<Arc<crate::tools::shell::Shell>>,
     pub turn: &'a Turn,
     pub images: Vec<ImageData>,
 }
@@ -282,83 +322,175 @@ pub(crate) struct History<'a> {
 impl Provider {
     pub fn load(dir: &Path, detached: bool) -> Result<Self> {
         let config = if detached {
-            env::var(CHILD_ROUTE)
-                .ok()
-                .map(|json| serde_json::from_str::<Connection>(&json))
-                .transpose()?
-                .map(|route| (route, env::var(CHILD_KEY).ok()))
+            serde_json::from_reader(io::stdin().lock().take(MAX_LAUNCH + 1))
+                .context("invalid private model configuration")?
         } else {
             resolve(dir)?
         };
-        let Some((
-            Connection {
-                auto_compact,
-                route,
-                effort,
-                models,
-            },
-            key,
-        )) = config
+        let Some(Launch {
+            registry,
+            cache,
+            route,
+            effort,
+            configured_model,
+            configured_effort,
+            subagent,
+            auto_compact,
+            max_requests,
+            keys,
+        }) = config
         else {
             return Ok(Self::default());
         };
-        let auth = key
-            .map(|key| {
-                let mut header =
-                    HeaderValue::from_str(&format!("Bearer {key}")).context("invalid API key")?;
-                header.set_sensitive(true);
-                Ok::<_, anyhow::Error>(header)
+        let snapshot = Arc::new(registry);
+        let mut runtime = (*snapshot).clone();
+        runtime.apply_cache(&cache)?;
+        let connections: BTreeMap<_, _> = runtime
+            .providers
+            .into_iter()
+            .map(|(id, definition)| {
+                let headers = definition
+                    .headers_for(keys.get(&id).map(String::as_str))
+                    .ok();
+                (
+                    id,
+                    Connection {
+                        definition,
+                        headers,
+                    },
+                )
             })
-            .transpose()?;
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(90))
-            .timeout(Duration::from_secs(600))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .context("failed to initialize model client")?;
+            .collect();
+        let without_system_ca = connections
+            .values()
+            .all(|connection| is_loopback_http(&connection.definition.base_url));
         Ok(Self(Some(Arc::new(Remote {
+            snapshot,
+            configured_model,
+            configured_effort,
             auto_compact,
+            max_requests,
             profile: dir.to_owned(),
-            client,
+            client: http_client(without_system_ca)?,
             route,
-            auth,
-            models,
             effort,
+            subagent,
+            connections: Arc::new(connections),
         }))))
     }
-
-    pub fn route(&self) -> Option<&Route> {
-        self.0.as_ref().map(|p| &p.route)
+    /// Rebuild the model catalog from models-cache.json while preserving the
+    /// frozen connections, credentials, settings and role bindings. Returns a
+    /// validated new provider atomically; running streams keep their snapshot.
+    pub fn refresh_models(&self, dir: &Path) -> Result<Self> {
+        let Some(remote) = self.0.as_ref() else {
+            bail!(
+                "xh service has no configured provider, run 'xh server stop' before refreshing models"
+            );
+        };
+        let changed = "provider settings changed, run 'xh server stop' before refreshing models";
+        let disk = settings(dir)?
+            .filter(|settings| settings.provider.is_some())
+            .context(changed)?;
+        let mut registry = Registry::configured(dir)?;
+        ensure!(*remote.snapshot == registry, "{changed}");
+        ensure!(
+            disk.provider.as_deref() == Some(remote.route.provider.as_str())
+                && disk.model.as_deref() == remote.configured_model.as_deref()
+                && disk.effort.as_deref() == remote.configured_effort.as_deref()
+                && disk.auto_compact.unwrap_or(true) == remote.auto_compact
+                && disk.max_requests == remote.max_requests
+                && disk.subagent == remote.subagent,
+            "{changed}"
+        );
+        let cache = Registry::cache(dir, &registry)?;
+        registry.apply_cache(&cache)?;
+        let route_def = registry
+            .providers
+            .get(&remote.route.provider)
+            .context(changed)?;
+        ensure!(
+            route_def.metadata(&remote.route.model).is_ok(),
+            "provider {}: model {} is unavailable in the refreshed catalog; keeping the current provider",
+            remote.route.provider,
+            remote.route.model
+        );
+        route_def
+            .choose(&remote.route.model, remote.effort.as_deref())
+            .with_context(|| {
+                format!(
+                    "provider {}: model {} is unavailable with its current effort in the refreshed catalog; keeping the current provider",
+                    remote.route.provider, remote.route.model
+                )
+            })?;
+        let expected = disk.route(&registry, None).context(changed)?;
+        ensure!(expected == remote.route, "{changed}");
+        let worker = remote
+            .subagent
+            .provider
+            .as_deref()
+            .unwrap_or(remote.route.provider.as_str());
+        let worker_def = registry
+            .providers
+            .get(worker)
+            .context("unknown subagent provider")?;
+        let worker_model = remote.subagent.model_for(&remote.route, worker_def)?;
+        worker_def
+            .choose(worker_model, remote.subagent.effort.as_deref())
+            .with_context(|| {
+                format!(
+                    "provider {worker}: subagent model {worker_model} is unavailable in the refreshed catalog; keeping the current provider"
+                )
+            })?;
+        let mut connections = BTreeMap::new();
+        for (id, definition) in registry.providers {
+            let headers = remote
+                .connections
+                .get(&id)
+                .context(changed)?
+                .headers
+                .clone();
+            connections.insert(
+                id,
+                Connection {
+                    definition,
+                    headers,
+                },
+            );
+        }
+        Ok(Self(Some(Arc::new(Remote {
+            connections: Arc::new(connections),
+            ..remote.as_ref().clone()
+        }))))
     }
-
+    pub fn route(&self) -> Option<&Route> {
+        self.0.as_ref().map(|r| &r.route)
+    }
     pub fn auto_compact(&self) -> bool {
         self.0.as_ref().is_some_and(|r| r.auto_compact)
     }
-
-    pub fn models(&self) -> &[Model] {
-        self.0.as_ref().map_or(&[], |r| r.models.as_slice())
+    pub fn models(&self) -> Vec<Model> {
+        self.0
+            .as_ref()
+            .map(|r| r.connection().definition.models(&r.route.model))
+            .unwrap_or_default()
+    }
+    pub fn names(&self) -> Vec<String> {
+        self.0
+            .as_ref()
+            .map(|r| r.connections.keys().cloned().collect())
+            .unwrap_or_default()
     }
     pub fn effort(&self) -> Option<&str> {
         self.0.as_ref()?.effort.as_deref()
     }
-    pub fn validate_choice(&self, choice: &Choice) -> Result<()> {
-        let model = self
-            .models()
-            .iter()
-            .find(|m| m.id == choice.model)
-            .context("Model unavailable in this profile")?;
-        ensure!(
-            match &choice.effort {
-                Some(level) => model.efforts.contains(level),
-                None => model.efforts.is_empty(),
-            },
-            "Unsupported thinking level for this model"
-        );
-        Ok(())
+    pub fn resolve_choice(&self, choice: &Choice) -> Result<Choice> {
+        self.0
+            .as_ref()
+            .context(CONFIGURE_MODEL)?
+            .connection()
+            .definition
+            .choose(&choice.model, choice.effort.as_deref())
     }
-
     pub fn check(&self, expected: Option<&Route>) -> Result<()> {
         ensure!(
             self.route() == expected,
@@ -366,36 +498,53 @@ impl Provider {
         );
         Ok(())
     }
-
-    /// Session creation and history browsing may run without a model. A send
-    /// must always have a destination, including queued work from a prior run.
+    pub fn for_route(&self, route: Option<&Route>) -> Result<Self> {
+        if self.route() == route {
+            return Ok(self.clone());
+        }
+        let route = route.context(CONFIGURE_MODEL)?;
+        let remote = self.0.as_ref().context(CONFIGURE_MODEL)?;
+        let def = &remote
+            .connections
+            .get(&route.provider)
+            .context("unknown provider")?
+            .definition;
+        let mut expected = def.route(&route.provider, None)?;
+        expected.selected_from = Some(remote.route.provider.clone());
+        ensure!(
+            route.provider != remote.route.provider && expected == *route,
+            "provider settings changed, run 'xh server stop' before using the new settings"
+        );
+        let choice = def.choose(&route.model, None)?;
+        let mut selected = remote.select(&route.provider, &choice)?;
+        selected.route = expected;
+        Ok(Self(Some(Arc::new(selected))))
+    }
     pub fn bound(&self, saved: Option<&Route>) -> Result<&Arc<Remote>> {
         let remote = self.0.as_ref().context(CONFIGURE_MODEL)?;
-        let saved = saved
-            .context("This session has no model. Use /new or 'xh new' to start a new session.")?;
         ensure!(
-            saved == &remote.route,
+            saved.context(
+                "This session has no model. Use /new or 'xh new' to start a new session."
+            )? == &remote.route,
             "session belongs to another provider, restore its settings or use 'xh new'"
         );
         Ok(remote)
     }
-
     pub fn target(&self, saved: Option<&Route>, choice: Option<&Choice>) -> Result<Arc<Remote>> {
         let remote = self.bound(saved)?;
-        let Some(choice) = choice else {
-            return Ok(Arc::clone(remote));
-        };
-        self.validate_choice(choice)?;
-        let mut selected = (**remote).clone();
-        selected.route.model.clone_from(&choice.model);
-        selected.effort.clone_from(&choice.effort);
-        Ok(Arc::new(selected))
+        match choice {
+            Some(choice) => Ok(Arc::new(remote.select(&remote.route.provider, choice)?)),
+            None => Ok(Arc::clone(remote)),
+        }
     }
 }
 
 impl Remote {
-    /// Snapshot the context at the start of execution, after the previous
-    /// turn has committed and before any future queued prompts are eligible.
+    pub fn request_limit(&self, requested: Option<u32>) -> Option<u32> {
+        self.max_requests.into_iter().chain(requested).min()
+    }
+
+    /// Snapshot the context at execution, after earlier turns have committed.
     pub fn start(
         self: Arc<Self>,
         workspace: Option<Workspace>,
@@ -413,12 +562,17 @@ impl Remote {
             history.summary,
             &current.images,
         );
+        let meter = crate::metrics::Meter::new(self.request_limit(current.turn.max_requests));
+        let progress = agent::Progress::parent(tx.clone(), meter.clone());
         let task = tokio::spawn(async move {
-            let result = self.complete(input, workspace, roster, &tx, updates).await;
+            let result = self
+                .complete(input, workspace, current.shell, roster, progress, updates)
+                .await;
             let _ = tx.send(Output::Finished(result)).await;
         });
         Stream {
             id,
+            meter,
             rx,
             task,
             wake,
@@ -441,6 +595,7 @@ pub(crate) enum Output {
 }
 
 pub(crate) struct Stream {
+    meter: crate::metrics::Meter,
     wake: tokio::sync::watch::Sender<bool>,
     pub pending: Vec<String>,
     id: String,
@@ -449,6 +604,12 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
+    pub(crate) fn live_stats(&self) -> Box<crate::metrics::Stats> {
+        Box::new(self.meter.snapshot())
+    }
+    pub(crate) fn stats(&self) -> Box<crate::metrics::Stats> {
+        Box::new(self.meter.final_stats())
+    }
     pub fn offer(&mut self, id: String) {
         self.pending.push(id);
         self.wake.send_replace(true);
@@ -469,7 +630,6 @@ impl Stream {
             let _ = (&mut stream.task).await;
         }
     }
-
     pub async fn next(active: &mut Option<Self>) -> (String, Output) {
         let Some(stream) = active else {
             return std::future::pending().await;
@@ -482,7 +642,6 @@ impl Stream {
         (stream.id.clone(), output)
     }
 }
-
 impl Drop for Stream {
     fn drop(&mut self) {
         // Cancel the HTTP read even when the upstream has stopped sending.
@@ -493,29 +652,40 @@ impl Drop for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use registry::base_url;
+    #[test]
+    fn loopback_http_detection_matches_allowed_local_plaintext() {
+        for url in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]/v1",
+        ] {
+            assert!(is_loopback_http(url), "{url}");
+        }
+        for url in [
+            "https://127.0.0.1:8080/v1",
+            "https://localhost:8080/v1",
+            "https://example.org/v1",
+            "http://example.org/v1",
+            "not a url",
+        ] {
+            assert!(!is_loopback_http(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn loopback_only_client_builds_without_system_ca() {
+        assert!(http_client(true).is_ok());
+    }
+
     #[test]
     fn only_allow_http_on_loopback_and_reject_secrets_in_urls() {
-        let route = |url: &str| {
-            Config {
-                base_url: url.into(),
-                model: "example".into(),
-                api_key_env: None,
-                reasoning_effort: None,
-                context_window: None,
-            }
-            .route()
-        };
         for url in [
             "http://localhost:8080/v1/",
             "http://[::1]/v1",
             "https://example.org/v1",
         ] {
-            assert!(
-                route(url)
-                    .unwrap()
-                    .endpoint
-                    .ends_with("/v1/chat/completions")
-            );
+            assert!(base_url(url).unwrap().ends_with("/v1"));
         }
         for url in [
             "https://name:secret@example.org",
@@ -524,26 +694,44 @@ mod tests {
             "file:///etc",
             "http://localhost.example.org",
         ] {
-            assert!(route(url).is_err());
+            assert!(base_url(url).is_err());
         }
     }
     #[test]
-    fn direct_provider_reads_optional_context_window() {
-        for (settings, expected) in [
-            (
-                r#"{"provider":{"base_url":"https://example.org/v1","model":"example"}}"#,
-                None,
-            ),
-            (
-                r#"{"provider":{"base_url":"https://example.org/v1","model":"example","context_window":131072}}"#,
-                Some(131072),
-            ),
+    fn launch_freezes_models_without_reading_another_application() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("models.json"), r#"{"providers":{"lab":{"base_url":"https://example.org/v1","model_metadata":{"a/b":{"context_window":131072},"other":{}}}}}"#).unwrap();
+        fs::write(dir.path().join("settings.json"),r#"{"provider":"lab","model":"a/b","subagent":{"model":"other","report":"every_turn","approval":"parent","quiet_seconds":0}}"#).unwrap();
+        let config: Launch = serde_json::from_slice(&launch_config(dir.path()).unwrap()).unwrap();
+        assert!(config.keys.is_empty());
+        assert_eq!(config.route.model, "a/b");
+        assert_eq!(
+            config.registry.providers["lab"].models("a/b")[0].context_window,
+            Some(131072)
+        );
+        assert_eq!(
+            config.subagent.report,
+            crate::protocol::ReportPolicy::EveryTurn
+        );
+        assert_eq!(
+            config.subagent.approval,
+            crate::protocol::ApprovalPolicy::Parent
+        );
+        assert_eq!(config.subagent.quiet_seconds, 0);
+        for bad in [
+            r#"{"model":"bad model"}"#,
+            r#"{"effort":"bad effort"}"#,
+            r#"{"report":"sometimes"}"#,
+            r#"{"approval":"nobody"}"#,
+            r#"{"quiet_seconds":-1}"#,
+            r#"{"unknown":1}"#,
         ] {
-            let settings: Settings = serde_json::from_str(settings).unwrap();
-            let (config, models) = settings.provider.unwrap().config().unwrap();
-            assert_eq!(config.context_window, expected);
-            assert_eq!(models.len(), 1);
-            assert_eq!(models[0].context_window, expected);
+            fs::write(
+                dir.path().join("settings.json"),
+                format!(r#"{{"provider":"lab","subagent":{bad}}}"#),
+            )
+            .unwrap();
+            assert!(resolve(dir.path()).is_err(), "{bad}");
         }
     }
 }

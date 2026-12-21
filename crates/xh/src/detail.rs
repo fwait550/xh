@@ -81,11 +81,19 @@ impl EditDiff {
 pub(crate) enum Preview {
     Background,
     Directory,
+    Search {
+        files: usize,
+        lines: usize,
+        truncated: bool,
+    },
     Image {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raster: Option<crate::raster::Raster>,
         mime: String,
         bytes: usize,
+    },
+    Batch {
+        files: Vec<Preview>,
     },
     Write {
         path: String,
@@ -115,19 +123,45 @@ pub(crate) struct Detail {
     pub elapsed_ms: Option<u64>,
 }
 
+impl Preview {
+    /// Keep every path and line total even if 32 large diffs would together
+    /// evict their own result from the 512 KiB conversation detail buffer.
+    pub(crate) fn batch(mut files: Vec<Self>) -> Self {
+        let mut remaining = 192 * 1024usize;
+        for file in &mut files {
+            if let Self::Write {
+                diff: Some(diff), ..
+            } = file
+            {
+                if diff.bytes() > remaining {
+                    diff.hunks.clear();
+                    diff.truncated = true;
+                }
+                remaining = remaining.saturating_sub(diff.bytes());
+            }
+        }
+        Self::Batch { files }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Image { mime, raster, .. } => {
+                mime.len() + raster.as_ref().map_or(0, crate::raster::Raster::bytes)
+            }
+            Self::Skill { description } => description.len(),
+            Self::Write { path, diff, .. } => path.len() + diff.as_ref().map_or(0, EditDiff::bytes),
+            Self::Batch { files } => {
+                std::mem::size_of_val(files.as_slice())
+                    + files.iter().map(Self::bytes).sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+}
+
 impl Detail {
     fn bytes(&self) -> usize {
-        self.text.len()
-            + match &self.preview {
-                Some(Preview::Image { mime, raster, .. }) => {
-                    mime.len() + raster.as_ref().map_or(0, crate::raster::Raster::bytes)
-                }
-                Some(Preview::Skill { description }) => description.len(),
-                Some(Preview::Write { path, diff, .. }) => {
-                    path.len() + diff.as_ref().map_or(0, EditDiff::bytes)
-                }
-                _ => 0,
-            }
+        self.text.len() + self.preview.as_ref().map_or(0, Preview::bytes)
     }
 }
 
@@ -285,6 +319,26 @@ impl Details {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_preserves_all_totals_under_the_detail_limit() {
+        let files = (0..32)
+            .map(|idx| Preview::Write {
+                path: format!("{idx}.rs"),
+                created: false,
+                lines: 1,
+                bytes: 1,
+                diff: Some(diff(&"z".repeat(32000))),
+            })
+            .collect();
+        let batch = Preview::batch(files);
+        assert!(batch.bytes() < 200 * 1024);
+        let Preview::Batch { files } = batch else {
+            unreachable!()
+        };
+        assert_eq!(files.len(), 32);
+        assert!(files.iter().all(|file| matches!(file, Preview::Write {diff:Some(d),..} if d.added==1 && d.hunks.is_empty() == d.truncated)));
+    }
 
     fn diff(text: &str) -> EditDiff {
         EditDiff {

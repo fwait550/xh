@@ -22,6 +22,8 @@ const LIVE_BUFFER: usize = 64;
 pub(crate) struct Subscription {
     pub reset: watch::Receiver<()>,
     pub choice: Option<Choice>,
+    pub models: Vec<Model>,
+    pub effort: Option<String>,
     pub workspace: Option<Workspace>,
     pub directory: Option<std::path::PathBuf>,
     pub snapshot: Option<Snapshot>,
@@ -37,41 +39,43 @@ pub(crate) struct Subscription {
 type Answer<T> = oneshot::Sender<Result<T>>;
 enum Command {
     Navigate(u64, String, Answer<Option<String>>),
-    Select(Choice, Answer<()>),
+    Select(Choice, Answer<Choice>),
+    RefreshModels(Provider, Answer<()>),
     SetTools(u64, ToolMode, Answer<Workspace>),
-    Submit(String, String, Vec<ImageData>, Answer<Turn>),
+    Submit(String, String, Vec<ImageData>, Option<u32>, Answer<Turn>),
     Steer(String, String, Answer<()>),
     Withdraw(String, String, Answer<Vec<ImageData>>),
     Cancel(String, Answer<Turn>),
     Compact(Answer<CompactionState>),
     CancelCompaction(Answer<CompactionState>),
     Watch(Option<u64>, bool, Answer<Subscription>),
+    Stats(String, Answer<Option<Box<crate::metrics::Stats>>>),
     Shutdown(oneshot::Sender<()>),
 }
 
 #[derive(Clone)]
 pub(crate) struct Session {
     pub roster: Roster,
+    pub provider_name: Option<String>,
+    pub providers: Vec<String>,
     pub model: Option<String>,
-    pub models: Vec<Model>,
-    pub effort: Option<String>,
     tx: mpsc::Sender<Command>,
     busy: Arc<AtomicBool>,
 }
 
 impl Session {
-    pub async fn start(store: Store, id: String, provider: Provider) -> Result<Self> {
+    pub async fn start(
+        store: Store,
+        id: String,
+        provider: Provider,
+        shells: crate::tools::shell::Shells,
+    ) -> Result<Self> {
         let (route, workspace, directory) = store.binding(&id).await?;
+        let providers = provider.names();
+        let provider = provider.for_route(route.as_ref()).unwrap_or(provider);
+        let provider_name = route.as_ref().map(|r| r.provider.clone());
         let model = route.as_ref().map(|r| r.model.clone());
         let state = store.load(&id).await?;
-        let (models, effort) = if route.is_some() && provider.route() == route.as_ref() {
-            (
-                provider.models().to_vec(),
-                provider.effort().map(str::to_owned),
-            )
-        } else {
-            (vec![], None)
-        };
         let (tx, rx) = mpsc::channel(32);
         let busy = Arc::new(AtomicBool::new(has_work(&state)));
         let roster = Roster::load(&store, &id).await?;
@@ -79,6 +83,7 @@ impl Session {
         let mut actor = Actor {
             reset: watch::channel(()).0,
             roster: roster.clone(),
+            shells,
             workspace,
             directory,
             route,
@@ -113,9 +118,9 @@ impl Session {
             roster,
             tx,
             busy,
+            provider_name,
+            providers,
             model,
-            effort,
-            models,
         })
     }
 
@@ -137,7 +142,12 @@ impl Session {
         self.call(|reply| Command::SetTools(seq, mode, reply)).await
     }
 
-    pub async fn select(&self, choice: Choice) -> Result<()> {
+    pub async fn refresh_models(&self, provider: Provider) -> Result<()> {
+        self.call(|reply| Command::RefreshModels(provider, reply))
+            .await
+    }
+
+    pub async fn select(&self, choice: Choice) -> Result<Choice> {
         self.call(|reply| Command::Select(choice, reply)).await
     }
 
@@ -146,15 +156,16 @@ impl Session {
     }
     #[cfg(test)]
     pub async fn submit(&self, id: String, prompt: String) -> Result<Turn> {
-        self.submit_images(id, prompt, Vec::new()).await
+        self.submit_images(id, prompt, Vec::new(), None).await
     }
     pub async fn submit_images(
         &self,
         id: String,
         prompt: String,
         images: Vec<ImageData>,
+        max_requests: Option<u32>,
     ) -> Result<Turn> {
-        self.call(|reply| Command::Submit(id, prompt, images, reply))
+        self.call(|reply| Command::Submit(id, prompt, images, max_requests, reply))
             .await
     }
 
@@ -180,6 +191,10 @@ impl Session {
             .await
     }
 
+    pub async fn live_stats(&self, id: String) -> Result<Option<Box<crate::metrics::Stats>>> {
+        self.call(|reply| Command::Stats(id, reply)).await
+    }
+
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
     }
@@ -201,6 +216,7 @@ impl Session {
 struct Actor {
     reset: watch::Sender<()>,
     roster: Roster,
+    shells: crate::tools::shell::Shells,
     workspace: Option<Workspace>,
     directory: Option<std::path::PathBuf>,
     provider: Provider,
@@ -286,6 +302,14 @@ impl Actor {
             .append_images(&self.state.id, &event, images)
             .await?;
         self.state.apply(&event)?;
+        if let Change::Finished {
+            id,
+            status: Status::Cancelled | Status::Interrupted,
+            ..
+        } = &event.change
+        {
+            self.roster.refresh_after_interrupt(id).await?;
+        }
         let boundary = match &event.change {
             Change::Delta { id, .. } | Change::Guided { id, .. } => Some((id, false)),
             Change::Tool { id, step } if step.status == crate::protocol::ToolStatus::Running => {
@@ -373,17 +397,30 @@ impl Actor {
         Ok(workspace)
     }
 
-    async fn select(&mut self, choice: Choice) -> Result<()> {
+    async fn select(&mut self, choice: Choice) -> Result<Choice> {
         self.provider.bound(self.route.as_ref())?;
-        self.provider.validate_choice(&choice)?;
+        let choice = self.provider.resolve_choice(&choice)?;
         if self.state.choice.as_ref() != Some(&choice) {
-            self.publish(Change::Selected { choice }).await?;
+            self.publish(Change::Selected {
+                choice: choice.clone(),
+            })
+            .await?;
         }
-        Ok(())
+        Ok(choice)
     }
 
-    async fn submit(&mut self, id: String, prompt: String, images: Vec<ImageData>) -> Result<Turn> {
-        self.provider.bound(self.route.as_ref())?;
+    async fn submit(
+        &mut self,
+        id: String,
+        prompt: String,
+        images: Vec<ImageData>,
+        requested: Option<u32>,
+    ) -> Result<Turn> {
+        let max_requests = self
+            .provider
+            .bound(self.route.as_ref())?
+            .request_limit(requested);
+        ensure!(max_requests != Some(0), "max_requests must be positive");
         let prompt = validate_prompt_with_images(&prompt, images.len())?;
         let decoded = images
             .iter()
@@ -393,6 +430,10 @@ impl Actor {
             ensure!(
                 existing.prompt == prompt,
                 "request ID already used with another prompt"
+            );
+            ensure!(
+                requested.is_none() || existing.max_requests == max_requests,
+                "request ID already used with another request budget"
             );
             if existing.status == Status::Queued {
                 let pending = self.store.pending_images(&self.state.id, &id).await?;
@@ -421,8 +462,15 @@ impl Actor {
             turns.len() < MAX_TURNS || turns[0].status.is_finished(),
             "session window full, wait for the active turn"
         );
-        self.publish_images(Change::Queued { id, prompt }, decoded)
-            .await?;
+        self.publish_images(
+            Change::Queued {
+                id,
+                prompt,
+                max_requests,
+            },
+            decoded,
+        )
+        .await?;
         self.state
             .turns
             .last()
@@ -469,7 +517,7 @@ impl Actor {
                 "Current turn has too many updates. Use Alt+Enter to queue a new turn"
             );
         }
-        let accepted = self.submit(id.clone(), prompt, Vec::new()).await?;
+        let accepted = self.submit(id.clone(), prompt, Vec::new(), None).await?;
         if accepted.status == Status::Queued
             && let Some(stream) = stream
         {
@@ -561,16 +609,20 @@ impl Actor {
         Ok(images)
     }
 
-    async fn cancel(&mut self, id: String) -> Result<Turn> {
+    async fn cancel(&mut self, id: String, active: Option<&Stream>) -> Result<Turn> {
         let mut turn = self
             .store
             .turn(&self.state.id, &id)
             .await?
             .context("unknown turn")?;
         if !turn.status.is_finished() {
+            if turn.status == Status::Running {
+                turn.stats = active.map(Stream::stats);
+            }
             self.publish(Change::Finished {
                 id,
                 status: Status::Cancelled,
+                stats: turn.stats.clone(),
                 error: None,
             })
             .await?;
@@ -827,7 +879,14 @@ impl Actor {
             Some(cursor) => self.store.replay(&self.state.id, cursor).await?,
             None => None,
         };
+        let bound = self.route.is_some() && self.provider.route() == self.route.as_ref();
         Ok(Subscription {
+            models: if bound {
+                self.provider.models()
+            } else {
+                Vec::new()
+            },
+            effort: self.provider.effort().map(str::to_owned),
             reset: self.reset.subscribe(),
             workspace: self.workspace.clone(),
             directory: self.directory.clone(),
@@ -851,6 +910,7 @@ impl Actor {
         self.publish(Change::Finished {
             id,
             status: Status::Interrupted,
+            stats: None,
             error: Some(reason.to_owned()),
         })
         .await
@@ -900,7 +960,7 @@ impl Actor {
                 active = Some(
                     target.start(
                         self.workspace.clone(),
-                        self.roster.clone(),
+                        self.roster.clone().for_turn(&id),
                         crate::provider::History {
                             previous: &model_context.turns,
                             summary: model_context
@@ -910,6 +970,7 @@ impl Actor {
                             details: &self.details,
                         },
                         TurnInput {
+                            shell: self.shells.get(&self.state.id),
                             turn: &self.state.turns[index],
                             images,
                         },
@@ -943,11 +1004,12 @@ impl Actor {
                             Change::Tool{id:id.clone(),step}
                         }
                         Output::Finished(result) => {
-                            active = None;
+                            let stats = active.take().map(|stream| stream.stats());
                             let error = result.err();
                             let status = if error.is_some() { Status::Interrupted } else { Status::Completed };
-                            if status == Status::Completed { auto_after = Some(id.clone()); }
-                            Change::Finished { id: id.clone(), status, error }
+                            // Never start an unmetered summary POST after a capped turn.
+                            if status == Status::Completed && stats.as_ref().is_none_or(|s| s.max_requests.is_none()) { auto_after = Some(id.clone()); }
+                            Change::Finished { id: id.clone(), status, error, stats }
                         }
                     };
                     if let Err(error) = self.publish(change).await {
@@ -971,14 +1033,14 @@ impl Actor {
                     Some(Command::SetTools(seq,mode,reply))=>{let _=reply.send(self.set_tools(seq,mode).await);}
                     Some(Command::Select(choice,reply))=>{let _=reply.send(self.select(choice).await);}
                     Some(Command::Steer(id,prompt,reply))=>{let _=reply.send(self.steer(active.as_mut(),id,prompt).await);}
-                    Some(Command::Submit(id, prompt, images, reply)) => { let _ = reply.send(self.submit(id, prompt, images).await); }
+                    Some(Command::Submit(id, prompt, images, max_requests, reply)) => { let _ = reply.send(self.submit(id, prompt, images, max_requests).await); }
                     Some(Command::Withdraw(id,operation,reply))=> {
                         let result=self.withdraw(id.clone(),operation).await;
                         if result.is_ok() && let Some(stream)=active.as_mut(){stream.forget(&id);}
                         let _=reply.send(result);
                     }
                     Some(Command::Cancel(id, reply)) => {
-                        let result = self.cancel(id.clone()).await;
+                        let result = self.cancel(id.clone(), active.as_ref()).await;
                         if result.is_ok() && let Some(stream)=active.as_mut(){stream.forget(&id);}
                         if self.state.running().is_none() { Stream::stop(&mut active).await; }
                         let _ = reply.send(result);
@@ -993,6 +1055,23 @@ impl Actor {
                     Some(Command::CancelCompaction(reply)) => {
                         let result = self.cancel_compaction().await;
                         let _ = reply.send(result);
+                    }
+                    Some(Command::RefreshModels(provider,reply)) => {
+                        // Live streams own their original Remote. Only subsequent requests and
+                        // new snapshots see the new catalog, never a different destination.
+                        if self.route.is_some() && self.provider.route() == self.route.as_ref()
+                            && let Ok(next) = provider.for_route(self.route.as_ref()) {
+                            self.provider = next;
+                            self.reset.send_replace(());
+                        }
+                        let _ = reply.send(Ok(()));
+                    }
+                    Some(Command::Stats(id,reply)) => {
+                        let stats = self.state.turns.iter().find(|turn| turn.id==id).and_then(|turn| {
+                            if turn.status==Status::Running { active.as_ref().map(Stream::live_stats) }
+                            else { turn.stats.clone() }
+                        });
+                        let _ = reply.send(Ok(stats));
                     }
                     Some(Command::Watch(after,interactive,reply)) => { let _ = reply.send(self.watch(after,interactive).await); }
                     Some(Command::Shutdown(reply)) => { stop = Some(reply); break; }
@@ -1044,7 +1123,7 @@ mod tests {
             .create(id, "test", provider.route(), None, None)
             .await
             .unwrap();
-        let session = Session::start(store.clone(), id.to_owned(), provider)
+        let session = Session::start(store.clone(), id.to_owned(), provider, Default::default())
             .await
             .unwrap();
         (dir, store, session, model)
@@ -1063,7 +1142,8 @@ mod tests {
         store
             .create("s", "test", provider.route(), None, Some(root.clone()))
             .await?;
-        let session = Session::start(store.clone(), "s".into(), provider).await?;
+        let session =
+            Session::start(store.clone(), "s".into(), provider, Default::default()).await?;
         let mut sub = session.subscribe(None, false).await?;
         assert_eq!(sub.directory, Some(root.clone()));
         let ws = session.set_tools(sub.seq, ToolMode::Edit).await?;
@@ -1132,7 +1212,9 @@ mod tests {
                         assert_eq!(id, "a");
                         output.push_str(&text);
                     }
-                    Change::Finished { id, status, error } => {
+                    Change::Finished {
+                        id, status, error, ..
+                    } => {
                         assert!(error.is_none());
                         assert_eq!(id, "a");
                         assert_eq!(status, Status::Completed);
@@ -1212,7 +1294,7 @@ mod tests {
         let image = ImageData::from_bytes(&crate::raster::test_png()).unwrap();
         let mut sub = session.subscribe(None, false).await.unwrap();
         let turn = session
-            .submit_images("a".into(), "look".into(), vec![image])
+            .submit_images("a".into(), "look".into(), vec![image], None)
             .await
             .unwrap();
         assert_eq!(turn.prompt, "[Image #1] look");
@@ -1274,7 +1356,7 @@ mod tests {
         let mut big = ImageData::from_bytes(&crate::raster::test_png()).unwrap();
         big.data = "A".repeat(crate::raster::MAX_ENCODED_BYTES + 4);
         let err = session
-            .submit_images("big".into(), "x".into(), vec![big])
+            .submit_images("big".into(), "x".into(), vec![big], None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("5 MiB"));
@@ -1294,12 +1376,19 @@ mod tests {
                     seq: 1,
                     change: Change::Queued {
                         id: "queued".into(),
+                        max_requests: None,
                         prompt: "old prompt".into(),
                     },
                 },
             )
             .await?;
-        let session = Session::start(store.clone(), "old".into(), Provider::default()).await?;
+        let session = Session::start(
+            store.clone(),
+            "old".into(),
+            Provider::default(),
+            Default::default(),
+        )
+        .await?;
         let mut sub = session.subscribe(None, false).await?;
         let mut snapshot = sub.snapshot.take().unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1319,7 +1408,7 @@ mod tests {
         assert!(!session.is_busy());
         let image = ImageData::from_bytes(&crate::raster::test_png())?;
         let error = session
-            .submit_images("photo".into(), "".into(), vec![image])
+            .submit_images("photo".into(), "".into(), vec![image], None)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), crate::provider::CONFIGURE_MODEL);
@@ -1346,6 +1435,7 @@ mod tests {
                     seq: 1,
                     change: Change::Queued {
                         id: "img".into(),
+                        max_requests: None,
                         prompt: "[Image #1] hi".into(),
                     },
                 },
@@ -1358,7 +1448,13 @@ mod tests {
             [],
         )?;
         drop(conn);
-        let session = Session::start(store.clone(), "s".into(), Provider::default()).await?;
+        let session = Session::start(
+            store.clone(),
+            "s".into(),
+            Provider::default(),
+            Default::default(),
+        )
+        .await?;
         let mut sub = session.subscribe(None, false).await?;
         let mut state = sub.snapshot.take().unwrap();
         let deadline = Duration::from_secs(5);

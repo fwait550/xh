@@ -1,7 +1,11 @@
 //! A private Unix socket per profile. Each RPC uses one connection, and a
 //! watch keeps its connection until the subscriber or the service leaves.
-use crate::protocol::{Reply, Request};
+use crate::{
+    protocol::{Reply, Request},
+    tools::shell::Environment,
+};
 use anyhow::{Context, Result, bail, ensure};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     env, fs, io,
@@ -122,14 +126,24 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<UnixStream>> 
     if let Some(path) = env::var_os("PATH") {
         command.env("PATH", path);
     }
-    crate::provider::configure_child(&profile.dir, &mut command)?;
+    let config = crate::provider::launch_config(&profile.dir)?;
     let mut child = command
         .current_dir(&profile.dir)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .context("cannot start xh service")?;
+    let mut stdin = child.stdin.take().context("missing service pipe")?;
+    // A concurrent starter can lose the socket lock and exit without reading.
+    if let Err(error) = timeout(RPC_TIMEOUT, stdin.write_all(&config))
+        .await
+        .context("service startup timed out")?
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        return Err(error).context("cannot initialize the xh service");
+    }
+    drop(stdin);
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(stream) = try_connect(&socket).await? {
@@ -202,7 +216,25 @@ pub(crate) async fn send_reply(
     send_frame(stream, reply, IMAGE_FRAME).await
 }
 
-pub(crate) type Connection = BufReader<UnixStream>;
+// Keep client variables separate from the daemon's environment, protocol
+// records and SQLite. Unix values can contain newlines and non-UTF-8 bytes.
+const ENV_FRAME: usize = 12 * 1024 * 1024;
+
+pub(crate) async fn request_environment(io: &mut BufReader<UnixStream>) -> Result<Environment> {
+    send_reply(io.get_mut(), &Reply::ShellEnvironment).await?;
+    let encoded: String = timeout(RPC_TIMEOUT, read_frame(io, ENV_FRAME))
+        .await
+        .context("shell environment timed out")??;
+    let data = BASE64_STANDARD
+        .decode(encoded)
+        .context("invalid shell environment")?;
+    Environment::decode(&data)
+}
+
+pub(crate) struct Connection {
+    reader: BufReader<UnixStream>,
+    may_send_environment: bool,
+}
 
 pub(crate) async fn open(
     profile: &Profile,
@@ -217,11 +249,22 @@ pub(crate) async fn open(
         return Ok(None);
     };
     send_frame(&mut stream, request, IMAGE_FRAME).await?;
-    Ok(Some(BufReader::new(stream)))
+    Ok(Some(Connection {
+        reader: BufReader::new(stream),
+        may_send_environment: request.shell_session().is_some(),
+    }))
 }
 
 pub(crate) async fn read_reply(conn: &mut Connection) -> Result<Reply> {
-    read_frame(conn, IMAGE_FRAME).await
+    let reply = read_frame(&mut conn.reader, IMAGE_FRAME).await?;
+    let allowed = std::mem::take(&mut conn.may_send_environment);
+    if matches!(reply, Reply::ShellEnvironment) {
+        ensure!(allowed, "unexpected shell environment request");
+        let encoded = BASE64_STANDARD.encode(Environment::current_bytes());
+        send_frame(conn.reader.get_mut(), &encoded, ENV_FRAME).await?;
+        return read_frame(&mut conn.reader, IMAGE_FRAME).await;
+    }
+    Ok(reply)
 }
 
 pub(crate) async fn rpc(profile: &Profile, request: Request, launch: bool) -> Result<Reply> {
@@ -240,6 +283,23 @@ pub(crate) async fn rpc(profile: &Profile, request: Request, launch: bool) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_viewer_never_supplies_an_environment() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let mut conn = Connection {
+            reader: BufReader::new(client),
+            may_send_environment: false,
+        };
+        send_reply(&mut server, &Reply::ShellEnvironment)
+            .await
+            .unwrap();
+        assert!(read_reply(&mut conn).await.is_err());
+        assert_eq!(
+            server.try_read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
 
     #[tokio::test]
     async fn a_closed_service_socket_is_never_a_successful_output_pipe() {

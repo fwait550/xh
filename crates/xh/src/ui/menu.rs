@@ -1,5 +1,5 @@
 //! Completion stays in the client. Only a finished command reaches dispatch.
-use super::{Action, Line, State, Tone, sanitize_inline, truncate_line};
+use super::{Action, Line, State, Tone, agents, sanitize_inline, truncate_line};
 use crate::protocol::{AgentOp, Choice, Model, ToolMode};
 
 const FIXED_AGENT: &str = "Select main to change models or thinking level";
@@ -9,10 +9,12 @@ const FIXED_TOOLS: &str = "Agent access follows its profile and session mode";
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keyboard shortcuts"),
     ("/status", "Session, workspace and connections"),
+    ("/stats", "Current or latest completed turn statistics"),
     ("/new", "Start a new session here"),
     ("/resume", "Browse saved sessions"),
     ("/queue", "Recall a queued message · Alt+↑ recalls last"),
     ("/model", "Choose a model · Ctrl+P cycles"),
+    ("/provider", "Choose connection · starts a new session"),
     ("/mode", "Choose read/edit/full"),
     ("/effort", "Set thinking level · Shift+Tab cycles"),
     ("/agent", "Send a task to a named agent"),
@@ -21,6 +23,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/tree", "Explore session branches and tools"),
     ("/stop", "Stop an agent and discard queued messages"),
     ("/close", "Close an agent and forget its history"),
+    ("/approve", "Approve an agent's pending request · NAME ID"),
+    ("/deny", "Deny an agent's pending request · NAME ID"),
     ("/skill", "Use a skill for this task"),
     ("/skills", "Browse available skills"),
     ("/image", "Attach a local image file"),
@@ -34,9 +38,11 @@ pub(super) struct Menu {
     pub index: usize,
     pub dismissed: bool,
     pub models: Vec<Model>,
+    pub providers: Vec<String>,
     pub skills: Vec<(String, String)>,
     pub agents: Vec<(String, String)>,
     pub live: Vec<(String, String)>,
+    pub approvals: Vec<(String, String)>,
     pub hint: String,
 }
 
@@ -86,16 +92,20 @@ impl State {
                 .is_some_and(|p| p.eq_ignore_ascii_case(pattern))
         };
         match command {
-            "/model" | "/effort" | "/mode" if self.focus.is_some() => vec![],
+            "/model" | "/effort" | "/provider" | "/mode" if self.focus.is_some() => vec![],
             "/mode" => ToolMode::CHOICES
                 .into_iter()
                 .filter(|mode| matches(mode.label()))
                 .map(|mode| {
                     let current = self.workspace.as_ref().is_some_and(|ws| ws.mode == mode);
                     let desc = match (mode, current) {
-                        (ToolMode::Read, false) => "Read files and list directories",
-                        (ToolMode::Edit, false) => "Read and edit files",
-                        (ToolMode::Full, false) => "Read, edit, unsandboxed shell and MCP",
+                        (ToolMode::Read, false) => "Read, search and list files",
+                        (ToolMode::Edit, false) => {
+                            "Read, search, edit, write, move and delete files"
+                        }
+                        (ToolMode::Full, false) => {
+                            "All file tools, shell and configured MCP servers"
+                        }
                         _ => "current",
                     };
                     (mode.label(), desc)
@@ -131,6 +141,29 @@ impl State {
                         },
                     )
                 })
+                .collect(),
+            "/provider" => self
+                .menu
+                .providers
+                .iter()
+                .filter(|name| matches(name))
+                .map(|name| {
+                    (
+                        name.as_str(),
+                        if Some(name.as_str()) == self.provider.as_deref() {
+                            "current"
+                        } else {
+                            ""
+                        },
+                    )
+                })
+                .collect(),
+            "/approve" | "/deny" => self
+                .menu
+                .approvals
+                .iter()
+                .filter(|(name, _)| matches(name))
+                .map(|(name, desc)| (name.as_str(), desc.as_str()))
                 .collect(),
             "/agent" | "/skill" | "/stop" | "/close" => {
                 let active = self.menu.live.iter().filter(|_| command != "/skill");
@@ -216,6 +249,17 @@ impl State {
         let items = self.entries();
         let &(name, _) = items.get(self.menu.index).or_else(|| items.first())?;
         let (command, insert) = match self.editor.text.split_once(' ') {
+            Some((cmd @ ("/approve" | "/deny"), _)) if !enter => {
+                // Complete the exact pending request, but submit only on Enter.
+                // If it expires before then, approval_command rejects the old ID.
+                let request = self
+                    .roster
+                    .iter()
+                    .find(|agent| agent.name == name)?
+                    .approval
+                    .as_ref()?;
+                (cmd, format!("{cmd} {name} {}", request.id))
+            }
             Some((cmd, _)) => (cmd, format!("{cmd} {name}")),
             None => (name, name.to_owned()),
         };
@@ -226,9 +270,12 @@ impl State {
         }
         let mode_command = command == "/mode";
         let needs_task = matches!(command, "/agent" | "/skill");
-        let needs_arg = matches!(command, "/effort" | "/model" | "/mode" | "/stop" | "/close")
-            && !insert.contains(' ');
-        let fill = needs_task || needs_arg;
+        let approval_arg = matches!(command, "/approve" | "/deny") && !insert.contains(' ');
+        let needs_arg = matches!(
+            command,
+            "/effort" | "/model" | "/provider" | "/mode" | "/stop" | "/close"
+        ) && !insert.contains(' ');
+        let fill = needs_task || needs_arg || approval_arg && !enter;
         let text = if fill { format!("{insert} ") } else { insert };
         self.menu.reset();
         self.editor.restore(text);
@@ -265,11 +312,8 @@ impl State {
         self.choose_model(&self.menu.models[index])
     }
     fn choose_model(&self, model: &Model) -> Action {
-        let effort = self
-            .effort
-            .clone()
-            .filter(|s| model.efforts.contains(s))
-            .or_else(|| model.efforts.last().cloned());
+        // The service resolves unsupported or absent levels from the model's default.
+        let effort = self.effort.clone().filter(|s| model.efforts.contains(s));
         Action::Select(Choice {
             model: model.id.clone(),
             effort,
@@ -280,7 +324,7 @@ impl State {
             return self.hint(FIXED_AGENT);
         }
         let levels = self.levels();
-        if levels.len() < 2 {
+        if levels.is_empty() || (levels.len() == 1 && self.effort.as_ref() == levels.first()) {
             return self.hint("No other thinking level available");
         }
         let index = levels
@@ -317,6 +361,55 @@ impl State {
         self.menu.hint = text.to_owned();
         Action::Redraw
     }
+    fn approval_command(&mut self, command: &str, text: &str, arg: &str) -> Action {
+        let mut parts = arg.split_whitespace();
+        let name = parts.next();
+        let id = parts.next();
+        let extra = parts.next();
+        let Some(name) = name else {
+            self.editor.restore(format!("{command} "));
+            return if self.menu.approvals.is_empty() {
+                self.hint("No pending approvals")
+            } else {
+                Action::Redraw
+            };
+        };
+        let Some(agent) = self.roster.iter().find(|agent| agent.name == name) else {
+            self.editor.restore(text.to_owned());
+            return self.hint(&format!("Agent {name} has no pending approval request"));
+        };
+        let Some(approval) = agent.approval.as_ref() else {
+            self.editor.restore(text.to_owned());
+            return self.hint(&format!("Agent {name} has no pending approval request"));
+        };
+        let approval_id = approval.id.clone();
+        let details = agents::approval_hint(agent).unwrap_or_default();
+        if extra.is_some() {
+            self.editor.restore(text.to_owned());
+            return self.hint(&format!("Usage: {command} NAME ID"));
+        }
+        let Some(id) = id else {
+            self.editor.restore(format!("{command} {name} "));
+            return self.hint(&format!("Approval ID required · {details}"));
+        };
+        if id != approval_id {
+            self.editor.restore(text.to_owned());
+            return self.hint(&format!(
+                "Approval ID does not match current request · {details}"
+            ));
+        }
+        Action::Agents(if command == "/approve" {
+            AgentOp::Approve {
+                name: name.to_owned(),
+                id: id.to_owned(),
+            }
+        } else {
+            AgentOp::Deny {
+                name: name.to_owned(),
+                id: id.to_owned(),
+            }
+        })
+    }
     pub fn slash(&mut self, text: String) -> Action {
         let (command, arg) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
         let arg = arg.trim();
@@ -329,6 +422,7 @@ impl State {
         };
         match command {
             "/model" | "/effort" if self.focus.is_some() => self.hint(FIXED_AGENT),
+            "/provider" if self.focus.is_some() => self.hint("Select main to change provider"),
             "/help" => self.hint(SHORTCUTS),
             "/thinking" => self.toggle_detail(true),
             "/tools" if arg.eq_ignore_ascii_case("details") => self.toggle_detail(false),
@@ -351,12 +445,29 @@ impl State {
                 self.show_status = true;
                 Action::Redraw
             }
+            "/stats" if self.session_running => Action::Stats,
+            "/stats" => {
+                let message = self
+                    .last_stats
+                    .clone()
+                    .unwrap_or_else(|| "No completed turn statistics yet".into());
+                self.hint(&message)
+            }
             "/stop" | "/close" if !arg.is_empty() => Action::Agents(if command == "/stop" {
                 AgentOp::Stop(arg.to_owned())
             } else {
                 AgentOp::Close(arg.to_owned())
             }),
             "/agents" => self.open_agents(),
+            "/approve" | "/deny" if arg.is_empty() => {
+                self.editor.restore(format!("{command} "));
+                if self.entries().is_empty() {
+                    self.hint("No pending approvals")
+                } else {
+                    Action::Redraw
+                }
+            }
+            "/approve" | "/deny" => self.approval_command(command, &text, arg),
             "/compact" if self.focus.is_some() => self.hint("Select main to compact the session"),
             "/compact" if !arg.is_empty() => {
                 self.editor.restore(text);
@@ -381,6 +492,26 @@ impl State {
                 Some(m) => self.choose_model(m),
                 None => self.hint("Unknown model · use /model"),
             },
+            "/provider" if arg.is_empty() => {
+                self.editor.restore(format!("{command} "));
+                if self.menu.providers.is_empty() {
+                    self.hint("No providers available")
+                } else {
+                    Action::Redraw
+                }
+            }
+            "/provider" if arg.split_whitespace().count() > 1 => {
+                self.editor.restore(text);
+                self.hint("Use /provider NAME")
+            }
+            "/provider" => {
+                if self.menu.providers.iter().any(|name| name == arg) {
+                    Action::Provider(arg.to_owned())
+                } else {
+                    self.editor.restore(text);
+                    self.hint("Unknown provider · use /provider")
+                }
+            }
             "/mode" => match ToolMode::parse_label(arg) {
                 Some(mode) => Action::SetTools(mode),
                 None => {

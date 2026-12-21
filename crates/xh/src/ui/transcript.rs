@@ -650,6 +650,8 @@ mod tests {
                 context_tokens: None,
                 boundary: None,
                 choice: None,
+                max_requests: None,
+                stats: None,
                 id: "t".into(),
                 prompt: "inspect".into(),
                 output: output.into(),

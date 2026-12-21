@@ -5,7 +5,6 @@ use super::{
     layout_draft, sanitize_inline, truncate_line,
 };
 use crate::protocol::ToolMode;
-use crate::provider::{AGENT_EFFORT, AGENT_MODEL};
 use crate::theme::Level;
 use unicode_width::UnicodeWidthStr;
 
@@ -34,6 +33,7 @@ impl State {
         self.jump_hit = None;
         self.queue.refresh(session);
         let main_session = session;
+        self.record_stats(main_session);
         let session = if self.focus.is_some() {
             self.child.as_ref().unwrap_or(&empty)
         } else {
@@ -56,11 +56,14 @@ impl State {
                 "Input clipped at {MAX_PROMPT_BYTES} bytes. Edit before sending or Ctrl+U to clear."
             )
         } else {
-            sanitize_inline(if self.menu.hint.is_empty() {
-                notice
+            let hint = if !self.menu.hint.is_empty() {
+                self.menu.hint.as_str()
+            } else if !self.approval_hint.is_empty() {
+                self.approval_hint.as_str()
             } else {
-                &self.menu.hint
-            })
+                notice
+            };
+            sanitize_inline(hint)
         };
         let notice = if !notice.is_empty() {
             Some(Line::new(Tone::Warning, truncate_line(&notice, width)))
@@ -108,6 +111,7 @@ impl State {
                     .count(),
                 model: Some(self.model.as_deref().unwrap_or(crate::provider::NO_MODEL)),
                 effort: self.effort.as_deref(),
+                provider: self.provider.as_deref(),
             };
             let height = max_menu
                 .min(agents::MAX_MENU_HEIGHT)
@@ -221,19 +225,38 @@ impl State {
                 .filter(|profile| {
                     !profile.is_empty() && *profile != crate::tools::DEFAULT_AGENT_PROFILE
                 });
+            let provider = self
+                .provider
+                .as_deref()
+                .filter(|provider| !provider.is_empty())
+                .map(sanitize_inline);
             let scope = if let Some(profile) = profile {
+                let prefix = provider
+                    .as_deref()
+                    .map(|provider| format!("  ·  {provider}"))
+                    .unwrap_or_default();
                 format!(
-                    "  ·  session {} · {}",
+                    "{prefix}  ·  session {} · {}",
                     mode.label(),
                     sanitize_inline(profile)
                 )
-            } else if self.workspace.is_some() || self.model.is_some() {
-                format!("  ·  {}", mode.label())
             } else {
-                String::new()
+                let mut parts = Vec::new();
+                if let Some(provider) = provider {
+                    parts.push(provider);
+                }
+                if self.workspace.is_some() || self.model.is_some() {
+                    parts.push(mode.label().to_owned());
+                }
+                if parts.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ·  {}", parts.join("  ·  "))
+                }
             };
-            let id = sanitize_inline(&session.id);
-            let title = sanitize_inline(&session.title);
+            // Only the main session ID can be used with xh attach.
+            let id = sanitize_inline(&main_session.id);
+            let title = sanitize_inline(&main_session.title);
             let remaining = width.saturating_sub(line.width());
             let mut details = scope.clone();
             if directory.is_none()
@@ -369,27 +392,52 @@ fn top_rule(
 }
 
 impl State {
+    fn focused_agent(&self) -> Option<&crate::protocol::AgentInfo> {
+        let name = self.focus.as_deref()?;
+        self.roster.iter().find(|agent| agent.name == name)
+    }
     fn display_effort(&self) -> Option<&str> {
         if self.focus.is_some() {
-            Some(AGENT_EFFORT)
+            agents::model_effort(self.focused_agent()).1
         } else {
             self.effort.as_deref()
         }
     }
     fn context_label(&self, session: &Snapshot) -> Option<String> {
         let worker = self.focus.is_some();
+        let agent = worker.then(|| self.focused_agent()).flatten();
         let model = if worker {
-            AGENT_MODEL
+            agents::model_effort(agent).0
         } else {
-            self.model.as_deref()?
+            Some(self.model.as_deref()?)
         };
-        let window = self
-            .menu
-            .models
-            .iter()
-            .find(|m| m.id == model)?
-            .context_window
-            .filter(|&n| n > 0)?;
+        let window = if worker {
+            agent
+                .and_then(|agent| agent.context_window)
+                .filter(|&window| window > 0)
+                .or_else(|| {
+                    let cross = agent
+                        .and_then(|agent| agent.provider.as_deref())
+                        .is_some_and(|provider| self.provider.as_deref() != Some(provider));
+                    if cross {
+                        return None;
+                    }
+                    let model = model?;
+                    self.menu
+                        .models
+                        .iter()
+                        .find(|m| m.id == model)?
+                        .context_window
+                })
+        } else {
+            let model = model?;
+            self.menu
+                .models
+                .iter()
+                .find(|m| m.id == model)?
+                .context_window
+        }
+        .filter(|&window| window > 0)?;
         let previous = session.turns.iter().rev().find(|turn| {
             (turn.status == Status::Completed || turn.context_tokens.is_some())
                 && (worker || turn.prompt.split_whitespace().next() != Some("/agent"))
@@ -402,7 +450,7 @@ impl State {
                     .as_ref()
                     .map(|c| c.model.as_str())
                     .or_else(|| self.menu.models.first().map(|m| m.id.as_str()));
-                if worker || used_model == Some(model) {
+                if worker || used_model == model {
                     turn.context_tokens
                 } else {
                     None
@@ -423,9 +471,18 @@ impl State {
     }
     fn footer(&self, session: &Snapshot, width: usize, menu: bool) -> Line {
         let label = if let Some(name) = &self.focus {
-            format!("@{} · {AGENT_MODEL}", sanitize_inline(name))
+            let model = agents::agent_model(self.focused_agent(), self.provider.as_deref());
+            format!("@{} · {}", sanitize_inline(name), model)
         } else {
-            sanitize_inline(self.model.as_deref().unwrap_or(crate::provider::NO_MODEL))
+            let model = sanitize_inline(self.model.as_deref().unwrap_or(crate::provider::NO_MODEL));
+            match self
+                .provider
+                .as_deref()
+                .filter(|provider| !provider.is_empty())
+            {
+                Some(provider) => format!("{} · {model}", sanitize_inline(provider)),
+                None => model,
+            }
         };
         let effort = self.display_effort().unwrap_or_default();
         let level_width = if effort.is_empty() {

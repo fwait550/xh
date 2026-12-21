@@ -6,10 +6,19 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{fmt, os::unix::fs::MetadataExt, path::PathBuf};
 
+/// Bump when clients can no longer use the server's message or tool contract.
+/// Binary versions can be identical across local development builds.
+pub(crate) const SERVICE_PROTOCOL: u32 = 3;
+pub(crate) const RESTART_SERVER: &str = "Incompatible xh server. Let tasks finish, save drafts, detach, run xh server stop, then reopen xh";
+
 /// A session is bound to a destination, never to credentials.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Route {
+    pub provider: String,
+    /// Only an explicit /provider session is allowed to use a non-default connection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_from: Option<String>,
     pub endpoint: String,
     pub model: String,
 }
@@ -221,6 +230,7 @@ impl ImageData {
         (self.data.len() / 4 * 3).saturating_sub(padding)
     }
 
+    #[cfg(test)]
     pub fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.mime, self.data)
     }
@@ -300,11 +310,57 @@ pub(crate) enum AgentOp {
     Status,
     Stop(String),
     Close(String),
+    Approve { name: String, id: String },
+    Deny { name: String, id: String },
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReportPolicy {
+    #[default]
+    Final,
+    EveryTurn,
+    Never,
+}
+
+/// Ordered by strictness. A project profile may require more confirmation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ApprovalPolicy {
+    #[default]
+    Auto,
+    Parent,
+    User,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AgentApproval {
+    pub id: String,
+    pub tool: String,
+    pub summary: String,
+    pub user_only: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AgentInfo {
     pub name: String,
     pub profile: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub report: ReportPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<AgentApproval>,
     pub running: bool,
     pub queued: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +377,7 @@ pub(crate) enum AgentPhase {
     #[default]
     CallingModel,
     WaitingForReply,
+    WaitingForApproval,
     RunningTool,
     Completed,
     Interrupted,
@@ -351,6 +408,14 @@ pub(crate) struct AgentProgress {
     pub model_requests: usize,
     pub context_tokens: Option<u64>,
     pub last_activity_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_started_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_output_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,6 +548,10 @@ pub(crate) struct Turn {
     pub boundary: Option<Boundary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<Choice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<Box<crate::metrics::Stats>>,
     pub id: String,
     pub prompt: String,
     pub output: String,
@@ -632,6 +701,8 @@ pub(crate) enum Change {
     Queued {
         id: String,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_requests: Option<u32>,
     },
     Guided {
         id: String,
@@ -661,6 +732,8 @@ pub(crate) enum Change {
         status: Status,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stats: Option<Box<crate::metrics::Stats>>,
     },
 }
 
@@ -686,7 +759,11 @@ impl Snapshot {
             // A workspace belongs to the session binding, outside the turn snapshot.
             Change::ToolsChanged { .. } => (),
             Change::Selected { choice } => self.choice = Some(choice.clone()),
-            Change::Queued { id, prompt } => {
+            Change::Queued {
+                id,
+                prompt,
+                max_requests,
+            } => {
                 ensure!(!self.turns.iter().any(|t| &t.id == id), "duplicate turn");
                 if self.turns.len() == MAX_TURNS {
                     ensure!(self.turns[0].status.is_finished(), "session window full");
@@ -697,6 +774,8 @@ impl Snapshot {
                     context_tokens: None,
                     boundary: None,
                     choice: self.choice.clone(),
+                    max_requests: *max_requests,
+                    stats: None,
                     id: id.clone(),
                     prompt: prompt.clone(),
                     output: String::new(),
@@ -754,7 +833,12 @@ impl Snapshot {
                 ensure!(turn.status == Status::Running, "tool for inactive turn");
                 step.apply(&mut turn.tools)?;
             }
-            Change::Finished { id, status, error } => {
+            Change::Finished {
+                id,
+                status,
+                error,
+                stats,
+            } => {
                 let turn = self.turn_mut(id)?;
                 ensure!(
                     status.is_finished()
@@ -765,6 +849,7 @@ impl Snapshot {
                 turn.status = *status;
                 turn.close_tools();
                 turn.error.clone_from(error);
+                turn.stats.clone_from(stats);
             }
         }
         self.seq = event.seq;
@@ -821,6 +906,7 @@ pub(crate) enum Request {
         choice: Choice,
     },
     Status,
+    RefreshModels,
     Stop,
     Create(NewSession),
     Start(NewSession),
@@ -852,6 +938,8 @@ pub(crate) enum Request {
         prompt: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageData>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_requests: Option<u32>,
     },
     Withdraw {
         session: String,
@@ -897,9 +985,32 @@ pub(crate) fn validate_prompt(prompt: &str) -> Result<()> {
 }
 
 impl Request {
+    /// Only these requests can establish the private shell environment. The
+    /// service also checks the stored mode for submissions to existing sessions.
+    pub fn shell_session(&self) -> Option<&str> {
+        match self {
+            Self::Start(init) | Self::Create(init)
+                if init
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|ws| ws.mode == ToolMode::Full) =>
+            {
+                Some(&init.session)
+            }
+            Self::SetTools {
+                session,
+                mode: ToolMode::Full,
+                ..
+            }
+            | Self::Submit { session, .. }
+            | Self::Steer { session, .. } => Some(session),
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Status | Self::Stop | Self::List | Self::Browse => Ok(()),
+            Self::Status | Self::RefreshModels | Self::Stop | Self::List | Self::Browse => Ok(()),
             Self::Create(start) | Self::Start(start) => {
                 let NewSession {
                     directory,
@@ -978,9 +1089,11 @@ impl Request {
                 id,
                 prompt,
                 images,
+                max_requests,
                 ..
             } => {
                 validate_prompt_with_images(prompt, images.len())?;
+                ensure!(*max_requests != Some(0), "max_requests must be positive");
                 ensure!(
                     images.iter().all(|i| i.data.len() <= MAX_ENCODED_BYTES),
                     "Encoded image exceeds 5 MiB"
@@ -1003,6 +1116,9 @@ pub(crate) struct Node {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    /// Private, pre-admission handshake on the requesting client's socket only.
+    ShellEnvironment,
+    ModelsRefreshed,
     ToolsSet {
         workspace: Workspace,
     },
@@ -1035,6 +1151,8 @@ pub(crate) enum Reply {
         choice: Choice,
     },
     Server {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        protocol: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         running: bool,
@@ -1076,8 +1194,10 @@ pub(crate) enum Reply {
         event: Event,
     },
     Ready {
-        #[serde(default)]
-        large_images: bool,
+        protocol: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        providers: Vec<String>,
         #[serde(default)]
         steering: bool,
         #[serde(default)]
@@ -1111,6 +1231,7 @@ pub(crate) enum Reply {
 impl Reply {
     pub fn stopped() -> Self {
         Self::Server {
+            protocol: None,
             model: None,
             running: false,
             pid: None,
@@ -1149,6 +1270,7 @@ mod tests {
             change: Change::Queued {
                 id: "a".into(),
                 prompt: "你好".into(),
+                max_requests: None,
             },
         };
         model.apply(&first).unwrap();
@@ -1217,16 +1339,19 @@ mod tests {
             id: "t".into(),
             prompt: "look".into(),
             images: vec![image],
+            max_requests: None,
         };
         request.validate().unwrap();
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["images"].as_array().unwrap().len(), 1);
+        assert!(json.get("max_requests").is_none());
         let text_only = Request::Submit {
             route: None,
             session: "s".into(),
             id: "t".into(),
             prompt: "look".into(),
             images: vec![],
+            max_requests: None,
         };
         assert!(
             serde_json::to_value(&text_only)
@@ -1280,5 +1405,169 @@ mod tests {
                 .get("context_window")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn submit_request_max_requests_is_optional_and_rejects_zero() {
+        let omitted: Request =
+            serde_json::from_str(r#"{"op":"submit","session":"s","id":"t","prompt":"hi"}"#)
+                .unwrap();
+        assert!(matches!(
+            omitted,
+            Request::Submit {
+                max_requests: None,
+                ..
+            }
+        ));
+        omitted.validate().unwrap();
+        assert!(
+            serde_json::to_value(&omitted)
+                .unwrap()
+                .get("max_requests")
+                .is_none()
+        );
+        let zero: Request = serde_json::from_str(
+            r#"{"op":"submit","session":"s","id":"t","prompt":"hi","max_requests":0}"#,
+        )
+        .unwrap();
+        assert!(zero.validate().is_err());
+        let bounded = Request::Submit {
+            route: None,
+            session: "s".into(),
+            id: "t".into(),
+            prompt: "hi".into(),
+            images: vec![],
+            max_requests: Some(3),
+        };
+        bounded.validate().unwrap();
+        assert_eq!(serde_json::to_value(&bounded).unwrap()["max_requests"], 3);
+    }
+
+    #[test]
+    fn turns_and_events_carry_optional_budget_and_stats() {
+        let stats = Box::new(crate::metrics::Stats::default());
+        let old: Turn =
+            serde_json::from_str(r#"{"id":"a","prompt":"hi","output":"","status":"completed"}"#)
+                .unwrap();
+        assert_eq!(old.max_requests, None);
+        assert!(old.stats.is_none());
+        let plain = serde_json::to_value(&old).unwrap();
+        assert!(plain.get("max_requests").is_none());
+        assert!(plain.get("stats").is_none());
+        let bounded = Turn {
+            max_requests: Some(2),
+            stats: Some(stats.clone()),
+            ..old
+        };
+        let value = serde_json::to_value(&bounded).unwrap();
+        assert_eq!(value["max_requests"], 2);
+        assert!(value.get("stats").is_some());
+        let round_trip: Turn = serde_json::from_value(value).unwrap();
+        assert_eq!(round_trip, bounded);
+
+        let queued: Change =
+            serde_json::from_str(r#"{"kind":"queued","id":"a","prompt":"hi"}"#).unwrap();
+        assert!(matches!(
+            queued,
+            Change::Queued {
+                max_requests: None,
+                ..
+            }
+        ));
+        assert!(
+            serde_json::to_value(&queued)
+                .unwrap()
+                .get("max_requests")
+                .is_none()
+        );
+        let with_budget = Change::Queued {
+            id: "a".into(),
+            prompt: "hi".into(),
+            max_requests: Some(4),
+        };
+        let encoded = serde_json::to_value(&with_budget).unwrap();
+        assert_eq!(encoded["max_requests"], 4);
+        assert_eq!(
+            serde_json::from_value::<Change>(encoded).unwrap(),
+            with_budget
+        );
+
+        let finished: Change =
+            serde_json::from_str(r#"{"kind":"finished","id":"a","status":"completed"}"#).unwrap();
+        assert!(matches!(finished, Change::Finished { stats: None, .. }));
+        assert!(
+            serde_json::to_value(&finished)
+                .unwrap()
+                .get("stats")
+                .is_none()
+        );
+        let with_stats = Change::Finished {
+            id: "a".into(),
+            status: Status::Completed,
+            error: None,
+            stats: Some(stats),
+        };
+        let encoded = serde_json::to_value(&with_stats).unwrap();
+        assert!(encoded.get("stats").is_some());
+        assert_eq!(
+            serde_json::from_value::<Change>(encoded).unwrap(),
+            with_stats
+        );
+    }
+
+    #[test]
+    fn snapshot_applies_budget_and_final_stats_without_touching_usage() {
+        let stats = Box::new(crate::metrics::Stats::default());
+        let mut model = Snapshot {
+            choice: None,
+            id: "s".into(),
+            title: "test".into(),
+            seq: 0,
+            turns: vec![],
+        };
+        model
+            .apply(&Event {
+                seq: 1,
+                change: Change::Queued {
+                    id: "a".into(),
+                    prompt: "hi".into(),
+                    max_requests: Some(5),
+                },
+            })
+            .unwrap();
+        assert_eq!(model.turns[0].max_requests, Some(5));
+        assert!(model.turns[0].stats.is_none());
+        model
+            .apply(&Event {
+                seq: 2,
+                change: Change::Started { id: "a".into() },
+            })
+            .unwrap();
+        model
+            .apply(&Event {
+                seq: 3,
+                change: Change::Usage {
+                    id: "a".into(),
+                    context_tokens: Some(42),
+                },
+            })
+            .unwrap();
+        assert_eq!(model.turns[0].context_tokens, Some(42));
+        assert_eq!(model.turns[0].max_requests, Some(5));
+        assert!(model.turns[0].stats.is_none());
+        model
+            .apply(&Event {
+                seq: 4,
+                change: Change::Finished {
+                    id: "a".into(),
+                    status: Status::Completed,
+                    error: None,
+                    stats: Some(stats.clone()),
+                },
+            })
+            .unwrap();
+        assert_eq!(model.turns[0].stats, Some(stats));
+        assert_eq!(model.turns[0].context_tokens, Some(42));
+        assert_eq!(model.turns[0].max_requests, Some(5));
     }
 }

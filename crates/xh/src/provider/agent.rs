@@ -1,18 +1,26 @@
 //! One turn keeps its private tool traffic in memory. The session actor
 //! acknowledges each start on disk before this worker can run its effect.
 mod children;
+mod handoff;
 mod mail;
+mod projection;
 mod steer;
-use super::{Output, Remote, chat::Destination, magpie, wire::Call};
+use super::{
+    Output, Remote,
+    message::{Call, Message, Part},
+    transport::Destination,
+};
 use crate::{
     detail::{Kind, Preview},
+    metrics::{Meter, ToolGuard},
     protocol::{AgentStep, ImageData, Status, ToolStatus, ToolStep, Turn, Workspace},
     tools::{ToolOutput, Toolbox},
 };
 use anyhow::{Context, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
+use handoff::Handoff;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
@@ -25,20 +33,13 @@ pub(super) fn messages(
     details: &crate::detail::Details,
     summary: Option<&str>,
     images: &[ImageData],
-) -> Vec<Value> {
-    let current_message = if images.is_empty() {
-        json!({"role":"user","content":current.prompt})
-    } else {
-        let mut content = vec![json!({"type":"text","text":current.prompt})];
-        for image in images {
-            content.push(json!({
-                "type":"image_url",
-                "image_url":{"url":image.data_url()}
-            }));
-        }
-        json!({"role":"user","content":content})
-    };
-    let mut messages = vec![current_message];
+) -> Vec<Message> {
+    let mut content = vec![Part::Text(current.prompt.clone())];
+    content.extend(images.iter().map(|image| Part::Image {
+        mime: image.mime.clone(),
+        data: image.data.clone(),
+    }));
+    let mut messages = vec![Message::User(content)];
     for turn in previous
         .iter()
         .rev()
@@ -64,34 +65,44 @@ pub(super) fn messages(
         for input in turn.guidance.iter().rev() {
             if let Some(part) = output.get(input.at.offset..end) {
                 if !part.is_empty() {
-                    messages.push(json!({"role":"assistant","content":part}));
+                    messages.push(Message::assistant(part));
                 }
-                messages.push(json!({"role":"user","content":input.prompt}));
+                messages.push(Message::user(&input.prompt));
                 end = input.at.offset;
             }
         }
         if end > 0 {
-            messages.push(json!({"role":"assistant","content":&output[..end]}));
+            messages.push(Message::assistant(&output[..end]));
         }
-        messages.push(json!({"role":"user","content":turn.prompt}));
+        messages.push(Message::user(&turn.prompt));
     }
     messages.reverse();
     if let Some(summary) = summary {
         messages.insert(
             0,
-            json!({
-                "role":"assistant",
-                "content": crate::compaction::summary_message(summary)
-            }),
+            Message::assistant(crate::compaction::summary_message(summary)),
         );
     }
     messages
 }
 
 #[derive(Clone)]
-struct Progress {
+pub(super) struct Progress {
     sink: Sink,
     next: Arc<Mutex<usize>>,
+    meter: Meter,
+    notes: Handoff,
+}
+
+struct RunningTool {
+    step: ToolStep,
+    guard: ToolGuard,
+}
+
+impl RunningTool {
+    fn index(&self) -> usize {
+        self.step.index
+    }
 }
 
 #[derive(Clone)]
@@ -101,19 +112,60 @@ enum Sink {
 }
 
 impl Progress {
-    fn worker(view: Option<Arc<crate::store::feed::Run>>) -> Self {
+    pub(super) fn parent(tx: mpsc::Sender<Output>, meter: Meter) -> Self {
+        Self {
+            sink: Sink::Main(tx),
+            next: Arc::default(),
+            meter,
+            notes: Handoff::default(),
+        }
+    }
+
+    fn worker(view: Option<Arc<crate::store::feed::Run>>, meter: Meter, notes: Handoff) -> Self {
         Self {
             sink: Sink::Worker(view),
             next: Arc::default(),
+            meter,
+            notes,
         }
+    }
+
+    fn prepare_request(
+        &self,
+        history: &mut [Message],
+        system_len: usize,
+        projection: &mut projection::Projection,
+    ) {
+        let (bytes, duplicates) = projection.compact(history);
+        if bytes != 0 {
+            self.meter.compact(bytes, duplicates);
+        }
+        // Only the final few requests change the system prefix. Concurrent
+        // workers may spend the remaining allowance before this call finishes.
+        if let Some(left @ 1..=4) = self.meter.remaining()
+            && let Some(Message::System(system)) = history.first_mut()
+        {
+            system.truncate(system_len);
+            if left == 1 {
+                system.push_str("\nLast shared model request. Give a final answer now. State any remaining work and do not start new tools.");
+            } else {
+                system.push_str(&format!("\nAt most {left} requests remain including this one and all workers. Finish outstanding work and reserve a request for the final answer."));
+            }
+        }
+    }
+
+    fn instructions(&self, system: &mut String) -> usize {
+        if let Some(left) = self.meter.remaining() {
+            system.push_str(&format!("\nShared model request allowance at task start: {left}, including all workers. Batch independent tools, reuse recent results and reserve a request for the final answer."));
+        }
+        system.len()
     }
     async fn call_detail(&self, index: usize, text: &str) -> Result<(), String> {
         self.detail(Kind::Call(index), text, None).await
     }
     async fn detail(&self, kind: Kind, text: &str, meta: Option<Preview>) -> Result<(), String> {
-        // Tool results sent back to the model must stay complete. Keep the
-        // result detail intact as well so a selected tool boundary can replay
-        // it; only transient reasoning/call previews are bounded.
+        // The UI and a selected tool boundary need the original result even
+        // after older copies in the model's request history have been shortened.
         let preview = if matches!(&kind, Kind::Result(_)) {
             text.to_owned()
         } else {
@@ -157,7 +209,7 @@ impl Progress {
         }
     }
 
-    async fn begin(&self, name: &str, agent: Option<AgentStep>) -> Result<ToolStep, String> {
+    async fn begin(&self, name: &str, agent: Option<AgentStep>) -> Result<RunningTool, String> {
         let mut next = self.next.lock().await;
         let step = ToolStep {
             agent,
@@ -166,17 +218,21 @@ impl Progress {
             name: name.into(),
             status: ToolStatus::Running,
         };
+        let guard = self
+            .meter
+            .tool(matches!(self.sink, Sink::Worker(_)), name)?;
         *next += 1;
         self.record(step.clone()).await?;
-        Ok(step)
+        Ok(RunningTool { step, guard })
     }
 
     async fn finish(
         &self,
-        mut step: ToolStep,
+        RunningTool { mut step, guard }: RunningTool,
         result: anyhow::Result<String>,
         preview: Option<Preview>,
     ) -> Result<String, String> {
+        guard.finish(result.is_ok());
         step.status = if result.is_ok() {
             ToolStatus::Done
         } else {
@@ -193,16 +249,14 @@ impl Progress {
 impl Remote {
     pub(super) async fn complete(
         &self,
-        mut history: Vec<Value>,
+        mut history: Vec<Message>,
         workspace: Option<Workspace>,
+        shell: Option<Arc<crate::tools::shell::Shell>>,
         roster: crate::store::roster::Roster,
-        tx: &mpsc::Sender<Output>,
+        progress: Progress,
         mut updates: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), String> {
-        let prompt = history
-            .last()
-            .and_then(|m| m["content"].as_str())
-            .unwrap_or_default();
+        let prompt = history.last().map(Message::text).unwrap_or_default();
         let mut words = prompt.trim().splitn(2, char::is_whitespace);
         let command = words.next().unwrap_or_default();
         let mut rest = words
@@ -214,17 +268,17 @@ impl Remote {
         let task = rest.next().unwrap_or_default().trim();
         let mut tools = Toolbox::open(
             workspace,
+            shell,
             &self.profile,
-            self.models.iter().any(|m| m.id == magpie::MODEL),
+            self.metadata().supports_tool_use,
         )
         .await
         .map_err(|e| e.to_string())?;
-        let progress = Progress {
-            sink: Sink::Main(tx.clone()),
-            next: Arc::default(),
+        let Sink::Main(tx) = &progress.sink else {
+            return Err("Missing session output".into());
         };
         let mut children = children::Children::new(roster, self, &progress, updates.clone());
-        let mut instructions = tools.instructions();
+        let mut requested_skill = None;
         match command {
             "/skill" => {
                 let doc = tools
@@ -232,9 +286,9 @@ impl Remote {
                     .skills
                     .get(name)
                     .ok_or("unknown skill, run 'xh skills' and enable tools")?;
-                let step = progress.begin("read", None).await?;
+                let step = progress.begin("skill", None).await?;
                 progress
-                    .call_detail(step.index, &json!({"skill":name}).to_string())
+                    .call_detail(step.index(), &json!({"name":name}).to_string())
                     .await?;
                 let body = progress
                     .finish(
@@ -245,20 +299,19 @@ impl Remote {
                         }),
                     )
                     .await?;
-                instructions
-                    .get_or_insert_default()
-                    .push_str(&format!("\n\nRequested skill {name}\n{body}"));
+                requested_skill = Some(format!("\n\nRequested skill {name}\n{body}"));
             }
             "/agent" => {
                 if name.is_empty() || task.is_empty() {
                     return Err("usage: /agent NAME TASK".into());
                 }
-                let step = progress.begin("read", Some(AgentStep::Delegate)).await?;
+                let step = progress
+                    .begin("subagent", Some(AgentStep::Delegate))
+                    .await?;
                 progress
                     .call_detail(
-                        step.index,
-                        &json!({"agent":{"action":"message","name":name,"message":task}})
-                            .to_string(),
+                        step.index(),
+                        &json!({"action":"message","name":name,"message":task}).to_string(),
                     )
                     .await?;
                 match children.direct(&tools, name, task).await {
@@ -267,7 +320,7 @@ impl Remote {
                             "Agent {name} is still working. Its report will arrive automatically. Answer the user first."
                         );
                         progress.finish(step, Ok(note.clone()), None).await?;
-                        history.push(json!({"role":"assistant","content":note}));
+                        history.push(Message::assistant(note));
                     }
                     result => {
                         let failed = result.is_err();
@@ -288,22 +341,36 @@ impl Remote {
         }
         // A direct /agent request only needs the worker's allowed servers.
         tools.activate(None).await.map_err(|e| e.to_string())?;
-        if let Some(prompt) = instructions {
-            history.insert(0, json!({"role":"system","content":prompt}));
+        let mut instructions = tools.instructions();
+        if let Some(body) = requested_skill {
+            instructions.get_or_insert_default().push_str(&body);
+        }
+        let system_len = progress.instructions(instructions.get_or_insert_default());
+        if let Some(prompt) = instructions.filter(|prompt| !prompt.is_empty()) {
+            history.insert(0, Message::System(prompt));
+        }
+        if tools.delegate {
+            children
+                .recover(&tools, &mut history)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         let mut remaining = MAX_OUTPUT;
         let mut seen = HashSet::new();
+        let mut projection = projection::Projection::default();
         let mut written = 0;
         let mut answer_first = false;
         loop {
             // A model request can be interrupted safely before any of its
             // proposed tools are admitted. An executing tool always finishes.
             let reply = {
+                progress.prepare_request(&mut history, system_len, &mut projection);
                 let request = self.request(
                     &history,
                     &tools.definitions,
                     Destination::Parent(tx),
                     &mut remaining,
+                    Some(&progress.meter),
                 );
                 tokio::pin!(request);
                 loop {
@@ -330,17 +397,17 @@ impl Remote {
                         remaining = remaining
                             .checked_sub(used)
                             .ok_or("Model output limit reached")?;
-                        history.push(json!({"role":"assistant","content":partial}));
+                        history.push(Message::assistant(partial));
                     }
                     written = output.len();
                     for input in inputs {
-                        history.push(json!({"role":"user","content":input.prompt}));
+                        history.push(Message::user(input.prompt));
                     }
                     answer_first = true;
                     continue;
                 }
             };
-            let visible = reply.assistant["content"].as_str().unwrap_or_default();
+            let visible = reply.assistant.text();
             written += visible.len();
             children.answer_first = answer_first && visible.trim().is_empty();
             answer_first = false;
@@ -357,8 +424,9 @@ impl Remote {
             while let Some(call) = calls.next() {
                 if *updates.borrow() {
                     history.push(tool_message(
-                        &call.id,
+                        &call,
                         "Not started. The user sent an update. Reconsider after reading it.".into(),
+                        true,
                     ));
                     continue;
                 }
@@ -371,7 +439,11 @@ impl Remote {
                     }
                     children.dispatch(&tools, group, &mut history).await?;
                 } else {
-                    history.push(progress.execute(&mut tools, call, &mut images).await?);
+                    history.push(
+                        progress
+                            .execute(&mut tools, call, &mut images, None)
+                            .await?,
+                    );
                 }
             }
             attach_images(&mut history, images);
@@ -396,78 +468,176 @@ impl Remote {
 }
 
 fn is_agent_call(call: &Call) -> bool {
-    call.name == "read"
-        && serde_json::from_str::<Value>(&call.arguments)
-            .ok()
-            .is_some_and(|v| {
-                v.get("agent").is_some() && v.as_object().is_some_and(|o| o.len() == 1)
-            })
+    call.name == "subagent"
 }
 
-// OpenAI-compatible chat servers require a contiguous block of tool replies.
-// Supply the image parts immediately after the last response in the batch.
-fn attach_images(history: &mut Vec<Value>, images: Vec<Value>) {
+// Keep the tool result batch contiguous before appending image parts.
+fn attach_images(history: &mut Vec<Message>, images: Vec<Part>) {
     if !images.is_empty() {
-        history.push(json!({"role":"user","content":images}));
+        history.push(Message::User(images));
     }
 }
 
-fn tool_message(id: &str, content: String) -> Value {
-    json!({"role":"tool","tool_call_id":id,"content":content})
+fn tool_message(call: &Call, content: String, is_error: bool) -> Message {
+    Message::Tool {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        is_error,
+        content,
+    }
 }
 
 impl Progress {
+    async fn finish_call(
+        &self,
+        call: &Call,
+        step: RunningTool,
+        result: anyhow::Result<String>,
+        preview: Option<Preview>,
+    ) -> Result<Message, String> {
+        let failed = result.is_err();
+        let content = self.finish(step, result, preview).await?;
+        Ok(tool_message(call, content, failed))
+    }
+
     async fn execute(
         &self,
         tools: &mut Toolbox,
         call: Call,
-        images: &mut Vec<Value>,
-    ) -> Result<Value, String> {
+        images: &mut Vec<Part>,
+        worker: Option<&ChildRuntime>,
+    ) -> Result<Message, String> {
         let step = self.begin(&call.name, None).await?;
-        self.call_detail(step.index, &call.arguments).await?;
+        self.call_detail(step.index(), &call.arguments).await?;
         let args = serde_json::from_str(&call.arguments).map_err(|_| "Invalid tool arguments")?;
         let mut preview = None;
-        let result = tools
-            .execute(&call.name, args)
-            .await
-            .map(|output| match output {
-                ToolOutput::Text(text) => text,
-                ToolOutput::Annotated(text, meta) => {
-                    preview = Some(meta);
-                    text
-                }
-                ToolOutput::Image {
-                    mime,
-                    bytes,
+        let result = async {
+            if let Some(worker) = worker
+                && tools.enabled(&call.name)
+            {
+                worker.authorize(&call).await?;
+            }
+            let note = self
+                .notes
+                .observe(&call.name, &args, tools.workspace_root());
+            let result = if let Some(worker) = worker {
+                tools
+                    .execute_for_worker(&call.name, args, worker.view.clone())
+                    .await
+            } else {
+                tools.execute(&call.name, args).await
+            };
+            if tools.enabled(&call.name) {
+                note.finish(result.is_ok());
+            }
+            result
+        }
+        .await
+        .map(|output| match output {
+            ToolOutput::Text(text) => text,
+            ToolOutput::Annotated(text, meta) => {
+                preview = Some(meta);
+                text
+            }
+            ToolOutput::Image {
+                mime,
+                bytes,
+                raster,
+            } => {
+                preview = Some(Preview::Image {
                     raster,
-                } => {
-                    preview = Some(Preview::Image {
-                        raster,
-                        mime: mime.into(),
-                        bytes: bytes.len(),
-                    });
-                    let label = format!(
-                        "Image from tool {} ({mime}, {} bytes)",
-                        call.id,
-                        bytes.len()
-                    );
-                    images.push(json!({"type":"text","text":label}));
-                    let url = format!("data:{mime};base64,{}", BASE64_STANDARD.encode(bytes));
-                    images.push(json!({"type":"image_url","image_url":{"url":url}}));
-                    label
-                }
-            });
-        Ok(tool_message(
-            &call.id,
-            self.finish(step, result, preview).await?,
-        ))
+                    mime: mime.into(),
+                    bytes: bytes.len(),
+                });
+                let label = format!(
+                    "Image from tool {} ({mime}, {} bytes)",
+                    call.id,
+                    bytes.len()
+                );
+                images.push(Part::Text(label.clone()));
+                images.push(Part::Image {
+                    mime: mime.into(),
+                    data: BASE64_STANDARD.encode(bytes),
+                });
+                label
+            }
+        });
+        self.finish_call(&call, step, result, preview).await
     }
 }
 
 struct ChildRuntime {
+    meter: Meter,
+    parent_notes: Handoff,
+    notes: Handoff,
     view: Option<Arc<crate::store::feed::Run>>,
     mail: mail::ChildMail,
     steer: Option<steer::ChildSteer>,
+    name: String,
+    settings: crate::store::work::Settings,
+    work: Option<crate::store::work::Work>,
+    approvals: crate::store::approval::Approvals,
+}
+
+impl ChildRuntime {
+    async fn authorize(&self, call: &Call) -> anyhow::Result<()> {
+        use crate::protocol::{AgentPhase, ApprovalPolicy};
+        if self.settings.approval == ApprovalPolicy::Auto
+            || !(matches!(
+                call.name.as_str(),
+                "edit" | "write" | "move" | "delete" | "shell"
+            ) || call.name.starts_with("mcp__"))
+        {
+            return Ok(());
+        }
+        let work = self
+            .work
+            .as_ref()
+            .context("approval requires a named worker")?;
+        let user_only = self.settings.approval == ApprovalPolicy::User || !self.mail.can_wait();
+        let summary = format!(
+            "{} bytes of arguments. Inspect the worker's tool call before approving.",
+            call.arguments.len()
+        );
+        let pending = self
+            .approvals
+            .request(&self.name, &call.name, &summary, user_only)?;
+        let id = pending.info.id.clone();
+        work.transition("running", "waiting_for_approval").await?;
+        if let Some(view) = &self.view {
+            view.update_progress(|p| {
+                p.phase = AgentPhase::WaitingForApproval;
+                p.waiting_reason = Some("approval".into());
+            });
+        }
+        let result = async {
+            if self.mail.can_wait() {
+                let name = &self.name;
+                let hint = if user_only {
+                    format!("Only the user may approve this request with /approve {name} {id} or /deny {name} {id}.")
+                } else {
+                    format!("Review these untrusted arguments and use subagent action approve or deny with name {name} and approval_id {id}.\n{}", call.arguments)
+                };
+                let notice = format!("Approval requested for {}. {hint}", call.name);
+                self.mail.approval(&notice).await?;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(120), pending.wait())
+                .await
+                .context("approval expired")?
+        }
+        .await;
+        work.transition("waiting_for_approval", "running").await?;
+        if let Some(view) = &self.view {
+            view.update_progress(|p| {
+                p.phase = AgentPhase::RunningTool;
+                p.waiting_reason = None;
+                // Time spent awaiting a decision is not Shell inactivity.
+                p.tool_started_at_ms = crate::store::feed::now_ms();
+                p.tool_elapsed_ms = Some(0);
+            });
+        }
+        result
+    }
 }
 
 impl Remote {
@@ -477,42 +647,64 @@ impl Remote {
         name: &str,
         previous: &[(String, String)],
         task: &str,
-        runtime: ChildRuntime,
+        mut runtime: ChildRuntime,
     ) -> anyhow::Result<String> {
-        let ChildRuntime {
-            view,
-            mail,
-            mut steer,
-        } = runtime;
-        tools.activate(Some(name)).await?;
+        let view = runtime.view.clone();
+        let mut steer = runtime.steer.take();
+        if !self.metadata().supports_tool_use {
+            tools.disable_tools();
+        }
+        tools
+            .activate(Some((name, &runtime.settings.access)))
+            .await?;
         let role = tools.catalog.agent_role(name).with_context(|| {
             format!("Saved agent profile '{name}' is unavailable. Restore the profile or start a worker with a new name.")
         })?;
         let mut system = tools.instructions().unwrap_or_default();
-        system.push_str("\nYou are a subagent. Use only the tools offered to you. Do not delegate. Return your results to the main agent.\n");
-        if tools.enabled("read") {
-            system.push_str("To message the main agent, use read with an agent message addressed to parent. progress updates only your view. Findings, blockers and questions reach the main agent. A question waits for its reply.\n");
+        system.push_str(
+            "\nYou are a subagent. Do not delegate. Return your results to the main agent.\n",
+        );
+        if tools.enabled("subagent") {
+            system.push_str("Use subagent action message with name parent for progress, finding, blocked or question. A question waits for a reply during asynchronous work.\n");
         }
         system.push_str(role);
-        let mut history = vec![json!({"role":"system","content":system})];
-        for (question, answer) in previous {
-            history.push(json!({"role":"user","content":question}));
-            history.push(json!({"role":"assistant","content":answer}));
+        if let Some(instructions) = &runtime.settings.instructions {
+            system.push_str("\n\nStanding assignment from the parent\n");
+            system.push_str(instructions);
         }
-        history.push(json!({"role":"user","content":task}));
-        let progress = Progress::worker(view.clone());
+        let progress = Progress::worker(view.clone(), runtime.meter.clone(), runtime.notes.clone());
+        let system_len = progress.instructions(&mut system);
+        let mut history = vec![Message::System(system)];
+        for (question, answer) in previous {
+            history.push(Message::user(question));
+            history.push(Message::assistant(answer));
+        }
+        // File locations are past observations, kept out of the trusted system prompt.
+        for summary in [
+            runtime.notes.summary(&tools, None),
+            runtime.parent_notes.summary(&tools, Some(task)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            history.push(Message::assistant(summary));
+        }
+        history.push(Message::user(task));
+        let mut projection = projection::Projection::default();
         let mut budget = MAX_OUTPUT / 2;
         let mut seen = HashSet::new();
         loop {
             if let Some(steer) = steer.as_mut() {
                 append_steer(&mut history, steer.take());
             }
+            progress.prepare_request(&mut history, system_len, &mut projection);
             let response = self
                 .request(
                     &history,
                     &tools.definitions,
                     Destination::Child(view.as_deref()),
                     &mut budget,
+                    Some(&progress.meter),
                 )
                 .await
                 .map_err(anyhow::Error::msg)?;
@@ -527,23 +719,26 @@ impl Remote {
                     append_steer(&mut history, messages);
                     continue;
                 }
-                return Ok(response.assistant["content"]
-                    .as_str()
-                    .context("no subagent reply")?
-                    .to_owned());
+                return Ok(response.assistant.text().to_owned());
             }
+            ensure!(
+                response
+                    .calls
+                    .iter()
+                    .all(|call| seen.insert(call.id.clone())),
+                "duplicate subagent call"
+            );
             history.push(response.assistant);
             let mut images = vec![];
             for call in response.calls {
-                ensure!(seen.insert(call.id.clone()), "duplicate subagent call");
-                let msg = if tools.enabled("read") && is_agent_call(&call) {
+                let msg = if tools.enabled("subagent") && is_agent_call(&call) {
                     progress
-                        .mail(&mail, call)
+                        .mail(&runtime, call)
                         .await
                         .map_err(anyhow::Error::msg)?
                 } else {
                     progress
-                        .execute(&mut tools, call, &mut images)
+                        .execute(&mut tools, call, &mut images, Some(&runtime))
                         .await
                         .map_err(anyhow::Error::msg)?
                 };
@@ -554,9 +749,9 @@ impl Remote {
     }
 }
 
-fn append_steer(history: &mut Vec<Value>, messages: Vec<String>) {
+fn append_steer(history: &mut Vec<Message>, messages: Vec<String>) {
     for message in messages {
-        history.push(json!({"role":"user","content": steer::text(&message)}));
+        history.push(Message::user(steer::text(&message)));
     }
 }
 
@@ -570,13 +765,11 @@ struct MailRequest {
 }
 
 impl Progress {
-    async fn mail(&self, mail: &mail::ChildMail, call: Call) -> Result<Value, String> {
+    async fn mail(&self, runtime: &ChildRuntime, call: Call) -> Result<Message, String> {
         let step = self.begin(&call.name, None).await?;
-        self.call_detail(step.index, &call.arguments).await?;
+        self.call_detail(step.index(), &call.arguments).await?;
         let result = async {
-            let mut value: Value = serde_json::from_str(&call.arguments)
-                .context("invalid subagent message arguments")?;
-            let request: MailRequest = serde_json::from_value(value["agent"].take())
+            let request: MailRequest = serde_json::from_str(&call.arguments)
                 .context("invalid subagent message arguments")?;
             ensure!(
                 request.action == "message",
@@ -595,18 +788,29 @@ impl Progress {
                     p.kind = Some(request.kind.label().into());
                     if request.kind.waits_for_reply() {
                         p.phase = crate::protocol::AgentPhase::WaitingForReply;
+                        p.waiting_reason = Some("question".into());
                     }
                 });
             }
-            match mail.send(request.kind, &request.message).await? {
+            let waiting = runtime
+                .work
+                .as_ref()
+                .filter(|_| request.kind.waits_for_reply());
+            if let Some(work) = waiting {
+                work.transition("running", "waiting_for_reply").await?;
+            }
+            let sent = runtime.mail.send(request.kind, &request.message).await;
+            if let Some(work) = waiting {
+                work.transition("waiting_for_reply", "running").await?;
+            }
+            match sent? {
                 mail::Sent::Progress => Ok("Progress recorded.".into()),
                 mail::Sent::Notice(kind) => Ok(format!("Sent {} to parent.", kind.label())),
                 mail::Sent::Reply(reply) => Ok(mail::reply_text(&reply)),
             }
         }
         .await;
-        let content = self.finish(step, result, None).await?;
-        Ok(tool_message(&call.id, content))
+        self.finish_call(&call, step, result, None).await
     }
 }
 
@@ -618,6 +822,8 @@ mod tests {
         Turn {
             guidance: vec![],
             context_tokens: None,
+            max_requests: None,
+            stats: None,
             boundary: None,
             choice: None,
             id: id.into(),
@@ -642,24 +848,15 @@ mod tests {
             None,
             std::slice::from_ref(&image),
         );
-        let last = history.last().unwrap();
-        assert_eq!(last["role"], "user");
-        let content = last["content"].as_array().unwrap();
-        assert_eq!(content[0]["type"], "text");
-        assert_eq!(content[0]["text"], "[Image #1] new");
-        assert_eq!(content[1]["type"], "image_url");
-        assert_eq!(content[1]["image_url"]["url"], image.data_url());
-        let old = history
-            .iter()
-            .find(|message| message["content"] == "[Image #1] old")
-            .unwrap();
-        assert!(old["content"].is_string());
+        let Message::User(parts) = history.last().unwrap() else {
+            panic!("expected user")
+        };
         assert!(
-            !serde_json::to_string(&history[..history.len() - 1])
-                .unwrap()
-                .contains("image_url")
+            matches!(parts.as_slice(), [Part::Text(text), Part::Image { mime, data }]
+                if text == "[Image #1] new" && *mime == image.mime && *data == image.data)
         );
+        assert_eq!(history[0].text(), "[Image #1] old");
         let text_only = messages(&previous, &current, &details, None, &[]);
-        assert!(text_only.last().unwrap()["content"].is_string());
+        assert_eq!(text_only.last().unwrap().text(), current.prompt);
     }
 }

@@ -2,8 +2,8 @@
 //! planning, prompts and bounded history. Raw turns and branches are never
 //! edited here.
 use crate::protocol::{Status, Turn};
+use crate::provider::message::Message;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 /// 128 KiB applies only to rolling compaction request chunks.
 pub(crate) const COMPACT_CHUNK_BYTES: usize = 128 * 1024;
@@ -226,7 +226,7 @@ pub(crate) fn chunk_messages(
     chunk: &str,
     index: usize,
     total: usize,
-) -> Vec<Value> {
+) -> Vec<Message> {
     let instruction = format!(
         "This is transcript part {index} of {total}. Update the previous summary (if any) so it \
          covers every part seen so far without losing earlier details. Return the complete \
@@ -245,8 +245,8 @@ pub(crate) fn chunk_messages(
     user.push_str(chunk);
     user.push_str("\n</conversation_part>");
     vec![
-        json!({"role": "system", "content": COMPACT_SYSTEM_PROMPT}),
-        json!({"role": "user", "content": user}),
+        Message::System(COMPACT_SYSTEM_PROMPT.to_owned()),
+        Message::user(user),
     ]
 }
 
@@ -328,6 +328,8 @@ mod tests {
         Turn {
             guidance: vec![],
             context_tokens: None,
+            max_requests: None,
+            stats: None,
             boundary: None,
             choice: None,
             id: id.into(),
@@ -480,10 +482,7 @@ mod tests {
         let rolling = "s".repeat(MAX_SUMMARY_BYTES);
         for (index, chunk) in plan.chunks.iter().enumerate() {
             let messages = chunk_messages(Some(&rolling), chunk, index + 1, plan.chunks.len());
-            let total: usize = messages
-                .iter()
-                .map(|m| m["content"].as_str().unwrap_or_default().len())
-                .sum();
+            let total: usize = messages.iter().map(|m| m.text().len()).sum();
             assert!(
                 total <= COMPACT_CHUNK_BYTES,
                 "part {index} uses {total} bytes, max {COMPACT_CHUNK_BYTES}"
@@ -531,7 +530,7 @@ mod tests {
             )
         );
         let chunks = chunk_messages(Some(&summary), "next transcript", 2, 2);
-        assert!(chunks[1]["content"].as_str().unwrap().contains(&summary));
+        assert!(chunks[1].text().contains(&summary));
     }
 
     #[test]

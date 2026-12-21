@@ -18,21 +18,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const RESTART_SERVER: &str =
-    "Older xh server · save drafts, detach, run xh server stop, then reopen xh";
-
-// A pre-upgrade service cannot decode the edit mode or a live mode change.
-// Never retry a state-changing request after an ambiguous transport error.
-async fn tools_rpc(profile: &Profile, request: Request) -> Result<Reply> {
-    match rpc(profile, request, true).await {
-        Err(error) if error.to_string() == "invalid xh message" => bail!(RESTART_SERVER),
-        result => result,
-    }
-}
-
 pub(crate) async fn create(profile: &Profile, start: NewSession) -> Result<String> {
     let session = start.session.clone();
-    let Reply::Created { session: id } = tools_rpc(profile, Request::Create(start)).await? else {
+    let Reply::Created { session: id } = rpc(profile, Request::Create(start), true).await? else {
         bail!("expected session ID")
     };
     ensure!(id == session, "unexpected new session ID");
@@ -57,8 +45,9 @@ pub(crate) async fn submit(
     session: &str,
     id: &str,
     prompt: String,
+    max_requests: Option<u32>,
 ) -> Result<Turn> {
-    submit_images(profile, session, id, prompt, Vec::new()).await
+    submit_images(profile, session, id, prompt, Vec::new(), max_requests).await
 }
 
 async fn submit_images(
@@ -67,6 +56,7 @@ async fn submit_images(
     id: &str,
     prompt: String,
     images: Vec<ImageData>,
+    max_requests: Option<u32>,
 ) -> Result<Turn> {
     let request = Request::Submit {
         route: Some(crate::provider::configured_route(&profile.dir)?),
@@ -74,6 +64,7 @@ async fn submit_images(
         id: id.into(),
         prompt,
         images,
+        max_requests,
     };
     let Reply::Turn { turn, .. } = rpc(profile, request, true)
         .await
@@ -111,16 +102,14 @@ async fn follow(
     tx: &mpsc::Sender<Result<Reply>>,
 ) -> Result<()> {
     let mut attempts = 0;
-    let mut details = interactive;
     loop {
         // A retry can only reattach. It must never create a replacement chat.
-        let opening = start.is_some();
         let mut conn = if let Some(init) = start.take() {
             transport::open(&profile, &Request::Start(init), true)
                 .await?
                 .context("server unavailable")?
         } else {
-            connect(&profile, &session, cursor, details).await?
+            connect(&profile, &session, cursor, interactive).await?
         };
         let mut ready = false;
         loop {
@@ -138,24 +127,12 @@ async fn follow(
                         return Err(error);
                     }
                     attempts += 1;
-                    details = interactive;
                     sleep(Duration::from_millis(100 * attempts)).await;
                     break;
                 }
             };
             match &frame {
                 Reply::Agents { .. } if interactive => (),
-                Reply::Error { message } if opening && message == "invalid xh message" => {
-                    bail!(RESTART_SERVER)
-                }
-                // A service from before the upgrade rejects the interactive field.
-                // Retry only this read-only subscription, never a submission.
-                Reply::Error { message }
-                    if !ready && details && message == "invalid xh message" =>
-                {
-                    details = false;
-                    break;
-                }
                 Reply::Error { message } => bail!("{message}"),
                 Reply::Closing => return Ok(()),
                 Reply::Snapshot { session: snapshot } if snapshot.id == session => {
@@ -169,8 +146,15 @@ async fn follow(
                     cursor = Some(event.seq);
                 }
                 Reply::Ready {
-                    session: id, seq, ..
+                    session: id,
+                    seq,
+                    protocol,
+                    ..
                 } if id == &session => {
+                    ensure!(
+                        !interactive || *protocol == Some(crate::protocol::SERVICE_PROTOCOL),
+                        crate::protocol::RESTART_SERVER
+                    );
                     ensure!(cursor == Some(*seq), "incomplete session history");
                     ready = true;
                     attempts = 0;
@@ -294,7 +278,9 @@ pub(crate) async fn attach(
                     Change::Tool { ref step, .. } if step.is_worker() => (),
                     Change::Tool { step, .. } => writeln!(out, "[{step}]")?,
                     Change::Delta { text, .. } => write!(out, "{}", safe_text(&text))?,
-                    Change::Finished { id, status, error } => {
+                    Change::Finished {
+                        id, status, error, ..
+                    } => {
                         let outcome = crate::protocol::format_outcome(status, error.as_deref());
                         writeln!(out, "\n[{id} {outcome}]")?;
                     }
@@ -325,14 +311,28 @@ fn subscribe(profile: &Profile, request: Request, launch: bool) -> mpsc::Receive
     let profile = profile.clone();
     tokio::spawn(async move {
         let follow = async {
-            let mut conn = transport::open(&profile, &request, launch)
-                .await?
-                .context("service unavailable")?;
+            // Observe is a read-only stream of complete snapshots. A dropped
+            // connection can be reopened without replaying any worker action.
+            let mut retries = 0;
             loop {
-                let reply = transport::read_reply(&mut conn).await?;
-                if tx.send(Ok(reply)).await.is_err() {
-                    return Ok::<(), anyhow::Error>(());
+                let stream = async {
+                    let mut conn = transport::open(&profile, &request, launch)
+                        .await?
+                        .context("service unavailable")?;
+                    loop {
+                        let reply = transport::read_reply(&mut conn).await?;
+                        let failed = matches!(reply, Reply::Error { .. });
+                        if tx.send(Ok(reply)).await.is_err() || failed {
+                            return Ok::<(), anyhow::Error>(());
+                        }
+                    }
                 }
+                .await;
+                if stream.is_ok() || !matches!(request, Request::Observe { .. }) || retries == 3 {
+                    return stream;
+                }
+                retries += 1;
+                sleep(Duration::from_millis(150 * retries)).await;
             }
         };
         tokio::select! {_ = tx.closed()=>(), result=follow=>if let Err(e)=result {let _=tx.send(Err(e)).await;}}
@@ -348,7 +348,7 @@ struct Pending {
 }
 
 pub(crate) enum Entry {
-    New(NewSession),
+    New(Box<NewSession>),
     Open(String),
     Browse,
 }
@@ -359,7 +359,7 @@ pub(crate) async fn interactive(profile: &Profile, entry: Entry) -> Result<()> {
         Entry::Open(id) => resume::Attached::open(profile, &id, None).await?,
         Entry::New(init) => {
             let id = init.session.clone();
-            resume::Attached::open(profile, &id, Some(init)).await?
+            resume::Attached::open(profile, &id, Some(*init)).await?
         }
         Entry::Browse => match resume::choose(profile, &mut terminal, None).await? {
             Selection::Open(next) => next,
@@ -397,16 +397,7 @@ pub(crate) async fn interactive(profile: &Profile, entry: Entry) -> Result<()> {
 struct Peer {
     connected: usize,
     steering: bool,
-    large_images: bool,
-}
-
-impl Peer {
-    fn accepts_images(&self, images: &[ImageData]) -> bool {
-        // Servers predating the larger frames close the socket before they
-        // can report the previous aggregate limit. Keep small pastes working.
-        const LEGACY_TOTAL: usize = 1024 * 1024;
-        self.large_images || images.iter().map(ImageData::byte_len).sum::<usize>() <= LEGACY_TOTAL
-    }
+    provider: Option<String>,
 }
 
 async fn conversation(
@@ -430,6 +421,7 @@ async fn conversation(
     let mut frames = Vec::new();
     let mut focus = None;
     let mut preview = None;
+    let mut preview_error = String::new();
     loop {
         // Previously disabled sessions may first acquire tools through /mode.
         if let Some(ws) = terminal.workspace()
@@ -442,6 +434,7 @@ async fn conversation(
             });
         }
         if terminal.focus() != focus {
+            preview_error.clear();
             focus = terminal.focus();
             preview = focus.clone().map(|name| {
                 subscribe(
@@ -454,7 +447,15 @@ async fn conversation(
                 )
             });
         }
-        terminal.draw(state, peer.connected, &notice)?;
+        terminal.draw(
+            state,
+            peer.connected,
+            if notice.is_empty() {
+                &preview_error
+            } else {
+                &notice
+            },
+        )?;
         let action = tokio::select! {
             count = rx.recv_many(&mut frames, 32) => {
                 if count == 0 { break; }
@@ -469,22 +470,43 @@ async fn conversation(
                 continue;
             }
             item=async{preview.as_mut().unwrap().recv().await},if preview.is_some()=>{
-                match item{
+                match item {
                     Some(Ok(Reply::Preview{snapshot,rows}))=>terminal.preview(snapshot,rows),
-                    _=>{preview=None;notice="Agent view disconnected".into();}
+                    error=>{
+                        preview = None;
+                        preview_error = match error {
+                            Some(Ok(Reply::Error { message })) => format!("Agent view unavailable · {message}"),
+                            Some(Err(error)) => format!("Agent view disconnected · {error}"),
+                            _ => "Agent view disconnected".into(),
+                        };
+                    }
                 }
                 continue;
             }
-            action = terminal.next_action(state) => action?,
+            action = terminal.next_action(state, &mut notice) => action?,
         };
         let live = peer.steering && matches!(action, Action::Submit(_));
         match action {
             Action::Detach => break,
             Action::Redraw => (),
-            Action::New => match resume::Attached::fresh(profile, terminal, state).await {
-                Ok(next) => return Ok(Some(next)),
-                Err(error) => notice = format!("{error:#}"),
-            },
+            Action::New | Action::Provider(_) => {
+                let selected = match &action {
+                    Action::Provider(name) => Some(name.as_str()),
+                    _ => None,
+                };
+                match resume::Attached::fresh(
+                    profile,
+                    terminal,
+                    state,
+                    peer.provider.as_deref(),
+                    selected,
+                )
+                .await
+                {
+                    Ok(next) => return Ok(Some(next)),
+                    Err(error) => notice = format!("{error:#}"),
+                }
+            }
             Action::Resume => match resume::choose(profile, terminal, Some(&session)).await {
                 Ok(Selection::Open(next)) => return Ok(Some(next)),
                 Ok(Selection::Exit) => break,
@@ -559,7 +581,7 @@ async fn conversation(
                         route: crate::provider::configured_route(&profile.dir)?,
                         mode,
                     };
-                    let Reply::ToolsSet { workspace } = tools_rpc(profile, request).await? else {
+                    let Reply::ToolsSet { workspace } = rpc(profile, request, true).await? else {
                         bail!("Unexpected tool mode response")
                     };
                     Ok::<_, anyhow::Error>(workspace)
@@ -645,7 +667,7 @@ async fn conversation(
                     }
                     .await
                 } else {
-                    submit_images(profile, &session, &id, prompt.clone(), Vec::new())
+                    submit_images(profile, &session, &id, prompt.clone(), Vec::new(), None)
                         .await
                         .map(|_| ())
                 };
@@ -705,22 +727,41 @@ async fn conversation(
                 }
             }
             Action::SubmitWithImages { prompt, images } => {
-                if !peer.accepts_images(&images) {
-                    terminal.restore_draft(prompt, images);
-                    notice = RESTART_SERVER.into();
-                    continue;
-                }
                 let id = pending
                     .take()
                     .filter(|previous| previous.prompt == prompt && previous.images == images)
                     .map_or_else(new_id, |previous| previous.id);
-                match submit_images(profile, &session, &id, prompt.clone(), images.clone()).await {
+                match submit_images(profile, &session, &id, prompt.clone(), images.clone(), None)
+                    .await
+                {
                     Ok(_) => notice.clear(),
                     Err(error) => {
                         terminal.restore_draft(prompt.clone(), images.clone());
                         *pending = Some(Pending { id, prompt, images });
                         notice = error.root_cause().to_string();
                     }
+                }
+            }
+            Action::Stats => {
+                let result = async {
+                    let turn = state.running().context("No running turn")?;
+                    let request = Request::Get {
+                        session: session.clone(),
+                        id: turn.id.clone(),
+                    };
+                    let Reply::Turn { turn, .. } = rpc(profile, request, true).await? else {
+                        bail!("Unexpected statistics response")
+                    };
+                    let stats = turn.stats.context("Running turn statistics unavailable")?;
+                    Ok::<_, anyhow::Error>(crate::ui::stats_summary(&stats))
+                }
+                .await;
+                match result {
+                    Ok(summary) => {
+                        terminal.show_stats(&summary);
+                        notice.clear();
+                    }
+                    Err(error) => notice = error.to_string(),
                 }
             }
             Action::Cancel => {
@@ -783,9 +824,10 @@ fn apply_frame(
             }
         }
         Reply::Ready {
+            provider,
+            providers,
             connected: count,
             steering,
-            large_images,
             model,
             models,
             effort,
@@ -798,8 +840,9 @@ fn apply_frame(
             *peer = Peer {
                 connected: count,
                 steering,
-                large_images,
+                provider: provider.clone(),
             };
+            terminal.set_providers(providers, provider);
             terminal.compaction(compaction);
             terminal.set_session(model, effort, models, workspace, directory, views);
         }
@@ -815,15 +858,62 @@ fn apply_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{io::BufReader, net::UnixListener};
 
-    #[test]
-    fn an_older_service_cannot_receive_large_attachment_frames() {
-        let mut peer = Peer::default();
-        let image = ImageData::from_parts("image/png".into(), &vec![0; 512 * 1024]);
-        let images = vec![image; 3];
-        assert!(peer.accepts_images(&images[..2]));
-        assert!(!peer.accepts_images(&images));
-        peer.large_images = true;
-        assert!(peer.accepts_images(&images));
+    #[tokio::test]
+    async fn worker_preview_reconnects_and_keeps_explicit_errors() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let profile = Profile {
+            dir: tmp.path().join("private"),
+        };
+        profile.prepare(true)?;
+        let listener = UnixListener::bind(profile.socket())?;
+        let mut rx = subscribe(
+            &profile,
+            Request::Observe {
+                session: "s".into(),
+                name: "worker".into(),
+            },
+            false,
+        );
+        let check = async {
+            for seq in [1, 2] {
+                let mut io = BufReader::new(listener.accept().await?.0);
+                let request = transport::read_request(&mut io).await?;
+                assert!(
+                    matches!(request, Request::Observe { session, name } if session == "s" && name == "worker")
+                );
+                let fresh = Reply::Preview {
+                    snapshot: Snapshot {
+                        id: "w".into(),
+                        title: String::new(),
+                        turns: Vec::new(),
+                        seq,
+                        choice: None,
+                    },
+                    rows: vec![],
+                };
+                transport::send_reply(io.get_mut(), &fresh).await?;
+                assert!(
+                    matches!(rx.recv().await, Some(Ok(Reply::Preview { snapshot, .. })) if snapshot.seq == seq)
+                );
+                if seq == 2 {
+                    transport::send_reply(
+                        io.get_mut(),
+                        &Reply::Error {
+                            message: "agent is not open".into(),
+                        },
+                    )
+                    .await?;
+                }
+            }
+            assert!(
+                matches!(rx.recv().await, Some(Ok(Reply::Error { message })) if message == "agent is not open")
+            );
+            assert!(rx.recv().await.is_none());
+            Ok::<(), anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), check).await??;
+        Ok(())
     }
 }

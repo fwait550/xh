@@ -1,6 +1,9 @@
 //! One MCP client per configured server and turn. Requests are serialized;
 //! dropping a turn closes the connection and owns the stdio process group.
-use super::process::{self, Group};
+use super::{
+    Tool,
+    process::{self, Group},
+};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Url, header::HeaderValue};
 use serde::Deserialize;
@@ -59,7 +62,7 @@ impl Transport {
                     !command.is_empty() && !command.contains('\0'),
                     "invalid MCP command"
                 );
-                let mut cmd = process::command(command, root);
+                let mut cmd = process::mcp_command(command, root);
                 cmd.args(args)
                     .envs(env)
                     .stdin(Stdio::piped())
@@ -299,7 +302,7 @@ impl Pool {
     pub async fn connect(
         servers: &Servers,
         root: &Path,
-        definitions: &mut Vec<Value>,
+        definitions: &mut Vec<Tool>,
         allowed: impl Fn(&str) -> bool,
     ) -> Result<Self> {
         ensure!(servers.len() <= 16, "too many MCP servers");
@@ -344,9 +347,13 @@ impl Pool {
                 );
                 let schema = item["inputSchema"].take();
                 ensure!(schema.is_object(), "invalid MCP input schema");
-                let description = item["description"].as_str().unwrap_or(&raw);
-                definitions.push(json!({"type":"function","function":{"name":name,"parameters":schema,"description":description}}));
-                pool.names.insert(name, (pool.clients.len(), raw));
+                let description = item["description"].as_str().unwrap_or(&raw).to_owned();
+                pool.names.insert(name.clone(), (pool.clients.len(), raw));
+                definitions.push(Tool {
+                    name,
+                    description,
+                    parameters: schema,
+                });
             }
             pool.clients.push(client);
         }

@@ -14,7 +14,17 @@ pub(super) struct Attached {
     pub initial: Vec<Reply>,
 }
 impl Attached {
-    pub async fn fresh(profile: &Profile, terminal: &Terminal, current: &Snapshot) -> Result<Self> {
+    pub async fn fresh(
+        profile: &Profile,
+        terminal: &Terminal,
+        current: &Snapshot,
+        active: Option<&str>,
+        selected: Option<&str>,
+    ) -> Result<Self> {
+        let route = match selected.or(active) {
+            Some(name) => Some(crate::provider::named_route(&profile.dir, name)?),
+            None => crate::provider::session_settings(&profile.dir)?.0,
+        };
         // Carry the exact workspace identity, including permissions, across /resume.
         // Directory metadata alone never enables tools.
         let workspace = terminal.workspace().cloned();
@@ -29,10 +39,14 @@ impl Attached {
         let start = NewSession {
             session: session.clone(),
             title: crate::protocol::DEFAULT_TITLE.into(),
-            route: crate::provider::session_settings(&profile.dir)?.0,
+            route,
             workspace,
             directory,
-            choice: current.choice.clone(),
+            choice: if selected.is_some() || active.is_none() {
+                None
+            } else {
+                current.choice.clone()
+            },
         };
         Self::open(profile, &session, Some(start)).await
     }
@@ -72,30 +86,21 @@ pub(super) async fn choose(
     current: Option<&str>,
 ) -> Result<Selection> {
     let mut updates = subscribe(profile, Request::Browse, true);
-    let mut rows = updates.recv().await.context("session browser closed")??;
+    let rows = updates.recv().await.context("session browser closed")??;
     // A new session has a project but no entry in history yet.
-    let mut cwd = terminal
+    let cwd = terminal
         .workspace()
         .map(|ws| ws.root.clone())
         .or_else(|| terminal.directory().map(ToOwned::to_owned))
         .or_else(|| std::env::current_dir().ok());
-    let legacy = matches!(&rows,Reply::Error{message} if message=="invalid xh message");
-    if legacy {
-        rows = rpc(profile, Request::List, true).await?;
-        cwd = None;
-    }
     let Reply::Sessions { sessions } = rows else {
         return Err(browser_error(rows));
     };
     let mut picker = Picker::new(sessions, current, cwd);
-    if legacy {
-        picker.notice =
-            "Older service · restart xh for folder filtering, live updates and deletion".into();
-    }
     loop {
         terminal.draw_picker(&picker)?;
         let pick = tokio::select! {
-            update=updates.recv(),if !legacy=>{
+            update=updates.recv()=>{
                 match update.context("session browser closed")?? {
                     Reply::Sessions{sessions}=>picker.refresh(sessions),
                     other=>return Err(browser_error(other)),
@@ -113,9 +118,6 @@ pub(super) async fn choose(
                 Ok(next) => return Ok(Selection::Open(next)),
                 Err(e) => picker.notice = e.to_string(),
             },
-            Pick::Delete(_, _) if legacy => {
-                picker.notice = "Restart the older service to enable deletion".into()
-            }
             Pick::Delete(session, seq) => {
                 let result = rpc(
                     profile,

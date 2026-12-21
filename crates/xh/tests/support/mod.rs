@@ -1,4 +1,4 @@
-//! Scripted Chat Completions endpoint for tests that run the real session worker.
+//! Scripted openai-completion endpoint for tests that run the real session worker.
 use serde_json::json;
 use std::{
     fs,
@@ -70,10 +70,15 @@ impl Loopback {
     }
 
     pub fn configure(&self, dir: &Path) {
-        let settings = json!({"provider": {
-            "base_url": format!("http://{}/v1",self.address), "model":"loopback-test"
-        }});
-        fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+        let models = json!({"providers":{"lab":{
+            "base_url": format!("http://{}/v1",self.address), "model_metadata":{"loopback-test":{}}
+        }}});
+        fs::write(dir.join("models.json"), models.to_string()).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"provider":"lab","model":"loopback-test"}"#,
+        )
+        .unwrap();
     }
 
     pub fn request_count(&self) -> usize {

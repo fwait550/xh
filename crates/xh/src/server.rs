@@ -1,10 +1,11 @@
 //! Exactly one service owns a profile. Only dispatch holds the registry lock,
 //! never a slow socket write or the execution of a turn.
 use crate::{
-    protocol::{AgentOp, Reply, Request},
+    protocol::{AgentOp, Reply, Request, ToolMode},
     provider::Provider,
     session::{Session, Subscription},
     store::{Store, roster::Roster},
+    tools::shell::{Environment, Shells},
     transport::{Profile, read_request, send_reply, verify_peer},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -109,9 +110,12 @@ impl Drop for Viewer {
 }
 
 struct Hub {
+    profile_dir: PathBuf,
     provider: Provider,
     store: Store,
     live: HashMap<String, Live>,
+    // Shell bindings outlive idle actors, but never the service process.
+    shells: Shells,
     closing: watch::Sender<bool>,
     last_active: Instant,
 }
@@ -123,10 +127,13 @@ impl Hub {
         provider: Provider,
     ) -> Result<Self> {
         let store = Store::open(profile.dir.join("sessions.sqlite3")).await?;
+        let (shell_path, sandbox) = crate::provider::shell_settings(&profile.dir)?;
         let mut hub = Self {
+            profile_dir: profile.dir.clone(),
             provider,
             store,
             live: HashMap::new(),
+            shells: Shells::new(shell_path, sandbox, profile.dir.clone()),
             closing,
             last_active: Instant::now(),
         };
@@ -142,8 +149,13 @@ impl Hub {
             .get(id)
             .is_none_or(|live| live.session.is_closed())
         {
-            let session =
-                Session::start(self.store.clone(), id.to_owned(), self.provider.clone()).await?;
+            let session = Session::start(
+                self.store.clone(),
+                id.to_owned(),
+                self.provider.clone(),
+                self.shells.clone(),
+            )
+            .await?;
             self.live.insert(
                 id.to_owned(),
                 Live {
@@ -172,6 +184,23 @@ impl Hub {
         Ok(())
     }
 
+    // Inspect ongoing work on demand without generating a durable event per request.
+    async fn with_live_stats(
+        &self,
+        session: &str,
+        turns: &mut [crate::protocol::Turn],
+    ) -> Result<()> {
+        if let Some(live) = self.live.get(session)
+            && let Some(turn) = turns
+                .iter_mut()
+                .find(|turn| turn.status == crate::protocol::Status::Running)
+            && !live.session.is_closed()
+        {
+            turn.stats = live.session.live_stats(turn.id.clone()).await?;
+        }
+        Ok(())
+    }
+
     async fn sessions(&self, preview: bool) -> Result<Reply> {
         let mut sessions = self.store.list(preview).await?;
         for summary in &mut sessions {
@@ -180,7 +209,32 @@ impl Hub {
         Ok(Reply::Sessions { sessions })
     }
 
-    async fn dispatch(&mut self, req: Request) -> Result<Response> {
+    // Only a full-mode creator, the client enabling full mode, or the first
+    // sender after restart supplies an environment. A viewer never replaces it.
+    async fn environment_root(&self, req: &Request) -> Result<Option<PathBuf>> {
+        let Some(session) = req.shell_session() else {
+            return Ok(None);
+        };
+        if self.shells.get(session).is_some() {
+            return Ok(None);
+        }
+        if let Request::Start(init) | Request::Create(init) = req {
+            return Ok(init.workspace.as_ref().map(|ws| ws.root.clone()));
+        }
+        let (_, workspace, directory) = self.store.binding(session).await?;
+        if matches!(req, Request::SetTools { .. }) {
+            return Ok(workspace.map(|ws| ws.root).or(directory));
+        }
+        Ok(workspace
+            .filter(|ws| ws.mode == ToolMode::Full)
+            .map(|ws| ws.root))
+    }
+
+    async fn dispatch(
+        &mut self,
+        req: Request,
+        env: Option<(PathBuf, Environment)>,
+    ) -> Result<Response> {
         ensure!(!*self.closing.borrow(), "server is shutting down");
         self.last_active = Instant::now();
         Ok(Response::Single(match req {
@@ -208,7 +262,21 @@ impl Hub {
             Request::Agents { session, action } => {
                 agent_reply(&self.session(&session).await?.session.roster, &action).await?
             }
+            Request::RefreshModels => {
+                let previous = self.provider.clone();
+                let dir = self.profile_dir.clone();
+                let provider =
+                    tokio::task::spawn_blocking(move || previous.refresh_models(&dir)).await??;
+                self.provider = provider.clone();
+                for live in self.live.values() {
+                    if !live.session.is_closed() {
+                        live.session.refresh_models(provider.clone()).await?;
+                    }
+                }
+                Reply::ModelsRefreshed
+            }
             Request::Status => Reply::Server {
+                protocol: Some(crate::protocol::SERVICE_PROTOCOL),
                 model: self.provider.route().map(|r| r.model.clone()),
                 running: true,
                 pid: Some(std::process::id()),
@@ -223,16 +291,18 @@ impl Hub {
                 self.closing.send_replace(true);
                 return Ok(Response::Stop);
             }
-            Request::Start(init) => {
+            Request::Start(mut init) => {
                 self.check_subscriber_capacity()?;
-                self.provider.check(init.route.as_ref())?;
-                if let Some(choice) = &init.choice {
-                    self.provider.validate_choice(choice)?;
+                let provider = self.provider.for_route(init.route.as_ref())?;
+                if let Some(choice) = &mut init.choice {
+                    *choice = provider.resolve_choice(choice)?;
                 }
                 let session = init.session.clone();
                 self.store.start(init).await?;
+                self.shells.bind(&session, env);
                 let result = self.watch(session.clone(), None, true).await;
                 if result.is_err() {
+                    self.shells.remove(&session);
                     self.store.discard_draft(session).await?;
                 }
                 return result;
@@ -241,6 +311,7 @@ impl Hub {
                 self.provider.check(init.route.as_ref())?;
                 let session = init.session.clone();
                 self.store.reserve(init).await?;
+                self.shells.bind(&session, env);
                 Reply::Created { session }
             }
             Request::List => self.sessions(false).await?,
@@ -259,6 +330,7 @@ impl Hub {
                     );
                 }
                 self.store.delete(session.clone(), seq).await?;
+                self.shells.remove(&session);
                 if let Some(live) = self.live.remove(&session) {
                     live.session.shutdown().await;
                 }
@@ -266,15 +338,18 @@ impl Hub {
                 Reply::Deleted { session }
             }
             Request::History { session, before } => {
-                let turns = self.store.history(&session, before.as_deref()).await?;
+                let mut turns = self.store.history(&session, before.as_deref()).await?;
+                self.with_live_stats(&session, &mut turns).await?;
                 Reply::History { session, turns }
             }
             Request::Get { session, id } => {
-                let turn = self
+                let mut turn = self
                     .store
                     .turn(&session, &id)
                     .await?
                     .context("unknown turn")?;
+                self.with_live_stats(&session, std::slice::from_mut(&mut turn))
+                    .await?;
                 Reply::Turn { session, turn }
             }
             Request::SetTools {
@@ -290,6 +365,7 @@ impl Hub {
                     .session
                     .set_tools(seq, mode)
                     .await?;
+                self.shells.bind(&session, env);
                 Reply::ToolsSet { workspace }
             }
             Request::Select {
@@ -298,11 +374,7 @@ impl Hub {
                 choice,
             } => {
                 self.provider.check(Some(&route))?;
-                self.session(&session)
-                    .await?
-                    .session
-                    .select(choice.clone())
-                    .await?;
+                let choice = self.session(&session).await?.session.select(choice).await?;
                 Reply::Selected { choice }
             }
             Request::Steer {
@@ -312,11 +384,9 @@ impl Hub {
                 route,
             } => {
                 self.provider.check(route.as_ref())?;
-                self.session(&session)
-                    .await?
-                    .session
-                    .steer(id.clone(), prompt)
-                    .await?;
+                let target = self.session(&session).await?.session.clone();
+                self.shells.bind(&session, env);
+                target.steer(id.clone(), prompt).await?;
                 Reply::Accepted { id }
             }
             Request::Submit {
@@ -324,14 +394,14 @@ impl Hub {
                 id,
                 prompt,
                 images,
+                max_requests,
                 route,
             } => {
                 self.provider.check(route.as_ref())?;
-                let turn = self
-                    .session(&session)
-                    .await?
-                    .session
-                    .submit_images(id, prompt, images)
+                let target = self.session(&session).await?.session.clone();
+                self.shells.bind(&session, env);
+                let turn = target
+                    .submit_images(id, prompt, images, max_requests)
                     .await?;
                 Reply::Turn { session, turn }
             }
@@ -415,6 +485,9 @@ impl Hub {
                 return;
             }
         };
+        if discarded {
+            self.shells.remove(&id);
+        }
         if (sweep || discarded)
             && let Some(live) = self.live.remove(&id)
         {
@@ -427,7 +500,14 @@ impl Hub {
         // from committed state, retaining the busy flag if recovery fails.
         for (id, live) in &mut self.live {
             if live.session.is_closed() && live.session.is_busy() {
-                match Session::start(self.store.clone(), id.clone(), self.provider.clone()).await {
+                match Session::start(
+                    self.store.clone(),
+                    id.clone(),
+                    self.provider.clone(),
+                    self.shells.clone(),
+                )
+                .await
+                {
                     Ok(session) => live.session = session,
                     Err(error) => eprintln!("cannot recover session {id}: {error}"),
                 }
@@ -508,22 +588,24 @@ impl Viewer {
             }
             let connected = *self.updates.borrow_and_update();
             // A saved choice is historical when the session has no usable provider.
-            let (model, effort) = if self.session.models.is_empty() {
+            let (model, effort) = if sub.models.is_empty() {
                 (None, None)
             } else if let Some(choice) = sub.choice {
                 (Some(choice.model), choice.effort)
             } else {
-                (self.session.model.clone(), self.session.effort.clone())
+                (self.session.model.clone(), sub.effort)
             };
             send_reply(
                 io.get_mut(),
                 &Reply::Ready {
+                    provider: self.session.provider_name.clone(),
+                    providers: self.session.providers.clone(),
                     views: true,
-                    large_images: true,
+                    protocol: Some(crate::protocol::SERVICE_PROTOCOL),
                     steering: true,
                     compaction: sub.compaction.clone(),
                     model,
-                    models: self.session.models.clone(),
+                    models: sub.models,
                     effort,
                     workspace: sub.workspace,
                     directory: sub.directory,
@@ -584,10 +666,20 @@ async fn serve_one(
         _ = closing.changed() => return Ok(None),
         request = read_request(&mut io) => request,
     };
-    let response = match request {
-        Ok(req) => hub.lock().await.dispatch(req).await,
-        Err(e) => Err(e),
-    };
+    let response = async {
+        let req = request?;
+        let mut state = hub.lock().await;
+        let env = if let Some(root) = state.environment_root(&req).await? {
+            drop(state);
+            let env = crate::transport::request_environment(&mut io).await?;
+            state = hub.lock().await;
+            Some((root, env))
+        } else {
+            None
+        };
+        state.dispatch(req, env).await
+    }
+    .await;
     match response {
         Ok(Response::Browse(mut changes)) => {
             let mut probe = [0; 1];

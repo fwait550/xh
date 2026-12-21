@@ -48,8 +48,11 @@ fn split_number(line: &str) -> Option<(&str, &str)> {
 fn marker(line: &str) -> bool {
     matches!(
         line,
-        "[line truncated]" | "[more lines available]" | "[directory truncated]"
-    )
+        "[more lines available]" | "[directory truncated]" | "[CRLF]" | "[empty file]"
+    ) || line.starts_with("[mixed line endings,")
+        || line.starts_with("edit_range: ")
+        || line.starts_with("[past end of file,")
+        || line.starts_with("[line truncated")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

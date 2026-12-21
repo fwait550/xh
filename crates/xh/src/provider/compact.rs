@@ -1,7 +1,7 @@
 //! Dedicated summarization requests. They use the session's current model and
 //! reasoning level, never pass tools, never write to the transcript, and roll
 //! a summary through bounded transcript parts when history exceeds 128 KiB.
-use super::{Remote, chat::Destination};
+use super::{Remote, message::Message, transport::Destination};
 use crate::compaction::{MAX_SUMMARY_BYTES, chunk_messages, trim_summary};
 use std::sync::Arc;
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -81,19 +81,14 @@ async fn summarize_chunks(
 }
 
 impl Remote {
-    async fn summarize(&self, messages: &[serde_json::Value]) -> Result<String, String> {
+    async fn summarize(&self, messages: &[Message]) -> Result<String, String> {
         let mut budget = RESPONSE_LIMIT.max(MAX_SUMMARY_BYTES);
         let completion = self
-            .request(messages, &[], Destination::Silent, &mut budget)
+            .request(messages, &[], Destination::Silent, &mut budget, None)
             .await?;
         if !completion.calls.is_empty() {
             return Err("Compaction request returned tool calls".into());
         }
-        let content = completion
-            .assistant
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        trim_summary(content)
+        trim_summary(completion.assistant.text())
     }
 }

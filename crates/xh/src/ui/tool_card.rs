@@ -1,6 +1,6 @@
 //! Compact live summaries. A missing detail never authorizes another file read.
 use super::{Line, Tone, sanitize_inline, truncate_line, wrap_plain};
-use crate::detail::{Detail, Preview};
+use crate::detail::{Detail, EditDiff, Preview};
 use crate::protocol::ToolStatus;
 use crate::protocol::safe_text;
 use serde_json::Value;
@@ -13,62 +13,59 @@ pub(super) struct ToolDetails<'a> {
 }
 
 impl ToolDetails<'_> {
-    pub fn category<'a>(&self, tool: &'a str) -> &'a str {
+    pub fn category(tool: &str) -> &str {
         match tool {
-            "delegate" => "agent",
-            "read" if self.is_skill() => "skill",
-            "read" => "read",
+            "subagent" => "agent",
+            "grep" | "glob" => "search",
             _ if tool.starts_with("mcp__") => "mcp",
             _ => tool,
         }
     }
 
-    fn is_skill(&self) -> bool {
-        let args = self
-            .input
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .unwrap_or_default();
-        args["skill"].is_string()
-            || matches!(
-                self.result.and_then(|d| d.preview.as_ref()),
-                Some(Preview::Skill { .. })
-            )
-    }
-
     // Return the byte boundary between the tool name and its arguments as well
     // as the text, so styling never has to parse the visible label again.
     pub fn heading(&self, tool: &str, status: ToolStatus, width: usize) -> (String, usize) {
-        let args = self
-            .input
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .unwrap_or_default();
+        let input = self.input.unwrap_or_default();
         let meta = self.result.and_then(|d| d.preview.as_ref());
-        let (name, target) = match tool {
-            "delegate" => {
-                let agent = &args["agent"];
-                let name = agent["name"].as_str().unwrap_or_default();
-                let action = agent["action"].as_str().unwrap_or_default();
-                (
-                    "agent",
-                    [name, action]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                )
+        // A large write is truncated in the call preview. Prefer executor
+        // metadata for paths instead of parsing its body while rendering.
+        let args = || {
+            if input.len() > 64 * 1024 && matches!(tool, "write" | "edit") {
+                return Value::Null;
             }
-            "read" if args["skill"].is_string() || matches!(meta, Some(Preview::Skill { .. })) => (
+            serde_json::from_str::<Value>(input).unwrap_or_default()
+        };
+        let (name, target) = match tool {
+            "subagent" => {
+                let args = args();
+                let mut agent = args["name"].as_str().unwrap_or_default().to_owned();
+                let action = args["action"].as_str().unwrap_or_default();
+                if agent.is_empty() && action == "close" {
+                    agent = args["agents"]
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                }
+                ("agent", agent_target(&agent, action))
+            }
+            "skill" => (
                 "skill",
-                args["skill"].as_str().unwrap_or_default().to_owned(),
+                args()["name"].as_str().unwrap_or_default().to_owned(),
             ),
-            "read" | "edit" | "write" => {
+            "read" => {
+                let args = args();
                 let path = match meta {
-                    Some(Preview::Write { path, .. }) => path.as_str(),
-                    _ => args["path"].as_str().unwrap_or_default(),
+                    Some(Preview::Write { path, .. }) => path.clone(),
+                    _ => args["path"].as_str().unwrap_or_default().to_owned(),
                 };
-                let mut target = path.to_owned();
+                let mut target = path.clone();
                 if matches!(meta, Some(Preview::Directory))
-                    && !matches!(path, "." | "")
+                    && !matches!(path.as_str(), "." | "")
                     && !path.ends_with('/')
                 {
                     target.push('/');
@@ -77,20 +74,95 @@ impl ToolDetails<'_> {
                     && tool == "read"
                     && !matches!(meta, Some(Preview::Image { .. }))
                 {
-                    match (args["start_line"].as_u64(), args["end_line"].as_u64()) {
-                        (from, Some(to)) => {
+                    match (
+                        args["start_line"].as_u64(),
+                        args["end_line"].as_u64(),
+                        args["start_column"].as_u64(),
+                    ) {
+                        (Some(from), _, Some(column)) => {
+                            target.push_str(&format!(":{from}:{column}"))
+                        }
+                        (from, Some(to), _) => {
                             target.push_str(&format!(":{}-{to}", from.unwrap_or(1)))
                         }
-                        (Some(from), None) => target.push_str(&format!(":{from}-")),
+                        (Some(from), None, _) => target.push_str(&format!(":{from}-")),
                         _ => (),
                     }
                 }
                 (tool, target)
             }
+            "write" => {
+                let path = match meta {
+                    Some(Preview::Write { path, .. }) => path.clone(),
+                    _ => args()["path"].as_str().unwrap_or_default().to_owned(),
+                };
+                (tool, path)
+            }
+            "edit" => {
+                let target = match meta {
+                    Some(Preview::Write { path, .. }) => path.clone(),
+                    Some(Preview::Batch { files }) => batch_target(files),
+                    _ => {
+                        let args = args();
+                        let path = args["path"].as_str().unwrap_or_default().to_owned();
+                        if !path.is_empty() {
+                            path
+                        } else {
+                            let files = args["files"].as_array();
+                            let count = files.map_or(0, Vec::len);
+                            let first =
+                                files.and_then(|list| list.iter().find_map(|f| f["path"].as_str()));
+                            match (count, first) {
+                                (0, _) => String::new(),
+                                (1, Some(path)) => path.to_owned(),
+                                (n, _) => format!("{n} {}", if n == 1 { "file" } else { "files" }),
+                            }
+                        }
+                    }
+                };
+                (tool, target)
+            }
+            "stat" | "delete" => (tool, args()["path"].as_str().unwrap_or_default().to_owned()),
+            "move" => {
+                let args = args();
+                let from = args["path"].as_str().unwrap_or_default();
+                let to = args["destination"].as_str().unwrap_or_default();
+                let target = match (from.is_empty(), to.is_empty()) {
+                    (false, false) => format!("{from} → {to}"),
+                    (false, true) => from.to_owned(),
+                    (true, false) => to.to_owned(),
+                    (true, true) => String::new(),
+                };
+                (tool, target)
+            }
             "shell" => (
                 tool,
-                args["command"].as_str().unwrap_or_default().to_owned(),
+                args()["command"].as_str().unwrap_or_default().to_owned(),
             ),
+            "grep" | "glob" => {
+                let args = args();
+                let mut target = args["pattern"].as_str().unwrap_or_default().to_owned();
+                let path = args["path"].as_str().unwrap_or_default();
+                if !path.is_empty() && path != "." {
+                    target.push_str(" · ");
+                    target.push_str(path);
+                }
+                if tool == "grep" {
+                    let include = args["include"].as_str().unwrap_or_default();
+                    if !include.is_empty() {
+                        target.push_str(" · ");
+                        target.push_str(include);
+                    }
+                }
+                if let Some(mode) = args["mode"].as_str()
+                    && !mode.is_empty()
+                    && !matches!(mode, "content" | "matches")
+                {
+                    target.push_str(" · ");
+                    target.push_str(mode);
+                }
+                (tool, target)
+            }
             _ => match tool.strip_prefix("mcp__") {
                 Some(id) => ("mcp", id.replacen("__", "/", 1)),
                 None => (tool, String::new()),
@@ -131,32 +203,11 @@ impl ToolDetails<'_> {
             diff: Some(diff), ..
         }) = &result.preview
         {
-            let plus = if diff.added == 0 {
-                String::new()
-            } else {
-                format!("+{}", diff.added)
-            };
-            let minus = if diff.removed == 0 {
-                String::new()
-            } else {
-                format!("-{}", diff.removed)
-            };
-            if plus.is_empty() && minus.is_empty() {
-                title.push(
-                    Tone::Muted,
-                    &format!("  {}", truncate_line("No changes", width)),
-                );
-            } else if plus.len() + minus.len() < width {
-                if !plus.is_empty() {
-                    title.push(Tone::Success, &format!("  {plus}"));
-                }
-                if !minus.is_empty() {
-                    title.push(
-                        Tone::Error,
-                        &format!("{}{minus}", if plus.is_empty() { "  " } else { " " }),
-                    );
-                }
-            }
+            append_change_counts(title, diff.added, diff.removed, width);
+            return;
+        }
+        if let Some(Preview::Batch { files }) = &result.preview {
+            append_batch_summary(title, files, width);
             return;
         }
         let text = result.text.trim_end_matches('\n');
@@ -228,11 +279,16 @@ impl ToolDetails<'_> {
                 format!("{}{dimensions} · {bytes} bytes", sanitize_inline(mime))
             }
             Some(Preview::Skill { description }) => sanitize_inline(description),
-            _ if name == "read" && !self.is_skill() => {
+            _ if name == "stat" => stat_summary(text),
+            _ if name == "read" && text == "[empty file]" => "Empty file".into(),
+            _ if name == "read" && text.starts_with("[past end of file,") => {
+                "Past end of file".into()
+            }
+            _ if name == "read" => {
                 let count = text.lines().filter(|line| line.contains('\t')).count();
-                let more = if text.ends_with("[more lines available]")
-                    || text.ends_with("[line truncated]")
-                {
+                let more = if text.lines().any(|line| {
+                    line == "[more lines available]" || line.starts_with("[line truncated")
+                }) {
                     "+"
                 } else {
                     ""
@@ -248,6 +304,29 @@ impl ToolDetails<'_> {
                 tail.into_iter()
                     .next_back()
                     .unwrap_or_else(|| "exit 0".into())
+            }
+            Some(Preview::Search {
+                files,
+                lines,
+                truncated,
+            }) => {
+                let mut summary = if *files == 0 {
+                    "No matches".to_owned()
+                } else {
+                    let count = format!("{files} {}", if *files == 1 { "file" } else { "files" });
+                    if name == "grep" {
+                        format!(
+                            "{lines} {} in {count}",
+                            if *lines == 1 { "line" } else { "lines" }
+                        )
+                    } else {
+                        count
+                    }
+                };
+                if *truncated {
+                    summary.push('…');
+                }
+                summary
             }
             _ => String::new(),
         };
@@ -274,34 +353,51 @@ impl ToolDetails<'_> {
         mut push: impl FnMut(Line),
     ) {
         let meta = self.result.and_then(|r| r.preview.as_ref());
+        if let Some(Preview::Batch { files }) = meta {
+            for (index, file) in files.iter().enumerate() {
+                let Preview::Write {
+                    path,
+                    created,
+                    lines,
+                    bytes,
+                    diff,
+                } = file
+                else {
+                    continue;
+                };
+                if index > 0 {
+                    push(Line::new(Tone::ToolResult, truncate_line("…", width)));
+                }
+                let stats = match diff {
+                    Some(diff) if diff.added == 0 && diff.removed == 0 => "No changes".to_owned(),
+                    Some(diff) => change_counts(diff.added, diff.removed),
+                    None => format!(
+                        "{} · {lines} {} · {bytes} bytes",
+                        if *created { "Created" } else { "Updated" },
+                        if *lines == 1 { "line" } else { "lines" }
+                    ),
+                };
+                let header = format!("{}  {stats}", sanitize_inline(path));
+                push(Line::new(Tone::ToolResult, truncate_line(&header, width)));
+                if let Some(diff) = diff {
+                    render_diff(diff, width, &mut push);
+                }
+            }
+            if let Some(result) = self.result
+                && files.is_empty()
+            {
+                push(Line::new(
+                    Tone::ToolResult,
+                    truncate_line(&result.text, width),
+                ));
+            }
+            return;
+        }
         if let Some(Preview::Write {
             diff: Some(diff), ..
         }) = meta
         {
-            for (i, hunk) in diff.hunks.iter().enumerate() {
-                if i > 0 {
-                    push(Line::new(Tone::ToolResult, truncate_line("…", width)));
-                }
-                for line in &hunk.lines {
-                    use crate::detail::EditLineKind::*;
-                    let (sign, tone) = match line.kind {
-                        Added => ("+", Tone::ToolAdded),
-                        Removed => ("-", Tone::ToolRemoved),
-                        Context => (" ", Tone::ToolCode),
-                    };
-                    let no = line.new_line.or(line.old_line).unwrap_or_default();
-                    let text = format!("{sign} {no:>3}  {}", safe_text(&line.text));
-                    for row in wrap_plain(&text, width) {
-                        push(Line::new(tone, row));
-                    }
-                }
-            }
-            if diff.truncated {
-                push(Line::new(
-                    Tone::ToolResult,
-                    truncate_line("… Diff preview truncated", width),
-                ));
-            }
+            render_diff(diff, width, &mut push);
             if let Some(result) = self.result
                 && diff.hunks.is_empty()
             {
@@ -341,10 +437,10 @@ impl ToolDetails<'_> {
             return;
         }
         lines("Result", Tone::ToolResult);
-        if name == "read" && status == ToolStatus::Done && meta.is_none() && !self.is_skill() {
+        if name == "read" && status == ToolStatus::Done && meta.is_none() {
             let args = self
                 .input
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|input| serde_json::from_str::<Value>(input).ok())
                 .unwrap_or_default();
             let path = args["path"].as_str().unwrap_or_default();
             for source in super::highlight::source_lines(path, &result.text, width) {
@@ -375,6 +471,226 @@ impl ToolDetails<'_> {
             );
         }
     }
+}
+
+fn agent_target(name: &str, action: &str) -> String {
+    [name, action]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn batch_target(files: &[Preview]) -> String {
+    let paths: Vec<&str> = files
+        .iter()
+        .filter_map(|file| match file {
+            Preview::Write { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    match paths.as_slice() {
+        [] if files.is_empty() => String::new(),
+        [path] => (*path).to_owned(),
+        _ => {
+            let count = files.len();
+            format!("{count} {}", if count == 1 { "file" } else { "files" })
+        }
+    }
+}
+
+fn change_counts(added: usize, removed: usize) -> String {
+    let plus = if added == 0 {
+        String::new()
+    } else {
+        format!("+{added}")
+    };
+    let minus = if removed == 0 {
+        String::new()
+    } else {
+        format!("-{removed}")
+    };
+    [plus, minus]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn append_change_counts(title: &mut Line, added: usize, removed: usize, width: usize) {
+    let stats = change_counts(added, removed);
+    if stats.is_empty() {
+        title.push(
+            Tone::Muted,
+            &format!("  {}", truncate_line("No changes", width)),
+        );
+    } else if stats.len() < width {
+        if added > 0 {
+            title.push(Tone::Success, &format!("  +{added}"));
+        }
+        if removed > 0 {
+            title.push(
+                Tone::Error,
+                &format!("{}-{removed}", if added > 0 { " " } else { "  " }),
+            );
+        }
+    }
+}
+
+fn append_batch_summary(title: &mut Line, files: &[Preview], width: usize) {
+    if let [
+        Preview::Write {
+            created,
+            lines,
+            bytes,
+            diff,
+            ..
+        },
+    ] = files
+    {
+        if let Some(diff) = diff {
+            append_change_counts(title, diff.added, diff.removed, width);
+        } else {
+            let summary = format!(
+                "{} · {lines} {} · {bytes} bytes",
+                if *created { "Created" } else { "Updated" },
+                if *lines == 1 { "line" } else { "lines" }
+            );
+            title.push(
+                Tone::Muted,
+                &format!("  {}", truncate_line(&summary, width)),
+            );
+        }
+        return;
+    }
+    if files.is_empty() {
+        title.push(
+            Tone::Muted,
+            &format!("  {}", truncate_line("No files", width)),
+        );
+        return;
+    }
+    let (mut lines, mut bytes, mut added, mut removed) = (0, 0, 0, 0);
+    let mut any_diff = false;
+    for file in files {
+        let Preview::Write {
+            lines: file_lines,
+            bytes: file_bytes,
+            diff,
+            ..
+        } = file
+        else {
+            continue;
+        };
+        lines += file_lines;
+        bytes += file_bytes;
+        if let Some(diff) = diff {
+            any_diff = true;
+            added += diff.added;
+            removed += diff.removed;
+        }
+    }
+    let label = format!("{} files", files.len());
+    if any_diff {
+        let stats = change_counts(added, removed);
+        if stats.is_empty() {
+            let summary = format!("{label} · No changes");
+            title.push(
+                Tone::Muted,
+                &format!("  {}", truncate_line(&summary, width)),
+            );
+        } else if label.width() + 3 + stats.width() < width {
+            title.push(Tone::Muted, &format!("  {label} · "));
+            if added > 0 {
+                title.push(Tone::Success, &format!("+{added}"));
+            }
+            if removed > 0 {
+                title.push(
+                    Tone::Error,
+                    &format!("{}-{removed}", if added > 0 { " " } else { "" }),
+                );
+            }
+        } else {
+            let summary = format!("{label} · {stats}");
+            title.push(
+                Tone::Muted,
+                &format!("  {}", truncate_line(&summary, width)),
+            );
+        }
+    } else {
+        let summary = format!(
+            "{label} · {lines} {} · {bytes} bytes",
+            if lines == 1 { "line" } else { "lines" }
+        );
+        title.push(
+            Tone::Muted,
+            &format!("  {}", truncate_line(&summary, width)),
+        );
+    }
+}
+
+fn render_diff(diff: &EditDiff, width: usize, push: &mut impl FnMut(Line)) {
+    for (i, hunk) in diff.hunks.iter().enumerate() {
+        if i > 0 {
+            push(Line::new(Tone::ToolResult, truncate_line("…", width)));
+        }
+        for line in &hunk.lines {
+            use crate::detail::EditLineKind::*;
+            let (sign, tone) = match line.kind {
+                Added => ("+", Tone::ToolAdded),
+                Removed => ("-", Tone::ToolRemoved),
+                Context => (" ", Tone::ToolCode),
+            };
+            let no = line.new_line.or(line.old_line).unwrap_or_default();
+            let text = format!("{sign} {no:>3}  {}", safe_text(&line.text));
+            for row in wrap_plain(&text, width) {
+                push(Line::new(tone, row));
+            }
+        }
+    }
+    if diff.truncated {
+        push(Line::new(
+            Tone::ToolResult,
+            truncate_line("… Diff preview truncated", width),
+        ));
+    }
+}
+
+fn stat_summary(text: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if let Some(kind) = value["kind"].as_str() {
+        parts.push(kind.to_owned());
+    }
+    if let Some(bytes) = value["bytes"].as_u64() {
+        parts.push(format!(
+            "{bytes} {}",
+            if bytes == 1 { "byte" } else { "bytes" }
+        ));
+    }
+    if let Some(mode) = value["mode"].as_str() {
+        parts.push(format!("mode {mode}"));
+    }
+    if let Some(lines) = value["lines"].as_u64() {
+        parts.push(format!(
+            "{lines} {}",
+            if lines == 1 { "line" } else { "lines" }
+        ));
+    }
+    if value["binary"].as_bool() == Some(true) {
+        parts.push("binary".into());
+    }
+    if value["truncated"].as_bool() == Some(true) {
+        parts.push("sample".into());
+    }
+    if let Some(endings) = value["line_endings"].as_str()
+        && matches!(endings, "crlf" | "mixed")
+    {
+        parts.push(endings.to_owned());
+    }
+    parts.join(" · ")
 }
 
 // Keep the exit status on failure and the tail of command output. Preserve the
@@ -409,10 +725,23 @@ mod tests {
     fn collapsed_headers_do_not_copy_unrelated_arguments_or_cut_unicode() {
         for (name, input, expected) in [
             (
-                "delegate",
-                r#"{"agent":{"action":"message","name":"dev","message":"private"}}"#,
+                "subagent",
+                r#"{"action":"message","name":"dev","message":"private"}"#,
                 "agent dev · message",
             ),
+            (
+                "subagent",
+                r#"{"action":"message","name":"parent","kind":"question","message":"private"}"#,
+                "agent parent · message",
+            ),
+            (
+                "subagent",
+                r#"{"action":"close","agents":["a","b"]}"#,
+                "agent a, b · close",
+            ),
+            ("skill", r#"{"name":"demo"}"#, "skill demo"),
+            ("read", r#"{"agent":{"message":"private"}}"#, "read"),
+            ("read", r#"{"skill":"private"}"#, "read"),
             (
                 "read",
                 r#"{"path":"中文.txt","end_line":5}"#,
@@ -423,8 +752,26 @@ mod tests {
                 r#"{"query":"private"}"#,
                 "mcp docs/query",
             ),
-            ("edit", r#"{"path":"log","content":"private"}"#, "edit log"),
-            ("write", r#"{"content":"private""#, "write"),
+            (
+                "edit",
+                r#"{"path":"log","old_string":"private","new_string":"public"}"#,
+                "edit log",
+            ),
+            (
+                "write",
+                r#"{"path":"log","content":"private"}"#,
+                "write log",
+            ),
+            (
+                "grep",
+                r#"{"pattern":"fetch","path":"src","include":"*.rs"}"#,
+                "grep fetch · src · *.rs",
+            ),
+            (
+                "glob",
+                r#"{"pattern":"**/*.rs","path":"src"}"#,
+                "glob **/*.rs · src",
+            ),
             ("shell", r#"{"command":"ls\u001b\n."}"#, "shell ls ."),
         ] {
             let card = ToolDetails {
@@ -449,30 +796,395 @@ mod tests {
 
     #[test]
     fn categories_aggregate_repeated_tools() {
-        let skill = ToolDetails {
-            input: Some(r#"{"skill":"demo"}"#),
-            ..Default::default()
-        };
-        let delegated = ToolDetails {
-            input: Some(r#"{"agent":{"name":"dev","action":"message"}}"#),
-            ..Default::default()
-        };
-        for (card, tool, expected) in [
-            (&skill, "read", "skill"),
-            (&delegated, "delegate", "agent"),
-            (&ToolDetails::default(), "read", "read"),
-            (&ToolDetails::default(), "edit", "edit"),
-            (&ToolDetails::default(), "write", "write"),
-            (&ToolDetails::default(), "shell", "shell"),
-            (&ToolDetails::default(), "mcp__docs__query", "mcp"),
-            (&ToolDetails::default(), "custom", "custom"),
+        for (tool, expected) in [
+            ("skill", "skill"),
+            ("subagent", "agent"),
+            ("read", "read"),
+            ("edit", "edit"),
+            ("write", "write"),
+            ("stat", "stat"),
+            ("move", "move"),
+            ("delete", "delete"),
+            ("grep", "search"),
+            ("glob", "search"),
+            ("shell", "shell"),
+            ("mcp__docs__query", "mcp"),
+            ("custom", "custom"),
         ] {
-            assert_eq!(card.category(tool), expected);
+            assert_eq!(ToolDetails::category(tool), expected);
         }
     }
 
     #[test]
-    fn edit_and_historical_write_keep_names_and_preview_paths() {
+    fn search_headings_and_summaries_count_without_copying_matches() {
+        for (tool, input, expected) in [
+            (
+                "grep",
+                r#"{"pattern":"fetch","path":"src","include":"*.rs"}"#,
+                "grep fetch · src · *.rs",
+            ),
+            (
+                "grep",
+                r#"{"pattern":"fetch","path":".","regex":true}"#,
+                "grep fetch",
+            ),
+            ("glob", r#"{"pattern":"**/*.rs"}"#, "glob **/*.rs"),
+            (
+                "glob",
+                r#"{"pattern":"**/*.rs","path":"src"}"#,
+                "glob **/*.rs · src",
+            ),
+            (
+                "grep",
+                r#"{"pattern":"fetch","include":"*.rs","mode":"count"}"#,
+                "grep fetch · *.rs · count",
+            ),
+            (
+                "glob",
+                r#"{"pattern":"**/*.rs","mode":"count"}"#,
+                "glob **/*.rs · count",
+            ),
+        ] {
+            let card = ToolDetails {
+                input: Some(input),
+                ..Default::default()
+            };
+            let (title, split) = card.heading(tool, ToolStatus::Done, 80);
+            assert_eq!(title, expected);
+            assert!(title.is_char_boundary(split));
+        }
+        let grep = Detail {
+            at: crate::protocol::Anchor::default(),
+            turn: "t".into(),
+            kind: crate::detail::Kind::Result(0),
+            preview: Some(Preview::Search {
+                files: 2,
+                lines: 3,
+                truncated: false,
+            }),
+            text: "src/a.rs:1:secret-body\nsrc/a.rs:2:other-body\nsrc/b.rs:4:x\n".into(),
+            started_ms: None,
+            elapsed_ms: None,
+        };
+        let card = ToolDetails {
+            input: Some(r#"{"pattern":"secret","path":"src"}"#),
+            result: Some(&grep),
+        };
+        let mut line = Line::default();
+        card.append_summary(&mut line, "grep", ToolStatus::Done, 100);
+        assert_eq!(line.text.trim(), "3 lines in 2 files");
+        assert!(!line.text.contains("secret-body") && !line.text.contains("other-body"));
+        let empty = Detail {
+            preview: Some(Preview::Search {
+                files: 0,
+                lines: 0,
+                truncated: false,
+            }),
+            text: "[no matches]\n".into(),
+            ..grep.clone()
+        };
+        let card = ToolDetails {
+            input: Some(r#"{"pattern":"missing"}"#),
+            result: Some(&empty),
+        };
+        let mut line = Line::default();
+        card.append_summary(&mut line, "grep", ToolStatus::Done, 100);
+        assert_eq!(line.text.trim(), "No matches");
+        let skipped = Detail {
+            preview: Some(Preview::Search {
+                files: 1,
+                lines: 1,
+                truncated: true,
+            }),
+            text: "src/a.rs:2:x\n[output truncated]\n[skipped: 1 binary]\n".into(),
+            ..grep.clone()
+        };
+        let card = ToolDetails {
+            input: Some(r#"{"pattern":"x"}"#),
+            result: Some(&skipped),
+        };
+        let mut line = Line::default();
+        card.append_summary(&mut line, "grep", ToolStatus::Done, 100);
+        assert_eq!(line.text.trim(), "1 line in 1 file…");
+        let glob = Detail {
+            preview: Some(Preview::Search {
+                files: 2,
+                lines: 2,
+                truncated: false,
+            }),
+            text: "src/a.rs\nsrc/b.rs\n[skipped: 1 protected]\n".into(),
+            ..grep.clone()
+        };
+        let card = ToolDetails {
+            input: Some(r#"{"pattern":"**/*.rs"}"#),
+            result: Some(&glob),
+        };
+        let mut line = Line::default();
+        card.append_summary(&mut line, "glob", ToolStatus::Done, 100);
+        assert_eq!(line.text.trim(), "2 files");
+    }
+
+    fn search_result_detail(text: &str) -> Detail {
+        Detail {
+            at: crate::protocol::Anchor::default(),
+            turn: "t".into(),
+            kind: crate::detail::Kind::Result(0),
+            preview: Some(Preview::Search {
+                files: 2,
+                lines: 3,
+                truncated: false,
+            }),
+            text: text.into(),
+            started_ms: None,
+            elapsed_ms: None,
+        }
+    }
+
+    fn edit_diff(added: usize, removed: usize, text: &str) -> EditDiff {
+        EditDiff {
+            added,
+            removed,
+            truncated: false,
+            hunks: vec![crate::detail::EditHunk {
+                old_start: 1,
+                new_start: 1,
+                lines: vec![
+                    crate::detail::EditLine {
+                        kind: crate::detail::EditLineKind::Added,
+                        old_line: None,
+                        new_line: Some(1),
+                        text: text.into(),
+                    },
+                    crate::detail::EditLine {
+                        kind: crate::detail::EditLineKind::Removed,
+                        old_line: Some(1),
+                        new_line: None,
+                        text: "old-private".into(),
+                    },
+                ],
+            }],
+        }
+    }
+
+    fn write_preview(path: &str, diff: Option<EditDiff>) -> Preview {
+        Preview::Write {
+            path: path.into(),
+            created: false,
+            lines: 2,
+            bytes: 12,
+            diff,
+        }
+    }
+
+    fn detail(preview: Preview, text: &str) -> Detail {
+        Detail {
+            at: crate::protocol::Anchor::default(),
+            turn: "t".into(),
+            kind: crate::detail::Kind::Result(0),
+            preview: Some(preview),
+            text: text.into(),
+            started_ms: None,
+            elapsed_ms: None,
+        }
+    }
+
+    #[test]
+    fn stat_move_delete_and_batch_edit_headings_hide_private_arguments() {
+        for (tool, input, expected) in [
+            ("stat", r#"{"path":"notes.txt"}"#, "stat notes.txt"),
+            (
+                "move",
+                r#"{"path":"a.txt","destination":"docs/b.txt"}"#,
+                "move a.txt → docs/b.txt",
+            ),
+            ("delete", r#"{"path":"old.txt"}"#, "delete old.txt"),
+            (
+                "edit",
+                r#"{"files":[{"path":"a.txt","edits":[{"old_string":"old-private","new_string":"new-private"}]},{"path":"b.txt","edits":[{"old_string":"x","new_string":"y"}]}]}"#,
+                "edit 2 files",
+            ),
+            (
+                "edit",
+                r#"{"files":[{"path":"a.txt","edits":[{"old_string":"old-private","new_string":"new-private"}]}]}"#,
+                "edit a.txt",
+            ),
+        ] {
+            let card = ToolDetails {
+                input: Some(input),
+                ..Default::default()
+            };
+            let (title, split) = card.heading(tool, ToolStatus::Done, 80);
+            assert_eq!(title, expected);
+            assert!(title.is_char_boundary(split));
+            assert!(!title.contains("old-private") && !title.contains("new-private"));
+        }
+    }
+
+    #[test]
+    fn large_truncated_write_still_shows_its_path() {
+        let content = "x".repeat(70 * 1024);
+        let input = format!(r#"{{"path":"huge.txt","content":"{content}"}}"#);
+        let truncated = format!(
+            "{}\n[truncated]",
+            &input[..input.floor_char_boundary(64 * 1024)]
+        );
+        let card = ToolDetails {
+            input: Some(&truncated),
+            ..Default::default()
+        };
+        let (title, _) = card.heading("write", ToolStatus::Running, 80);
+        assert_eq!(title, "write · running");
+        assert!(!title.contains('x'));
+        let result = detail(
+            write_preview("huge.txt", Some(edit_diff(1, 0, "tiny"))),
+            "Wrote 71680 bytes",
+        );
+        let card = ToolDetails {
+            input: Some(&truncated),
+            result: Some(&result),
+        };
+        assert_eq!(
+            card.heading("write", ToolStatus::Done, 80).0,
+            "write huge.txt"
+        );
+        let mut rows = Vec::new();
+        card.expanded("write", ToolStatus::Done, 80, |line| rows.push(line.text));
+        assert!(!rows.join("\n").contains(&content[..32]));
+        // Batch titles come from executor previews without parsing large edits.
+        let edits = "y".repeat(70 * 1024);
+        let batch = format!(
+            r#"{{"files":[{{"edits":[{{"old_string":"{edits}","new_string":"z"}}],"path":"large.txt"}}]}}"#
+        );
+        let truncated = format!(
+            "{}\n[truncated]",
+            &batch[..batch.floor_char_boundary(64 * 1024)]
+        );
+        let card = ToolDetails {
+            input: Some(&truncated),
+            ..Default::default()
+        };
+        let (title, _) = card.heading("edit", ToolStatus::Running, 80);
+        assert_eq!(title, "edit · running");
+        assert!(!title.contains('y'));
+        let preview = Preview::Batch {
+            files: vec![write_preview("a.txt", None), write_preview("b.txt", None)],
+        };
+        let result = detail(preview, "Wrote 24 bytes to 2 files");
+        let card = ToolDetails {
+            input: Some(&truncated),
+            result: Some(&result),
+        };
+        assert_eq!(card.heading("edit", ToolStatus::Done, 80).0, "edit 2 files");
+    }
+
+    #[test]
+    fn stat_summary_formats_metadata_without_extra_fields() {
+        let raw = r#"{"path":"notes.txt","kind":"file","bytes":12,"mode":"0644","modified_ms":1,"lines":3,"line_endings":"crlf","final_newline":true}"#;
+        let result = Detail {
+            at: crate::protocol::Anchor::default(),
+            turn: "t".into(),
+            kind: crate::detail::Kind::Result(0),
+            preview: None,
+            text: raw.into(),
+            started_ms: None,
+            elapsed_ms: None,
+        };
+        let card = ToolDetails {
+            input: Some(r#"{"path":"notes.txt"}"#),
+            result: Some(&result),
+        };
+        assert_eq!(
+            card.heading("stat", ToolStatus::Done, 80).0,
+            "stat notes.txt"
+        );
+        let mut title = Line::default();
+        card.append_summary(&mut title, "stat", ToolStatus::Done, 80);
+        assert_eq!(
+            title.text.trim(),
+            "file · 12 bytes · mode 0644 · 3 lines · crlf"
+        );
+        let mut rows = Vec::new();
+        card.expanded("stat", ToolStatus::Done, 80, |line| rows.push(line.text));
+        assert!(rows.join("\n").contains("modified_ms"));
+    }
+
+    #[test]
+    fn batch_summary_and_expanded_diffs_reuse_single_file_rendering() {
+        let files = vec![
+            write_preview("a.txt", Some(edit_diff(2, 1, "new-private"))),
+            write_preview("b.txt", Some(edit_diff(1, 0, "other-private"))),
+        ];
+        let batch_detail = detail(Preview::Batch { files }, "Edited 2 files");
+        let card = ToolDetails {
+            input: Some(r#"{"files":[{"path":"a.txt","edits":[]}]}"#),
+            result: Some(&batch_detail),
+        };
+        assert_eq!(card.heading("edit", ToolStatus::Done, 80).0, "edit 2 files");
+        let mut title = Line::default();
+        card.append_summary(&mut title, "edit", ToolStatus::Done, 80);
+        assert_eq!(title.text.trim(), "2 files · +3 -1");
+        assert!(!title.text.contains("private"));
+        let mut rows = Vec::new();
+        card.expanded("edit", ToolStatus::Done, 80, |line| rows.push(line.text));
+        let text = rows.join("\n");
+        assert!(text.contains("a.txt  +2 -1"), "{text}");
+        assert!(text.contains("b.txt  +1"), "{text}");
+        assert!(text.contains("+   1  new-private"), "{text}");
+        assert!(text.contains("-   1  old-private"), "{text}");
+        assert!(!text.contains("Input"), "{text}");
+        let single = detail(
+            Preview::Batch {
+                files: vec![write_preview("a.txt", Some(edit_diff(2, 0, "new-private")))],
+            },
+            "Edited 1 file",
+        );
+        let card = ToolDetails {
+            input: None,
+            result: Some(&single),
+        };
+        assert_eq!(card.heading("edit", ToolStatus::Done, 80).0, "edit a.txt");
+        let mut title = Line::default();
+        card.append_summary(&mut title, "edit", ToolStatus::Done, 80);
+        assert_eq!(title.text.trim(), "+2");
+        let plain = detail(
+            Preview::Batch {
+                files: vec![write_preview("a.txt", None), write_preview("b.txt", None)],
+            },
+            "Edited 2 files",
+        );
+        let card = ToolDetails {
+            input: None,
+            result: Some(&plain),
+        };
+        let mut title = Line::default();
+        card.append_summary(&mut title, "edit", ToolStatus::Done, 80);
+        assert_eq!(title.text.trim(), "2 files · 4 lines · 24 bytes");
+    }
+
+    #[test]
+    fn search_modes_keep_real_counts_and_raw_expanded_text() {
+        let raw = "alpha.txt:1:needle secret-body\nbeta.rs:2:needle\n";
+        let detail = search_result_detail(raw);
+        let card = ToolDetails {
+            input: Some(r#"{"pattern":"needle","include":"*.txt","mode":"count"}"#),
+            result: Some(&detail),
+        };
+        assert_eq!(
+            card.heading("grep", ToolStatus::Done, 80).0,
+            "grep needle · *.txt · count"
+        );
+        let mut title = Line::default();
+        card.append_summary(&mut title, "grep", ToolStatus::Done, 80);
+        assert_eq!(title.text.trim(), "3 lines in 2 files");
+        let mut rows = Vec::new();
+        card.expanded("grep", ToolStatus::Done, 80, |line| rows.push(line.text));
+        let text = rows.join("\n");
+        assert!(text.contains("alpha.txt:1:needle secret-body"), "{text}");
+        assert!(text.contains("beta.rs:2:needle"), "{text}");
+    }
+
+    #[test]
+    fn edit_and_write_keep_names_and_preview_paths() {
         let detail = Detail {
             at: crate::protocol::Anchor::default(),
             turn: "t".into(),
@@ -488,9 +1200,16 @@ mod tests {
             started_ms: None,
             elapsed_ms: None,
         };
-        for (tool, expected) in [("edit", "edit log"), ("write", "write log")] {
+        for (tool, input, expected) in [
+            (
+                "edit",
+                r#"{"old_string":"private","new_string":"changed"}"#,
+                "edit log",
+            ),
+            ("write", r#"{"content":"private"}"#, "write log"),
+        ] {
             let card = ToolDetails {
-                input: Some(r#"{"path":"log","content":"private"}"#),
+                input: Some(input),
                 result: Some(&detail),
             };
             assert_eq!(card.heading(tool, ToolStatus::Done, 60).0, expected);

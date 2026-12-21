@@ -4,8 +4,7 @@
 //! the first row closes, Enter keeps, Ctrl+X/Ctrl+C/Esc return to origin,
 //! Esc clears a search first, and `close()` keeps the selection.
 use super::{Line, Tone, sanitize_inline, truncate_line};
-use crate::protocol::{AgentInfo, Snapshot};
-use crate::provider::{AGENT_EFFORT, AGENT_MODEL};
+use crate::protocol::{AgentApproval, AgentInfo, AgentPhase, Snapshot, ToolStatus};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use unicode_width::UnicodeWidthStr;
@@ -44,6 +43,7 @@ pub(super) struct Main<'a> {
     pub queued: usize,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
+    pub provider: Option<&'a str>,
 }
 
 pub(super) fn now_ms() -> u64 {
@@ -169,7 +169,14 @@ impl Agents {
             .chain(all.iter().filter(|a| !a.running).map(Some))
             .filter(|r| match r {
                 None => hit("main"),
-                Some(a) => hit(&a.name) || hit(&a.profile) || a.task.as_deref().is_some_and(&hit),
+                Some(a) => {
+                    hit(&a.name)
+                        || hit(&a.profile)
+                        || a.task.as_deref().is_some_and(&hit)
+                        || a.approval.as_ref().is_some_and(|approval| {
+                            hit(&approval.id) || hit(&approval.tool) || hit(&approval.summary)
+                        })
+                }
             })
             .collect()
     }
@@ -242,17 +249,26 @@ impl Agents {
         }
         lines.resize_with(height.saturating_sub(usize::from(hint)), Line::default);
         if hint {
-            let variants = if self.query.is_empty() {
-                &HINTS
-            } else {
-                &SEARCH_HINTS
+            let approval = selected
+                .and_then(|at| rows.get(at).copied().flatten())
+                .and_then(approval_hint);
+            let (tone, text) = match approval {
+                Some(text) => (Tone::Warning, truncate_line(&text, width)),
+                None => {
+                    let variants = if self.query.is_empty() {
+                        &HINTS
+                    } else {
+                        &SEARCH_HINTS
+                    };
+                    let hint = variants
+                        .iter()
+                        .copied()
+                        .find(|hint| hint.width() <= width)
+                        .unwrap_or(variants[variants.len() - 1]);
+                    (Tone::Muted, truncate_line(hint, width))
+                }
             };
-            let hint = variants
-                .iter()
-                .copied()
-                .find(|hint| hint.width() <= width)
-                .unwrap_or(variants[variants.len() - 1]);
-            lines.push(Line::new(Tone::Muted, truncate_line(hint, width)));
+            lines.push(Line::new(tone, text));
         }
         debug_assert_eq!(lines.len(), height);
         lines
@@ -298,8 +314,11 @@ impl RowData {
                         .map(sanitize_inline)
                         .unwrap_or_default(),
                     state: state_text(agent, now_ms),
-                    state_tone: state_tone(agent.running, agent.queued),
-                    model: model_label(Some(AGENT_MODEL), Some(AGENT_EFFORT)),
+                    state_tone: state_tone_for(agent),
+                    model: {
+                        let (model, effort) = model_effort(Some(agent));
+                        model_label_with(provider_prefix(agent, main.provider), model, effort)
+                    },
                     profile,
                 }
             }
@@ -548,18 +567,55 @@ fn compact_model(model: &str) -> String {
     sanitize_inline(bare)
 }
 
-fn model_label(model: Option<&str>, effort: Option<&str>) -> String {
-    let mut label = model
-        .filter(|model| !model.is_empty())
-        .map(compact_model)
-        .unwrap_or_default();
+fn provider_prefix<'a>(agent: &'a AgentInfo, active: Option<&str>) -> Option<&'a str> {
+    let provider = agent
+        .provider
+        .as_deref()
+        .filter(|provider| !provider.is_empty())?;
+    (active != Some(provider)).then_some(provider)
+}
+
+/// New rows carry their own model and effort; old rows without either stay unknown.
+pub(super) fn model_effort(agent: Option<&AgentInfo>) -> (Option<&str>, Option<&str>) {
+    let Some(agent) = agent else {
+        return (None, None);
+    };
+    (
+        agent.model.as_deref().filter(|model| !model.is_empty()),
+        agent.effort.as_deref().filter(|effort| !effort.is_empty()),
+    )
+}
+
+fn model_label_with(provider: Option<&str>, model: Option<&str>, effort: Option<&str>) -> String {
+    let mut label = match model.filter(|model| !model.is_empty()) {
+        Some(model) => match provider.filter(|provider| !provider.is_empty()) {
+            Some(provider) => format!("{}/{}", sanitize_inline(provider), compact_model(model)),
+            None => compact_model(model),
+        },
+        None => "unknown".into(),
+    };
     if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
-        if !label.is_empty() {
-            label.push(' ');
-        }
+        label.push(' ');
         label.push_str(&sanitize_inline(effort));
     }
     label
+}
+
+fn model_label(model: Option<&str>, effort: Option<&str>) -> String {
+    model_label_with(None, model, effort)
+}
+
+pub(super) fn agent_model(agent: Option<&AgentInfo>, active: Option<&str>) -> String {
+    let (model, _) = model_effort(agent);
+    let provider = agent
+        .and_then(|agent| provider_prefix(agent, active))
+        .map(sanitize_inline);
+    match (provider, model) {
+        (Some(provider), Some(model)) => format!("{provider}/{}", sanitize_inline(model)),
+        (Some(provider), None) => format!("{provider}/unknown"),
+        (None, Some(model)) => sanitize_inline(model),
+        (None, None) => "unknown".into(),
+    }
 }
 
 pub(super) fn elapsed_label(started_at_ms: u64, now_ms: u64) -> String {
@@ -592,15 +648,88 @@ fn state_label(running: bool, queued: usize, started_at_ms: Option<u64>, now_ms:
 }
 
 pub(super) fn state_text(agent: &AgentInfo, now_ms: u64) -> String {
-    if agent.running
-        && agent
-            .progress
-            .as_ref()
-            .is_some_and(|p| p.phase == crate::protocol::AgentPhase::WaitingForReply)
-    {
-        return "needs reply".into();
+    let progress = agent.progress.as_ref();
+    let phase = progress.map(|p| p.phase);
+    let approval = agent.approval.is_some()
+        || phase == Some(AgentPhase::WaitingForApproval)
+        || matches!(
+            agent.state.as_deref(),
+            Some("waiting_for_approval" | "needs_approval" | "needs approval")
+        );
+    if approval {
+        return "needs approval".into();
     }
-    state_label(agent.running, agent.queued, agent.started_at_ms, now_ms)
+    let needs_reply = agent.running
+        && (phase == Some(AgentPhase::WaitingForReply)
+            || matches!(
+                agent.state.as_deref(),
+                Some("waiting_for_reply" | "needs_reply" | "needs reply")
+            ));
+    if needs_reply {
+        let mut label = String::from("needs reply");
+        if let Some(reason) = progress
+            .and_then(|p| p.waiting_reason.as_deref())
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            label.push_str(" · ");
+            label.push_str(&sanitize_inline(reason));
+        }
+        return label;
+    }
+    let state = agent
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|state| !state.is_empty());
+    let custom = match state {
+        Some("running") | None => None,
+        Some("queued") => Some("queued".to_owned()),
+        Some("completed" | "idle") => Some("idle".to_owned()),
+        Some("cancelled") => Some("cancelled".to_owned()),
+        Some("interrupted") => Some("interrupted".to_owned()),
+        Some(other) => Some(sanitize_inline(&other.replace('_', " "))),
+    };
+    let has_custom = custom.is_some();
+    let mut label = match custom {
+        Some(label) => label,
+        None => state_label(agent.running, agent.queued, agent.started_at_ms, now_ms),
+    };
+    if agent.running {
+        if has_custom && agent.queued > 0 {
+            label.push_str(&format!(" · {} waiting", agent.queued));
+        }
+        if let Some(progress) = progress
+            && progress.phase == AgentPhase::RunningTool
+            && let Some(tool) = progress
+                .current_tool
+                .as_ref()
+                .filter(|tool| tool.status == ToolStatus::Running)
+        {
+            let name = sanitize_inline(&tool.name);
+            if !name.is_empty() {
+                label.push_str(" · ");
+                label.push_str(&name);
+                if let Some(elapsed) = tool_elapsed(progress, now_ms) {
+                    label.push(' ');
+                    label.push_str(&elapsed);
+                }
+            }
+        }
+    }
+    label
+}
+
+fn tool_elapsed(progress: &crate::protocol::AgentProgress, now_ms: u64) -> Option<String> {
+    if let Some(started) = progress
+        .tool_started_at_ms
+        .filter(|&started| started <= now_ms)
+    {
+        return Some(elapsed_label(started, now_ms));
+    }
+    progress
+        .tool_elapsed_ms
+        .map(|elapsed| elapsed_label(0, elapsed))
 }
 
 fn state_tone(running: bool, queued: usize) -> Tone {
@@ -611,6 +740,66 @@ fn state_tone(running: bool, queued: usize) -> Tone {
     } else {
         Tone::Muted
     }
+}
+
+fn state_tone_for(agent: &AgentInfo) -> Tone {
+    let phase = agent.progress.as_ref().map(|p| p.phase);
+    let approval = agent.approval.is_some()
+        || phase == Some(AgentPhase::WaitingForApproval)
+        || matches!(
+            agent.state.as_deref(),
+            Some("waiting_for_approval" | "needs_approval" | "needs approval")
+        );
+    let needs_reply = agent.running
+        && (phase == Some(AgentPhase::WaitingForReply)
+            || matches!(
+                agent.state.as_deref(),
+                Some("waiting_for_reply" | "needs_reply" | "needs reply")
+            ));
+    if approval || needs_reply {
+        Tone::Warning
+    } else {
+        state_tone(agent.running, agent.queued)
+    }
+}
+
+fn approval_desc(approval: &AgentApproval) -> String {
+    let mut desc = format!(
+        "tool {} · id {}",
+        sanitize_inline(&approval.tool),
+        sanitize_inline(&approval.id)
+    );
+    let summary = sanitize_inline(&approval.summary);
+    if !summary.is_empty() {
+        desc.push_str(" · ");
+        desc.push_str(&summary);
+    }
+    desc
+}
+
+pub(super) fn approval_hint(agent: &AgentInfo) -> Option<String> {
+    let approval = agent.approval.as_ref()?;
+    let name = sanitize_inline(&agent.name);
+    let id = sanitize_inline(&approval.id);
+    let tool = sanitize_inline(&approval.tool);
+    let summary = sanitize_inline(&approval.summary);
+    let mut text = format!("Approval request ID {id} · {name} · tool {tool}");
+    if !summary.is_empty() {
+        text.push_str(" · ");
+        text.push_str(&summary);
+    }
+    if approval.user_only {
+        text.push_str(" · only you can approve");
+    }
+    text.push_str(&format!(
+        " · /approve {name} {id} or /deny {name} {id} · switch to @{name} (Ctrl+X) to view arguments"
+    ));
+    Some(text)
+}
+
+pub(super) fn approval_entries(agent: &AgentInfo) -> Option<(String, String)> {
+    let approval = agent.approval.as_ref()?;
+    Some((agent.name.clone(), approval_desc(approval)))
 }
 
 #[cfg(test)]
@@ -637,6 +826,7 @@ mod tests {
             queued: 0,
             model: Some("group/example-2"),
             effort: Some("low"),
+            provider: None,
         }
     }
     fn key(code: KeyCode) -> KeyEvent {
@@ -741,6 +931,7 @@ mod tests {
             queued: 1,
             model: Some("group/example-2"),
             effort: Some("low"),
+            provider: None,
         };
         let mut list = Agents::default();
         list.open(&all, Some("tester"));
@@ -766,7 +957,7 @@ mod tests {
             "├─ tester",
             "Run the auth tests",
             "working 39s",
-            "deepseek-flash persistent",
+            "unknown",
             "test-runner",
             "├─ reviewer",
             "Review the parser",
@@ -819,7 +1010,7 @@ mod tests {
         assert_eq!(column(main_line, "Fix the login bug"), task_col);
         let state_col = column(test_line, "working 39s");
         assert_eq!(column(reviewer_line, "working 5s"), state_col);
-        let model_col = column(test_line, "deepseek-flash");
+        let model_col = column(test_line, "unknown");
         assert_eq!(column(main_line, "example-2 low"), model_col);
         let profile_col = column(test_line, "test-runner");
         assert_eq!(column(reviewer_line, "critic"), profile_col);
@@ -841,6 +1032,7 @@ mod tests {
             queued: 0,
             model: Some("group/deepseek-flash"),
             effort: Some("persistent"),
+            provider: None,
         };
         let mut list = Agents::default();
         list.open(&all, Some("tester"));
@@ -932,6 +1124,113 @@ mod tests {
         assert_eq!(
             model_label(Some("group/deepseek-flash"), Some("persistent")),
             "deepseek-flash persistent"
+        );
+        assert_eq!(model_label(None, None), "unknown");
+    }
+
+    #[test]
+    fn cross_provider_models_are_distinguished() {
+        let mut local = agent("local", false, 0);
+        local.model = Some("group/example-2".into());
+        local.provider = Some("work".into());
+        let mut remote = agent("remote", false, 0);
+        remote.model = Some("group/example-2".into());
+        remote.provider = Some("other".into());
+        let all = vec![local, remote];
+        let main = Main {
+            task: Some("Fix the login bug"),
+            running: false,
+            queued: 0,
+            model: Some("group/example-2"),
+            effort: Some("low"),
+            provider: Some("work"),
+        };
+        let mut list = Agents::default();
+        list.open(&all, None);
+        let page = text(&mut list, &all, main, 120, 10);
+        let local_line = page.lines().find(|line| line.contains("local")).unwrap();
+        let remote_line = page.lines().find(|line| line.contains("remote")).unwrap();
+        assert!(local_line.contains("example-2"), "{local_line}");
+        assert!(!local_line.contains("work/example-2"), "{local_line}");
+        assert!(remote_line.contains("other/example-2"), "{remote_line}");
+        assert_eq!(agent_model(Some(&all[0]), Some("work")), "group/example-2");
+        assert_eq!(
+            agent_model(Some(&all[1]), Some("work")),
+            "other/group/example-2"
+        );
+        assert_eq!(agent_model(None, Some("work")), "unknown");
+    }
+
+    #[test]
+    fn actual_model_effort_progress_and_approval_are_rendered() {
+        let mut worker = agent("reader", true, 0);
+        worker.model = Some("group/example-2".into());
+        worker.effort = Some("high".into());
+        worker.started_at_ms = Some(NOW - 10_000);
+        worker.progress = Some(AgentProgress {
+            phase: AgentPhase::RunningTool,
+            current_tool: Some(crate::protocol::AgentToolProgress {
+                name: "shell".into(),
+                status: ToolStatus::Running,
+            }),
+            tool_started_at_ms: Some(NOW - 2_000),
+            tool_elapsed_ms: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(state_text(&worker, NOW), "working 10s · shell 2s");
+        let (model, effort) = model_effort(Some(&worker));
+        assert_eq!(model_label(model, effort), "example-2 high");
+
+        let legacy = agent("reader", true, 0);
+        let (model, effort) = model_effort(Some(&legacy));
+        assert_eq!((model, effort), (None, None));
+        assert_eq!(model_label(model, effort), "unknown");
+
+        let mut running = agent("reader", true, 2);
+        running.state = Some("running".into());
+        running.started_at_ms = Some(NOW - 5_000);
+        assert_eq!(state_text(&running, NOW), "working 5s · 2 waiting");
+        running.state = Some("queued".into());
+        assert_eq!(state_text(&running, NOW), "queued · 2 waiting");
+
+        let mut reply = agent("reader", true, 0);
+        reply.started_at_ms = Some(NOW - 5_000);
+        reply.progress = Some(AgentProgress {
+            phase: AgentPhase::WaitingForReply,
+            waiting_reason: Some("question".into()),
+            ..Default::default()
+        });
+        assert_eq!(state_text(&reply, NOW), "needs reply · question");
+
+        let mut approval = agent("reviewer", true, 0);
+        approval.approval = Some(AgentApproval {
+            id: "req-123".into(),
+            tool: "shell".into(),
+            summary: "Run cargo test".into(),
+            user_only: true,
+        });
+        approval.progress = Some(AgentProgress {
+            phase: AgentPhase::WaitingForApproval,
+            ..Default::default()
+        });
+        assert_eq!(state_text(&approval, NOW), "needs approval");
+        let hint = approval_hint(&approval).unwrap();
+        assert!(
+            hint.contains("req-123")
+                && hint.contains("shell")
+                && hint.contains("Run cargo test")
+                && hint.contains("arguments")
+        );
+        let all = vec![approval];
+        let mut list = Agents::default();
+        list.open(&all, Some("reviewer"));
+        let page = text(&mut list, &all, main(), 220, 8);
+        assert!(page.contains("needs approval"));
+        assert!(
+            page.contains("req-123")
+                && page.contains("shell")
+                && page.contains("Run cargo test")
+                && page.contains("view arguments")
         );
     }
 }

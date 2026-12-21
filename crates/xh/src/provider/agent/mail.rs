@@ -223,6 +223,10 @@ impl Drop for WaiterGuard {
 }
 
 impl ChildMail {
+    pub fn can_wait(&self) -> bool {
+        self.can_wait
+    }
+
     pub async fn send(&self, kind: Kind, message: &str) -> Result<Sent> {
         validate_message(message)?;
         if kind == Kind::Progress {
@@ -233,6 +237,23 @@ impl ChildMail {
                 "questions cannot wait during synchronous work; send finding or blocked, or return the question in your final reply"
             );
         }
+        self.enqueue(kind, message).await
+    }
+
+    // Approval requests are constructed by xh, not the worker. Include the
+    // complete arguments even when an edit exceeds the normal message limit.
+    pub async fn approval(&self, message: &str) -> Result<()> {
+        ensure!(
+            // The fixed approval instructions, tool name and ID are added by
+            // xh after the provider has checked the full argument budget.
+            message.len() <= crate::provider::stream::MAX_WRITE_ARGUMENTS + 1024,
+            "approval request too large"
+        );
+        self.enqueue(Kind::Blocked, message).await?;
+        Ok(())
+    }
+
+    async fn enqueue(&self, kind: Kind, message: &str) -> Result<Sent> {
         let (reply_tx, reply_rx) = if kind.waits_for_reply() {
             let (tx, rx) = oneshot::channel();
             (Some(tx), Some(rx))
@@ -297,7 +318,7 @@ fn validate_message(message: &str) -> Result<()> {
 
 pub(super) fn parent_text(notice: &Notice) -> String {
     let waiting = if notice.kind.waits_for_reply() {
-        "; waiting for a reply via agent action reply"
+        ", waiting for a reply via subagent action reply"
     } else {
         ""
     };

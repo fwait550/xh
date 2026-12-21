@@ -13,6 +13,9 @@ use std::{
 };
 use tokio::sync::watch;
 
+// Coalesce Shell pipe byte activity so chatty commands cannot flood viewers.
+const OUTPUT_INTERVAL_MS: u64 = 100;
+
 #[derive(Debug)]
 pub(crate) struct View {
     pub snapshot: Snapshot,
@@ -50,6 +53,8 @@ fn turn(id: String, prompt: &str, output: &str, status: Status) -> Turn {
     Turn {
         guidance: vec![],
         context_tokens: None,
+        max_requests: None,
+        stats: None,
         boundary: None,
         id,
         prompt: prompt.into(),
@@ -110,7 +115,11 @@ impl Feed {
     }
     pub fn progress(&self) -> Option<AgentProgress> {
         let state = self.view.borrow();
-        state.as_ref().and_then(|view| view.progress.clone())
+        let mut progress = state.as_ref()?.progress.clone()?;
+        if let (Some(start), Some(now)) = (progress.tool_started_at_ms, now_ms()) {
+            progress.tool_elapsed_ms = Some(now.saturating_sub(start));
+        }
+        Some(progress)
     }
     pub fn start(&self, key: &str, previous: &[(String, String)], task: &str) -> Run {
         let id = crate::new_id();
@@ -252,6 +261,10 @@ impl Run {
                     };
                     progress.current_tool = Some(tool.clone());
                     progress.last_tool = Some(tool);
+                    progress.tool_started_at_ms = now;
+                    progress.tool_elapsed_ms = now.map(|_| 0);
+                    progress.last_output_ms = None;
+                    progress.waiting_reason = None;
                     progress.last_activity_ms = now;
                 }
             } else if let Some(s) = turn.tools.iter_mut().find(|s| s.index == step.index) {
@@ -268,6 +281,8 @@ impl Run {
                         .is_some_and(|tool| tool.name == step.name)
                     {
                         progress.current_tool = None;
+                        progress.tool_started_at_ms = None;
+                        progress.tool_elapsed_ms = None;
                     }
                     progress.last_tool = Some(AgentToolProgress {
                         name: step.name.clone(),
@@ -275,10 +290,49 @@ impl Run {
                     });
                     if step.status != ToolStatus::Running {
                         progress.phase = AgentPhase::CallingModel;
+                        progress.waiting_reason = None;
                     }
                     progress.last_activity_ms = now;
                 }
             }
+        });
+    }
+    /// Record non-empty stdout/stderr pipe bytes from the running tool. The
+    /// timestamp is coalesced so chatty output cannot flood viewers, and no
+    /// command arguments or output content are retained.
+    pub fn tool_output(&self) {
+        let Some(now) = now_ms() else {
+            return;
+        };
+        self.feed.view.send_if_modified(|state| {
+            let Some(view) = state.as_mut() else {
+                return false;
+            };
+            let View {
+                snapshot, progress, ..
+            } = view;
+            let Some(current) = snapshot.turns.last() else {
+                return false;
+            };
+            if current.id != self.id || current.status != Status::Running {
+                return false;
+            }
+            let Some(progress) = progress else {
+                return false;
+            };
+            let Some(started) = progress.tool_started_at_ms else {
+                return false;
+            };
+            if progress
+                .last_output_ms
+                .is_some_and(|last| now.saturating_sub(last) < OUTPUT_INTERVAL_MS)
+            {
+                return false;
+            }
+            progress.last_output_ms = Some(now);
+            progress.tool_elapsed_ms = Some(now.saturating_sub(started));
+            progress.last_activity_ms = Some(now);
+            true
         });
     }
     pub fn finish(&self, status: Status) {
@@ -297,6 +351,9 @@ impl Run {
                     current.status = ToolStatus::Stopped;
                     progress.last_tool = Some(current);
                 }
+                progress.tool_started_at_ms = None;
+                progress.tool_elapsed_ms = None;
+                progress.waiting_reason = None;
                 progress.last_activity_ms = now;
             }
         });
@@ -450,6 +507,58 @@ mod tests {
             (p.tools_started, p.tools_finished, p.tools_failed),
             (1, 0, 0)
         );
+    }
+
+    #[test]
+    fn tool_timing_tracks_output_activity_and_clears_on_finish() {
+        let (feed, mut notify) = feed();
+        let run = feed.start("key", &[], "task");
+        notify.borrow_and_update();
+
+        run.update_progress(|p| {
+            p.phase = AgentPhase::WaitingForApproval;
+            p.waiting_reason = Some("needs approval".into());
+        });
+        assert_eq!(
+            feed.progress().unwrap().waiting_reason.as_deref(),
+            Some("needs approval")
+        );
+        assert!(notify.has_changed().unwrap());
+        notify.borrow_and_update();
+
+        run.tool(&step(0, "shell", ToolStatus::Running));
+        let progress = feed.progress().unwrap();
+        let started = progress.tool_started_at_ms.unwrap();
+        assert!(progress.tool_elapsed_ms.is_some());
+        assert_eq!(progress.last_output_ms, None);
+        assert_eq!(progress.waiting_reason, None);
+        notify.borrow_and_update();
+
+        run.tool_output();
+        let progress = feed.progress().unwrap();
+        let output = progress.last_output_ms.unwrap();
+        assert!(output >= started);
+        assert_eq!(progress.last_activity_ms, Some(output));
+        assert!(progress.tool_elapsed_ms.unwrap() >= output.saturating_sub(started));
+        // Pipe bytes update only local progress, never the roster watcher.
+        assert!(!notify.has_changed().unwrap());
+
+        run.tool(&step(0, "shell", ToolStatus::Done));
+        let progress = feed.progress().unwrap();
+        assert!(progress.tool_started_at_ms.is_none());
+        assert!(progress.tool_elapsed_ms.is_none());
+        assert_eq!(progress.last_output_ms, Some(output));
+        assert_eq!(progress.phase, AgentPhase::CallingModel);
+
+        run.tool(&step(1, "shell", ToolStatus::Running));
+        run.tool_output();
+        assert!(feed.progress().unwrap().last_output_ms.is_some());
+        run.finish(Status::Interrupted);
+        let progress = feed.progress().unwrap();
+        assert!(progress.tool_started_at_ms.is_none());
+        assert!(progress.tool_elapsed_ms.is_none());
+        assert!(progress.last_output_ms.is_some());
+        assert!(progress.waiting_reason.is_none());
     }
 
     #[test]

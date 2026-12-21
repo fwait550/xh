@@ -1,9 +1,11 @@
 //! The turn projection and replay log advance in the same SQLite transaction.
 //! Only the service holding the profile lock may open this store.
+pub(crate) mod approval;
 pub(crate) mod compaction;
 pub(crate) mod feed;
 pub(crate) mod roster;
 mod tree;
+pub(crate) mod work;
 use crate::protocol::{
     Change, Choice, Event, ImageData, MAX_TURNS, NewSession, Route, Snapshot, Status, Summary,
     Turn, Workspace,
@@ -25,7 +27,7 @@ PRAGMA temp_store=MEMORY;
 -- Interactive sessions exist only on this service's connection until admission.
 CREATE TEMP TABLE drafts (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
-    endpoint TEXT, model TEXT, workspace TEXT, directory TEXT, choice TEXT
+    route TEXT, workspace TEXT, directory TEXT, choice TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
@@ -34,11 +36,11 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS agents (
     session TEXT NOT NULL REFERENCES sessions(id), name TEXT NOT NULL,
     agent_id TEXT NOT NULL UNIQUE, profile TEXT NOT NULL, history TEXT NOT NULL DEFAULT '[]',
-    PRIMARY KEY(session,name)
+    handoff TEXT, PRIMARY KEY(session,name)
 );
-CREATE TABLE IF NOT EXISTS session_models (
-    session TEXT PRIMARY KEY REFERENCES sessions(id),
-    endpoint TEXT NOT NULL, model TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS session_routes (
+    session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    route TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS session_choices (
     session TEXT PRIMARY KEY REFERENCES sessions(id), choice TEXT NOT NULL
@@ -53,7 +55,9 @@ CREATE TABLE IF NOT EXISTS turns (
     session TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL,
     ordinal INTEGER NOT NULL, prompt TEXT NOT NULL, output TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK(status IN ('queued','running','completed','cancelled','interrupted')),
-    error TEXT, choice TEXT, tools TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(session,id), UNIQUE(session,ordinal)
+    error TEXT, choice TEXT, tools TEXT NOT NULL DEFAULT '[]',
+    max_requests INTEGER, stats TEXT,
+    PRIMARY KEY(session,id), UNIQUE(session,ordinal)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_running ON turns(session) WHERE status='running';
 CREATE INDEX IF NOT EXISTS queue ON turns(session,ordinal) WHERE status='queued';
@@ -86,26 +90,32 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(path).context("cannot open session database")?;
             conn.execute_batch(SCHEMA)?;
-            for (name, definition) in [
-                ("guidance", "TEXT NOT NULL DEFAULT '[]'"),
-                ("error", "TEXT"),
-                ("context_tokens", "INTEGER"),
-                ("choice", "TEXT"),
-                ("tools", "TEXT NOT NULL DEFAULT '[]'"),
+            for (table, name, definition) in [
+                ("turns", "guidance", "TEXT NOT NULL DEFAULT '[]'"),
+                ("turns", "error", "TEXT"),
+                ("turns", "context_tokens", "INTEGER"),
+                ("turns", "choice", "TEXT"),
+                ("turns", "tools", "TEXT NOT NULL DEFAULT '[]'"),
+                ("turns", "max_requests", "INTEGER"),
+                ("turns", "stats", "TEXT"),
+                ("agents", "handoff", "TEXT"),
             ] {
                 if !conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name=?1)",
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"
+                    ),
                     [name],
                     |row| row.get::<_, bool>(0),
                 )? {
                     conn.execute(
-                        &format!("ALTER TABLE turns ADD COLUMN {name} {definition}"),
+                        &format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"),
                         [],
                     )?;
                 }
             }
             conn.execute_batch(tree::SCHEMA)?;
             conn.execute_batch(compaction::SCHEMA)?;
+            conn.execute_batch(work::SCHEMA)?;
             Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
                 list_changes: watch::channel(()).0,
@@ -272,7 +282,7 @@ impl Store {
                 "compactions",
                 "agents",
                 "session_choices",
-                "session_models",
+                "session_routes",
                 "session_workspaces",
             ] {
                 tx.execute(&format!("DELETE FROM {table} WHERE session=?"), [&session])?;
@@ -304,7 +314,7 @@ impl Store {
         self.run(move |db| {
             Ok(db
                 .query_row(
-                    "SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance FROM turns WHERE session=?1 AND id=?2",
+                    "SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats FROM turns WHERE session=?1 AND id=?2",
                     params![session, id],
                     read_turn,
                 )
@@ -453,18 +463,19 @@ fn read_workspace(db: &Connection, session: &str) -> Result<Option<Workspace>> {
 }
 
 fn read_route(db: &Connection, session: &str) -> Result<Option<Route>> {
-    Ok(db
+    let value: Option<String> = db
         .query_row(
-            "SELECT endpoint,model FROM session_models WHERE session=?1 UNION ALL SELECT endpoint,model FROM temp.drafts WHERE id=?1 AND endpoint IS NOT NULL",
+            "SELECT route FROM session_routes WHERE session=?1
+             UNION ALL SELECT route FROM temp.drafts WHERE id=?1 AND route IS NOT NULL",
             [session],
-            |row| {
-                Ok(Route {
-                    endpoint: row.get(0)?,
-                    model: row.get(1)?,
-                })
-            },
+            |row| row.get(0),
         )
-        .optional()?)
+        .optional()?;
+    value
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .context("invalid session route")
 }
 
 fn header(db: &Connection, session: &str) -> Result<(String, u64)> {
@@ -492,7 +503,7 @@ fn page(db: &Connection, session: &str, before: Option<&str>) -> Result<Vec<Turn
             .optional()?
             .context("unknown history cursor")?,
     };
-    let mut stmt = db.prepare("SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
+    let mut stmt = db.prepare("SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
     let mut turns: Vec<_> = stmt
         .query_map(params![session, end, MAX_TURNS], read_turn)?
         .collect::<rusqlite::Result<_>>()?;
@@ -526,6 +537,18 @@ fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
                     Box::new(e),
                 )
             })?,
+        max_requests: r.get(9)?,
+        stats: r
+            .get::<_, Option<String>>(10)?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    10,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
         id: r.get(0)?,
         prompt: r.get(1)?,
         output: r.get(2)?,
@@ -543,13 +566,12 @@ fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
 // may refer to a saved ID, but never take over a connected draft.
 fn stage(db: &Connection, init: &NewSession) -> Result<bool> {
     let inserted = db.execute(
-        "INSERT INTO temp.drafts(id,title,endpoint,model,workspace,directory,choice)
-         SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+        "INSERT INTO temp.drafts(id,title,route,workspace,directory,choice)
+         SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
         params![
             init.session,
             init.title,
-            init.route.as_ref().map(|r| &r.endpoint),
-            init.route.as_ref().map(|r| &r.model),
+            init.route.as_ref().map(serde_json::to_string).transpose()?,
             init.workspace
                 .as_ref()
                 .map(serde_json::to_string)
@@ -561,7 +583,7 @@ fn stage(db: &Connection, init: &NewSession) -> Result<bool> {
             init.choice
                 .as_ref()
                 .map(serde_json::to_string)
-                .transpose()?
+                .transpose()?,
         ],
     )?;
     Ok(inserted == 1)
@@ -580,8 +602,8 @@ fn save_draft(db: &rusqlite::Transaction<'_>, session: &str) -> Result<()> {
         return Ok(());
     }
     for sql in [
-        "INSERT INTO session_models(session,endpoint,model)
-         SELECT id,endpoint,model FROM temp.drafts WHERE id=? AND endpoint IS NOT NULL",
+        "INSERT INTO session_routes(session,route)
+         SELECT id,route FROM temp.drafts WHERE id=? AND route IS NOT NULL",
         "INSERT INTO session_workspaces(session,workspace)
          SELECT id,workspace FROM temp.drafts WHERE id=? AND workspace IS NOT NULL",
         "INSERT INTO session_directories(session,directory)
@@ -690,10 +712,15 @@ fn persist(
             )?
         }
         Change::Selected {choice}=>db.execute("INSERT INTO session_choices(session,choice) VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET choice=excluded.choice", params![session,serde_json::to_string(choice)?])?,
-        Change::Queued { id, prompt } => {
+        Change::Queued {
+            id,
+            prompt,
+            max_requests,
+        } => {
             let inserted = db.execute(
-                "INSERT INTO turns(session,id,ordinal,prompt,status,choice) VALUES (?1,?2,?3,?4,'queued',(SELECT choice FROM session_choices WHERE session=?1))",
-                params![session, id, seq, prompt],
+                "INSERT INTO turns(session,id,ordinal,prompt,status,choice,max_requests)
+                 VALUES (?1,?2,?3,?4,'queued',(SELECT choice FROM session_choices WHERE session=?1),?5)",
+                params![session, id, seq, prompt, max_requests],
             )?;
             for (ordinal, (mime, bytes)) in images.iter().enumerate() {
                 db.execute(
@@ -755,8 +782,14 @@ fn persist(
                 params![session, id, serde_json::to_string(&steps)?],
             )?
         }
-        Change::Finished { id, status, error } => {
+        Change::Finished {
+            id,
+            status,
+            error,
+            stats,
+        } => {
             ensure!(status.is_finished(), "invalid final status");
+            work::finish_parent(db, session, id, *status)?;
             db.execute(
                 "DELETE FROM pending_images WHERE session=? AND turn=?",
                 [session, id],
@@ -765,8 +798,12 @@ fn persist(
                 "DELETE FROM turn_images WHERE session=? AND turn=?",
                 [session, id],
             )?;
-            db.execute("UPDATE turns SET status=?3,error=?4 WHERE session=?1 AND id=?2 AND (status='running' OR (status='queued' AND ?3='cancelled'))",
-                params![session,id,status.to_string(),error])?
+            let stats = stats
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            db.execute("UPDATE turns SET status=?3,error=?4,stats=?5 WHERE session=?1 AND id=?2 AND (status='running' OR (status='queued' AND ?3='cancelled'))",
+                params![session,id,status.to_string(),error,stats])?
         }
     };
     ensure!(count == 1, "invalid turn transition");
@@ -800,6 +837,7 @@ mod tests {
                 change: Change::Queued {
                     id: "a".into(),
                     prompt: "[Image #1] hi".into(),
+                    max_requests: None,
                 },
             },
             vec![(mime.clone(), bytes.clone())],
@@ -839,6 +877,7 @@ mod tests {
                 change: Change::Queued {
                     id: "b".into(),
                     prompt: "[Image #1] cancel".into(),
+                    max_requests: None,
                 },
             },
             vec![(mime.clone(), bytes.clone())],
@@ -853,6 +892,7 @@ mod tests {
                     id: "b".into(),
                     status: Status::Cancelled,
                     error: None,
+                    stats: None,
                 },
             },
         )
@@ -867,6 +907,7 @@ mod tests {
                 change: Change::Queued {
                     id: "c".into(),
                     prompt: "[Image #1] recall".into(),
+                    max_requests: None,
                 },
             },
             vec![(mime, bytes)],
@@ -900,6 +941,8 @@ mod tests {
             directory: Some("/example".into()),
             workspace: None,
             route: Some(Route {
+                provider: "lab".into(),
+                selected_from: None,
                 endpoint: "https://example.org".into(),
                 model: "example".into(),
             }),
@@ -928,6 +971,7 @@ mod tests {
             change: Change::Queued {
                 id: "first".into(),
                 prompt: "hello".into(),
+                max_requests: None,
             },
         };
         db.run(|db|{
@@ -939,7 +983,7 @@ mod tests {
             for table in [
                 "sessions",
                 "session_choices",
-                "session_models",
+                "session_routes",
                 "session_directories",
                 "turns",
                 "events",
@@ -982,6 +1026,7 @@ mod tests {
                 change: Change::Queued {
                     id: "t".into(),
                     prompt: "original".into(),
+                    max_requests: None,
                 },
             },
         )
@@ -995,6 +1040,7 @@ mod tests {
                     id: "t".into(),
                     status: Status::Cancelled,
                     error: None,
+                    stats: None,
                 },
             },
         )
@@ -1034,6 +1080,7 @@ mod tests {
             Change::Queued {
                 id: "a".into(),
                 prompt: "test".into(),
+                max_requests: None,
             },
             Change::Started { id: "a".into() },
             step(0, ToolStatus::Running),
@@ -1043,6 +1090,7 @@ mod tests {
                 id: "a".into(),
                 status: Status::Interrupted,
                 error: None,
+                stats: None,
             },
         ] {
             db.append(
@@ -1071,6 +1119,7 @@ mod tests {
         let queue = |id: &str| Change::Queued {
             id: id.into(),
             prompt: "test".into(),
+            max_requests: None,
         };
         let start = |id: &str| Change::Started { id: id.into() };
         db.append("s", &event(1, queue("a"))).await?;
@@ -1106,6 +1155,7 @@ mod tests {
                     change: Change::Queued {
                         id: id.clone(),
                         prompt: "hi".into(),
+                        max_requests: None,
                     },
                 },
             )
@@ -1118,6 +1168,7 @@ mod tests {
                         id,
                         status: Status::Cancelled,
                         error: None,
+                        stats: None,
                     },
                 },
             )
@@ -1143,6 +1194,217 @@ mod tests {
             db.turn("s", "turn-0").await?.unwrap().status,
             Status::Cancelled
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn turn_budget_and_stats_survive_cancel_interrupt_reopen_and_branching() -> Result<()> {
+        use crate::metrics::Stats;
+        use crate::protocol::{ToolStatus, ToolStep};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite3");
+        let db = Store::open(path.clone()).await?;
+        db.create("s", "test", None, None, None).await?;
+        let stats = Box::new(Stats::default());
+        let step = |status| Change::Tool {
+            id: "a".into(),
+            step: ToolStep {
+                agent: None,
+                at: Default::default(),
+                index: 0,
+                name: "read".into(),
+                status,
+            },
+        };
+        for change in [
+            Change::Queued {
+                id: "a".into(),
+                prompt: "first".into(),
+                max_requests: Some(4),
+            },
+            Change::Started { id: "a".into() },
+            step(ToolStatus::Running),
+            step(ToolStatus::Done),
+            Change::Delta {
+                id: "a".into(),
+                text: "answer".into(),
+            },
+            Change::Finished {
+                id: "a".into(),
+                status: Status::Completed,
+                error: None,
+                stats: Some(stats.clone()),
+            },
+            Change::Queued {
+                id: "b".into(),
+                prompt: "cancelled".into(),
+                max_requests: Some(2),
+            },
+            Change::Finished {
+                id: "b".into(),
+                status: Status::Cancelled,
+                error: None,
+                stats: None,
+            },
+            Change::Queued {
+                id: "c".into(),
+                prompt: "interrupted".into(),
+                max_requests: Some(1),
+            },
+            Change::Started { id: "c".into() },
+            Change::Finished {
+                id: "c".into(),
+                status: Status::Interrupted,
+                error: Some("service restarted".into()),
+                stats: None,
+            },
+        ] {
+            let seq = db.load("s").await?.seq + 1;
+            db.append("s", &Event { seq, change }).await?;
+        }
+
+        let check = |turns: &[Turn]| {
+            assert_eq!(turns.len(), 3);
+            assert_eq!(turns[0].max_requests, Some(4));
+            assert_eq!(turns[0].stats, Some(stats.clone()));
+            assert_eq!(turns[1].max_requests, Some(2));
+            assert_eq!(turns[1].status, Status::Cancelled);
+            assert!(turns[1].stats.is_none());
+            assert_eq!(turns[2].max_requests, Some(1));
+            assert_eq!(turns[2].status, Status::Interrupted);
+            assert!(turns[2].stats.is_none());
+        };
+        check(&db.load("s").await?.turns);
+        check(&db.history("s", None).await?);
+        check(&db.branch_context("s").await?.turns);
+        let model = db.model_context("s", "c", true).await?;
+        assert_eq!(model.turns.len(), 1);
+        assert_eq!(model.turns[0].max_requests, Some(4));
+        assert_eq!(model.turns[0].stats, Some(stats.clone()));
+        assert_eq!(db.turn("s", "a").await?.unwrap().max_requests, Some(4));
+        assert_eq!(db.turn("s", "a").await?.unwrap().stats, Some(stats.clone()));
+        let (tree_seq, _, _) = db.tree("s".into()).await?;
+        assert_eq!(tree_seq, db.load("s").await?.seq);
+
+        drop(db);
+        let db = Store::open(path).await?;
+        check(&db.load("s").await?.turns);
+        let (tree_seq, _, _) = db.tree("s".into()).await?;
+        db.navigate("s".into(), tree_seq, "a:t0".into()).await?;
+        let partial = db.load("s").await?;
+        assert_eq!(partial.turns.len(), 1);
+        assert_eq!(partial.turns[0].status, Status::Completed);
+        assert_eq!(partial.turns[0].max_requests, Some(4));
+        assert!(
+            partial.turns[0].stats.is_none(),
+            "a partial branch slice must not leak future statistics"
+        );
+        let (tree_seq, _, _) = db.tree("s".into()).await?;
+        db.navigate("s".into(), tree_seq, "c:a".into()).await?;
+        check(&db.load("s").await?.turns);
+        let model = db.model_context("s", "c", true).await?;
+        assert_eq!(model.turns.len(), 1);
+        assert_eq!(model.turns[0].max_requests, Some(4));
+        assert_eq!(model.turns[0].stats, Some(stats));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn old_database_gains_handoff_and_turn_stat_columns() -> Result<()> {
+        use crate::metrics::Stats;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite3");
+        {
+            let legacy = Connection::open(&path)?;
+            legacy.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
+                    activity INTEGER NOT NULL UNIQUE
+                );
+                CREATE TABLE agents (
+                    session TEXT NOT NULL REFERENCES sessions(id), name TEXT NOT NULL,
+                    agent_id TEXT NOT NULL UNIQUE, profile TEXT NOT NULL,
+                    history TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(session,name)
+                );
+                CREATE TABLE turns (
+                    session TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL, prompt TEXT NOT NULL, output TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL, error TEXT, choice TEXT,
+                    tools TEXT NOT NULL DEFAULT '[]', guidance TEXT NOT NULL DEFAULT '[]',
+                    context_tokens INTEGER, PRIMARY KEY(session,id), UNIQUE(session,ordinal)
+                );
+                INSERT INTO sessions VALUES ('s','old',1,1);
+                INSERT INTO agents(session,name,agent_id,profile) VALUES ('s','a','id-a','default');
+                INSERT INTO turns(session,id,ordinal,prompt,output,status)
+                    VALUES ('s','legacy',1,'old prompt','old output','completed');",
+            )?;
+        }
+        let db = Store::open(path).await?;
+        db.run(|db| {
+            for (table, column) in [
+                ("turns", "max_requests"),
+                ("turns", "stats"),
+                ("agents", "handoff"),
+            ] {
+                let exists: bool = db.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"
+                    ),
+                    [column],
+                    |row| row.get(0),
+                )?;
+                assert!(exists, "missing {table}.{column}");
+            }
+            let handoff: Option<String> = db.query_row(
+                "SELECT handoff FROM agents WHERE agent_id='id-a'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(handoff.is_none());
+            Ok(())
+        })
+        .await?;
+        let legacy = db.turn("s", "legacy").await?.unwrap();
+        assert_eq!(legacy.max_requests, None);
+        assert!(legacy.stats.is_none());
+        let stats = Box::new(Stats::default());
+        let seq = db.load("s").await?.seq;
+        db.append(
+            "s",
+            &Event {
+                seq: seq + 1,
+                change: Change::Queued {
+                    id: "new".into(),
+                    prompt: "new".into(),
+                    max_requests: Some(3),
+                },
+            },
+        )
+        .await?;
+        db.append(
+            "s",
+            &Event {
+                seq: seq + 2,
+                change: Change::Started { id: "new".into() },
+            },
+        )
+        .await?;
+        db.append(
+            "s",
+            &Event {
+                seq: seq + 3,
+                change: Change::Finished {
+                    id: "new".into(),
+                    status: Status::Completed,
+                    error: None,
+                    stats: Some(stats.clone()),
+                },
+            },
+        )
+        .await?;
+        let turn = db.turn("s", "new").await?.unwrap();
+        assert_eq!(turn.max_requests, Some(3));
+        assert_eq!(turn.stats, Some(stats));
         Ok(())
     }
 }

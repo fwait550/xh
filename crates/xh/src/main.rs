@@ -2,6 +2,7 @@ mod client;
 mod clipboard;
 mod compaction;
 mod detail;
+mod metrics;
 mod protocol;
 mod provider;
 mod raster;
@@ -40,7 +41,7 @@ struct Cli {
     /// Print JSON. Watch commands emit one JSON object per line.
     #[arg(long, global = true)]
     json: bool,
-    /// Override settings.json for a new session (default read). Use /mode in chat. Full enables unsandboxed shell and configured MCP servers.
+    /// Override settings.json for a new session (default read). Use /mode in chat. Full enables shell and configured MCP servers. Shell runs as your user unless shell_sandbox is enabled.
     #[arg(long, global = true, value_enum, alias = "tools")]
     mode: Option<ToolMode>,
     #[command(subcommand)]
@@ -76,6 +77,12 @@ enum Command {
         /// Reuse the same ID and prompt to retrieve an earlier submission safely.
         #[arg(long, requires = "session")]
         request_id: Option<String>,
+        /// Limit the number of model requests this turn may make.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        max_requests: Option<u32>,
+        /// Print one line of turn statistics to stderr (not with --detach).
+        #[arg(long, conflicts_with = "detach")]
+        stats: bool,
         /// Return the turn ID immediately after durable acceptance.
         #[arg(long)]
         detach: bool,
@@ -92,11 +99,23 @@ enum Command {
         /// Get the page preceding this turn ID.
         #[arg(long)]
         before: Option<String>,
+        /// Print statistics for each turn that has them.
+        #[arg(long)]
+        stats: bool,
     },
     /// List local and project skills without calling a model.
     Skills,
     /// List named subagent profiles in this directory and the user profile.
     Agents,
+    /// List named connections from models.json.
+    Providers,
+    /// List models, or explicitly refresh a provider's model catalog.
+    Models(provider::manage::ModelsArgs),
+    /// Check local configuration without making a model request.
+    Doctor {
+        #[command(subcommand)]
+        action: DoctorCommand,
+    },
     /// Inspect the configured MCP servers and their tools.
     Mcp {
         #[command(subcommand)]
@@ -109,6 +128,12 @@ enum Command {
     },
     #[command(name = "__serve", hide = true)]
     Serve,
+}
+
+#[derive(Subcommand)]
+enum DoctorCommand {
+    /// Validate the selected models, endpoints and authentication settings.
+    Models,
 }
 
 #[derive(Subcommand)]
@@ -217,7 +242,34 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
             ),
         "--mode only applies when creating a session. Use /mode in chat to change the current session"
     );
+    // A pre-upgrade server may accept the same request with different tool
+    // semantics. Check before creating a draft or handing over any user input.
+    if matches!(&command, Command::New { .. } | Command::Ask { .. })
+        || (interactive && matches!(&command, Command::Attach { .. } | Command::Resume { .. }))
+    {
+        let Reply::Server {
+            running, protocol, ..
+        } = rpc(&profile, Request::Status, false).await?
+        else {
+            bail!(protocol::RESTART_SERVER);
+        };
+        ensure!(
+            !running || protocol == Some(protocol::SERVICE_PROTOCOL),
+            protocol::RESTART_SERVER
+        );
+    }
+    let history_stats = matches!(&command, Command::History { stats: true, .. });
     let reply = match command {
+        Command::Providers | Command::Models(_) | Command::Doctor { .. } => {
+            use provider::manage::{Action, run};
+            profile.prepare(false)?;
+            let action = match command {
+                Command::Models(args) => Action::Models(args),
+                Command::Providers => Action::Providers,
+                _ => Action::Doctor,
+            };
+            return run(&profile.dir, action, json).await;
+        }
         Command::Mcp { action } => {
             profile.prepare(false)?;
             let servers = provider::mcp_servers(&profile.dir)?;
@@ -232,10 +284,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                         |_| true,
                     )
                     .await?;
-                    definitions
-                        .into_iter()
-                        .filter_map(|v| v["function"]["name"].as_str().map(str::to_owned))
-                        .collect()
+                    definitions.into_iter().map(|tool| tool.name).collect()
                 }
             };
             let mut out = io::stdout().lock();
@@ -284,16 +333,16 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
         Command::New { title, detach } => {
             let start = new_session(&profile, title, cli.mode)?;
             if interactive && !detach {
-                return client::interactive(&profile, client::Entry::New(start)).await;
+                return client::interactive(&profile, client::Entry::New(Box::new(start))).await;
             }
             Reply::Created {
                 session: client::create(&profile, start).await?,
             }
         }
         Command::Sessions => rpc(&profile, Request::List, true).await?,
-        Command::History { session, before } => {
-            rpc(&profile, Request::History { session, before }, true).await?
-        }
+        Command::History {
+            session, before, ..
+        } => rpc(&profile, Request::History { session, before }, true).await?,
         Command::Attach { session, after } => {
             return client::attach(&profile, session, after, interactive, json).await;
         }
@@ -310,6 +359,8 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
             session,
             prompt,
             request_id,
+            max_requests,
+            stats,
             detach,
         } => {
             validate_prompt(&prompt)?;
@@ -338,7 +389,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                 }
             };
             let id = request_id.unwrap_or_else(new_id);
-            let turn = client::submit(&profile, &session, &id, prompt).await?;
+            let turn = client::submit(&profile, &session, &id, prompt, max_requests).await?;
             let turn = if detach || turn.status.is_finished() {
                 turn
             } else {
@@ -352,8 +403,11 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                 if !failed {
                     eprintln!("{}", summary());
                 }
+                if stats && let Some(stats) = &turn.stats {
+                    eprintln!("{}", safe_text(&stats.to_string()));
+                }
             } else {
-                print_reply(&Reply::Turn { session, turn }, json)?;
+                print_reply(&Reply::Turn { session, turn }, json, false)?;
             }
             if let Some(reason) = failure {
                 bail!("{reason}");
@@ -386,10 +440,10 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
             rpc(&profile, Request::Cancel { session, id }, true).await?
         }
     };
-    print_reply(&reply, json)
+    print_reply(&reply, json, history_stats)
 }
 
-fn print_reply(reply: &Reply, json: bool) -> Result<()> {
+fn print_reply(reply: &Reply, json: bool, stats: bool) -> Result<()> {
     let mut out = io::stdout().lock();
     if json {
         writeln!(out, "{}", serde_json::to_string(reply)?)?;
@@ -400,12 +454,18 @@ fn print_reply(reply: &Reply, json: bool) -> Result<()> {
                 connected,
                 busy,
                 model,
+                protocol,
                 ..
-            } => writeln!(
-                out,
-                "running · pid {pid} · {connected} connected · {busy} busy · {}",
-                safe_text(model.as_deref().unwrap_or(provider::NO_MODEL))
-            )?,
+            } => {
+                writeln!(
+                    out,
+                    "running · pid {pid} · {connected} connected · {busy} busy · {}",
+                    safe_text(model.as_deref().unwrap_or(provider::NO_MODEL))
+                )?;
+                if *protocol != Some(protocol::SERVICE_PROTOCOL) {
+                    writeln!(out, "{}", protocol::RESTART_SERVER)?;
+                }
+            }
             Reply::Server { .. } => writeln!(out, "stopped")?,
             Reply::Created { session } => writeln!(out, "{session}")?,
             Reply::Sessions { sessions } => {
@@ -449,10 +509,73 @@ fn print_reply(reply: &Reply, json: bool) -> Result<()> {
                         safe_text(&t.prompt),
                         safe_text(&t.transcript())
                     )?;
+                    if stats && let Some(stats) = &t.stats {
+                        writeln!(out, "{}", safe_text(&stats.to_string()))?;
+                    }
                 }
             }
             _ => bail!("unexpected response"),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ask_and_history_statistics_flags_validate_arguments() {
+        let cli = Cli::try_parse_from(["xh", "ask", "hello", "--max-requests", "2"]).unwrap();
+        let Some(Command::Ask {
+            max_requests,
+            stats,
+            detach,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected ask command");
+        };
+        assert_eq!(max_requests, Some(2));
+        assert!(!stats && !detach);
+
+        assert!(
+            Cli::try_parse_from(["xh", "ask", "hello", "--max-requests", "0"]).is_err(),
+            "zero max requests must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["xh", "ask", "hello", "--stats", "--detach"]).is_err(),
+            "--stats and --detach conflict"
+        );
+
+        let cli = Cli::try_parse_from([
+            "xh",
+            "ask",
+            "hello",
+            "--session",
+            "s",
+            "--request-id",
+            "r",
+            "--max-requests",
+            "3",
+            "--stats",
+        ])
+        .unwrap();
+        let Some(Command::Ask {
+            max_requests,
+            stats,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected ask command");
+        };
+        assert_eq!(max_requests, Some(3));
+        assert!(stats);
+
+        let cli = Cli::try_parse_from(["xh", "history", "s", "--stats"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::History { stats: true, .. })
+        ));
+    }
 }

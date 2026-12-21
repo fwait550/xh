@@ -1,29 +1,58 @@
-use super::{
-    function,
-    process::{Group, command},
-};
+mod environment;
+mod sandbox;
+mod snapshot;
+mod startup;
+
+use super::{Tool, function, process::Group};
+use crate::{protocol::Workspace, store::feed::Run};
 use anyhow::{Context, Result, ensure};
+use environment::Login;
+pub(crate) use environment::{Environment, Shells};
+use sandbox::Sandbox;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, time::Duration};
+use snapshot::Snapshot;
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::{Mutex, OnceCell},
     time::timeout,
 };
 
 const LIMIT: usize = 30 * 1024;
 const MAX_MS: u64 = 600_000;
 
-pub(super) fn definition() -> Value {
+pub(super) fn definition(shell: Option<&Shell>) -> Tool {
+    let environment = if shell.is_some_and(|shell| shell.sandbox) {
+        "Linux sandbox enabled. Only the project is writable on the host. Network, host login settings, credentials and home directory are unavailable."
+    } else {
+        "Runs as the current user. The user profile restores login settings."
+    };
     function(
         "shell",
-        "Run /bin/sh in the session directory. Returns the exit code and bounded stdout and stderr. No interactive input. Background processes stop when the command ends.",
-        json!({"command":{"type":"string"},"timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_MS}}),
+        &format!(
+            "Run builds, tests, Git or system commands in a fresh shell in the session directory. Use dedicated file tools for supported file operations. {environment} Returns exit code and bounded stdout and stderr. No interactive input. Background processes stop when the command ends."
+        ),
+        json!({
+            "command":{"type":"string"},
+            "timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_MS},
+            "profile":{"type":"string","enum":["user","clean"],"default":"user","description":"clean skips shell startup files. It cannot disable a configured sandbox."},
+            "reload":{"type":"boolean","description":"Refresh the user profile after changing shell configuration or installing tools"}
+        }),
         &["command"],
     )
 }
 
-async fn capture(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<String> {
+async fn capture(
+    mut pipe: impl AsyncRead + Unpin,
+    view: Option<Arc<Run>>,
+) -> std::io::Result<String> {
     let mut bytes = Vec::new();
     let mut buf = [0; 8192];
     let mut total = 0;
@@ -31,6 +60,9 @@ async fn capture(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<String> {
         let count = pipe.read(&mut buf).await?;
         if count == 0 {
             break;
+        }
+        if let Some(view) = &view {
+            view.tool_output();
         }
         total += count;
         bytes.extend_from_slice(&buf[..count.min(LIMIT - bytes.len())]);
@@ -42,37 +74,207 @@ async fn capture(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<String> {
     Ok(text)
 }
 
-pub(super) async fn execute(root: &Path, args: Value) -> Result<String> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        command: String,
-        timeout_ms: Option<u64>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Bash,
+    Zsh,
+    Sh,
+}
+
+#[derive(Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Profile {
+    #[default]
+    User,
+    Clean,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Args {
+    command: String,
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    profile: Profile,
+    #[serde(default)]
+    reload: bool,
+}
+
+pub(crate) struct Shell {
+    root: PathBuf,
+    client: Arc<Environment>,
+    configured: Option<PathBuf>,
+    sandbox: bool,
+    profile: PathBuf,
+    login: OnceCell<Login>,
+    cached: Mutex<Option<Arc<Snapshot>>>,
+}
+
+impl Login {
+    fn command(&self, env: &Environment, root: &Path) -> Command {
+        let mut cmd = Command::new(&self.path);
+        // Build from the unfiltered client environment, never from __serve.
+        cmd.current_dir(root)
+            .env_clear()
+            .envs(&env.0)
+            .env("PWD", root);
+        if env
+            .path("HOME")
+            .is_none_or(|path| path.as_os_str().is_empty())
+        {
+            cmd.env("HOME", &self.home);
+        }
+        if env.path("SHELL").is_none() {
+            cmd.env("SHELL", &self.path);
+        }
+        cmd
     }
-    let args: Args =
-        serde_json::from_value(args).context("expected command and optional timeout_ms")?;
-    let ms = args.timeout_ms.unwrap_or(120_000);
-    ensure!(
-        (1..=MAX_MS).contains(&ms)
-            && !args.command.trim().is_empty()
-            && !args.command.contains('\0'),
-        "invalid command or timeout"
-    );
-    let mut cmd = command("/bin/sh", root);
-    cmd.arg("-c")
-        .arg(&args.command)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+}
+
+impl Shell {
+    fn new(
+        root: PathBuf,
+        client: Environment,
+        configured: Option<PathBuf>,
+        sandbox: bool,
+        profile: PathBuf,
+    ) -> Self {
+        Self {
+            root,
+            client: Arc::new(client),
+            configured,
+            sandbox,
+            profile,
+            login: OnceCell::new(),
+            cached: Mutex::default(),
+        }
+    }
+
+    pub(super) async fn execute(
+        &self,
+        ws: &Workspace,
+        args: Value,
+        view: Option<Arc<Run>>,
+    ) -> Result<String> {
+        ensure!(self.root == ws.root, "shell workspace changed");
+        let args: Args = serde_json::from_value(args)
+            .context("expected command and optional timeout_ms, profile or reload")?;
+        let ms = args.timeout_ms.unwrap_or(120_000);
+        ensure!(
+            (1..=MAX_MS).contains(&ms)
+                && !args.command.trim().is_empty()
+                && !args.command.contains('\0'),
+            "invalid command or timeout"
+        );
+        ensure!(
+            !(args.reload && args.profile == Profile::Clean),
+            "reload requires the user profile"
+        );
+        timeout(Duration::from_millis(ms), self.run(ws, &args, view))
+            .await
+            .with_context(|| format!("command timed out after {ms} ms"))?
+            .map_err(|error| {
+                let output = error.to_string();
+                match super::advice::formatting_hint(&args.command, &output) {
+                    Some(tip) => anyhow::anyhow!("{output}\n[xh] {tip}"),
+                    None => error,
+                }
+            })
+    }
+
+    async fn run(&self, ws: &Workspace, args: &Args, view: Option<Arc<Run>>) -> Result<String> {
+        ws.verify()?;
+        let login = self
+            .login
+            .get_or_try_init(|| async {
+                let client = self.client.clone();
+                let configured = self.configured.clone();
+                tokio::task::spawn_blocking(move || Login::resolve(&client, configured.as_deref()))
+                    .await?
+            })
+            .await?;
+        let sandbox = if self.sandbox {
+            Some(Sandbox::prepare(
+                &ws.root,
+                Some(&login.home),
+                &self.profile,
+            )?)
+        } else {
+            None
+        };
+        let snapshot = if args.profile == Profile::User && login.kind != Kind::Sh {
+            if !self.sandbox && login.kind == Kind::Zsh {
+                ensure!(
+                    self.client.path("ZDOTDIR").is_none_or(Path::is_absolute),
+                    "ZDOTDIR must be absolute to avoid loading startup files from the project"
+                );
+            }
+            Some(
+                self.snapshot(login, ws, args.reload, sandbox.as_ref())
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let sandbox_env = sandbox
+            .as_ref()
+            .map(|sandbox| sandbox.environment(snapshot.as_ref().map(|snapshot| &snapshot.env)));
+        let env = match &sandbox_env {
+            Some(env) => env,
+            None => snapshot.as_ref().map_or(self.client.as_ref(), |s| &s.env),
+        };
+        let mut cmd = match &sandbox {
+            Some(sandbox) => sandbox.command(login, env)?,
+            None => login.command(env, &ws.root),
+        };
+        match login.kind {
+            Kind::Bash => {
+                cmd.args(["--noprofile", "--norc", "-O", "expand_aliases"]);
+                // Bash reads BASH_ENV even with --norc. Suppress the second
+                // startup while retaining the variable for the command.
+                if env.path("BASH_ENV").is_some() {
+                    cmd.arg("-p");
+                }
+            }
+            Kind::Zsh => {
+                cmd.arg("-f");
+            }
+            Kind::Sh => {}
+        }
+        cmd.arg("-c");
+        if let Some(s) = &snapshot {
+            // Only replay text goes through stdin. Parse the command after
+            // aliases are defined and give the command a closed input stream.
+            let quoted = args.command.replace('\'', "'\\''");
+            cmd.arg(format!(r#"\builtin eval -- "$(< /dev/fd/0)" 2>/dev/null || {{ \builtin printf 'Cannot restore shell startup. Try profile clean.\n' >&2; \builtin exit 125; }}
+\builtin eval -- '{quoted}' </dev/null"#));
+            cmd.stdin(Stdio::piped());
+            return run_command(cmd, &s.replay, view).await;
+        }
+        cmd.arg(&args.command).stdin(Stdio::null());
+        run_command(cmd, &[], view).await
+    }
+}
+
+async fn run_command(mut cmd: Command, replay: &[u8], view: Option<Arc<Run>>) -> Result<String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut process = Group::spawn(cmd)?;
+    let input = process.child.stdin.take();
     let stdout = process.child.stdout.take().context("missing stdout")?;
     let stderr = process.child.stderr.take().context("missing stderr")?;
-    let result = timeout(Duration::from_millis(ms), async {
-        tokio::try_join!(process.wait(), capture(stdout), capture(stderr))
-    })
-    .await
-    .with_context(|| format!("command timed out after {ms} ms"))??;
-    let (status, stdout, stderr) = result;
+    let write = async move {
+        if let Some(mut pipe) = input {
+            pipe.write_all(replay).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    let stdout_view = view.clone();
+    let (status, stdout, stderr, ()) = tokio::try_join!(
+        process.wait(),
+        capture(stdout, stdout_view),
+        capture(stderr, view),
+        write
+    )?;
     let code = status
         .code()
         .map_or_else(|| status.to_string(), |code| format!("exit code: {code}"));
@@ -84,6 +286,21 @@ pub(super) async fn execute(root: &Path, args: Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn execute(root: &Path, args: Value) -> Result<String> {
+        let ws = Workspace::at(root.canonicalize()?, crate::protocol::ToolMode::Full)?;
+        let client = Environment::decode(b"PATH=/usr/bin:/bin\0HOME=/nonexistent\0")?;
+        Shell::new(
+            ws.root.clone(),
+            client,
+            Some("/bin/sh".into()),
+            false,
+            ws.root.join("profile"),
+        )
+        .execute(&ws, args, None)
+        .await
+    }
+
     #[tokio::test]
     async fn feedback_includes_both_pipes_and_exit_code() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -105,6 +322,62 @@ mod tests {
         assert!(out.contains(root.path().to_str().unwrap()));
         assert_eq!(out.matches("truncated").count(), 2);
         assert!(!out.contains("XH_SERVER_") && out.len() < 65536);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn worker_shell_reports_pipe_activity_and_clears_timing() -> Result<()> {
+        use crate::{
+            protocol::{AgentPhase, ToolStatus, ToolStep},
+            store::feed::Feed,
+        };
+        use tokio::sync::watch;
+        let root = tempfile::tempdir()?;
+        let ws = Workspace::at(root.path().canonicalize()?, crate::protocol::ToolMode::Full)?;
+        let client = Environment::decode(b"PATH=/usr/bin:/bin\0HOME=/nonexistent\0")?;
+        let shell = Shell::new(
+            ws.root.clone(),
+            client,
+            Some("/bin/sh".into()),
+            false,
+            ws.root.join("profile"),
+        );
+        let (tx, _rx) = watch::channel(false);
+        let feed = Feed::new(tx, None);
+        let run = Arc::new(feed.start("key", &[], "worker task"));
+        let running = ToolStep {
+            agent: None,
+            at: Default::default(),
+            index: 0,
+            name: "shell".into(),
+            status: ToolStatus::Running,
+        };
+        run.tool(&running);
+        let started = feed.progress().unwrap().tool_started_at_ms.unwrap();
+        let output = shell
+            .execute(
+                &ws,
+                json!({"command":"printf secret-output; printf secret-error >&2"}),
+                Some(run.clone()),
+            )
+            .await?;
+        assert!(output.contains("secret-output") && output.contains("secret-error"));
+        let progress = feed.progress().unwrap();
+        assert_eq!(progress.phase, AgentPhase::RunningTool);
+        assert_eq!(progress.tool_started_at_ms, Some(started));
+        assert!(progress.tool_elapsed_ms.is_some());
+        let last_output = progress.last_output_ms.unwrap();
+        assert!(last_output >= started);
+        let debug = format!("{progress:?}");
+        assert!(!debug.contains("secret-output") && !debug.contains("secret-error"));
+        assert!(!debug.contains("printf"));
+
+        let mut done = running;
+        done.status = ToolStatus::Done;
+        run.tool(&done);
+        let progress = feed.progress().unwrap();
+        assert!(progress.tool_started_at_ms.is_none());
+        assert!(progress.tool_elapsed_ms.is_none());
+        assert_eq!(progress.last_output_ms, Some(last_output));
         Ok(())
     }
     #[tokio::test]

@@ -1,6 +1,9 @@
 //! Decode event boundaries before interpreting JSON or UTF-8. A network read
 //! may stop inside a multibyte character, the initial BOM, or a CRLF pair.
-const LIMIT: usize = 256 * 1024;
+// One SSE event carries a bounded model message; the line limit also leaves
+// room for the `data:` framing. The round total remains capped at 16 MiB.
+const EVENT_LIMIT: usize = 10 * 1024 * 1024;
+const LINE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Decoder {
@@ -23,7 +26,7 @@ impl Decoder {
                 continue;
             }
             if !matches!(byte, b'\r' | b'\n') {
-                if self.line.len() >= LIMIT {
+                if self.line.len() >= LINE_LIMIT {
                     return Err("SSE line exceeds limit");
                 }
                 self.line.push(byte);
@@ -43,7 +46,7 @@ impl Decoder {
                 .or_else(|| (line == b"data").then_some(&[][..]))
             {
                 let value = field.strip_prefix(b" ").unwrap_or(field);
-                if self.data.len() + value.len() > LIMIT {
+                if self.data.len() + value.len() > EVENT_LIMIT {
                     return Err("SSE event exceeds limit");
                 }
                 self.data.extend_from_slice(value);
@@ -78,7 +81,7 @@ mod tests {
     #[test]
     fn line_and_event_limits_are_independent() {
         let mut decoder = Decoder::default();
-        decoder.feed(&vec![b'x'; LIMIT], |_| Ok(())).unwrap();
+        decoder.feed(&vec![b'x'; LINE_LIMIT], |_| Ok(())).unwrap();
         assert_eq!(
             decoder.feed(b"x", |_| Ok(())),
             Err("SSE line exceeds limit")
@@ -86,14 +89,26 @@ mod tests {
         for extra in 0..=1 {
             let payload = format!(
                 "data:{}\ndata:{}\n\n",
-                "x".repeat(LIMIT / 2),
-                "y".repeat(LIMIT / 2 - 1 + extra)
+                "x".repeat(EVENT_LIMIT / 2),
+                "y".repeat(EVENT_LIMIT / 2 - 1 + extra)
             );
             let result = Decoder::default().feed(payload.as_bytes(), |data| {
-                assert_eq!(data.len(), LIMIT);
+                assert_eq!(data.len(), EVENT_LIMIT);
                 Ok(())
             });
             assert_eq!(result.is_ok(), extra == 0);
         }
+    }
+    #[test]
+    fn accepts_large_tool_argument_events() {
+        let payload = format!("data: {}\n\n", "x".repeat(2 * 1024 * 1024));
+        let mut size = 0;
+        Decoder::default()
+            .feed(payload.as_bytes(), |data| {
+                size = data.len();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(size, 2 * 1024 * 1024);
     }
 }

@@ -2,7 +2,7 @@
 //! a run hides its rows without changing the reader's per-item choices.
 use super::{Block, Line, Row, Tone, ToolDetails, Transcript, truncate_line, wrap_plain};
 use crate::detail::{Detail, Preview};
-use crate::protocol::{AgentStep, Anchor, ToolStatus, ToolStep, safe_text};
+use crate::protocol::{Anchor, ToolStatus, ToolStep, safe_text};
 use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 
@@ -68,14 +68,6 @@ impl Item<'_> {
     }
 }
 
-fn tool_name(step: &ToolStep) -> &str {
-    if matches!(step.agent, Some(AgentStep::Delegate)) {
-        "delegate"
-    } else {
-        &step.name
-    }
-}
-
 fn summary(items: &[Item<'_>], width: usize) -> (Tone, String) {
     let mut counts = Vec::<(&str, usize)>::new();
     let (mut failed, mut running, mut stopped) = (0, 0, 0);
@@ -92,7 +84,7 @@ fn summary(items: &[Item<'_>], width: usize) -> (Tone, String) {
         let category = match &details.result.and_then(|d| d.preview.as_ref()) {
             Some(Preview::Directory) => "directory",
             Some(Preview::Image { .. }) => "image",
-            _ => details.category(tool_name(step)),
+            _ => ToolDetails::category(&step.name),
         };
         if let Some((_, n)) = counts.iter_mut().find(|(s, _)| *s == category) {
             *n += 1;
@@ -107,7 +99,12 @@ fn summary(items: &[Item<'_>], width: usize) -> (Tone, String) {
             "directory" => ("List", "directory", "directories"),
             "image" => ("Read", "image", "images"),
             "read" => ("Read", "file", "files"),
-            "edit" | "write" => ("Edit", "file", "files"),
+            "delete" => ("Delete", "file", "files"),
+            "stat" => ("Stat", "path", "paths"),
+            "move" => ("Move", "file", "files"),
+            "edit" => ("Edit", "file", "files"),
+            "write" => ("Write", "file", "files"),
+            "search" => ("Search", "query", "queries"),
             "shell" => ("Run", "command", "commands"),
             "skill" => ("Load", "skill", "skills"),
             "agent" => ("Agent", "action", "actions"),
@@ -250,7 +247,7 @@ impl Block {
                     details,
                     clock,
                 } => {
-                    let name = tool_name(step);
+                    let name = step.name.as_str();
                     let open = view.expanded
                         ^ view
                             .tool_overrides
@@ -305,5 +302,34 @@ impl Block {
             }
         }
         self.spacer();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ToolStep;
+
+    #[test]
+    fn file_tool_categories_keep_distinct_folded_labels() {
+        let steps = ["stat", "move", "delete", "edit"].map(|name| ToolStep {
+            agent: None,
+            at: Anchor::default(),
+            index: 0,
+            name: name.into(),
+            status: ToolStatus::Done,
+        });
+        let items: Vec<_> = steps
+            .iter()
+            .map(|step| Item::Tool {
+                step,
+                details: ToolDetails::default(),
+                clock: None,
+            })
+            .collect();
+        assert_eq!(
+            summary(&items, 200).1,
+            "Stat 1 path · Move 1 file · Delete 1 file · Edit 1 file"
+        );
     }
 }
