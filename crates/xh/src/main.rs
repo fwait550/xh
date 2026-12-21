@@ -16,6 +16,8 @@ mod theme;
 mod tools;
 mod transport;
 mod ui;
+#[cfg(windows)]
+mod winfs;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -193,6 +195,7 @@ fn run(cli: Cli) -> Result<()> {
         Cli::command().print_help()?;
         return Ok(());
     }
+    #[cfg(unix)]
     if matches!(cli.command, Some(Command::Serve)) {
         rustix::process::setsid().context("cannot detach service from terminal")?;
     }

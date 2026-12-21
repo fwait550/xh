@@ -6,25 +6,32 @@ use crate::{
     session::{Session, Subscription},
     store::{Store, roster::Roster},
     tools::shell::{Environment, Shells},
-    transport::{Profile, read_request, send_reply, verify_peer},
+    transport::{LocalStream, Profile, read_request, send_reply},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io,
-    os::unix::fs::{FileTypeExt, OpenOptionsExt},
     path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, BufReader},
-    net::{UnixListener, UnixStream},
     sync::{Mutex, broadcast, watch},
     task::JoinSet,
     time::{Instant, interval, timeout},
 };
+
+#[cfg(windows)]
+use crate::transport::Listener;
+#[cfg(unix)]
+use std::{
+    io,
+    os::unix::fs::{FileTypeExt, OpenOptionsExt},
+};
+#[cfg(unix)]
+use tokio::net::UnixListener as Listener;
 
 const IDLE: Duration = Duration::from_secs(60);
 const MAX_CLIENTS: usize = 128;
@@ -39,12 +46,14 @@ struct Owner {
 impl Owner {
     fn acquire(profile: &Profile) -> Result<Option<Self>> {
         profile.prepare(true)?;
-        let lock = File::options()
+        let mut options = File::options();
+        #[cfg(unix)]
+        options.mode(0o600);
+        let lock = options
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .mode(0o600)
             .open(profile.dir.join("server.lock"))?;
         match lock.try_lock() {
             Ok(()) => (),
@@ -52,6 +61,7 @@ impl Owner {
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
         let socket = profile.socket();
+        #[cfg(unix)]
         match socket.symlink_metadata() {
             Ok(meta) => {
                 ensure!(
@@ -70,6 +80,7 @@ impl Owner {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Owner {
     fn drop(&mut self) {
         if self
@@ -552,7 +563,7 @@ async fn agent_reply(roster: &Roster, action: &AgentOp) -> Result<Reply> {
 impl Viewer {
     async fn stream(
         mut self,
-        io: &mut BufReader<UnixStream>,
+        io: &mut BufReader<LocalStream>,
         mut sub: Subscription,
         mut closing: watch::Receiver<bool>,
     ) -> Result<()> {
@@ -656,11 +667,12 @@ impl Viewer {
 // A successful stop hands its socket back to the owner for acknowledgement
 // after all actors and the profile lock are released.
 async fn serve_one(
-    stream: UnixStream,
+    stream: LocalStream,
     hub: Arc<Mutex<Hub>>,
     mut closing: watch::Receiver<bool>,
-) -> Result<Option<UnixStream>> {
-    verify_peer(&stream)?;
+) -> Result<Option<LocalStream>> {
+    #[cfg(unix)]
+    crate::transport::verify_peer(&stream)?;
     let mut io = BufReader::new(stream);
     let request = tokio::select! {
         _ = closing.changed() => return Ok(None),
@@ -743,13 +755,16 @@ pub(crate) async fn serve(profile: Profile, detached: bool) -> Result<()> {
         ensure!(detached, "xh server already running");
         return Ok(());
     };
+    #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(windows)]
+    let mut terminate = tokio::signal::windows::ctrl_break()?;
     let (stop, closing) = watch::channel(false);
     let provider = Provider::load(&profile.dir, detached)?;
     let hub = Arc::new(Mutex::new(
         Hub::open(&profile, stop.clone(), provider).await?,
     ));
-    let listener = UnixListener::bind(&owner.socket).context("cannot bind xh socket")?;
+    let listener = Listener::bind(&owner.socket).context("cannot bind local xh service")?;
     let mut connections = JoinSet::new();
     let mut tick = interval(Duration::from_secs(1));
     let interrupt = tokio::signal::ctrl_c();
@@ -766,7 +781,10 @@ pub(crate) async fn serve(profile: Profile, detached: bool) -> Result<()> {
                 }
             }
             accepted = listener.accept(), if connections.len() < MAX_CLIENTS => {
+                #[cfg(unix)]
                 let (stream, _) = accepted?;
+                #[cfg(windows)]
+                let stream = accepted?;
                 connections.spawn(serve_one(stream, hub.clone(), closing.clone()));
             }
         }

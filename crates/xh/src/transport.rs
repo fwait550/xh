@@ -1,4 +1,4 @@
-//! A private Unix socket per profile. Each RPC uses one connection, and a
+//! One local endpoint per profile. Each RPC uses one connection, and a
 //! watch keeps its connection until the subscriber or the service leaves.
 use crate::{
     protocol::{Reply, Request},
@@ -7,19 +7,23 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{
-    env, fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use std::{env, fs, io, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    net::UnixStream,
     process::Command,
     time::{Instant, sleep, timeout},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+#[cfg(unix)]
+pub(crate) use tokio::net::UnixStream as LocalStream;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::try_connect;
+#[cfg(windows)]
+pub(crate) use windows::{Listener, LocalStream};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 // Both submit and withdrawal carry the prepared images. Source bytes never
@@ -48,14 +52,20 @@ impl Profile {
     }
 
     pub fn socket(&self) -> PathBuf {
-        self.dir.join("xh.sock")
+        self.dir.join(if cfg!(windows) {
+            "server.pipe"
+        } else {
+            "xh.sock"
+        })
     }
 
     pub fn prepare(&self, create: bool) -> Result<bool> {
         if create {
-            fs::DirBuilder::new()
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder
                 .recursive(true)
-                .mode(0o700)
                 .create(&self.dir)
                 .context("cannot create xh profile directory")?;
         }
@@ -64,19 +74,27 @@ impl Profile {
             Err(err) if !create && err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err).context("cannot inspect xh profile directory"),
         };
+        #[cfg(windows)]
+        {
+            ensure!(meta.is_dir(), "XH_HOME must be a private directory");
+            crate::winfs::open_dir(&self.dir)?;
+        }
+        #[cfg(unix)]
         ensure!(
             meta.is_dir()
                 && meta.uid() == rustix::process::geteuid().as_raw()
                 && meta.mode() & 0o077 == 0,
             "XH_HOME must be a private directory owned by you (mode 0700), not a symlink"
         );
+        #[cfg(unix)]
         std::os::unix::net::SocketAddr::from_pathname(self.socket())
             .context("invalid Unix socket path, choose a shorter absolute XH_HOME")?;
         Ok(true)
     }
 }
 
-pub(crate) fn verify_peer(stream: &UnixStream) -> Result<()> {
+#[cfg(unix)]
+pub(crate) fn verify_peer(stream: &LocalStream) -> Result<()> {
     ensure!(
         stream.peer_cred()?.uid() == rustix::process::geteuid().as_raw(),
         "different user on xh socket"
@@ -84,8 +102,9 @@ pub(crate) fn verify_peer(stream: &UnixStream) -> Result<()> {
     Ok(())
 }
 
-async fn try_connect(path: &Path) -> Result<Option<UnixStream>> {
-    match UnixStream::connect(path).await {
+#[cfg(unix)]
+async fn try_connect(path: &std::path::Path) -> Result<Option<LocalStream>> {
+    match LocalStream::connect(path).await {
         Ok(stream) => {
             verify_peer(&stream)?;
             Ok(Some(stream))
@@ -102,7 +121,7 @@ async fn try_connect(path: &Path) -> Result<Option<UnixStream>> {
     }
 }
 
-async fn connect(profile: &Profile, launch: bool) -> Result<Option<UnixStream>> {
+async fn connect(profile: &Profile, launch: bool) -> Result<Option<LocalStream>> {
     if !profile.prepare(launch)? {
         return Ok(None);
     }
@@ -114,7 +133,7 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<UnixStream>> 
     // On Linux the path from current_exe may end in " (deleted)" after an
     // upgrade. Execute the running image directly, preserving its protocol.
     #[cfg(target_os = "linux")]
-    let executable = Path::new("/proc/self/exe");
+    let executable = std::path::Path::new("/proc/self/exe");
     #[cfg(not(target_os = "linux"))]
     let executable = env::current_exe()?;
     // A single lock held inside the child decides simultaneous first launches.
@@ -125,6 +144,12 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<UnixStream>> 
         .env("XH_HOME", &profile.dir);
     if let Some(path) = env::var_os("PATH") {
         command.env("PATH", path);
+    }
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW keeps a background daemon independent of the console.
+        command.creation_flags(0x0800_0000);
+        windows::system_environment(&mut command);
     }
     let config = crate::provider::launch_config(&profile.dir)?;
     let mut child = command
@@ -220,7 +245,7 @@ pub(crate) async fn send_reply(
 // records and SQLite. Unix values can contain newlines and non-UTF-8 bytes.
 const ENV_FRAME: usize = 12 * 1024 * 1024;
 
-pub(crate) async fn request_environment(io: &mut BufReader<UnixStream>) -> Result<Environment> {
+pub(crate) async fn request_environment(io: &mut BufReader<LocalStream>) -> Result<Environment> {
     send_reply(io.get_mut(), &Reply::ShellEnvironment).await?;
     let encoded: String = timeout(RPC_TIMEOUT, read_frame(io, ENV_FRAME))
         .await
@@ -232,7 +257,7 @@ pub(crate) async fn request_environment(io: &mut BufReader<UnixStream>) -> Resul
 }
 
 pub(crate) struct Connection {
-    reader: BufReader<UnixStream>,
+    reader: BufReader<LocalStream>,
     may_send_environment: bool,
 }
 
@@ -280,9 +305,10 @@ pub(crate) async fn rpc(profile: &Profile, request: Request, launch: bool) -> Re
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use tokio::net::UnixStream;
 
     #[tokio::test]
     async fn a_viewer_never_supplies_an_environment() {

@@ -855,7 +855,7 @@ fn apply_frame(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use tokio::{io::BufReader, net::UnixListener};

@@ -4,7 +4,9 @@ use crate::tools::image_mime;
 use anyhow::{Context, Result, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::{fmt, os::unix::fs::MetadataExt, path::PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::{fmt, path::PathBuf};
 
 /// Bump when clients can no longer use the server's message or tool contract.
 /// Binary versions can be identical across local development builds.
@@ -90,12 +92,18 @@ impl Workspace {
     }
 
     pub fn at(root: PathBuf, mode: ToolMode) -> Result<Self> {
-        let meta = root.metadata()?;
+        #[cfg(unix)]
+        let (device, inode) = {
+            let meta = root.metadata()?;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(windows)]
+        let (device, inode) = crate::winfs::id(&crate::winfs::open_dir(&root)?)?;
         let workspace = Self {
             root,
             mode,
-            device: meta.dev(),
-            inode: meta.ino(),
+            device,
+            inode,
         };
         workspace.verify()?;
         Ok(workspace)
@@ -106,6 +114,7 @@ impl Workspace {
     }
 
     pub fn open_root(&self) -> Result<std::fs::File> {
+        #[cfg(unix)]
         use rustix::fs::{Mode, OFlags, open};
         ensure!(
             self.mode != ToolMode::Off
@@ -114,6 +123,9 @@ impl Workspace {
                 && self.root.to_str().is_some(),
             "choose a project directory or disable tools"
         );
+        #[cfg(windows)]
+        let directory = crate::winfs::open_dir(&self.root)?;
+        #[cfg(unix)]
         let directory = std::fs::File::from(
             open(
                 &self.root,
@@ -122,12 +134,15 @@ impl Workspace {
             )
             .context("workspace unavailable")?,
         );
-        let meta = directory.metadata()?;
+        #[cfg(unix)]
+        let id = {
+            let meta = directory.metadata()?;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(windows)]
+        let id = crate::winfs::id(&directory)?;
         ensure!(
-            meta.is_dir()
-                && self.root.canonicalize()? == self.root
-                && meta.dev() == self.device
-                && meta.ino() == self.inode,
+            self.root.canonicalize()? == self.root && id == (self.device, self.inode),
             "workspace moved or replaced, start a new session"
         );
         Ok(directory)
