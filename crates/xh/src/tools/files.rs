@@ -70,7 +70,7 @@ pub(super) fn definitions(can_edit: bool, delegate: bool, mail: bool, skills: bo
         tools.push(function(
             "edit",
             "Create or replace a UTF-8 file, creating missing parent directories.",
-            json!({"path":{"type":"string","description":"Relative path inside the session directory"},"content":{"type":"string"}}),
+            json!({"path":path,"content":{"type":"string"}}),
             &["path", "content"],
         ));
     }
@@ -118,24 +118,23 @@ fn allowed(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-fn components(path: &str, absolute_read: bool) -> Result<Vec<&str>> {
+fn components(path: &str) -> Result<Vec<&str>> {
     ensure!(!path.is_empty() && path.len() <= 4096, "invalid path");
     let mut parts = Vec::new();
     for piece in Path::new(path).components() {
         match piece {
-            Component::CurDir => (),
-            Component::RootDir if absolute_read => (),
+            Component::CurDir | Component::RootDir => (),
             Component::Normal(name) => {
                 let name = name.to_str().context("invalid path")?;
                 ensure!(allowed(name), "protected path");
                 parts.push(name);
             }
             Component::ParentDir => bail!("parent components (..) are not supported"),
-            _ => bail!("use a relative path inside the workspace for edits"),
+            Component::Prefix(_) => bail!("invalid path prefix"),
         }
     }
     // Virtual files can look regular and expose live process data.
-    if absolute_read {
+    if Path::new(path).is_absolute() {
         ensure!(
             !matches!(parts.first(), Some(&"proc" | &"sys" | &"dev")),
             "protected path"
@@ -365,13 +364,14 @@ pub(super) fn execute(
         Request::Read { path, .. } | Request::Edit { path, .. } => path.as_str(),
     };
     let edit_mode = matches!(request, Request::Edit { .. });
-    let absolute_read = !edit_mode && Path::new(path).is_absolute();
-    let mut parts = components(path, absolute_read)?;
+    let mut parts = components(path)?;
     let leaf = parts.pop();
-    let mut dir = ws.open_root()?;
-    if absolute_read {
-        dir = File::open("/")?;
-    }
+    let mut dir = if Path::new(path).is_absolute() {
+        ws.verify()?;
+        File::open("/")?
+    } else {
+        ws.open_root()?
+    };
     // A custom XH_HOME need not be named .xh. Check the opened directory,
     // including the final component of a directory listing.
     let check_profile = |file: &File| -> Result<()> {
@@ -383,13 +383,19 @@ pub(super) fn execute(
     };
     check_profile(&dir)?;
     for part in &parts {
-        if edit_mode {
-            match fs::mkdirat(&dir, *part, Mode::from_raw_mode(0o755)) {
-                Ok(()) | Err(rustix::io::Errno::EXIST) => (),
-                Err(e) => return Err(e.into()),
+        dir = match open(&dir, part, true) {
+            Err(e)
+                if edit_mode
+                    && e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
+            {
+                match fs::mkdirat(&dir, *part, Mode::from_raw_mode(0o755)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => (),
+                    Err(e) => return Err(e.into()),
+                }
+                open(&dir, part, true)?
             }
-        }
-        dir = open(&dir, part, true)?;
+            result => result?,
+        };
         check_profile(&dir)?;
     }
 
@@ -581,7 +587,7 @@ mod tests {
         symlink(tmp.path(), root.join("escape"))?;
         symlink(root.join("dir/note"), root.join("note_link"))?;
         std::fs::hard_link(root.join(".env"), root.join("link"))?;
-        assert!(components("/", true)?.is_empty());
+        assert!(components("/")?.is_empty());
         assert!(run(&ws, "edit", json!({"path":"/", "content":"bad"})).is_err());
         for path in [
             "..",
@@ -608,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn absolute_reads_keep_path_guards_and_never_authorize_edits() -> Result<()> {
+    fn absolute_reads_and_edits_keep_path_guards() -> Result<()> {
         let (_tmp, ws) = setup(ToolMode::Full)?;
         let parent = ws.root.parent().unwrap();
         let file = parent.join("note");
@@ -617,11 +623,15 @@ mod tests {
             text(run(&ws, "read", json!({"path":file, "start_line":2}))?),
             "2\tsecond\n"
         );
-        for target in [&file, &ws.root.join("new")] {
-            assert!(run(&ws, "edit", json!({"path":target,"content":"bad"})).is_err());
+        for target in [
+            &file,
+            &ws.root.join("new"),
+            &parent.join("other-project/nested/note"),
+        ] {
+            run(&ws, "edit", json!({"path":target,"content":"changed"}))?;
+            assert_eq!(std::fs::read_to_string(target)?, "changed");
+            assert!(no_temp(target.parent().unwrap())?);
         }
-        assert_eq!(std::fs::read_to_string(&file)?, "first\nsecond");
-        assert!(!ws.root.join("new").exists());
         symlink(&file, parent.join("alias"))?;
         symlink(parent, parent.join("linked"))?;
         std::fs::write(parent.join(".env.local"), "hidden")?;
@@ -634,13 +644,17 @@ mod tests {
             ".ssh/config",
             "work/../note",
         ] {
+            let path = parent.join(name);
+            assert!(run(&ws, "read", json!({"path":path})).is_err(), "{name}");
             assert!(
-                run(&ws, "read", json!({"path":parent.join(name)})).is_err(),
+                run(&ws, "edit", json!({"path":path, "content":"bad"})).is_err(),
                 "{name}"
             );
         }
         std::fs::hard_link(&file, parent.join("other"))?;
         assert!(run(&ws, "read", json!({"path":file})).is_err());
+        assert!(run(&ws, "edit", json!({"path":file,"content":"bad"})).is_err());
+        assert_eq!(std::fs::read_to_string(&file)?, "changed");
         Ok(())
     }
 

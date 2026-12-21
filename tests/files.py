@@ -279,23 +279,26 @@ def historical_write(h):
     print('PASS: old sessions keep historical write name while new calls require edit')
 
 
-def absolute_reads(h):
+def absolute_paths(h):
     root = h.root.resolve()
     outside = root.parent / 'outside'
     outside.mkdir()
     (root / 'in.txt').write_text('inside-absolute')
     keep = outside / 'out.txt'
-    keep.write_text('outside-absolute')
     (outside / '.env').write_text('OUTSIDE_SECRET=hidden')
     (outside / 'out.png').write_bytes(png_bytes())
     uri = 'data:image/png;base64,' + base64.b64encode(png_bytes()).decode()
     paths = (root / 'in.txt', keep, outside, outside / 'out.png', outside / '.env',
              h.profile.resolve() / 'settings.json')
     calls = [('read', {'path': str(path)}) for path in paths]
-    calls.append(('edit', {'path': str(keep), 'content': 'overwritten'}))
+    calls.extend([('edit', {'path': str(outside / '.env'), 'content': 'bad'}),
+                  ('edit', {'path': str(h.profile.resolve() / 'injected'), 'content': 'bad'})])
     for mode, prompt in [('read', 'inspect'), ('edit', 'inspect'), ('full', 'inspect'),
-                         ('read', '/agent scout collect')]:
-        h.script = [calls, 'done']
+                         ('full', '/agent scout collect')]:
+        keep.write_text('outside-absolute')
+        created = outside / mode / ('worker' if prompt.startswith('/agent') else 'main') / 'new.txt'
+        writes = [('edit', {'path': str(path), 'content': 'updated'}) for path in (keep, created)]
+        h.script = [calls + writes, 'done']
         reply = h.run('ask', '--tools', mode, prompt)
         first, last = h.requests[-2:]
         assert reply['turn']['output'] == 'done'
@@ -305,9 +308,16 @@ def absolute_reads(h):
         assert 'inside-absolute' in res[0] and 'outside-absolute' in res[1], res
         assert 'out.txt' in res[2] and '.env' not in res[2], res
         check_image_request(last, uri)
-        assert len(res) == len(calls) and all(r.startswith('Tool error') for r in res[4:]), res
-        assert 'OUTSIDE_SECRET' not in json.dumps(last) and keep.read_text() == 'outside-absolute'
-    print('PASS: absolute reads across modes and workers, protected paths and relative-only edits')
+        assert len(res) == len(calls) + 2 and all(r.startswith('Tool error') for r in res[4:-2]), res
+        assert 'OUTSIDE_SECRET' not in json.dumps(last) and not (h.profile / 'injected').exists()
+        assert (outside / '.env').read_text() == 'OUTSIDE_SECRET=hidden'
+        if mode in ('edit', 'full') and not prompt.startswith('/agent'):
+            assert all(r.startswith('Wrote') for r in res[-2:]), res
+            assert created.read_text() == keep.read_text() == 'updated'
+        else:
+            assert not created.exists() and keep.read_text() == 'outside-absolute'
+            assert all('not enabled' in r for r in res[-2:]), res
+    print('PASS: absolute paths across modes, read-only workers and protected files')
 
 
 if __name__ == '__main__':
@@ -315,4 +325,4 @@ if __name__ == '__main__':
         check(harness)
         settings_write(harness)
         historical_write(harness)
-        absolute_reads(harness)
+        absolute_paths(harness)
