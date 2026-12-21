@@ -355,7 +355,7 @@ def test_manual_progress_cancel_failure(h):
         gw.wait_compactions(2)
         for view in (a, b):
             view.wait('Summarizing', '20%', 'Ctrl+C to cancel')
-        b.send('\x03')
+        b.send('\x1b')
         for view in (a, b):
             view.wait('Compaction cancelled', '20%', absent=('Ctrl+C to cancel',))
         h.wait_idle()

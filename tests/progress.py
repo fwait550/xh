@@ -60,7 +60,7 @@ def check(h):
             time.sleep(0.01)
         pid = int(marker.read_text())
         os.kill(pid, 0)
-        a.send('\x03')
+        a.send('\x1b')
         for view in a, b:
             view.wait('shell sleep 60', 'wait · stopped', 'Cancelled', absent=(' · running',))
         assert '  local-draft' in a.screen.text() and 'local-draft' not in b.screen.text()

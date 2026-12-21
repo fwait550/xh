@@ -35,7 +35,7 @@ def check(h, cancel):
         os.kill(pid, 0)
         assert not (h.root / 'stale').exists()
         if cancel:
-            view.send('\x03')
+            view.send('\x1b')
             view.wait('Cancelled', absent=('Working',))
             end=time.monotonic()+4
             while True:

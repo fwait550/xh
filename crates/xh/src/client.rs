@@ -459,7 +459,7 @@ async fn conversation(
                 }
                 continue;
             }
-            action = terminal.next_action() => action?,
+            action = terminal.next_action(state) => action?,
         };
         let live = peer.steering && matches!(action, Action::Submit(_));
         match action {

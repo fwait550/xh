@@ -46,6 +46,15 @@ def check(h):
         assert h.started.wait(5)
         view.wait('blocked-question', 'Working')
         check_spinner(view)
+        # Escape belongs to an open overlay before it can cancel work.
+        view.send('/st')
+        view.wait('/status', 'Working')
+        view.send('\x1b')
+        view.wait('/st', 'Working', absent=('/status', 'Cancelled'))
+        view.send('\x15/status\r')
+        view.wait('1 connected', 'Working')
+        view.send('\x1b')
+        view.wait('Working', absent=('connected', 'Cancelled'))
         view.send('draft-edit')
         view.wait('draft-edit')
         check_spinner(view)
@@ -55,8 +64,9 @@ def check(h):
             view.process.send_signal(signal.SIGWINCH)
             view.wait('draft-edit', 'Working')
             check_spinner(view)
-        view.send('\x03')
+        view.send('\x1b')
         view.wait('Cancelled', 'draft-edit', absent=('Working', 'Running'))
+        assert h.run('history', sid)['turns'][0]['status'] == 'cancelled'
         h.release.set()
         assert released.wait(5)
         h.script = ['done-reply']

@@ -105,7 +105,7 @@ impl Terminal {
         self.screen.draw(frame)
     }
 
-    pub(crate) async fn next_action(&mut self) -> Result<Action> {
+    pub(crate) async fn next_action(&mut self, main: &Snapshot) -> Result<Action> {
         loop {
             let transcript = if self.state.focus.is_some() {
                 &self.state.child_view
@@ -173,7 +173,7 @@ impl Terminal {
                 }
                 return Ok(Action::PasteImage(crate::clipboard::Source::Clipboard));
             }
-            if let Some(action) = self.state.handle_event(event) {
+            if let Some(action) = self.state.input(event, main) {
                 if !matches!(action, Action::Redraw)
                     || self.state.switcher.is_open()
                     || self.state.queue.is_open()
@@ -486,9 +486,9 @@ impl State {
             Action::Redraw
         }
     }
-    fn handle_event(&mut self, event: Event) -> Option<Action> {
+    fn input(&mut self, event: Event, main: &Snapshot) -> Option<Action> {
         match event {
-            Event::Key(key) => self.handle_key(key),
+            Event::Key(key) => self.handle_key(key, main),
             Event::Paste(_) | Event::Mouse(_) if self.queue.is_open() => None,
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::Down(crossterm::event::MouseButton::Left)
@@ -539,7 +539,7 @@ impl State {
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
+    fn handle_key(&mut self, key: KeyEvent, main: &Snapshot) -> Option<Action> {
         if key.kind == KeyEventKind::Release {
             return None;
         }
@@ -595,8 +595,28 @@ impl State {
             KeyCode::Tab => return self.accept_menu(false),
             KeyCode::Up if self.move_menu(false) => return Some(Action::Redraw),
             KeyCode::Down if self.move_menu(true) => return Some(Action::Redraw),
-            KeyCode::Esc if self.dismiss_menu() => return Some(Action::Redraw),
-            KeyCode::Esc if self.focus.is_none() && self.editor.text.is_empty() => {
+            KeyCode::Esc => {
+                if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+                    return None;
+                }
+                let active = self.compaction.is_active()
+                    || match &self.focus {
+                        Some(name) => self
+                            .roster
+                            .iter()
+                            .any(|agent| agent.name == *name && agent.running),
+                        None => main.running().is_some(),
+                    };
+                if self.dismiss_menu(active) {
+                    return Some(Action::Redraw);
+                }
+                if active {
+                    self.menu.hint.clear();
+                    return Some(self.cancel_action());
+                }
+                if self.focus.is_some() || !self.editor.text.is_empty() {
+                    return None;
+                }
                 if last_escape
                     .is_some_and(|time| time.elapsed() < std::time::Duration::from_millis(500))
                 {
@@ -1126,6 +1146,12 @@ mod tests {
     use crate::protocol::Turn;
     use crossterm::event::{KeyEvent, MouseEvent};
 
+    impl State {
+        fn handle_event(&mut self, event: Event) -> Option<Action> {
+            self.input(event, &snapshot(vec![]))
+        }
+    }
+
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
@@ -1286,6 +1312,44 @@ mod tests {
             Some(Action::Detach)
         );
         assert!(state.editor.text.is_empty());
+    }
+
+    #[test]
+    fn escape_cancels_active_work_without_arming_the_idle_tree_shortcut() {
+        let mut state = State::default();
+        let active = snapshot(vec![turn("id", "run", "", Status::Running)]);
+        let idle = snapshot(vec![turn("id", "run", "", Status::Cancelled)]);
+        let esc = || key(KeyCode::Esc);
+        assert_eq!(state.input(esc(), &idle), None);
+        assert_eq!(state.input(esc(), &active), Some(Action::Cancel));
+        assert!(state.last_escape.is_none());
+        assert_eq!(state.input(esc(), &idle), None);
+        assert_eq!(state.input(esc(), &idle), Some(Action::Tree));
+        state.editor.restore("draft".into());
+        state
+            .add_image(
+                ImageData::from_bytes(&crate::raster::test_png()).unwrap(),
+                None,
+            )
+            .unwrap();
+        let text = state.editor.text.clone();
+        state.menu.hint = NO_THINKING.into();
+        assert_eq!(state.input(esc(), &active), Some(Action::Cancel));
+        assert_eq!(state.editor.text, text);
+        assert_eq!(state.images.len(), 1);
+        assert_eq!(state.input(esc(), &idle), None);
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            let event = Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+                kind,
+            ));
+            assert_eq!(state.input(event, &active), None);
+        }
+        state.focus = Some("idle-child".into());
+        assert_eq!(state.input(esc(), &active), None);
+        state.compaction.phase = crate::protocol::CompactionPhase::Summarizing;
+        assert_eq!(state.input(esc(), &idle), Some(Action::Cancel));
     }
 
     #[test]

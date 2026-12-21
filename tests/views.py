@@ -100,6 +100,54 @@ def check(h):
     print('PASS: agent preview, independent drafts and viewers, running tools, follow-up and restart')
 
 
+def check_escape(h):
+    configure(h)
+    started, release = threading.Event(), threading.Event()
+
+    def respond(body):
+        last = body['messages'][-1]
+        if can_delegate(body):
+            assert last['role'] == 'user' and last['content'] == 'main-follow-up', last
+            return 'main-reply'
+        assert last['role'] == 'user' and last['content'] == 'inspect', last
+        started.set()
+        assert release.wait(12)
+        return 'child-done'
+
+    h.script = respond
+    sid = h.run('new', '--tools', 'read')['session']
+    view = Terminal(h.env, 'attach', sid, size=(44, 120))
+    try:
+        view.wait('────', MODEL)
+        view.send('/agent reader inspect\r')
+        assert started.wait(5), 'subagent did not start'
+        view.send('\x18')
+        view.wait('Agents 2', 'reader', 'Enter switch')
+        view.send('\x1b[B\r')
+        view.wait('@reader', 'inspect', 'Working')
+        view.send('child-draft')
+        view.wait('  child-draft')
+        view.send('\x18')
+        view.wait('Agents 2', 'reader', 'Enter switch')
+        view.send('\x1b')
+        view.wait('@reader', '  child-draft', 'Working', absent=('Agents 2', '! Interrupted'))
+        view.send('\x1b')
+        view.wait('@reader', '  child-draft', '! Interrupted', absent=('Working',))
+        release.set()
+        view.send('\x18\x1b[A\r')
+        view.wait('/agent reader inspect', absent=('@reader', '  child-draft'))
+        view.send('main-follow-up\r')
+        view.wait('main-reply', absent=('Working',))
+        assert h.run('history', sid)['turns'][-1]['output'] == 'main-reply'
+        view.detach()
+    finally:
+        release.set()
+        view.close()
+    print('PASS: focused agent Esc cancels only worker, keeps draft, main continues, list closes first')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-view-') as tmp, Harness(tmp) as harness:
         check(harness)
+    with tempfile.TemporaryDirectory(prefix='xh-escape-') as tmp, Harness(tmp) as harness:
+        check_escape(harness)

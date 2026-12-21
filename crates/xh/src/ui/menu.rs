@@ -23,7 +23,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/image", "Attach a local image file"),
     ("/thinking", "Toggle thinking text · Ctrl+T"),
     ("/tools", "Toggle tool details · Ctrl+O"),
-    ("/cancel", "Cancel the running task"),
+    ("/cancel", "Cancel the running task · Esc"),
     ("/detach", "Leave this terminal"),
 ];
 
@@ -182,8 +182,9 @@ impl State {
         self.menu.index = (self.menu.index + if down { 1 } else { len - 1 }) % len;
         true
     }
-    pub fn dismiss_menu(&mut self) -> bool {
-        if self.entries().is_empty() && self.menu.hint.is_empty() {
+    pub fn dismiss_menu(&mut self, active: bool) -> bool {
+        // Informational hints alone must not consume a task interruption.
+        if self.entries().is_empty() && (active || self.menu.hint.is_empty()) {
             return false;
         }
         self.menu.reset();

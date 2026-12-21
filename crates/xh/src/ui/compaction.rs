@@ -47,7 +47,7 @@ pub(super) fn top_rule(
                 ));
             }
             vec![
-                format!("{with_parts} · Ctrl+C to cancel"),
+                format!("{with_parts} · Esc or Ctrl+C to cancel"),
                 format!("{active_name} {percent}% · {phase} · Ctrl+C"),
                 format!("{active_name} {percent}% · Ctrl+C"),
                 format!("{percent}% · Ctrl+C"),
@@ -140,7 +140,9 @@ mod tests {
         };
         let (text, spinner) = frame_text(&state, 100);
         assert!(spinner.is_some());
-        assert!(text.contains("Compacting · Summarizing 35% · 1/4 parts · Ctrl+C to cancel"));
+        assert!(
+            text.contains("Compacting · Summarizing 35% · 1/4 parts · Esc or Ctrl+C to cancel")
+        );
         let state = CompactionState {
             automatic: true,
             ..state
