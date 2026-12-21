@@ -1,34 +1,53 @@
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::Environment;
+#[cfg(unix)]
 mod environment;
+#[cfg(unix)]
 mod sandbox;
+#[cfg(unix)]
 mod snapshot;
+#[cfg(unix)]
 mod startup;
 
 use super::{Tool, function, process::Group};
 use crate::{protocol::Workspace, store::feed::Run};
 use anyhow::{Context, Result, ensure};
+#[cfg(unix)]
+pub(crate) use environment::Environment;
+#[cfg(unix)]
 use environment::Login;
-pub(crate) use environment::{Environment, Shells};
+#[cfg(unix)]
 use sandbox::Sandbox;
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use snapshot::Snapshot;
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::{Mutex, OnceCell},
     time::timeout,
+};
+
+#[cfg(unix)]
+use {
+    std::path::Path,
+    tokio::sync::{Mutex, OnceCell},
 };
 
 const LIMIT: usize = 30 * 1024;
 const MAX_MS: u64 = 600_000;
 
 pub(super) fn definition(shell: Option<&Shell>) -> Tool {
+    #[cfg(windows)]
+    let environment = if shell.is_some_and(|shell| shell.sandbox) {
+        "Shell sandbox requires Linux. Windows shell calls will fail until disabled."
+    } else {
+        "Windows uses PowerShell by default. The user can configure cmd.exe."
+    };
+    #[cfg(unix)]
     let environment = if shell.is_some_and(|shell| shell.sandbox) {
         "Linux sandbox enabled. Only the project is writable on the host. Network, host login settings, credentials and home directory are unavailable."
     } else {
@@ -74,6 +93,7 @@ async fn capture(
     Ok(text)
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Bash,
@@ -105,11 +125,15 @@ pub(crate) struct Shell {
     client: Arc<Environment>,
     configured: Option<PathBuf>,
     sandbox: bool,
+    #[cfg(unix)]
     profile: PathBuf,
+    #[cfg(unix)]
     login: OnceCell<Login>,
+    #[cfg(unix)]
     cached: Mutex<Option<Arc<Snapshot>>>,
 }
 
+#[cfg(unix)]
 impl Login {
     fn command(&self, env: &Environment, root: &Path) -> Command {
         let mut cmd = Command::new(&self.path);
@@ -139,13 +163,18 @@ impl Shell {
         sandbox: bool,
         profile: PathBuf,
     ) -> Self {
+        #[cfg(windows)]
+        let _ = profile;
         Self {
             root,
             client: Arc::new(client),
             configured,
             sandbox,
+            #[cfg(unix)]
             profile,
+            #[cfg(unix)]
             login: OnceCell::new(),
+            #[cfg(unix)]
             cached: Mutex::default(),
         }
     }
@@ -182,6 +211,7 @@ impl Shell {
             })
     }
 
+    #[cfg(unix)]
     async fn run(&self, ws: &Workspace, args: &Args, view: Option<Arc<Run>>) -> Result<String> {
         ws.verify()?;
         let login = self
@@ -283,7 +313,59 @@ async fn run_command(mut cmd: Command, replay: &[u8], view: Option<Arc<Run>>) ->
     Ok(response)
 }
 
-#[cfg(test)]
+/// Equal clients can share a read-only snapshot. Workspace identity is also
+/// checked on every use because startup files can depend on the directory.
+#[derive(Clone, Default)]
+pub(crate) struct Shells {
+    configured: Option<PathBuf>,
+    sandbox: bool,
+    profile: PathBuf,
+    sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<Shell>>>>,
+}
+
+impl Shells {
+    pub(crate) fn new(configured: Option<PathBuf>, sandbox: bool, profile: PathBuf) -> Self {
+        Self {
+            configured,
+            sandbox,
+            profile,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn bind(&self, session: &str, env: Option<(PathBuf, Environment)>) {
+        let Some((root, env)) = env else { return };
+        let mut sessions = self.sessions.lock().unwrap();
+        // Concurrent first submissions may both have answered the handshake.
+        if sessions.contains_key(session) {
+            return;
+        }
+        let shell = sessions
+            .values()
+            .find(|shell| shell.root == root && *shell.client == env)
+            .cloned()
+            .unwrap_or_else(|| {
+                Arc::new(Shell::new(
+                    root,
+                    env,
+                    self.configured.clone(),
+                    self.sandbox,
+                    self.profile.clone(),
+                ))
+            });
+        sessions.insert(session.to_owned(), shell);
+    }
+
+    pub(crate) fn get(&self, session: &str) -> Option<Arc<Shell>> {
+        self.sessions.lock().unwrap().get(session).cloned()
+    }
+
+    pub(crate) fn remove(&self, session: &str) {
+        self.sessions.lock().unwrap().remove(session);
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

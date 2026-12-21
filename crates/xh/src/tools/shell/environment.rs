@@ -1,14 +1,13 @@
 //! Only client-owned variables cross the private socket. Never read the
 //! service's environment when constructing a command or a startup process.
-use super::{Kind, Shell};
+use super::Kind;
 use anyhow::{Context, Result, ensure};
 use nix::unistd::{Uid, User};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
 };
 
 #[derive(PartialEq, Eq)]
@@ -93,15 +92,10 @@ impl Login {
             );
             path
         } else {
-            let fallback = if cfg!(target_os = "macos") {
-                "/bin/zsh"
-            } else {
-                "/bin/bash"
-            };
             [
                 account.as_ref().map(|a| a.shell.as_path()),
                 env.path("SHELL"),
-                Some(Path::new(fallback)),
+                Some(Path::new("/bin/bash")),
                 Some(Path::new("/usr/bin/bash")),
                 Some(Path::new("/bin/sh")),
             ]
@@ -116,58 +110,6 @@ impl Login {
             kind,
             home: home.to_owned(),
         })
-    }
-}
-
-/// Equal clients can share a read-only snapshot. Workspace identity is also
-/// checked on every use because startup files can depend on the directory.
-#[derive(Clone, Default)]
-pub(crate) struct Shells {
-    configured: Option<PathBuf>,
-    sandbox: bool,
-    profile: PathBuf,
-    sessions: Arc<Mutex<HashMap<String, Arc<Shell>>>>,
-}
-
-impl Shells {
-    pub(crate) fn new(configured: Option<PathBuf>, sandbox: bool, profile: PathBuf) -> Self {
-        Self {
-            configured,
-            sandbox,
-            profile,
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn bind(&self, session: &str, env: Option<(PathBuf, Environment)>) {
-        let Some((root, env)) = env else { return };
-        let mut sessions = self.sessions.lock().unwrap();
-        // Concurrent first submissions may both have answered the handshake.
-        if sessions.contains_key(session) {
-            return;
-        }
-        let shell = sessions
-            .values()
-            .find(|shell| shell.root == root && *shell.client == env)
-            .cloned()
-            .unwrap_or_else(|| {
-                Arc::new(Shell::new(
-                    root,
-                    env,
-                    self.configured.clone(),
-                    self.sandbox,
-                    self.profile.clone(),
-                ))
-            });
-        sessions.insert(session.to_owned(), shell);
-    }
-
-    pub(crate) fn get(&self, session: &str) -> Option<Arc<Shell>> {
-        self.sessions.lock().unwrap().get(session).cloned()
-    }
-
-    pub(crate) fn remove(&self, session: &str) {
-        self.sessions.lock().unwrap().remove(session);
     }
 }
 

@@ -42,7 +42,7 @@ pub(crate) type Servers = BTreeMap<String, Server>;
 
 enum Transport {
     Stdio {
-        _group: Group,
+        _group: Box<Group>,
         input: ChildStdin,
         output: BufReader<ChildStdout>,
     },
@@ -73,7 +73,7 @@ impl Transport {
                 let output =
                     BufReader::new(group.child.stdout.take().context("missing MCP stdout")?);
                 Ok(Self::Stdio {
-                    _group: group,
+                    _group: Box::new(group),
                     input,
                     output,
                 })

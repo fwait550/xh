@@ -15,6 +15,7 @@ pub(crate) use crate::provider::message::Tool;
 use crate::protocol::{ToolMode, Workspace};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
@@ -53,9 +54,15 @@ impl Toolbox {
             let profile_dir = profile.to_owned();
             let scope = ws.clone();
             (catalog, profile_id) = tokio::task::spawn_blocking(move || {
-                let meta = profile_dir.metadata()?;
+                #[cfg(unix)]
+                let id = {
+                    let meta = profile_dir.metadata()?;
+                    (meta.dev(), meta.ino())
+                };
+                #[cfg(windows)]
+                let id = crate::winfs::id(&crate::winfs::open_dir(&profile_dir)?)?;
                 let catalog = Catalog::load(&scope, &profile_dir)?;
-                Ok::<_, anyhow::Error>((catalog, Some((meta.dev(), meta.ino()))))
+                Ok::<_, anyhow::Error>((catalog, Some(id)))
             })
             .await??;
             if supports_tools && ws.mode == ToolMode::Full {
