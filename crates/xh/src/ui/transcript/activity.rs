@@ -208,6 +208,9 @@ impl Block {
         }
         let count = items.len();
         for (i, item) in items.drain(..).enumerate() {
+            if !grouped && i > 0 {
+                self.spacer();
+            }
             let (branch, cont) = prefixes(grouped, i + 1 == count, width);
             let available = width.saturating_sub(branch.width());
             let mut title = Line::new(Tone::Rule, branch);
@@ -240,9 +243,6 @@ impl Block {
                                 if index == 0 { clock } else { None },
                             );
                         }
-                    }
-                    if !grouped {
-                        self.spacer();
                     }
                 }
                 Item::Tool {

@@ -21,17 +21,18 @@ def stream(self):
         frame = {'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
         events.append('data: ' + json.dumps(frame) + '\n\n')
 
-    if n == 1:
+    if n in (1, 4):
         emit({'reasoning_content': 'thought-one'})
-        for i, path in enumerate(('notes.txt', 'other.txt')):
+        paths = ('notes.txt', 'other.txt') if n == 1 else ('notes.txt',)
+        for i, path in enumerate(paths):
             args = json.dumps({'path': path})
             call = {'index': i, 'type': 'function', 'id': f'call-{i}',
                     'function': {'name': 'read', 'arguments': args}}
             emit({'tool_calls': [call]})
         emit({}, 'tool_calls')
-    elif n == 2:
+    elif n in (2, 5):
         emit({'reasoning_content': 'thought-two'})
-        emit({'content': TABLE}, 'stop')
+        emit({'content': TABLE if n == 2 else 'single-done'}, 'stop')
     else:
         emit({'content': 'zero-answer'}, 'stop')
     self.send_response(200)
@@ -159,6 +160,29 @@ def check(h):
         style = next(style for style, row in runs if row.strip() == b'zero')
         assert not style.startswith(b'1;')
         assert sum(row == b' ' * view.screen.cols and color == style for color, row in runs) >= 2
+        view.detach()
+    finally:
+        view.close()
+    # A single call stays between two standalone thoughts, including its preview.
+    sid = h.run('new', '--tools', 'read')['session']
+    view = Terminal(h.env, 'attach', sid, size=(34, 120))
+    try:
+        view.wait(MODEL, '────')
+        view.send('single\r')
+        for keys, first, second, preview in [
+            ('', 'Thinking…', 'Thinking…', False),
+            ('\x14', 'thought-one', 'thought-two', False),
+            ('\x0f', 'thought-one', 'thought-two', True),
+        ]:
+            if keys:
+                view.send(keys)
+            view.wait_status(None, 'single-done', first, second, 'notes-body' if preview else 'read notes.txt')
+            rows = [line.strip() for line in view.screen.text().splitlines()]
+            tool = next(i for i, row in enumerate(rows) if row.startswith('read notes.txt'))
+            last = next(i for i, row in enumerate(rows) if 'notes-body' in row) if preview else tool
+            assert rows[tool - 2].startswith(first) and rows[last + 2].startswith(second), rows
+            assert not any(rows[i] for i in (tool - 3, tool - 1, last + 1, last + 3)), rows
+            assert rows[last + 4] == 'single-done', rows
         view.detach()
     finally:
         view.close()
