@@ -2,20 +2,22 @@ name: Release
 
 on:
   push:
-    tags: ['v[0-9]*']
+    tags: ['v*']
   workflow_dispatch:
+  repository_dispatch:
+    types: [release-tag]
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.client_payload.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   check:
     name: Check main and version
-    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
+    if: github.event_name != 'push' || (github.event.created && !github.event.deleted)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -28,25 +30,45 @@ jobs:
           persist-credentials: false
       - id: version
         shell: bash
+        env:
+          REQUESTED_TAG: ${{ github.event.client_payload.tag }}
         run: |
           set -euo pipefail
           commit=$(git rev-parse HEAD)
+          case "$GITHUB_EVENT_NAME" in
+            push) tag=${GITHUB_REF#refs/tags/} ;;
+            repository_dispatch)
+              test "$GITHUB_REF" = refs/heads/main
+              tag=$REQUESTED_TAG
+              ;;
+            workflow_dispatch)
+              if [[ $GITHUB_REF != refs/heads/main ]]; then
+                echo '::error::Choose main to run a build without publishing.'
+                exit 1
+              fi
+              tag=''
+              ;;
+            *) exit 1 ;;
+          esac
+          if [[ $GITHUB_EVENT_NAME != workflow_dispatch ]]; then
+            if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo '::error::Expected a version tag.'
+              exit 1
+            fi
+            tagged=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+            if [[ $GITHUB_EVENT_NAME == push && $tagged != "$commit" ]]; then
+              echo '::error::The tag has changed since the push.'
+              exit 1
+            fi
+            commit=$tagged
+          fi
           if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
             echo '::error::Release commits must be on main.'
             exit 1
           fi
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo '::error::Expected a release or prerelease version in Cargo.toml.'
-            exit 1
-          fi
-          if [[ $GITHUB_EVENT_NAME == push ]]; then
-            if [[ $GITHUB_REF != "refs/tags/v$version" || $(git rev-parse "${GITHUB_REF}^{commit}") != "$commit" ]]; then
-              echo '::error::The pushed tag must match the workspace version and commit.'
-              exit 1
-            fi
-          elif [[ $GITHUB_REF != refs/heads/main ]]; then
-            echo '::error::Choose main to run a build without publishing.'
+          version=$(git show "$commit:Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"])')
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || ( -n $tag && $tag != "v$version" ) ]]; then
+            echo '::error::The tag must match the workspace version.'
             exit 1
           fi
           printf 'tag=v%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
@@ -127,7 +149,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [check, build]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || github.event_name == 'repository_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

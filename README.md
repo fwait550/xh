@@ -384,6 +384,12 @@ git push origin refs/tags/v0.0.1
 
 工作流检查标签是否匹配 `v` 加工作区版本，并确认提交在远端 `main` 的历史中。四个平台分别构建和解压验证，Linux x86_64 还运行格式、Clippy、Rust 测试和终端集成测试。全部通过后，工作流会再次核对标签和 `main`，再把四个压缩包和 `SHA256SUMS` 发布到同一个 GitHub Release。带预发布后缀的标签会生成预发布版。
 
+如果版本标签已推送但没有触发构建，先检查 Actions 和 Releases，确认没有运行中的任务或已发布的同名版本。可以通过 GitHub 的 `repository_dispatch` 事件补跑一次。工作流会从原标签指向的提交构建，并再次检查它属于 `main`。下面的命令需要对仓库有内容写入权限。
+
+```sh
+gh api --method POST repos/fwait550/xh/dispatches -f event_type=release-tag -f 'client_payload[tag]=v0.0.1'
+```
+
 ## 验证
 
 在项目根目录运行。双终端测试需要 Python 3.11 或更新版本，使用临时目录和独立伪终端，包含强制终止测试服务并重连的场景。
