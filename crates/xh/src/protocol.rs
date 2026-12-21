@@ -45,6 +45,15 @@ pub(crate) enum ToolMode {
 }
 
 impl ToolMode {
+    pub const WORKER: Self = Self::Read;
+    pub const CHOICES: [Self; 3] = [Self::Read, Self::Edit, Self::Full];
+
+    pub fn parse_label(text: &str) -> Option<Self> {
+        Self::CHOICES
+            .into_iter()
+            .find(|mode| mode.label().eq_ignore_ascii_case(text))
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -615,6 +624,9 @@ pub(crate) struct Event {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Change {
+    ToolsChanged {
+        workspace: Workspace,
+    },
     Selected {
         choice: Choice,
     },
@@ -672,6 +684,8 @@ impl Snapshot {
             self.seq
         );
         match &event.change {
+            // A workspace belongs to the session binding, outside the turn snapshot.
+            Change::ToolsChanged { .. } => (),
             Change::Selected { choice } => self.choice = Some(choice.clone()),
             Change::Queued { id, prompt } => {
                 ensure!(!self.turns.iter().any(|t| &t.id == id), "duplicate turn");
@@ -795,6 +809,12 @@ pub(crate) enum Request {
     Agents {
         session: String,
         action: AgentOp,
+    },
+    SetTools {
+        session: String,
+        route: Route,
+        seq: u64,
+        mode: ToolMode,
     },
     Select {
         session: String,
@@ -927,6 +947,7 @@ impl Request {
             | Self::Navigate { session, .. }
             | Self::Agents { session, .. }
             | Self::Watch { session, .. }
+            | Self::SetTools { session, .. }
             | Self::Select { session, .. }
             | Self::Compact { session }
             | Self::CancelCompaction { session } => validate_id(session),
@@ -983,6 +1004,9 @@ pub(crate) struct Node {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    ToolsSet {
+        workspace: Workspace,
+    },
     Accepted {
         id: String,
     },

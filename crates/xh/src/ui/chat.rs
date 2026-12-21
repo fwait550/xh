@@ -4,6 +4,7 @@ use super::{
     Frame, Line, MAX_COMPOSER_LINES, MAX_PROMPT_BYTES, SPINNER, Snapshot, State, Status, Tone,
     layout_draft, sanitize_inline, truncate_line,
 };
+use crate::protocol::ToolMode;
 use crate::provider::{AGENT_EFFORT, AGENT_MODEL};
 use crate::theme::Level;
 use unicode_width::UnicodeWidthStr;
@@ -204,26 +205,31 @@ impl State {
                 format!("{connected} connected")
             };
             let mut line = Line::new(Tone::Accent, truncate_line(&presence, width));
-            let scope = self
-                .workspace
-                .as_ref()
-                .map(|ws| {
-                    if directory.is_some() {
-                        format!("  ·  {}", ws.mode.label())
-                    } else {
-                        format!(
-                            "  ·  {}  ·  {}",
-                            ws.mode.label(),
-                            sanitize_inline(&ws.root.to_string_lossy())
-                        )
-                    }
-                })
-                .unwrap_or_default();
+            let mode = if self.focus.is_some() {
+                ToolMode::WORKER
+            } else {
+                self.workspace.as_ref().map_or(ToolMode::Off, |ws| ws.mode)
+            };
+            let scope = if self.workspace.is_some() || self.model.is_some() {
+                format!("  ·  {}", mode.label())
+            } else {
+                String::new()
+            };
             let id = sanitize_inline(&session.id);
             let title = sanitize_inline(&session.title);
             let remaining = width.saturating_sub(line.width());
-            let details = format!("{scope}  ·  {title}  ·  {id}");
+            let mut details = scope.clone();
+            if directory.is_none()
+                && let Some(ws) = &self.workspace
+            {
+                details.push_str("  ·  ");
+                details.push_str(&sanitize_inline(&ws.root.to_string_lossy()));
+            }
+            details.push_str(&format!("  ·  {title}  ·  {id}"));
             if details.width() > remaining && remaining >= id.width() + 3 {
+                if remaining >= scope.width() + id.width() + 3 {
+                    line.push(Tone::Muted, &scope);
+                }
                 line.push(Tone::Muted, " · ");
                 line.push(Tone::Muted, &id);
             } else {

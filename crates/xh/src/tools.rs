@@ -69,7 +69,7 @@ impl Toolbox {
     pub fn child(&self) -> Result<Self> {
         ensure!(self.delegate, "subagent tool not enabled");
         let mut scope = self.workspace.clone().context("tools disabled")?;
-        scope.mode = ToolMode::Read;
+        scope.mode = ToolMode::WORKER;
         scope.verify()?;
         let definitions = files::definitions(false, false, true, !self.catalog.skills.is_empty());
         Ok(Self {

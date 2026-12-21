@@ -40,7 +40,7 @@ struct Cli {
     /// Print JSON. Watch commands emit one JSON object per line.
     #[arg(long, global = true)]
     json: bool,
-    /// Override settings.json for a new session (default read). Full enables unsandboxed shell and configured MCP servers.
+    /// Override settings.json for a new session (default read). Use /tools in chat. Full enables unsandboxed shell and configured MCP servers.
     #[arg(long, global = true, value_enum)]
     tools: Option<ToolMode>,
     #[command(subcommand)]
@@ -215,7 +215,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                 &command,
                 Command::New { .. } | Command::Ask { session: None, .. }
             ),
-        "--tools only applies when creating a session"
+        "--tools only applies when creating a session. Use /tools in chat to change the current session"
     );
     let reply = match command {
         Command::Mcp { action } => {

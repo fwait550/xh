@@ -215,7 +215,7 @@ impl Remote {
         // Direct delegation cannot start an MCP server or acquire the parent shell.
         let workspace = workspace.map(|mut ws| {
             if command == "/agent" {
-                ws.mode = crate::protocol::ToolMode::Read;
+                ws.mode = crate::protocol::ToolMode::WORKER;
             }
             ws
         });

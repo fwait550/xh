@@ -283,6 +283,21 @@ impl Hub {
                     .context("unknown turn")?;
                 Reply::Turn { session, turn }
             }
+            Request::SetTools {
+                session,
+                route,
+                seq,
+                mode,
+            } => {
+                self.provider.check(Some(&route))?;
+                let workspace = self
+                    .session(&session)
+                    .await?
+                    .session
+                    .set_tools(seq, mode)
+                    .await?;
+                Reply::ToolsSet { workspace }
+            }
             Request::Select {
                 session,
                 route,
@@ -513,8 +528,8 @@ impl Viewer {
                     model,
                     models: self.session.models.clone(),
                     effort,
-                    workspace: self.session.workspace.clone(),
-                    directory: self.session.directory.clone(),
+                    workspace: sub.workspace,
+                    directory: sub.directory,
                     session: self.id.clone(),
                     seq: sub.seq,
                     connected,

@@ -185,7 +185,95 @@ def check(h):
     print('PASS: split calls, reasoning, file creation and replacement, shell, read-only scope, cancellation and deduplication')
 
 
+def check_modes(h):
+    # Enter directly through the TUI so the first change applies to a real draft.
+    from empty import status_id, terminal
+    from models import request
+    a = terminal(h)
+    b = None
+    try:
+        a.wait(MODEL, '────')
+        sid = status_id(a)
+        b = terminal(h, 'attach', sid)
+        b.wait(MODEL, '────')
+        b.send('/status\r')
+        b.wait('2 connected', ' ·  read')
+        a.send('/tools\r')
+        a.wait('read', 'edit', 'full', 'current')
+        a.send('\x1b[B\r')
+        a.wait('Tools · edit')
+        b.wait('2 connected', ' ·  edit')
+        b.send('\x1b')
+        b.wait(absent=('connected',))
+        b.send('keep-this-draft')
+        b.wait('keep-this-draft')
+        assert not h.requests and not h.run('sessions')['sessions']
+        h.script = ['first-answer']
+        a.send('first-question\r')
+        a.wait('first-answer', absent=('Working',))
+        assert names(h.requests[-1]) == {'read', 'edit'}
+        assert [s['id'] for s in h.run('sessions')['sessions']] == [sid]
+
+        # Never promote an accepted turn, including a message still queued.
+        h.hold = 'read'
+        h.script = [[('read', {'path': '.'})], 'held-answer', 'queued-answer']
+        a.send('hold-question\r')
+        assert h.started.wait(5)
+        a.send('queued-question\x1b[13;3u')
+        a.wait('1 queued')
+        a.send('/tools full\r')
+        a.wait('Wait for running and queued tasks')
+        h.release.set()
+        a.wait('queued-answer', absent=('Working', '1 queued'))
+        assert len(h.requests) == 4 and all(names(r) == {'read', 'edit'} for r in h.requests)
+
+        before = request(h, op='watch', session=sid, after=None)['session']['seq']
+        a.send('/tools full\r')
+        a.wait('Tools · full')
+        b.wait('Tools · full', 'keep-this-draft')
+        event = request(h, op='watch', session=sid, after=before)['event']
+        assert event['seq'] == before + 1 and event['workspace']['mode'] == 'full', event
+        a.send('/tools invalid\r')
+        a.wait('Unknown tool mode')
+        assert len(h.requests) == 4
+        a.send('\x15')
+        a.wait(absent=('invalid',))
+        a.detach()
+        b.send('\x15')
+        b.detach()
+    finally:
+        h.release.set()
+        a.close()
+        if b:
+            b.close()
+    h.run('server', 'stop')
+    h.script = ['persisted']
+    h.run('ask', '--session', sid, 'persisted-question')
+    assert names(h.requests[-1]) == {'read', 'edit', 'shell'}
+    viewer = terminal(h, 'attach', sid)
+    try:
+        viewer.wait('persisted')
+        viewer.send('/to\t')
+        viewer.wait('› full', 'current')
+        viewer.send('r\t')
+        viewer.wait('/tools read')
+        viewer.send('\r')
+        viewer.wait('Tools · read')
+        h.script = [[('edit', {'path': 'blocked', 'content': 'bad'}),
+                     ('shell', {'command': 'touch blocked'})], 'denied']
+        turn = h.run('ask', '--session', sid, 'downgraded')['turn']
+        assert names(h.requests[-1]) == {'read'}
+        assert [s['status'] for s in turn['tools']] == ['failed', 'failed']
+        assert not (h.root / 'blocked').exists()
+        viewer.detach()
+    finally:
+        viewer.close()
+    print('PASS: shared /tools, draft, busy guard, persistence and actual model requests')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-tools-') as tmp, Harness(tmp) as harness:
         check(harness)
         check_defaults(harness)
+    with tempfile.TemporaryDirectory(prefix='xh-modes-') as tmp, Harness(tmp) as harness:
+        check_modes(harness)

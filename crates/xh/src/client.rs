@@ -18,9 +18,21 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+const RESTART_SERVER: &str =
+    "Older xh server · save drafts, detach, run xh server stop, then reopen xh";
+
+// A pre-upgrade service cannot decode the edit mode or a live mode change.
+// Never retry a state-changing request after an ambiguous transport error.
+async fn tools_rpc(profile: &Profile, request: Request) -> Result<Reply> {
+    match rpc(profile, request, true).await {
+        Err(error) if error.to_string() == "invalid xh message" => bail!(RESTART_SERVER),
+        result => result,
+    }
+}
+
 pub(crate) async fn create(profile: &Profile, start: NewSession) -> Result<String> {
     let session = start.session.clone();
-    let Reply::Created { session: id } = rpc(profile, Request::Create(start), true).await? else {
+    let Reply::Created { session: id } = tools_rpc(profile, Request::Create(start)).await? else {
         bail!("expected session ID")
     };
     ensure!(id == session, "unexpected new session ID");
@@ -134,9 +146,7 @@ async fn follow(
             match &frame {
                 Reply::Agents { .. } if interactive => (),
                 Reply::Error { message } if opening && message == "invalid xh message" => {
-                    bail!(
-                        "Older service. Detach other terminals and restart xh to start a new session"
-                    )
+                    bail!(RESTART_SERVER)
                 }
                 // A service from before the upgrade rejects the interactive field.
                 // Retry only this read-only subscription, never a submission.
@@ -267,6 +277,9 @@ pub(crate) async fn attach(
                     }
                 }
                 Reply::Event { event, .. } => match event.change {
+                    Change::ToolsChanged { workspace } => {
+                        writeln!(out, "[tools {}]", workspace.mode.label())?
+                    }
                     Change::Selected { choice } => writeln!(
                         out,
                         "[model {} · {}]",
@@ -411,20 +424,23 @@ async fn conversation(
         apply_frame(state, &mut peer, terminal, frame)?;
     }
     let (catalog_tx, mut catalog_rx) = mpsc::channel(1);
-    if let Some(ws) = terminal.workspace().cloned() {
-        let home = profile.dir.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = catalog_tx.blocking_send(crate::tools::Catalog::load(&ws, &home));
-        });
-    } else {
-        drop(catalog_tx);
-    }
+    let mut catalog_tx = Some(catalog_tx);
     let mut catalog_pending = true;
     let mut notice = String::new();
     let mut frames = Vec::new();
     let mut focus = None;
     let mut preview = None;
     loop {
+        // Previously disabled sessions may first acquire tools through /tools.
+        if let Some(ws) = terminal.workspace()
+            && let Some(tx) = catalog_tx.take()
+        {
+            let home = profile.dir.clone();
+            let ws = ws.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = tx.blocking_send(crate::tools::Catalog::load(&ws, &home));
+            });
+        }
         if terminal.focus() != focus {
             focus = terminal.focus();
             preview = focus.clone().map(|name| {
@@ -529,6 +545,28 @@ async fn conversation(
                         notice.clear();
                     }
                     Ok(_) => notice = "Unexpected agent control response".into(),
+                    Err(error) => notice = error.to_string(),
+                }
+            }
+            Action::SetTools(mode) => {
+                let result = async {
+                    let request = Request::SetTools {
+                        session: session.clone(),
+                        seq: state.seq,
+                        route: crate::provider::configured_route(&profile.dir)?,
+                        mode,
+                    };
+                    let Reply::ToolsSet { workspace } = tools_rpc(profile, request).await? else {
+                        bail!("Unexpected tool mode response")
+                    };
+                    Ok::<_, anyhow::Error>(workspace)
+                }
+                .await;
+                match result {
+                    Ok(workspace) => {
+                        terminal.tools_changed(workspace);
+                        notice.clear();
+                    }
                     Err(error) => notice = error.to_string(),
                 }
             }
@@ -666,9 +704,7 @@ async fn conversation(
             Action::SubmitWithImages { prompt, images } => {
                 if !peer.accepts_images(&images) {
                     terminal.restore_draft(prompt, images);
-                    notice =
-                        "Older xh server · save drafts, detach, run xh server stop, then reopen xh"
-                            .into();
+                    notice = RESTART_SERVER.into();
                     continue;
                 }
                 let id = pending
@@ -734,8 +770,10 @@ fn apply_frame(
         Reply::Details { reset, rows, .. } => terminal.details(reset, rows),
         Reply::Event { event, .. } => {
             state.apply(&event)?;
-            if let Change::Selected { choice } = &event.change {
-                terminal.select(choice);
+            match event.change {
+                Change::Selected { choice } => terminal.select(&choice),
+                Change::ToolsChanged { workspace } => terminal.tools_changed(workspace),
+                _ => (),
             }
         }
         Reply::Ready {

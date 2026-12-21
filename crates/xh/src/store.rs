@@ -567,7 +567,7 @@ fn stage(db: &Connection, init: &NewSession) -> Result<bool> {
     Ok(inserted == 1)
 }
 
-// Copy only the latest choice, not a history of local setup. A subscriber
+// Copy only the latest settings, not a history of local setup. A subscriber
 // missing any pre-message events falls back to the normal full snapshot.
 fn save_draft(db: &rusqlite::Transaction<'_>, session: &str) -> Result<()> {
     let inserted = db.execute(
@@ -646,6 +646,14 @@ fn persist(
 ) -> Result<()> {
     let seq = event.seq;
     match &event.change {
+        Change::ToolsChanged { workspace } => {
+            if db.execute(
+                "UPDATE temp.drafts SET seq=?2,workspace=?3,directory=NULL WHERE id=?1 AND seq+1=?2",
+                params![session, seq, serde_json::to_string(workspace)?],
+            )? == 1 {
+                return Ok(());
+            }
+        }
         Change::Selected { choice } => {
             if db.execute(
                 "UPDATE temp.drafts SET seq=?2,choice=?3 WHERE id=?1 AND seq+1=?2",
@@ -673,6 +681,14 @@ fn persist(
     )?;
     ensure!(updated == 1, "invalid event sequence");
     let count = match &event.change {
+        Change::ToolsChanged { workspace } => {
+            db.execute("DELETE FROM session_directories WHERE session=?", [session])?;
+            db.execute(
+                "INSERT INTO session_workspaces(session,workspace) VALUES(?1,?2)
+                 ON CONFLICT(session) DO UPDATE SET workspace=excluded.workspace",
+                params![session, serde_json::to_string(workspace)?],
+            )?
+        }
         Change::Selected {choice}=>db.execute("INSERT INTO session_choices(session,choice) VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET choice=excluded.choice", params![session,serde_json::to_string(choice)?])?,
         Change::Queued { id, prompt } => {
             let inserted = db.execute(

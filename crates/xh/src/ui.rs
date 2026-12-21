@@ -65,6 +65,7 @@ pub(crate) enum Action {
     Tree,
     Navigate(u64, String),
     Select(crate::protocol::Choice),
+    SetTools(crate::protocol::ToolMode),
     Agents(crate::protocol::AgentOp),
     Compact,
     Cancel,
@@ -244,6 +245,14 @@ impl Terminal {
         self.state.menu.models = models;
         self.state.workspace = workspace;
         self.state.directory = directory;
+    }
+
+    pub(crate) fn tools_changed(&mut self, workspace: crate::protocol::Workspace) {
+        if self.state.focus.is_none() {
+            self.state.menu.hint = format!("Tools · {}", workspace.mode.label());
+        }
+        self.state.workspace = Some(workspace);
+        self.state.directory = None;
     }
 
     pub(crate) fn select(&mut self, choice: &crate::protocol::Choice) {
@@ -1648,6 +1657,34 @@ mod tests {
             Some(Action::Agents(crate::protocol::AgentOp::Stop(
                 "checker".into()
             )))
+        );
+    }
+
+    #[test]
+    fn status_keeps_tool_mode_and_id_when_the_title_is_long() {
+        use crate::protocol::{ToolMode, Workspace};
+        let root = tempfile::tempdir().unwrap();
+        let mut state = State {
+            workspace: Some(
+                Workspace::at(root.path().canonicalize().unwrap(), ToolMode::Full).unwrap(),
+            ),
+            show_status: true,
+            ..State::default()
+        };
+        let mut snap = snapshot(vec![]);
+        snap.id = "0123456789abcdef0123456789abcdef".into();
+        snap.title = "a long session title ".repeat(5);
+        let status = state.frame(&snap, 2, "", 80, 24).text();
+        assert!(
+            status.contains("2 connected  ·  full") && status.contains(&snap.id),
+            "{status}"
+        );
+        state.focus = Some("reader".into());
+        state.child = Some(snap);
+        let status = state.frame(&snapshot(vec![]), 2, "", 80, 24).text();
+        assert!(
+            status.contains("2 connected  ·  read") && !status.contains("full"),
+            "{status}"
         );
     }
 

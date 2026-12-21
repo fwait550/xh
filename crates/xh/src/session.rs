@@ -4,7 +4,7 @@ use crate::{
     detail::{Detail, Details},
     protocol::{
         Change, Choice, CompactionPhase, CompactionState, Event, ImageData, MAX_TURNS, Model,
-        Route, Snapshot, Status, Turn, Workspace, validate_prompt_with_images,
+        Route, Snapshot, Status, ToolMode, Turn, Workspace, validate_prompt_with_images,
     },
     provider::{CompactOutput, CompactStream, Output, Provider, Stream, TurnInput},
     store::{Store, roster::Roster},
@@ -22,6 +22,8 @@ const LIVE_BUFFER: usize = 64;
 pub(crate) struct Subscription {
     pub reset: watch::Receiver<()>,
     pub choice: Option<Choice>,
+    pub workspace: Option<Workspace>,
+    pub directory: Option<std::path::PathBuf>,
     pub snapshot: Option<Snapshot>,
     pub replay: Vec<Event>,
     pub seq: u64,
@@ -36,6 +38,7 @@ type Answer<T> = oneshot::Sender<Result<T>>;
 enum Command {
     Navigate(u64, String, Answer<Option<String>>),
     Select(Choice, Answer<()>),
+    SetTools(u64, ToolMode, Answer<Workspace>),
     Submit(String, String, Vec<ImageData>, Answer<Turn>),
     Steer(String, String, Answer<()>),
     Withdraw(String, String, Answer<Vec<ImageData>>),
@@ -52,8 +55,6 @@ pub(crate) struct Session {
     pub model: Option<String>,
     pub models: Vec<Model>,
     pub effort: Option<String>,
-    pub workspace: Option<Workspace>,
-    pub directory: Option<std::path::PathBuf>,
     tx: mpsc::Sender<Command>,
     busy: Arc<AtomicBool>,
 }
@@ -78,7 +79,8 @@ impl Session {
         let mut actor = Actor {
             reset: watch::channel(()).0,
             roster: roster.clone(),
-            workspace: workspace.clone(),
+            workspace,
+            directory,
             route,
             provider,
             store,
@@ -114,8 +116,6 @@ impl Session {
             model,
             effort,
             models,
-            workspace,
-            directory,
         })
     }
 
@@ -133,6 +133,10 @@ impl Session {
         self.call(|reply| Command::Navigate(seq, target, reply))
             .await
     }
+    pub async fn set_tools(&self, seq: u64, mode: ToolMode) -> Result<Workspace> {
+        self.call(|reply| Command::SetTools(seq, mode, reply)).await
+    }
+
     pub async fn select(&self, choice: Choice) -> Result<()> {
         self.call(|reply| Command::Select(choice, reply)).await
     }
@@ -198,6 +202,7 @@ struct Actor {
     reset: watch::Sender<()>,
     roster: Roster,
     workspace: Option<Workspace>,
+    directory: Option<std::path::PathBuf>,
     provider: Provider,
     route: Option<Route>,
     store: Store,
@@ -328,6 +333,46 @@ impl Actor {
         self.store.list_changes.send_replace(());
         Ok(draft)
     }
+    async fn set_tools(&mut self, seq: u64, mode: ToolMode) -> Result<Workspace> {
+        self.provider.bound(self.route.as_ref())?;
+        ensure!(
+            ToolMode::CHOICES.contains(&mode),
+            "Choose read, edit or full"
+        );
+        ensure!(
+            !has_work(&self.state) && self.job.is_none(),
+            "Wait for running and queued tasks before changing tools"
+        );
+        ensure!(
+            self.state.seq == seq,
+            "Session changed. Check /status and retry /tools"
+        );
+        // The client can only name a mode. Never rebind an existing workspace
+        // or infer a directory from whichever terminal launched the service.
+        let workspace = if let Some(current) = &self.workspace {
+            current.verify()?;
+            if current.mode == mode {
+                return Ok(current.clone());
+            }
+            let mut next = current.clone();
+            next.mode = mode;
+            next
+        } else {
+            let root = self
+                .directory
+                .clone()
+                .context("Session has no project directory. Start a new session here")?;
+            Workspace::at(root, mode)?
+        };
+        self.publish(Change::ToolsChanged {
+            workspace: workspace.clone(),
+        })
+        .await?;
+        self.workspace = Some(workspace.clone());
+        self.directory = None;
+        Ok(workspace)
+    }
+
     async fn select(&mut self, choice: Choice) -> Result<()> {
         self.provider.bound(self.route.as_ref())?;
         self.provider.validate_choice(&choice)?;
@@ -784,6 +829,8 @@ impl Actor {
         };
         Ok(Subscription {
             reset: self.reset.subscribe(),
+            workspace: self.workspace.clone(),
+            directory: self.directory.clone(),
             choice: self.state.choice.clone(),
             snapshot: replay.is_none().then(|| self.state.clone()),
             replay: replay.unwrap_or_default(),
@@ -921,6 +968,7 @@ impl Actor {
                 }
                 command = rx.recv() => match command {
                     Some(Command::Navigate(seq,target,reply))=>{let _=reply.send(self.navigate(seq,target).await);}
+                    Some(Command::SetTools(seq,mode,reply))=>{let _=reply.send(self.set_tools(seq,mode).await);}
                     Some(Command::Select(choice,reply))=>{let _=reply.send(self.select(choice).await);}
                     Some(Command::Steer(id,prompt,reply))=>{let _=reply.send(self.steer(active.as_mut(),id,prompt).await);}
                     Some(Command::Submit(id, prompt, images, reply)) => { let _ = reply.send(self.submit(id, prompt, images).await); }
@@ -1003,6 +1051,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_mode_changes_require_a_current_session_and_the_original_directory() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?.join("project");
+        std::fs::create_dir(&root)?;
+        let store = Store::open(dir.path().join("sessions.sqlite3")).await?;
+        let model = Loopback::start([]);
+        model.configure(dir.path());
+        let provider = Provider::load(dir.path(), false)?;
+        store
+            .create("s", "test", provider.route(), None, Some(root.clone()))
+            .await?;
+        let session = Session::start(store.clone(), "s".into(), provider).await?;
+        let mut sub = session.subscribe(None, false).await?;
+        assert_eq!(sub.directory, Some(root.clone()));
+        let ws = session.set_tools(sub.seq, ToolMode::Edit).await?;
+        assert_eq!(ws.root, root);
+        let event = sub.events.try_recv()?;
+        assert_eq!(
+            event.change,
+            Change::ToolsChanged {
+                workspace: ws.clone()
+            }
+        );
+        assert_eq!(store.binding("s").await?.1, Some(ws.clone()));
+        assert!(session.set_tools(sub.seq, ToolMode::Full).await.is_err());
+        assert_eq!(session.set_tools(event.seq, ToolMode::Edit).await?, ws);
+        std::fs::rename(&root, dir.path().join("previous"))?;
+        std::fs::create_dir(&root)?;
+        let err = session
+            .set_tools(event.seq, ToolMode::Full)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("replaced"));
+        let ready = session.subscribe(None, false).await?;
+        assert_eq!(ready.workspace, Some(ws));
+        assert!(ready.directory.is_none());
+        assert_eq!(ready.seq, event.seq);
+        assert!(sub.events.is_empty());
+        assert_eq!(model.request_count(), 0);
+        session.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn streams_model_reply_persisted_before_broadcast() {
         let (_dir, store, session, model) = setup("s1", [Reply::Complete("你好，终端")]).await;
         let mut sub = session.subscribe(None, false).await.unwrap();
@@ -1026,7 +1119,10 @@ mod tests {
                 assert_eq!(event.seq, last_seq + 1);
                 last_seq = event.seq;
                 match event.change {
-                    Change::Selected { .. } | Change::Guided { .. } | Change::Withdrawn { .. } => {
+                    Change::ToolsChanged { .. }
+                    | Change::Selected { .. }
+                    | Change::Guided { .. }
+                    | Change::Withdrawn { .. } => {
                         unreachable!()
                     }
                     Change::Queued { .. } => {}
