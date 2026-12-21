@@ -44,10 +44,10 @@ def check(h):
         a.wait('0 / 10,000 (0%)')
         a.send('test\r')
         for v in a, b:
-            v.wait('answer-2', '2,500 / 10,000 (25%)', absent=('Working',))
+            v.wait_status(None, 'answer-2', '2,500 / 10,000 (25%)')
         assert all(r['stream_options']['include_usage'] for r in h.requests)
         a.send('/agent worker task\r')
-        b.wait('answer-3', '2,500 / 10,000 (25%)', absent=('Working',))
+        b.wait_status(None, 'answer-3', '2,500 / 10,000 (25%)')
         a.send('\x18\x1b[B\r')
         a.wait('@worker', '3,500 / 10,000 (35%)')
         b.send('\x10')
@@ -64,7 +64,7 @@ def check(h):
     try:
         a.wait('2,500 / 10,000 (25%)')
         a.send('missing usage\r')
-        a.wait('answer-4', '— / 10,000', absent=('Working', '25%'))
+        a.wait_status(None, 'answer-4', '— / 10,000', absent=('25%',))
         a.detach()
     finally:
         a.close()

@@ -119,7 +119,7 @@ def check(h):
         assert db_rows(h, 'SELECT prompt,status FROM turns WHERE session=?', (fresh,)) == [
             ('first-input', turns[0]['status'])]
         release.set()
-        c.wait('late-reply', absent=('Working',))
+        c.wait_status(None, 'late-reply')
         assert h.run('history', fresh)['turns'][-1]['status'] == 'completed'
         c.detach()
         h.run('server', 'stop')

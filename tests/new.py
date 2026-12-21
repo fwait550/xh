@@ -69,7 +69,7 @@ def check(h):
 
         release.set()
         for view in (a, b):
-            view.wait('task-done', absent=('Working', 'Running'))
+            view.wait_status(None, 'task-done')
         turns = h.run('history', old)['turns']
         assert turns[-1]['status'] == 'completed' and turns[-1]['output'] == 'task-done'
         assert [s['id'] for s in h.run('sessions')['sessions']] == [old]

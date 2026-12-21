@@ -70,7 +70,7 @@ def check(h, explicit, direct=False):
         a.send('/agent dir-scout-2 scout-task-91\r' if direct else 'launch-main\r')
         assert child_started.wait(5)
         for view in (a, b):
-            view.wait('agent dir-scout-2 · message · running' if direct else 'agent dir-scout-2 · wait · running' if explicit else 'MAIN-WAIT', 'Working', absent=('HELLO', 'FINAL-OK-88'))
+            view.wait_status('Running', 'agent dir-scout-2 · message · running' if direct else 'agent dir-scout-2 · wait · running' if explicit else 'MAIN-WAIT', absent=('HELLO', 'FINAL-OK-88'))
 
         # Plain Enter during the blocked implicit wait steers the running turn.
         a.send('你好\r')
@@ -99,7 +99,7 @@ def check(h, explicit, direct=False):
         release.set()
         assert report_seen.wait(5)
         for view in (a, b):
-            view.wait('FINAL-OK-88', absent=('Working', 'UNEXPECTED-QUEUED'))
+            view.wait_status(None, 'FINAL-OK-88', absent=('UNEXPECTED-QUEUED',))
         assert 'queued-task-73' in draft(b)
         bodies = json.dumps(h.requests, ensure_ascii=False)
         assert 'queued-task-73' not in bodies and not unexpected, unexpected
@@ -135,7 +135,7 @@ def generation(h):
         view.send('start\r')
         assert started.wait(4)
         view.send('new-direction\r')
-        view.wait('updated-answer',absent=('Working','Queued','stale-output'))
+        view.wait_status(None, 'updated-answer', absent=('Queued', 'stale-output'))
         view.detach()
     finally:
         release.set()

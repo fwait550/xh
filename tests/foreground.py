@@ -24,19 +24,19 @@ def check(h, cancel):
     try:
         view.wait('────')
         view.send('run\r')
-        view.wait('shell echo', 'running')
+        view.wait_status('Running', 'shell echo', 'running')
         end = time.monotonic()+4
         marker = h.root / 'starts'
         while not marker.exists() or not marker.stat().st_size:
             assert time.monotonic() < end
         pid = int(marker.read_text())
         view.send('你好\r')
-        view.wait('HELLO', 'Working', 'background', absent=('all-done',))
+        view.wait_status('Running', 'HELLO', 'background', absent=('all-done',))
         os.kill(pid, 0)
         assert not (h.root / 'stale').exists()
         if cancel:
             view.send('\x1b')
-            view.wait('Cancelled', absent=('Working',))
+            view.wait_status(None, 'Cancelled')
             end=time.monotonic()+4
             while True:
                 try:
@@ -48,7 +48,7 @@ def check(h, cancel):
             fd=os.open(h.root/'gate', os.O_WRONLY|os.O_NONBLOCK)
             os.write(fd,b'success\n')
             os.close(fd)
-            view.wait('all-done','report-success',absent=('Working','background'))
+            view.wait_status(None, 'all-done', 'report-success', absent=('background',))
         assert marker.read_text().splitlines()==[str(pid)]
         assert not (h.root/'stale').exists()
         view.detach()

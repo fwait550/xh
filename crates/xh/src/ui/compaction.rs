@@ -1,26 +1,40 @@
 //! Shared compaction progress banner. Percentages are real phase and chunk
 //! milestones, never elapsed-time guesses.
-use super::{Line, SPINNER, Tone, sanitize_inline, truncate_line};
+use super::{ACTIVITY_DOT, Line, Tone, sanitize_inline, truncate_line};
 use crate::protocol::{CompactionPhase, CompactionState};
 use unicode_width::UnicodeWidthStr;
+
+/// Active progress lives on the rule. The outcome is a separate notice so
+/// an idle composer never looks like it still has work in flight.
+pub(super) fn feedback(width: usize, state: &CompactionState) -> Option<Line> {
+    let percent = state.percent.min(100);
+    let (tone, text) = match state.phase {
+        CompactionPhase::Completed => (Tone::Success, format!("Compaction complete · {percent}%")),
+        CompactionPhase::Cancelled => (Tone::Muted, format!("Compaction cancelled at {percent}%")),
+        CompactionPhase::Failed => {
+            let mut text = format!("Compaction failed at {percent}%");
+            if let Some(detail) = state.message.as_deref().filter(|s| !s.is_empty()) {
+                text.push_str(" · ");
+                text.push_str(&sanitize_inline(detail));
+            }
+            (Tone::Error, text)
+        }
+        _ => return None,
+    };
+    Some(Line::new(tone, truncate_line(&text, width)))
+}
 
 pub(super) fn top_rule(
     width: usize,
     border: Tone,
     state: &CompactionState,
 ) -> Option<(Line, Option<usize>)> {
-    if state.phase == CompactionPhase::Idle {
+    if !state.is_active() {
         return None;
     }
-    let (tone, animate) = match state.phase {
-        CompactionPhase::Preparing | CompactionPhase::Summarizing | CompactionPhase::Saving => {
-            (Tone::Working, true)
-        }
-        CompactionPhase::Completed => (Tone::Success, false),
-        CompactionPhase::Failed => (Tone::Error, false),
-        CompactionPhase::Cancelled => (Tone::Muted, false),
-        CompactionPhase::Idle => unreachable!(),
-    };
+    if width < 14 {
+        return Some(super::chat::dot_only(width, border));
+    }
     let detail = state
         .message
         .as_deref()
@@ -32,56 +46,26 @@ pub(super) fn top_rule(
         "Compacting"
     };
     let percent = state.percent.min(100);
-    let candidates: Vec<String> = match state.phase {
-        CompactionPhase::Preparing | CompactionPhase::Summarizing | CompactionPhase::Saving => {
-            let phase = state.phase.label();
-            let mut with_parts = if detail.is_empty() {
-                format!("{active_name} · {phase} {percent}%")
-            } else {
-                format!("{active_name} · {phase} {percent}% · {detail}")
-            };
-            if let Some(started) = state.started_at_ms {
-                with_parts.push_str(&format!(
-                    " · {}",
-                    super::agents::elapsed_label(started, super::agents::now_ms())
-                ));
-            }
-            vec![
-                format!("{with_parts} · Esc or Ctrl+C to cancel"),
-                format!("{active_name} {percent}% · {phase} · Ctrl+C"),
-                format!("{active_name} {percent}% · Ctrl+C"),
-                format!("{percent}% · Ctrl+C"),
-                format!("{active_name} {percent}%"),
-            ]
-        }
-        CompactionPhase::Completed => vec![
-            format!("Compaction complete · {percent}%"),
-            format!("Compacted · {percent}%"),
-            format!("{percent}%"),
-        ],
-        CompactionPhase::Failed => {
-            let mut candidates = vec![
-                format!("Compaction failed at {percent}% · {detail}"),
-                format!("Compaction failed · {detail}"),
-                "Compaction failed".to_owned(),
-                "Failed".to_owned(),
-            ];
-            if detail.is_empty() {
-                candidates[0] = format!("Compaction failed at {percent}%");
-                candidates[1] = "Compaction failed".to_owned();
-                candidates.dedup();
-            }
-            candidates
-        }
-        CompactionPhase::Cancelled => vec![
-            format!("Compaction cancelled at {percent}%"),
-            "Compaction cancelled".to_owned(),
-            "Cancelled".to_owned(),
-        ],
-        CompactionPhase::Idle => unreachable!(),
+    let phase = state.phase.label();
+    let mut with_parts = if detail.is_empty() {
+        format!("{active_name} · {phase} {percent}%")
+    } else {
+        format!("{active_name} · {phase} {percent}% · {detail}")
     };
-    let lead = 3 + if animate { 2 } else { 0 };
-    let available = width.saturating_sub(lead + 1);
+    if let Some(started) = state.started_at_ms {
+        with_parts.push_str(&format!(
+            " · {}",
+            super::agents::elapsed_label(started, super::agents::now_ms())
+        ));
+    }
+    let candidates = [
+        format!("{with_parts} · Esc or Ctrl+C to cancel"),
+        format!("{active_name} {percent}% · {phase} · Ctrl+C"),
+        format!("{active_name} {percent}% · Ctrl+C"),
+        format!("{percent}% · Ctrl+C"),
+        format!("{active_name} {percent}%"),
+    ];
+    let available = width.saturating_sub(6);
     let text = candidates
         .iter()
         .find(|text| text.width() <= available)
@@ -89,34 +73,14 @@ pub(super) fn top_rule(
         .map(|text| truncate_line(text, available))
         .unwrap_or_default();
     let mut line = Line::default();
-    if animate && width < 14 {
-        let col = 3.min(width.saturating_sub(1));
-        line.push(border, &"─".repeat(col));
-        let spinner = Some(line.width());
-        line.push(Tone::Working, SPINNER[0]);
-        line.push(border, &"─".repeat(width.saturating_sub(line.width())));
-        return Some((line, spinner));
-    }
-    if width < 8 {
-        let text = candidates
-            .last()
-            .map(|text| truncate_line(text, width))
-            .unwrap_or_default();
-        return Some((Line::new(tone, text), None));
-    }
     line.push(border, "── ");
-    let spinner = if animate {
-        let col = Some(line.width());
-        line.push(Tone::Working, SPINNER[0]);
-        line.push(Tone::Working, " ");
-        col
-    } else {
-        None
-    };
-    line.push(tone, &text);
+    let dot = Some(line.width());
+    line.push(Tone::Working, ACTIVITY_DOT);
+    line.push(Tone::Working, " ");
+    line.push(Tone::Working, &text);
     line.push(border, " ");
     line.push(border, &"─".repeat(width.saturating_sub(line.width())));
-    Some((line, spinner))
+    Some((line, dot))
 }
 
 #[cfg(test)]
@@ -124,9 +88,9 @@ mod tests {
     use super::*;
 
     fn frame_text(state: &CompactionState, width: usize) -> (String, Option<usize>) {
-        let (line, spinner) = top_rule(width, Tone::Rule, state).unwrap();
+        let (line, dot) = top_rule(width, Tone::Rule, state).unwrap();
         assert!(line.width() <= width, "{} > {width}", line.width());
-        (line.text, spinner)
+        (line.text, dot)
     }
 
     #[test]
@@ -138,8 +102,8 @@ mod tests {
             automatic: false,
             message: Some("1/4 parts".into()),
         };
-        let (text, spinner) = frame_text(&state, 100);
-        assert!(spinner.is_some());
+        let (text, dot) = frame_text(&state, 100);
+        assert!(dot.is_some());
         assert!(
             text.contains("Compacting · Summarizing 35% · 1/4 parts · Esc or Ctrl+C to cancel")
         );
@@ -162,9 +126,8 @@ mod tests {
             automatic: false,
             message: None,
         };
-        let (text, spinner) = frame_text(&completed, 80);
+        let text = feedback(80, &completed).unwrap().text;
         assert!(text.contains("Compaction complete · 100%"));
-        assert!(spinner.is_none());
         let failed = CompactionState {
             started_at_ms: None,
             phase: CompactionPhase::Failed,
@@ -172,7 +135,7 @@ mod tests {
             automatic: false,
             message: Some("bad\x1b[2J output".into()),
         };
-        let (text, _) = frame_text(&failed, 80);
+        let text = feedback(80, &failed).unwrap().text;
         assert!(text.contains("Compaction failed at 50%"));
         assert!(!text.chars().any(|c| c.is_control()));
         let cancelled = CompactionState {
@@ -182,12 +145,13 @@ mod tests {
             automatic: false,
             message: None,
         };
-        let (text, spinner) = frame_text(&cancelled, 80);
+        let text = feedback(80, &cancelled).unwrap().text;
         assert!(text.contains("Compaction cancelled at 50%"));
-        assert!(spinner.is_none());
         for width in 1..40 {
-            let _ = top_rule(width, Tone::Rule, &failed).unwrap();
-            let _ = top_rule(width, Tone::Rule, &completed).unwrap();
+            for state in [&completed, &cancelled, &failed] {
+                assert!(top_rule(width, Tone::Rule, state).is_none());
+                assert!(feedback(width, state).unwrap().width() <= width);
+            }
         }
     }
 }

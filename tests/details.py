@@ -16,7 +16,7 @@ def check(h):
         a.send('inspect\r')
         hidden = (PRIVATE, 'tool-output-marker')
         for v in a, b:
-            v.wait('final-answer', 'read notes.txt', absent=('Working', *hidden))
+            v.wait_status(None, 'final-answer', 'read notes.txt', absent=hidden)
         a.send('draft-a\x14')
         a.wait('draft-a', PRIVATE, 'final-answer', absent=('tool-output-marker',))
         a.send('\x0f')

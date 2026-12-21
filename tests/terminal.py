@@ -31,15 +31,25 @@ class Terminal:
         self.screen = Screen(*size)
         self.seen = b''
 
-    def wait(self, *markers, absent=()):
-        deadline = time.monotonic() + 6
+    def top_rule(self):
+        # Multiline drafts may put the cursor several lines below the rule.
+        rows = self.screen.text().splitlines()[:self.screen.row]
+        return next((r.strip() for r in reversed(rows) if r.lstrip().startswith('──')), '')
+
+    def wait_status(self, status, *markers, **options):
+        rule = r'─+' if status is None else rf'── [• ] {status}(?: · \d+ queued)? ─+'
+        self.wait(*markers, rule=rule, **options)
+
+    def wait(self, *markers, absent=(), rule=None, timeout=6):
+        deadline = time.monotonic() + timeout
         while True:
             visible = self.screen.text()
-            if all(m in visible for m in markers) and not any(m in visible for m in absent):
+            if (all(m in visible for m in markers) and not any(m in visible for m in absent)
+                    and (rule is None or re.fullmatch(rule, self.top_rule()))):
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([self.fd], [], [], remaining)[0]:
-                raise AssertionError(f'expected {markers!r}, absent {absent!r}, screen:\n{visible}')
+                raise AssertionError(f'expected {markers!r}, absent {absent!r}, rule {rule!r}, screen:\n{visible}')
             chunk = os.read(self.fd, 65536)
             self.screen.feed(chunk)
             self.seen += chunk
@@ -133,7 +143,7 @@ def check(home):
         a.send('first-task-streaming\r')
         assert first_delta.wait(5), 'gateway did not stream first reply'
         for view in [a, b]:
-            view.wait('  first-task-streaming\n\n\n  first-held-reply', 'Working')
+            view.wait_status('Generating', '  first-task-streaming\n\n\n  first-held-reply')
         assert b'local-draft' not in a.seen
         assert '  local-draft' in b.screen.text()
         assert b'\x1b[48;5;' in b.seen
@@ -145,8 +155,8 @@ def check(home):
         first_release.set()
         assert first_done.wait(5), 'first held response did not finish'
         for view in [a, b]:
-            view.wait('  first-task-streaming', 'first-held-reply', '× Cancelled',
-                      '  second-task', 'second-reply', 'Working', absent=('○ Queued',))
+            view.wait_status('Generating', '  first-task-streaming', 'first-held-reply', '× Cancelled',
+                             '  second-task', 'second-reply', absent=('○ Queued',))
         b.send('/status\r')
         b.wait('2 connected')
         a.detach()
@@ -169,7 +179,7 @@ def check(home):
         c.send('\x15SHARED')
         c.wait('shared-demo', 'SHARED', absent=('No matches',))
         c.send('\r')
-        c.wait('  second-task\n\n\n  second-reply', absent=('Working', '2 turns'))
+        c.wait_status(None, '  second-task\n\n\n  second-reply', absent=('2 turns',))
         # Queue input alongside each resize. Each draft must appear without
         # a later key waking the terminal reader.
         for width in range(65, 49, -1):
@@ -180,7 +190,7 @@ def check(home):
             c.wait(f'  你好{width}')
         gateway.configure('normal', ['third-reply'])
         c.send('\x15你好\r')
-        c.wait('  你好\n\n\n  third-reply', absent=('Working', 'Running'))
+        c.wait_status(None, '  你好\n\n\n  third-reply')
         c.detach()
         rows = run('history', sid)['turns']
         assert len(rows) == 3
@@ -199,7 +209,7 @@ def check(home):
         interrupted_delta, interrupted_release, interrupted_done = hold(['interrupted-partial'])
         d.send('interrupted-work\r')
         assert interrupted_delta.wait(5), 'gateway did not stream interrupted reply'
-        d.wait('Working', '  interrupted-work\n\n\n  interrupted-partial')
+        d.wait_status('Generating', '  interrupted-work\n\n\n  interrupted-partial')
         d.send('private-text')
         d.wait('  private-text')
         replacement = Path(home) / 'next'
@@ -209,13 +219,12 @@ def check(home):
         os.kill(old_pid, signal.SIGKILL)
         interrupted_release.set()
         assert interrupted_done.wait(5), 'interrupted held response did not finish'
-        d.wait('  interrupted-work', 'interrupted-partial', '! Interrupted', '  private-text',
-               absent=('Working',))
+        d.wait_status(None, '  interrupted-work', 'interrupted-partial', '! Interrupted', '  private-text')
         gateway.configure('normal', ['recovery-reply'])
         d.send('-kept')
         d.wait('  private-text-kept')
         d.send('\r')
-        d.wait('  private-text-kept\n\n\n  recovery-reply', absent=('Working',))
+        d.wait_status(None, '  private-text-kept\n\n\n  recovery-reply')
         assert run('server', 'status')['pid'] != old_pid
         if sys.platform.startswith('linux'):
             assert not Path(f'/proc/{old_pid}').exists(), 'client did not reap old daemon'

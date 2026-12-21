@@ -82,7 +82,7 @@ def silent_tool(h):
         fd = os.open(h.root / 'gate', os.O_WRONLY | os.O_NONBLOCK)
         with os.fdopen(fd, 'w') as gate:
             gate.write('finish\n')
-        view.wait('exit 0', 'done-signal', absent=('Working', '· running'))
+        view.wait_status(None, 'exit 0', 'done-signal', absent=('· running',))
         line = next(row for row in view.screen.text().splitlines() if 'shell read' in row)
         assert re.search(r'exit 0 +[1-9]\d*\.\ds$', line), line
         view.detach()

@@ -49,7 +49,7 @@ def check(h, grouped):
         wait_composer(a, '左[Image #1]右', absent=('[Image #2]',))
         assert '#2' not in a.screen.text()
         a.send('\r')
-        a.wait('request received', absent=('Working', '▀'))
+        a.wait_status(None, 'request received', absent=('▀',))
         text, images = parts(h.requests[-1]['messages'][-1])
         assert text == '左[Image #1]右'
         assert images == ['data:image/png;base64,' + base64.b64encode(blue).decode()]

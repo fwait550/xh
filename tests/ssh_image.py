@@ -181,7 +181,7 @@ def test_ctrl_v_main_chat_only_and_success_synthesis(h):
         send(term,b"\x16")
         pump(term,lambda:term.seen.count(MODE_QUERY)==2)
         send(term,full_reply()+b"go\r")
-        term.wait('received',absent=('Working',))
+        term.wait_status(None, 'received')
         content=h.requests[-1]['messages'][-1]['content']
         assert content[0]['text']=='[Image #1]go'
         assert content[1]['image_url']['url']==IMAGE_URI+base64.b64encode(PNG).decode()
@@ -270,7 +270,7 @@ def test_large_image_retains_dimensions_and_input_order(h):
         assert_no_protocol_text(term.screen.text(), IMAGE_URI)
         h.script = ['large-received']
         term.send('\r')
-        term.wait('large-received', absent=('Working',))
+        term.wait_status(None, 'large-received')
         content = h.requests[-1]['messages'][-1]['content']
         assert content[0]['text'] == '[Image #1]after'
         assert content[1]['image_url']['url'] == IMAGE_URI + base64.b64encode(original).decode()

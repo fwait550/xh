@@ -1,7 +1,7 @@
 //! Chat viewport, transient session details and local composer.
 use super::agents;
 use super::{
-    Frame, Line, MAX_COMPOSER_LINES, MAX_PROMPT_BYTES, SPINNER, Snapshot, State, Status, Tone,
+    ACTIVITY_DOT, Frame, Line, MAX_COMPOSER_LINES, MAX_PROMPT_BYTES, Snapshot, State, Status, Tone,
     layout_draft, sanitize_inline, truncate_line,
 };
 use crate::protocol::ToolMode;
@@ -60,7 +60,13 @@ impl State {
                 &self.menu.hint
             })
         };
-        let show_notice = !notice.is_empty() && height >= 2;
+        let notice = if !notice.is_empty() {
+            Some(Line::new(Tone::Warning, truncate_line(&notice, width)))
+        } else {
+            super::compaction::feedback(width, &self.compaction)
+        }
+        .filter(|_| height >= 2);
+        let show_notice = notice.is_some();
         let show_status = self.show_status && height > 1 + usize::from(show_notice);
         let available = height - usize::from(show_notice) - usize::from(show_status);
         let draft = layout_draft(&editor.text, editor.cursor, width);
@@ -72,7 +78,6 @@ impl State {
             .map(|ws| ws.root.as_path())
             .or(self.directory.as_deref())
             .filter(|_| available >= 10);
-        let running = session.running().is_some();
         let queued = session
             .turns
             .iter()
@@ -237,14 +242,18 @@ impl State {
             }
             lines.push(line);
         }
-        if show_notice {
-            lines.push(Line::new(Tone::Warning, truncate_line(&notice, width)));
+        if let Some(notice) = notice {
+            lines.push(notice);
         }
         lines.extend(thumbnails);
-        let mut spinner = None;
+        let mut dot = None;
         if has_rules {
-            let (rule, column) = top_rule(width, border, running, queued, &self.compaction);
-            spinner = column.map(|x| ((padding + x) as u16, lines.len() as u16));
+            let activity = session.running().map(|turn| {
+                let workers_active = self.focus.is_none() && self.roster.iter().any(|a| a.running);
+                transcript.activity_label(turn, workers_active)
+            });
+            let (rule, column) = top_rule(width, border, activity, queued, &self.compaction);
+            dot = column.map(|x| ((padding + x) as u16, lines.len() as u16));
             lines.push(rule);
         }
         let cursor_line = draft.cursor_line;
@@ -279,42 +288,54 @@ impl State {
         }
         Frame {
             lines,
-            spinner,
+            dot,
             cursor: (!self.switcher.is_open() && !self.queue.is_open()).then_some(cursor),
         }
     }
 }
 
+pub(super) fn dot_only(width: usize, border: Tone) -> (Line, Option<usize>) {
+    let col = 3.min(width - 1);
+    let mut line = Line::new(border, "─".repeat(col));
+    line.push(Tone::Working, ACTIVITY_DOT);
+    line.push(border, &"─".repeat(width - col - 1));
+    (line, Some(col))
+}
+
 fn top_rule(
     width: usize,
     border: Tone,
-    running: bool,
+    activity: Option<&str>,
     queued: usize,
     compaction: &crate::protocol::CompactionState,
 ) -> (Line, Option<usize>) {
     if let Some(rule) = super::compaction::top_rule(width, border, compaction) {
         return rule;
     }
-    if !running && queued == 0 {
+    if activity.is_none() && queued == 0 {
         return (Line::new(border, "─".repeat(width)), None);
     }
     let mut line = Line::default();
-    let mut spinner = None;
-    if running {
-        if width < 14 {
-            let col = 3.min(width - 1);
-            line.push(border, &"─".repeat(col));
-            line.push(Tone::Working, SPINNER[0]);
-            line.push(border, &"─".repeat(width - col - 1));
-            return (line, Some(col));
+    let mut dot = None;
+    if let Some(label) = activity {
+        if width < label.width() + 7 {
+            return dot_only(width, border);
         }
         line.push(border, "── ");
-        spinner = Some(line.width());
-        line.push(Tone::Working, SPINNER[0]);
-        line.push(Tone::Working, " Working");
+        dot = Some(line.width());
+        line.push(Tone::Working, ACTIVITY_DOT);
+        line.push(Tone::Working, " ");
+        line.push(Tone::Working, label);
     }
     if queued != 0 && width >= line.width() + 10 {
-        line.push(border, if running { " · " } else { "── " });
+        line.push(
+            border,
+            if activity.is_some() {
+                " · "
+            } else {
+                "── "
+            },
+        );
         line.push(
             Tone::Muted,
             &truncate_line(&format!("{queued} queued"), width - line.width() - 2),
@@ -324,7 +345,7 @@ fn top_rule(
         line.push(border, " ");
     }
     line.push(border, &"─".repeat(width - line.width()));
-    (line, spinner)
+    (line, dot)
 }
 
 impl State {

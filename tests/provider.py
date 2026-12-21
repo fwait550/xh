@@ -372,18 +372,18 @@ def check_missing_model(home, binary):
         try:
             viewer.wait('No model', '────')
             viewer.send('keep-my-draft\r')
-            viewer.wait('settings.json', 'keep-my-draft', absent=('Working', 'Queued'))
+            viewer.wait_status(None, 'settings.json', 'keep-my-draft', absent=('Queued',))
             viewer.send('-still-here')
             viewer.wait('keep-my-draft-still-here')
             viewer.send('\x1b\r')
-            viewer.wait('settings.json', 'keep-my-draft-still-here', absent=('Working', 'Queued'))
+            viewer.wait_status(None, 'settings.json', 'keep-my-draft-still-here', absent=('Queued',))
             from images import png_bytes
             picture = profile / 'sample.png'
             picture.write_bytes(png_bytes((12, 34, 56)))
             viewer.send(f'\x15/image {picture}\r')
             viewer.wait('[Image #1]', absent=('settings.json',))
             viewer.send('caption\r')
-            viewer.wait('settings.json', '[Image #1]', 'caption', absent=('Working', 'Queued'))
+            viewer.wait_status(None, 'settings.json', '[Image #1]', 'caption', absent=('Queued',))
             viewer.detach()
         finally:
             viewer.close()

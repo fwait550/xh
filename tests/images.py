@@ -113,7 +113,7 @@ def check(h):
         view.send('image-one')
         wait_composer(view, 'image-one')
         view.send('\r')
-        view.wait('reply-1', absent=('Working',))
+        view.wait_status(None, 'reply-1')
         text, images = parts(h.requests[-1]['messages'][-1])
         assert 'image-one' in text and images == [uris[0]], (text, images)
 
@@ -127,7 +127,7 @@ def check(h):
         view.send('two-images')
         wait_composer(view, 'two-images')
         view.send('\r')
-        view.wait('reply-2', absent=('Working',))
+        view.wait_status(None, 'reply-2')
         text, images = parts(h.requests[-1]['messages'][-1])
         assert 'two-images' in text and images == [uris[1], uris[2]], (text, images)
 
@@ -136,7 +136,7 @@ def check(h):
         view.send('\x16')
         wait_composer(view, '[Image #1]')
         view.send('\r')
-        view.wait('reply-3', absent=('Working',))
+        view.wait_status(None, 'reply-3')
         text, images = parts(h.requests[-1]['messages'][-1])
         assert images == [uris[3]], (text, images)
 
@@ -177,7 +177,7 @@ def check(h):
         view.send('\x1b[Cpasted-data')
         wait_composer(view,'head[Image #1]pasted-datatail')
         view.send('\r')
-        view.wait('reply-4', absent=('Working',))
+        view.wait_status(None, 'reply-4')
         text, images = parts(h.requests[-1]['messages'][-1])
         assert 'pasted-data' in text and images == [uris[4]], (text, images)
 
@@ -197,9 +197,9 @@ def check(h):
         wait_composer(view, '[Image #1]', 'recall-resend')
         view.wait(absent=('1 queued',))
         release.set()
-        view.wait('hold-reply', absent=('Working',))
+        view.wait_status(None, 'hold-reply')
         view.send('\r')
-        view.wait('reply-6', absent=('Working',))
+        view.wait_status(None, 'reply-6')
         text, images = parts(h.requests[-1]['messages'][-1])
         assert 'recall-resend' in text and images == [uris[5]], (text, images)
 

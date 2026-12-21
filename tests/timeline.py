@@ -45,7 +45,7 @@ def check(h):
     try:
         view.wait('────')
         view.send('inspect\r')
-        view.wait('after-call', absent=('Working',))
+        view.wait_status(None, 'after-call')
         view.send('\x14\x0f')
         view.wait('thought-B', 'result-marker', 'stdout:')
         text = view.screen.text()

@@ -210,7 +210,7 @@ def check_modes(h):
         assert not h.requests and not h.run('sessions')['sessions']
         h.script = ['first-answer']
         a.send('first-question\r')
-        a.wait('first-answer', absent=('Working',))
+        a.wait_status(None, 'first-answer')
         assert names(h.requests[-1]) == {'read', 'edit'}
         assert [s['id'] for s in h.run('sessions')['sessions']] == [sid]
 
@@ -224,7 +224,7 @@ def check_modes(h):
         a.send('/tools full\r')
         a.wait('Wait for running and queued tasks')
         h.release.set()
-        a.wait('queued-answer', absent=('Working', '1 queued'))
+        a.wait_status(None, 'queued-answer', absent=('1 queued',))
         assert len(h.requests) == 4 and all(names(r) == {'read', 'edit'} for r in h.requests)
 
         before = request(h, op='watch', session=sid, after=None)['session']['seq']

@@ -127,6 +127,44 @@ impl Transcript {
         }
         *visible
     }
+    /// Compare the latest activity with the actual output boundary. A prior
+    /// thought or a partial answer before steering must not label a new request.
+    pub(super) fn activity_label(&self, turn: &Turn, workers_active: bool) -> &'static str {
+        let input = turn.guidance.last().map(|g| g.at);
+        let tool = turn
+            .tools
+            .iter()
+            .rev()
+            .find(|s| !s.is_worker())
+            .map(|s| s.at);
+        let boundary = input.max(tool);
+        if self.details.rows.back().is_some_and(|row| {
+            row.turn == turn.id
+                && row.kind == Kind::Thinking
+                && row.elapsed_ms.is_none()
+                && row.at.offset == turn.output.len()
+                && boundary.is_none_or(|at| row.at > at)
+        }) {
+            return "Thinking";
+        }
+        // Keep Running between consecutive calls until the model produces
+        // something new, including while waiting for a background report.
+        if workers_active
+            || turn
+                .visible_tools()
+                .any(|s| s.status == ToolStatus::Running)
+        {
+            return "Running";
+        }
+        if turn.output.len() > boundary.map_or(0, |at| at.offset) {
+            "Generating"
+        } else if tool > input {
+            "Running"
+        } else {
+            "Working"
+        }
+    }
+
     pub(super) fn ticking(&self) -> bool {
         self.width >= 48
             && self.turns.iter().any(|b| {

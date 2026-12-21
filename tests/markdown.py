@@ -84,7 +84,7 @@ def check(h):
     try:
         v.wait('────')
         v.send('report\r')
-        v.wait('Table complete', absent=('Working',))
+        v.wait_status(None, 'Table complete')
         text = v.screen.text()
         assert '┌' in text and '┬' in text and '┼' in text and '┘' in text, text
         assert 'Build report' in text and '**' not in text
@@ -122,7 +122,7 @@ def check(h):
         v.wait('────')
         v.seen = b''
         v.send('long\r')
-        v.wait('表格结束', absent=('Working', 'Running'))
+        v.wait_status(None, '表格结束')
         text = v.screen.text()
         assert text.count('```') == 2 and '`' not in text.replace('```', '') and '**' not in text, text
         assert any('usql' in line and '`' not in line for line in text.splitlines()), text

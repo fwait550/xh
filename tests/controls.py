@@ -55,7 +55,7 @@ def check(h):
         h.script = ['second-model']
         b.send('\r')
         for view in a, b:
-            view.wait('second-model', absent=('Working', '1 turn'))
+            view.wait_status(None, 'second-model', absent=('1 turn',))
         assert h.requests[-1]['model'] == other and h.requests[-1]['reasoning_effort'] == 'low'
         a.detach()
         b.detach()
@@ -80,7 +80,7 @@ def check_newlines(h, raw):
         v.wait('  first\n  第二行\n  third')
         assert not h.requests and not h.run('history', sid)['turns']
         v.send('\r')
-        v.wait('multiline-ok', absent=('Working',))
+        v.wait_status(None, 'multiline-ok')
         assert h.requests[-1]['messages'][-1]['content'] == 'first\n第二行\nthird'
         v.send('/st\x1b[13;2unext')
         v.wait('  /st\n  next', absent=('connected', 'Tab complete'))

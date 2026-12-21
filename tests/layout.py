@@ -85,8 +85,8 @@ def check(h):
         view.wait('draft')
         assert '›' not in view.screen.text() and col_of(view, 'draft') == 2
         view.send('\x15inspect\r')
-        view.wait('Name', 'Value', 'alpha', 'beta', 'Thinking', 'read notes.txt', 'read other.txt',
-                  absent=('Working', 'Running', '· done', 'notes-body', 'other-body'))
+        view.wait_status(None, 'Name', 'Value', 'alpha', 'beta', 'Thinking', 'read notes.txt',
+                         'read other.txt', absent=('· done', 'notes-body', 'other-body'))
         lines = view.screen.text().splitlines()
         assert '┃' not in '\n'.join(lines) and '›' not in '\n'.join(lines), lines
         assert col_of(view, 'inspect') == 2
@@ -143,7 +143,7 @@ def check(h):
         view.wait('zero-draft')
         assert '›' not in view.screen.text() and col_of(view, 'zero-draft') == 0
         view.send('\x15zero\r')
-        view.wait('zero-answer', absent=('Working', 'Running'))
+        view.wait_status(None, 'zero-answer')
         assert '┃' not in view.screen.text() and '›' not in view.screen.text()
         assert col_of(view, 'zero') == col_of(view, 'zero-answer') == 0
         lines = view.screen.text().splitlines()

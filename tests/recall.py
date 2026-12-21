@@ -62,7 +62,7 @@ def check(h):
         assert [t['id'] for t in h.run('history',sid)['turns']]==[root['id'],keep['id']]
         assert h.run('ask','--session',sid,'--request-id','race','--detach','take-once',success=False)['type']=='error'
         release.set()
-        b.wait('done-keep', absent=('Working',))
+        b.wait_status(None, 'done-keep')
         assert len(h.requests)==2 and 'take-once' not in str(h.requests)
         for v in a,b:
             v.detach()

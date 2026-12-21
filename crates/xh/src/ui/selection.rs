@@ -21,6 +21,14 @@ pub(super) struct Span {
 }
 
 impl Span {
+    pub fn includes(self, row: u16, col: u16) -> bool {
+        let point = Point {
+            row: row.into(),
+            col: col.into(),
+        };
+        self.first <= point && point <= self.last
+    }
+
     // Endpoints include the whole grapheme, even on the second cell of a
     // wide character. Display padding isn't part of a selected line.
     pub fn range(self, row: usize, line: &Line) -> Option<Range<usize>> {

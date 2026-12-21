@@ -48,7 +48,8 @@ const IMAGE_PASTE_HINT: &str = "Image paste unavailable · use /image";
 const MAX_INLINE_CHARS: usize = 256;
 const MAX_COMPOSER_LINES: usize = 5;
 const SCROLL_STEP: usize = 3;
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const ACTIVITY_DOT: &str = "•";
+const BLINK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -121,6 +122,10 @@ impl Terminal {
                     && self.state.roster.iter().any(|agent| agent.running);
             let next = tokio::select! {
                 result=self.screen.next_event()=>result?,
+                _=input::wait_until(self.state.clear_compaction_at)=>{
+                    self.compaction(crate::protocol::CompactionState::idle());
+                    return Ok(Action::Redraw);
+                }
                 _=tokio::time::sleep(std::time::Duration::from_secs(1)), if ticking=>return Ok(Action::Redraw),
             };
             let Some(next) = next else {
@@ -261,6 +266,9 @@ impl Terminal {
         self.state.menu.reset();
     }
     pub(crate) fn compaction(&mut self, state: crate::protocol::CompactionState) {
+        self.state.clear_compaction_at = (state.phase
+            == crate::protocol::CompactionPhase::Completed)
+            .then(|| std::time::Instant::now() + std::time::Duration::from_secs(2));
         self.state.compaction = state;
     }
     pub(crate) fn is_compacting(&self) -> bool {
@@ -422,6 +430,7 @@ struct State {
     model: Option<String>,
     workspace: Option<crate::protocol::Workspace>,
     compaction: crate::protocol::CompactionState,
+    clear_compaction_at: Option<std::time::Instant>,
     scroll_back: usize,
     max_scroll: usize,
     jump_hit: Option<(usize, std::ops::Range<usize>)>,
@@ -458,6 +467,7 @@ impl State {
             model: None,
             workspace: None,
             compaction: crate::protocol::CompactionState::idle(),
+            clear_compaction_at: None,
             scroll_back: 0,
             max_scroll: 0,
             jump_hit: None,
@@ -1001,7 +1011,7 @@ struct Screen {
     deferred: Option<Frame>,
     copies: tokio::task::JoinSet<Option<String>>,
     animation: tokio::time::Interval,
-    step: usize,
+    dot_visible: bool,
     palette: Palette,
     terminate: Signal,
     hangup: Signal,
@@ -1014,7 +1024,7 @@ impl Screen {
         }
         let terminate = signal(SignalKind::terminate())?;
         let hangup = signal(SignalKind::hangup())?;
-        let mut animation = tokio::time::interval(std::time::Duration::from_millis(80));
+        let mut animation = tokio::time::interval(BLINK_INTERVAL);
         animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let input = input::Input::open().context("open terminal input")?;
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
@@ -1026,7 +1036,7 @@ impl Screen {
             deferred: None,
             copies: tokio::task::JoinSet::new(),
             animation,
-            step: 0,
+            dot_visible: true,
             palette,
             terminate,
             hangup,
@@ -1047,8 +1057,8 @@ impl Screen {
     async fn next_event(&mut self) -> Result<Option<input::InputEvent>> {
         loop {
             let event = tokio::select! {
-                _ = self.animation.tick(), if self.previous.spinner.is_some() && !self.selection.pressed() => {
-                    self.draw_spinner()?;
+                _ = self.animation.tick(), if self.previous.dot.is_some() && !self.selection.pressed() => {
+                    self.blink_dot()?;
                     continue;
                 }
                 _ = self.terminate.recv() => return Ok(None),
@@ -1158,14 +1168,22 @@ impl Screen {
 
     // Silent model calls still animate. Leave the transcript, input and their
     // cached layout untouched, and restore the editor cursor in the same update.
-    fn draw_spinner(&mut self) -> Result<()> {
-        let Some((col, row)) = self.previous.spinner else {
+    fn blink_dot(&mut self) -> Result<()> {
+        let Some((col, row)) = self.previous.dot else {
             return Ok(());
         };
-        self.step = (self.step + 1) % SPINNER.len();
+        if self
+            .selection
+            .span
+            .is_some_and(|span| span.includes(row, col))
+        {
+            return Ok(());
+        }
+        self.dot_visible = !self.dot_visible;
         let mut out = Vec::with_capacity(64);
         crossterm::queue!(out, BeginSynchronizedUpdate, MoveTo(col, row))?;
-        Line::new(Tone::Working, SPINNER[self.step]).write(&mut out, &self.palette);
+        let cell = if self.dot_visible { ACTIVITY_DOT } else { " " };
+        Line::new(Tone::Working, cell).write(&mut out, &self.palette);
         if let Some((x, y)) = self.previous.cursor {
             crossterm::queue!(out, MoveTo(x, y))?;
         }
@@ -1189,6 +1207,12 @@ impl Screen {
                 self.paint_selection(before)?;
             }
         }
+        // Queue counts, phase changes and edits can repaint the rule. Only
+        // the start of a new activity should restart the blink cycle.
+        if frame.dot.is_some() && self.previous.dot.is_none() {
+            self.dot_visible = true;
+            self.animation.reset();
+        }
         let mut out: Vec<u8> = Vec::new();
         crossterm::queue!(out, BeginSynchronizedUpdate)?;
         for (row, line) in frame.lines.iter().enumerate() {
@@ -1197,9 +1221,12 @@ impl Screen {
             }
             crossterm::queue!(out, MoveTo(0, row as u16), Clear(ClearType::UntilNewLine))?;
             line.write(&mut out, &self.palette);
-            if frame.spinner.is_some_and(|(_, y)| row == usize::from(y)) {
-                self.step = 0;
-                self.animation.reset();
+            if !self.dot_visible
+                && let Some((x, y)) = frame.dot
+                && row == usize::from(y)
+            {
+                crossterm::queue!(out, MoveTo(x, y))?;
+                out.push(b' ');
             }
         }
         match frame.cursor {
@@ -1251,7 +1278,7 @@ fn terminal_size() -> (usize, usize) {
 #[derive(Default)]
 struct Frame {
     lines: Vec<Line>,
-    spinner: Option<(u16, u16)>,
+    dot: Option<(u16, u16)>,
     cursor: Option<(u16, u16)>,
 }
 
@@ -1325,11 +1352,11 @@ mod tests {
 
     fn assert_frame_safe(frame: &Frame, width: usize, height: usize) {
         assert_eq!(frame.lines.len(), height);
-        if let Some((col, row)) = frame.spinner {
+        if let Some((col, row)) = frame.dot {
             let line = &frame.lines[usize::from(row)];
             assert_eq!(
                 line.text.chars().nth(usize::from(col)),
-                SPINNER[0].chars().next()
+                ACTIVITY_DOT.chars().next()
             );
         }
         for line in &frame.lines {
@@ -1788,6 +1815,62 @@ mod tests {
     }
 
     #[test]
+    fn activity_follows_the_current_turn_even_with_hidden_thinking() {
+        use crate::detail::{Detail, Kind};
+        use crate::protocol::{Anchor, Guidance, ToolStatus, ToolStep};
+        let mut state = State::new(0, ThinkingDisplay::Hidden);
+        let mut snap = snapshot(vec![turn("t", "question", "", Status::Running)]);
+        let rule = |state: &mut State, snap: &Snapshot| {
+            let frame = state.frame(snap, 1, "", 64, 18);
+            frame.lines[frame.cursor.unwrap().1 as usize - 1]
+                .text
+                .clone()
+        };
+        assert!(rule(&mut state, &snap).starts_with("── • Working ─"));
+        state.transcript.update(
+            false,
+            vec![Detail {
+                turn: "t".into(),
+                at: Anchor { offset: 0, seq: 1 },
+                kind: Kind::Thinking,
+                text: "not for display".into(),
+                preview: None,
+                started_ms: Some(1),
+                elapsed_ms: None,
+            }],
+        );
+        assert!(rule(&mut state, &snap).starts_with("── • Thinking ─"));
+        assert!(
+            !state
+                .frame(&snap, 1, "", 64, 18)
+                .text()
+                .contains("not for display")
+        );
+        snap.turns[0].tools.push(ToolStep {
+            index: 0,
+            name: "shell".into(),
+            status: ToolStatus::Running,
+            at: Anchor { offset: 0, seq: 2 },
+            agent: None,
+        });
+        assert!(rule(&mut state, &snap).starts_with("── • Running ─"));
+        snap.turns[0].tools[0].status = ToolStatus::Done;
+        assert!(rule(&mut state, &snap).starts_with("── • Running ─"));
+        snap.turns[0].output = "answer".into();
+        assert!(rule(&mut state, &snap).starts_with("── • Generating ─"));
+        snap.turns[0].guidance.push(Guidance {
+            id: "g".into(),
+            prompt: "continue".into(),
+            at: Anchor { offset: 6, seq: 5 },
+        });
+        assert!(rule(&mut state, &snap).starts_with("── • Working ─"));
+        for status in [Status::Completed, Status::Cancelled, Status::Interrupted] {
+            snap.turns[0].status = status;
+            assert_eq!(rule(&mut state, &snap), "─".repeat(64));
+        }
+    }
+
+    #[test]
     fn frame_shows_chat_running_queue_notice_and_cursor() {
         let snap = Snapshot {
             choice: None,
@@ -1810,7 +1893,7 @@ mod tests {
         assert!(joined.contains("No model configured"));
         assert!(!joined.contains("demo"));
         assert!(!joined.contains("3 turns"));
-        assert!(joined.contains("Working · 1 queued"));
+        assert!(joined.contains("── • Generating · 1 queued ─"));
         assert!(!joined.contains("cancelled 0"));
         assert!(joined.contains("  first prompt"));
         assert!(joined.contains("  first output"));

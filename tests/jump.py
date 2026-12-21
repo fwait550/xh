@@ -41,7 +41,7 @@ def check(h):
     view = Terminal(h.env, 'attach', sid)
     try:
         view.wait(MODEL, '────')
-        view.wait('answer-line-54', absent=('Working', 'Running'))
+        view.wait_status(None, 'answer-line-54')
         h.script = scripted
         h.run('ask', '--session', sid, '--detach', 'holding')
         assert started.wait(5)
@@ -96,7 +96,7 @@ def check(h):
         view.wait('holding', absent=('↓ Jump to latest',))
 
         release.set()
-        view.wait('queued reply', absent=('Working',))
+        view.wait_status(None, 'queued reply')
         view.detach()
     finally:
         release.set()

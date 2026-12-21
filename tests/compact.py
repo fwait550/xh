@@ -316,7 +316,8 @@ def test_manual_progress_cancel_failure(h):
         assert tree['nodes'] == baseline_tree['nodes'] and tree['active'] == baseline_tree['active']
         gate.set()
         for view in (a, b, late):
-            view.wait('Compaction complete', '100%')
+            view.wait_status(None, 'Compaction complete', '100%')
+        late.wait_status(None, absent=('Compaction complete',))
         late.detach()
         late.close()
         gw.wait_compactions(1)
@@ -357,7 +358,7 @@ def test_manual_progress_cancel_failure(h):
             view.wait('Summarizing', '20%', 'Ctrl+C to cancel')
         b.send('\x1b')
         for view in (a, b):
-            view.wait('Compaction cancelled', '20%', absent=('Ctrl+C to cancel',))
+            view.wait_status(None, 'Compaction cancelled', '20%', absent=('Ctrl+C to cancel',))
         h.wait_idle()
         gate.set()
         # Release any late provider completion, then verify no late write won.
@@ -377,7 +378,7 @@ def test_manual_progress_cancel_failure(h):
         a.send('/compact\r')
         gw.wait_compactions(3)
         for view in (a, b):
-            view.wait('Compaction failed', '500', absent=('Ctrl+C to cancel',))
+            view.wait_status(None, 'Compaction failed', '500', absent=('Ctrl+C to cancel',))
         h.wait_idle()
         gw.reset_compaction_config()
         gw.script = ['answer eleven']
@@ -401,7 +402,7 @@ def test_manual_progress_cancel_failure(h):
         a.send('/compact\r')
         gw.wait_compactions(4)
         for view in (a, b):
-            view.wait('Compaction failed', absent=('Ctrl+C to cancel',))
+            view.wait_status(None, 'Compaction failed', absent=('Ctrl+C to cancel',))
         h.wait_idle()
         db = sqlite3.connect(h.profile / 'sessions.sqlite3')
         try:
@@ -449,7 +450,7 @@ def test_chunked_summary_progress_and_budget(h):
             view.wait('Summarizing', '50%', '1/2 parts', 'Ctrl+C to cancel')
         second_gate.set()
         for view in (a, b):
-            view.wait('Compaction complete', '100%')
+            view.wait_status(None, 'Compaction complete', '100%')
         assert len(gw.compact_requests) == 2
         first, second = gw.compact_requests
         for body in (first, second):

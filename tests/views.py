@@ -77,9 +77,9 @@ def check(h):
         a.send('\x1b[B\r')
         a.wait('  worker-draft', 'worker-history')
         release.set()
-        a.wait('worker-complete', absent=('Working',))
+        a.wait_status(None, 'worker-complete')
         a.send('\r')
-        a.wait('received follow-up', absent=('Working',))
+        a.wait_status(None, 'received follow-up')
         a.detach()
         b.detach()
     finally:
@@ -135,12 +135,12 @@ def check_escape(h):
         view.send('\x1b')
         view.wait('@reader', '  child-draft', 'Working', absent=('Agents 2', '! Interrupted'))
         view.send('\x1b')
-        view.wait('@reader', '  child-draft', '! Interrupted', absent=('Working',))
+        view.wait_status(None, '@reader', '  child-draft', '! Interrupted')
         release.set()
         view.send('\x18\x1b[A\r')
         view.wait('/agent reader inspect', absent=('@reader', '  child-draft'))
         view.send('main-follow-up\r')
-        view.wait('main-reply', absent=('Working',))
+        view.wait_status(None, 'main-reply')
         assert h.run('history', sid)['turns'][-1]['output'] == 'main-reply'
         view.detach()
     finally:

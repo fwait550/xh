@@ -70,7 +70,7 @@ def multiple_tools(h):
     try:
         v.wait('────')
         v.send('inspect\r')
-        v.wait('old-answer', absent=('Working',))
+        v.wait_status(None, 'old-answer')
         v.send('\x0f')
         v.wait('result-first', 'result-second')
         # Two distinct Esc events. Adjacent raw ESC bytes encode one key in crossterm.

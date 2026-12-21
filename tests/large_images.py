@@ -199,7 +199,7 @@ def check(h):
         wait_composer(view, '~')
         assert '[Image #1]' in composer(view), composer(view)
         view.send('\r')
-        wait_screen(view, 'wayland-turn-reply', absent=('Working',))
+        view.wait_status(None, 'wayland-turn-reply', timeout=15)
         check_last(h, 'wayland-turn', exact_uri)
 
         # Failed oversized clipboards must leave an existing text/image draft intact.
@@ -233,7 +233,7 @@ def check(h):
         view.send('slash-exact')
         wait_composer(view, 'slash-exact')
         view.send('\r')
-        wait_screen(view, 'slash-exact-reply', absent=('Working',))
+        view.wait_status(None, 'slash-exact-reply', timeout=15)
         check_last(h, 'slash-exact', exact_uri)
 
         # /image PATH re-encodes/scales a >3.75 MiB PNG to fit 5 MiB Base64.
@@ -242,7 +242,7 @@ def check(h):
         view.send('slash-normal')
         wait_composer(view, 'slash-normal')
         view.send('\r')
-        wait_screen(view, 'slash-normal-reply', absent=('Working',))
+        view.wait_status(None, 'slash-normal-reply', timeout=15)
         urls = urls_in(h.requests[-1])
         assert len(urls) == 1, len(urls)
         text, _ = parts(h.requests[-1]['messages'][-1])
@@ -258,7 +258,7 @@ def check(h):
         wait_composer(view, '~')
         assert '[Image #1]' in composer(view), composer(view)
         view.send('\r')
-        wait_screen(view, 'url-paste-reply', absent=('Working',))
+        view.wait_status(None, 'url-paste-reply', timeout=15)
         check_last(h, 'url-paste', exact_uri)
 
         # Oversized file and unsafe huge-dimension PNG fail safely, keeping input.
@@ -290,9 +290,9 @@ def check(h):
         wait_composer(view, '[Image #1]', 'queued-big', 'local-draft')
         wait_screen(view, absent=('1 queued',))
         release.set()
-        wait_screen(view, 'hold-reply', absent=('Working',))
+        view.wait_status(None, 'hold-reply', timeout=15)
         view.send('\r')
-        wait_screen(view, 'recall-reply', absent=('Working',))
+        view.wait_status(None, 'recall-reply', timeout=15)
         text, images = parts(h.requests[-1]['messages'][-1])
         h.requests.clear()
         assert 'queued-big' in text and 'local-draft' in text and images == [exact_uri]
@@ -300,7 +300,7 @@ def check(h):
 
         # A later conversation request must not resend stored image bytes.
         view.send('plain-after\r')
-        wait_screen(view, 'plain-after-reply', absent=('Working',))
+        view.wait_status(None, 'plain-after-reply', timeout=15)
         payload = json.dumps(h.requests[-1], ensure_ascii=False)
         assert not urls_in(h.requests[-1])
         assert 'data:image/' not in payload and exact_b64 not in payload

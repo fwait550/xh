@@ -30,7 +30,7 @@ def check(h):
         a.send('inspect\r')
         hidden = ('entry-20', 'secret-body-marker', '· done', 'Input', PRIVATE)
         for view in a, b:
-            view.wait('finished-reply', absent=('Working',))
+            view.wait_status(None, 'finished-reply')
             text = view.screen.text()
             assert 'read notes.txt:2-4' in text and 'read docs/' in text, text
             assert '22 files' in text and 'entry-00' not in text, text

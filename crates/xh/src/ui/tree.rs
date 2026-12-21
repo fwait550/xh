@@ -327,7 +327,7 @@ impl Tree {
         }
         Frame {
             lines,
-            spinner: None,
+            dot: None,
             cursor: None,
         }
     }

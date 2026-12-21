@@ -328,7 +328,7 @@ impl Picker {
         lines.resize_with(height, Line::default);
         Frame {
             lines,
-            spinner: None,
+            dot: None,
             cursor: None,
         }
     }
