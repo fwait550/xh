@@ -132,12 +132,12 @@ def check_defaults(h):
         ('read', 'full', {'read', 'edit', 'shell'}),
     ]:
         if configured is not None:
-            h.config['tools'] = configured
+            h.config['mode'] = configured
             h.save()
         h.script = ['scope checked']
-        h.run('ask', *(['--tools', flag] if flag else []), 'check scope')
+        h.run('ask', *(['--mode', flag] if flag else []), 'check scope')
         assert names(h.requests[-1]) == expected, (configured, flag, names(h.requests[-1]))
-    h.config.pop('tools')
+    h.config.pop('mode')
     h.save()
     print('PASS: default read, settings, and explicit per-session overrides')
 
@@ -198,10 +198,10 @@ def check_modes(h):
         b.wait(MODEL, '────')
         b.send('/status\r')
         b.wait('2 connected', ' ·  read')
-        a.send('/tools\r')
+        a.send('/mode\r')
         a.wait('read', 'edit', 'full', 'current')
         a.send('\x1b[B\r')
-        a.wait('Tools · edit')
+        a.wait('Mode · edit')
         b.wait('2 connected', ' ·  edit')
         b.send('\x1b')
         b.wait(absent=('connected',))
@@ -221,20 +221,20 @@ def check_modes(h):
         assert h.started.wait(5)
         a.send('queued-question\x1b[13;3u')
         a.wait('1 queued')
-        a.send('/tools full\r')
+        a.send('/mode full\r')
         a.wait('Wait for running and queued tasks')
         h.release.set()
         a.wait_status(None, 'queued-answer', absent=('1 queued',))
         assert len(h.requests) == 4 and all(names(r) == {'read', 'edit'} for r in h.requests)
 
         before = request(h, op='watch', session=sid, after=None)['session']['seq']
-        a.send('/tools full\r')
-        a.wait('Tools · full')
-        b.wait('Tools · full', 'keep-this-draft')
+        a.send('/mode full\r')
+        a.wait('Mode · full')
+        b.wait('Mode · full', 'keep-this-draft')
         event = request(h, op='watch', session=sid, after=before)['event']
         assert event['seq'] == before + 1 and event['workspace']['mode'] == 'full', event
-        a.send('/tools invalid\r')
-        a.wait('Unknown tool mode')
+        a.send('/mode invalid\r')
+        a.wait('Unknown mode')
         assert len(h.requests) == 4
         a.send('\x15')
         a.wait(absent=('invalid',))
@@ -253,22 +253,24 @@ def check_modes(h):
     viewer = terminal(h, 'attach', sid)
     try:
         viewer.wait('persisted')
-        viewer.send('/to\t')
+        viewer.send('/mode\t')
         viewer.wait('› full', 'current')
         viewer.send('r\t')
-        viewer.wait('/tools read')
+        viewer.wait('/mode read')
         viewer.send('\r')
-        viewer.wait('Tools · read')
+        viewer.wait('Mode · read')
         h.script = [[('edit', {'path': 'blocked', 'content': 'bad'}),
                      ('shell', {'command': 'touch blocked'})], 'denied']
         turn = h.run('ask', '--session', sid, 'downgraded')['turn']
         assert names(h.requests[-1]) == {'read'}
+        viewer.send('/tools edit\r')
+        viewer.wait('Mode · edit')
         assert [s['status'] for s in turn['tools']] == ['failed', 'failed']
         assert not (h.root / 'blocked').exists()
         viewer.detach()
     finally:
         viewer.close()
-    print('PASS: shared /tools, draft, busy guard, persistence and actual model requests')
+    print('PASS: shared /mode, draft, busy guard, persistence and actual model requests')
 
 
 if __name__ == '__main__':

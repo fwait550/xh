@@ -278,7 +278,7 @@ pub(crate) async fn attach(
                 }
                 Reply::Event { event, .. } => match event.change {
                     Change::ToolsChanged { workspace } => {
-                        writeln!(out, "[tools {}]", workspace.mode.label())?
+                        writeln!(out, "[mode {}]", workspace.mode.label())?
                     }
                     Change::Selected { choice } => writeln!(
                         out,
@@ -431,7 +431,7 @@ async fn conversation(
     let mut focus = None;
     let mut preview = None;
     loop {
-        // Previously disabled sessions may first acquire tools through /tools.
+        // Previously disabled sessions may first acquire tools through /mode.
         if let Some(ws) = terminal.workspace()
             && let Some(tx) = catalog_tx.take()
         {

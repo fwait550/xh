@@ -24,8 +24,8 @@ struct Settings {
     auto_compact: Option<bool>,
     thinking_display: Option<ThinkingDisplay>,
     theme: Option<crate::theme::Theme>,
-    #[serde(default)]
-    tools: ToolMode,
+    #[serde(default, alias = "tools")]
+    mode: ToolMode,
     #[serde(default)]
     mcp_servers: crate::tools::mcp::Servers,
 }
@@ -112,14 +112,14 @@ fn settings(dir: &Path) -> Result<Option<Settings>> {
     };
     // Do not include a malformed field's contents in startup diagnostics.
     let settings: Settings = serde_json::from_slice(&data).map_err(|e| anyhow::anyhow!(
-        "invalid settings.json at line {}, column {}. Check provider, tools and display settings. Theme colors use #RRGGBB.",e.line(),e.column()
+        "invalid settings.json at line {}, column {}. Check provider, mode and display settings. Theme colors use #RRGGBB.",e.line(),e.column()
     ))?;
     ensure!(
         settings.provider.is_some()
             || ((settings.padding.is_some()
                 || settings.thinking_display.is_some()
                 || settings.theme.is_some())
-                && matches!(settings.tools, ToolMode::Read | ToolMode::Off)
+                && matches!(settings.mode, ToolMode::Read | ToolMode::Off)
                 && settings.mcp_servers.is_empty()),
         "invalid settings.json, expected a provider"
     );
@@ -181,7 +181,7 @@ pub(crate) fn session_settings(dir: &Path) -> Result<(Option<Route>, ToolMode)> 
         // Display-only profiles can browse history without binding a project.
         return Ok((None, ToolMode::Off));
     };
-    Ok((Some(provider.config()?.0.route()?), settings.tools))
+    Ok((Some(provider.config()?.0.route()?), settings.mode))
 }
 
 pub(crate) fn mcp_servers(dir: &Path) -> Result<crate::tools::mcp::Servers> {

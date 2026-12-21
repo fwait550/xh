@@ -125,7 +125,7 @@ def check_escape(h):
         view.wait('Agents 2', 'reader', 'Enter switch')
         view.send('\x1b[B\r')
         view.wait('@reader', 'inspect', 'Working')
-        view.send('/tools full\r')
+        view.send('/mode full\r')
         view.wait('Select main to change tool mode', 'Working')
         assert len(h.requests) == 1
         view.send('child-draft')

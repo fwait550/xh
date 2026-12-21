@@ -40,9 +40,9 @@ struct Cli {
     /// Print JSON. Watch commands emit one JSON object per line.
     #[arg(long, global = true)]
     json: bool,
-    /// Override settings.json for a new session (default read). Use /tools in chat. Full enables unsandboxed shell and configured MCP servers.
-    #[arg(long, global = true, value_enum)]
-    tools: Option<ToolMode>,
+    /// Override settings.json for a new session (default read). Use /mode in chat. Full enables unsandboxed shell and configured MCP servers.
+    #[arg(long, global = true, value_enum, alias = "tools")]
+    mode: Option<ToolMode>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -183,9 +183,9 @@ fn new_id() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
-fn new_session(profile: &Profile, title: String, tools: Option<ToolMode>) -> Result<NewSession> {
+fn new_session(profile: &Profile, title: String, mode: Option<ToolMode>) -> Result<NewSession> {
     let (route, default_mode) = provider::session_settings(&profile.dir)?;
-    let workspace = Workspace::current(tools.unwrap_or(default_mode))?;
+    let workspace = Workspace::current(mode.unwrap_or(default_mode))?;
     let directory = if workspace.is_none() {
         std::env::current_dir()
             .ok()
@@ -210,12 +210,12 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
         detach: false,
     });
     ensure!(
-        cli.tools.is_none()
+        cli.mode.is_none()
             || matches!(
                 &command,
                 Command::New { .. } | Command::Ask { session: None, .. }
             ),
-        "--tools only applies when creating a session. Use /tools in chat to change the current session"
+        "--mode only applies when creating a session. Use /mode in chat to change the current session"
     );
     let reply = match command {
         Command::Mcp { action } => {
@@ -281,7 +281,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
             ServerCommand::Stop => rpc(&profile, Request::Stop, false).await?,
         },
         Command::New { title, detach } => {
-            let start = new_session(&profile, title, cli.tools)?;
+            let start = new_session(&profile, title, cli.mode)?;
             if interactive && !detach {
                 return client::interactive(&profile, client::Entry::New(start)).await;
             }
@@ -330,7 +330,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                         } else {
                             title
                         },
-                        cli.tools,
+                        cli.mode,
                     )?;
                     start.route.as_ref().context(provider::CONFIGURE_MODEL)?;
                     client::create(&profile, start).await?

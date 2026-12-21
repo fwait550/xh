@@ -73,7 +73,7 @@ cargo build --release --locked
 | `/resume` | 浏览当前目录的历史会话。按 Tab 切换到全部项目 |
 | 单击工具标题、预览或展开的内容 | 只展开或收起这一次调用，包括图片预览 |
 | 单击树形列表的标题 | 将整组收成一行摘要，再次单击恢复之前展开的项目 |
-| `/tools` | 查看和切换当前会话的工具模式，可直接输入 `/tools read`、`/tools edit` 或 `/tools full` |
+| `/mode` | 查看和切换当前会话的工具模式，可直接输入 `/mode read`、`/mode edit` 或 `/mode full` |
 | Ctrl+O 或 `/tools details` | 同时展开或收起当前视图的所有工具详情，清除单独切换的状态 |
 | Ctrl+X、空输入框按 ↓ 或 `/agents` | 打开代理列表，预览主代理和子代理的工作 |
 | `/stop NAME`、`/close NAME` | 停止指定代理，或关闭并清除该代理的独立历史 |
@@ -167,7 +167,7 @@ cargo build --release --locked
 
 ### 自定义主题
 
-把需要的字段合并到 `settings.json` 顶层，保留原来的 `provider` 和 `tools`。下例使用默认的折叠方式，并指定部分深色主题颜色。
+把需要的字段合并到 `settings.json` 顶层，保留原来的 `provider` 和 `mode`。下例使用默认的折叠方式，并指定部分深色主题颜色。
 
 ```json
 {
@@ -230,7 +230,7 @@ cargo build --release --locked
     "source": "fx",
     "model": "group/deepseek-flash"
   },
-  "tools": "read",
+  "mode": "read",
   "padding": 2
 }
 ```
@@ -282,7 +282,7 @@ xh 从 `FX_HOME` 或默认的 `~/.fx` 读取 `settings.json`。如果 `fx status
 
 ## 启用工具
 
-在要处理的项目目录创建会话。`--tools` 只适用于新会话，优先于 `settings.json` 顶层的 `tools`。已配置模型时，省略这两项会使用 `read`。要修改新会话的默认模式，在 `~/.xh/settings.json` 顶层设置 `"tools": "edit"` 或其他模式。没有模型时仍可查看历史。
+在要处理的项目目录创建会话。`--mode` 只适用于新会话，优先于 `settings.json` 顶层的 `mode`。已配置模型时，省略这两项会使用 `read`。要修改新会话的默认模式，在 `~/.xh/settings.json` 顶层设置 `"mode": "edit"` 或其他模式。没有模型时仍可查看历史。
 
 | 模式 | 允许的操作 |
 | --- | --- |
@@ -291,14 +291,14 @@ xh 从 `FX_HOME` 或默认的 `~/.fx` 读取 `settings.json`。如果 `fx status
 | `full` | 增加 `shell`，并启用用户另行配置的外部 MCP 工具 |
 
 ```sh
-xh ask --tools read '找出配置解析入口，列出文件和行号'
-xh new --tools edit --title '更新文档'
-xh new --tools full --title '修改并测试'
+xh ask --mode read '找出配置解析入口，列出文件和行号'
+xh new --mode edit --title '更新文档'
+xh new --mode full --title '修改并测试'
 ```
 
-在主对话中输入 `/tools` 并按 Enter，用 ↑ ↓ 选择模式，按 Enter 确认。也可以直接输入 `/tools edit`。切换只影响当前会话，所有接入该会话的终端都会同步更新。下一条消息使用新模式，恢复会话时保留上次选择。任务正在运行、排队或压缩时，需要等会话空闲后再切换。子代理始终只读。
+在主对话中输入 `/mode` 并按 Enter，用 ↑ ↓ 选择模式，按 Enter 确认。也可以直接输入 `/mode edit`。切换只影响当前会话，所有接入该会话的终端都会同步更新。下一条消息使用新模式，恢复会话时保留上次选择。任务正在运行、排队或压缩时，需要等会话空闲后再切换。子代理始终只读。
 
-用 `/status` 查看当前模式和项目目录。修改配置文件不会改变已有会话的权限。`/new` 沿用所在会话的模式。在 shell 里直接启动 `xh` 会重新读取默认配置。旧的 `write` 权限按 `edit` 读取。需要完全关闭工具时，可在启动时指定 `--tools off`。如果会话绑定的目录被移走或替换，请在正确的位置新建会话。
+用 `/status` 查看当前模式和项目目录。修改配置文件不会改变已有会话的权限。`/new` 沿用所在会话的模式。在 shell 里直接启动 `xh` 会重新读取默认配置。旧的 `--tools`、`/tools` 和 `settings.json` 顶层的 `tools` 仍可使用。新旧配置项只写一个。旧的 `write` 权限按 `edit` 读取。需要完全关闭工具时，可在启动时指定 `--mode off`。如果会话绑定的目录被移走或替换，请在正确的位置新建会话。
 
 **只在信任的目录启用工具。** 允许的工具可自动运行，文件和工具结果会传给模型。`full` 中的 Shell 以当前用户身份运行，没有文件系统或网络沙箱，能访问项目以外的位置。MCP 服务器也有自己的权限。不要在不可信项目中启用 `full`。
 
@@ -347,7 +347,7 @@ description: 检查修改是否有遗漏的调用方或测试。
 ```json
 {
   "provider": {"source": "fx"},
-  "tools": "read",
+  "mode": "read",
   "mcp_servers": {
     "local": {"command": "/absolute/path/to/server", "args": ["--stdio"]},
     "docs": {"url": "http://127.0.0.1:8080/mcp"}

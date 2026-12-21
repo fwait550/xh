@@ -298,7 +298,7 @@ impl Terminal {
 
     pub(crate) fn tools_changed(&mut self, workspace: crate::protocol::Workspace) {
         if self.state.focus.is_none() {
-            self.state.menu.hint = format!("Tools · {}", workspace.mode.label());
+            self.state.menu.hint = format!("Mode · {}", workspace.mode.label());
         }
         self.state.workspace = Some(workspace);
         self.state.directory = None;

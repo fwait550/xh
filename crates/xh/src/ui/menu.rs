@@ -13,6 +13,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/resume", "Browse saved sessions"),
     ("/queue", "Recall a queued message · Alt+↑ recalls last"),
     ("/model", "Choose a model · Ctrl+P cycles"),
+    ("/mode", "Choose read/edit/full"),
     ("/effort", "Set thinking level · Shift+Tab cycles"),
     ("/agent", "Send a task to a named agent"),
     ("/agents", "Browse agents · Ctrl+X"),
@@ -24,7 +25,6 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/skills", "Browse available skills"),
     ("/image", "Attach a local image file"),
     ("/thinking", "Toggle thinking text · Ctrl+T"),
-    ("/tools", "Choose read/edit/full · Ctrl+O details"),
     ("/cancel", "Cancel the running task · Esc"),
     ("/detach", "Leave this terminal"),
 ];
@@ -67,11 +67,16 @@ impl State {
             return vec![];
         }
         let Some((command, pattern)) = text.split_once(' ') else {
-            return COMMANDS
+            let mut matches: Vec<_> = COMMANDS
                 .iter()
                 .copied()
                 .filter(|(name, _)| name.starts_with(text))
                 .collect();
+            // An exact /mode must win over the longer /model completion.
+            if let Some(index) = matches.iter().position(|(name, _)| *name == text) {
+                matches.swap(0, index);
+            }
+            return matches;
         };
         if pattern.contains(char::is_whitespace) {
             return vec![];
@@ -81,8 +86,8 @@ impl State {
                 .is_some_and(|p| p.eq_ignore_ascii_case(pattern))
         };
         match command {
-            "/model" | "/effort" | "/tools" if self.focus.is_some() => vec![],
-            "/tools" => ToolMode::CHOICES
+            "/model" | "/effort" | "/mode" if self.focus.is_some() => vec![],
+            "/mode" => ToolMode::CHOICES
                 .into_iter()
                 .filter(|mode| matches(mode.label()))
                 .map(|mode| {
@@ -214,22 +219,20 @@ impl State {
             Some((cmd, _)) => (cmd, format!("{cmd} {name}")),
             None => (name, name.to_owned()),
         };
-        if command == "/tools" && self.focus.is_some() {
+        if command == "/mode" && self.focus.is_some() {
             self.menu.reset();
             self.editor.clear();
             return Some(self.hint(FIXED_TOOLS));
         }
-        let tools = command == "/tools";
+        let mode_command = command == "/mode";
         let needs_task = matches!(command, "/agent" | "/skill");
-        let needs_arg = matches!(
-            command,
-            "/effort" | "/model" | "/tools" | "/stop" | "/close"
-        ) && !insert.contains(' ');
+        let needs_arg = matches!(command, "/effort" | "/model" | "/mode" | "/stop" | "/close")
+            && !insert.contains(' ');
         let fill = needs_task || needs_arg;
         let text = if fill { format!("{insert} ") } else { insert };
         self.menu.reset();
         self.editor.restore(text);
-        if tools && fill {
+        if mode_command && fill {
             self.menu.index = ToolMode::CHOICES
                 .iter()
                 .position(|mode| self.workspace.as_ref().is_some_and(|ws| ws.mode == *mode))
@@ -318,13 +321,18 @@ impl State {
         let (command, arg) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
         let arg = arg.trim();
         const SHORTCUTS: &str =
-            "Ctrl+P model · Shift+Tab level · Ctrl+T thinking · Ctrl+O tools · Ctrl+D detach";
+            "Ctrl+P model · Shift+Tab level · Ctrl+T thinking · Ctrl+O details · Ctrl+D detach";
+        let command = if command == "/tools" && !arg.eq_ignore_ascii_case("details") {
+            "/mode"
+        } else {
+            command
+        };
         match command {
             "/model" | "/effort" if self.focus.is_some() => self.hint(FIXED_AGENT),
             "/help" => self.hint(SHORTCUTS),
             "/thinking" => self.toggle_detail(true),
             "/tools" if arg.eq_ignore_ascii_case("details") => self.toggle_detail(false),
-            "/tools" if self.focus.is_some() => self.hint(FIXED_TOOLS),
+            "/mode" if self.focus.is_some() => self.hint(FIXED_TOOLS),
             "/new" if arg.is_empty() => Action::New,
             "/new" => {
                 self.editor.restore(text);
@@ -357,7 +365,7 @@ impl State {
             "/compact" => Action::Compact,
             "/tree" if self.focus.is_some() => self.hint("Select main to browse the session tree"),
             "/tree" => Action::Tree,
-            "/skills" | "/effort" | "/model" | "/tools" | "/stop" | "/close" if arg.is_empty() => {
+            "/skills" | "/effort" | "/model" | "/mode" | "/stop" | "/close" if arg.is_empty() => {
                 let key = match command {
                     "/skills" => "/skill",
                     other => other,
@@ -373,11 +381,11 @@ impl State {
                 Some(m) => self.choose_model(m),
                 None => self.hint("Unknown model · use /model"),
             },
-            "/tools" => match ToolMode::parse_label(arg) {
+            "/mode" => match ToolMode::parse_label(arg) {
                 Some(mode) => Action::SetTools(mode),
                 None => {
                     self.editor.restore(text);
-                    self.hint("Unknown tool mode · use /tools read|edit|full")
+                    self.hint("Unknown mode · use /mode read|edit|full")
                 }
             },
             "/effort" => {

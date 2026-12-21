@@ -21,9 +21,9 @@ def current_id(view):
 def check(h):
     started, release = threading.Event(), threading.Event()
     configure(h)
-    h.config['tools'] = 'full'
+    h.config['mode'] = 'full'
     h.save()
-    old = h.run('new', '--tools', 'off', '--title', 'old-session')['session']
+    old = h.run('new', '--mode', 'off', '--title', 'old-session')['session']
     h.script = ['old-marker']
     h.run('ask', '--session', old, 'old-question')
     a, b = Terminal(h.env, 'attach', old), Terminal(h.env, 'attach', old)
@@ -86,7 +86,7 @@ def check(h):
 def check_workspace(h):
     root = h.root / 'other'
     root.mkdir()
-    sid = h.run('new', '--tools', 'read', cwd=root)['session']
+    sid = h.run('new', '--mode', 'read', cwd=root)['session']
     a = Terminal(h.env, 'attach', sid)
     count = len(h.requests)
     try:

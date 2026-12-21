@@ -341,11 +341,11 @@ impl Actor {
         );
         ensure!(
             !has_work(&self.state) && self.job.is_none(),
-            "Wait for running and queued tasks before changing tools"
+            "Wait for running and queued tasks before changing mode"
         );
         ensure!(
             self.state.seq == seq,
-            "Session changed. Check /status and retry /tools"
+            "Session changed. Check /status and retry /mode"
         );
         // The client can only name a mode. Never rebind an existing workspace
         // or infer a directory from whichever terminal launched the service.

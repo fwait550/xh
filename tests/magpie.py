@@ -57,7 +57,7 @@ def check(home):
                 assert json.loads(reader.readline())['type'] == 'snapshot'
                 ws = json.loads(reader.readline())['workspace']
                 assert ws['mode'] == 'read' and Path(ws['root']) == project.resolve()
-        assert '--tools' in run('ask', '--tools', 'full', '--session', sid, 'ignored', ok=False)['message']
+        assert '--mode' in run('ask', '--mode', 'full', '--session', sid, 'ignored', ok=False)['message']
         project.rename(root / 'original')
         project.mkdir()
         assert 'replaced' in run('ask', '--session', sid, 'blocked', ok=False)['message']
