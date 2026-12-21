@@ -128,10 +128,11 @@ def single_card_and_long(h):
     (h.root / 'short').write_text('short-body\n')
     h.script = [[('read', {'path': 'long'}), ('read', {'path': 'short'})], 'long-done']
     sid = h.run('new', '--tools', 'read')['session']
-    h.run('ask', '--session', sid, 'inspect')
     view = Terminal(h.env, 'attach', sid)
     try:
-        view.wait('read long', 'long-done', '▾ Read 2 files')
+        view.wait('────')
+        h.run('ask', '--session', sid, 'inspect')
+        view.wait_status(None, 'read long', 'long-done', '▾ Read 2 files')
         click(view, 'read long')
         view.wait('file-line-000', 'read long', 'Jump to latest')
         view.send('\x1b[1;5F')
@@ -149,10 +150,11 @@ def narrow_group(h):
     h.script = [[('read', {'path': '中文.txt'}),
                  ('shell', {'command': 'printf 你好'})], 'narrow-done']
     sid = h.run('new', '--tools', 'full')['session']
-    h.run('ask', '--session', sid, 'inspect')
     view = Terminal(h.env, 'attach', sid, size=(50, 24))
     try:
-        view.wait('narrow-done', '中文.txt', 'shell printf', '▾ 2 tools')
+        view.wait('────')
+        h.run('ask', '--session', sid, 'inspect')
+        view.wait_status(None, 'narrow-done', '中文.txt', 'shell printf', '▾ 2 tools')
         click(view, 'shell printf')
         view.wait('Input', 'Result', '你好')
         rows = view.screen.text().splitlines()
@@ -209,11 +211,13 @@ def boundaries(h):
     sid = h.run('new', '--tools', 'read')['session']
     h.requests.clear()
     h.script = []
-    reply = h.run('ask', '--session', sid, 'group-boundaries')
-    assert reply['turn']['output'].endswith('boundaries-done')
     view = Terminal(h.env, 'attach', sid, size=(80, 120))
     try:
-        view.wait('boundaries-done')
+        # Keep the session live while the CLI runs. Tool previews are transient.
+        view.wait('────')
+        reply = h.run('ask', '--session', sid, 'group-boundaries')
+        assert reply['turn']['output'].endswith('boundaries-done')
+        view.wait_status(None, 'boundaries-done', 'f.txt', 'Thinking…')
         text = view.screen.text()
         assert text.count('▾ Read 2 files') == 3, text
         ordered(text, 'first-text', 'a.txt', 'b.txt', 'middle-text', 'c.txt', 'd.txt',
