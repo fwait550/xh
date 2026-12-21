@@ -46,6 +46,15 @@ impl Group {
             let _ = kill_process_group(pgid, Signal::KILL);
         }
     }
+    /// On success, wl-copy and xclip leave a clipboard owner serving paste
+    /// requests. Only this client-side operation needs that child to survive.
+    pub(crate) async fn wait_clipboard_owner(&mut self) -> std::io::Result<ExitStatus> {
+        let status = self.child.wait().await?;
+        if status.success() {
+            self.pgid = None;
+        }
+        Ok(status)
+    }
     pub(crate) async fn wait(&mut self) -> std::io::Result<ExitStatus> {
         let status = self.child.wait().await;
         // A background descendant may still own the output pipes.

@@ -60,7 +60,7 @@ impl Input {
         }
     }
 
-    pub(super) fn can_paste_image(&self) -> bool {
+    pub(super) fn is_remote(&self) -> bool {
         matches!(self, Self::Raw(_))
     }
 

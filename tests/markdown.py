@@ -1,10 +1,64 @@
 """Verify rendered cells and code in the actual chat viewport."""
+import base64
 import re
 import signal
 import tempfile
 import termios
+from images import pump
 from tools import Harness
 from terminal import Terminal
+
+OSC52 = re.compile(rb'\x1b\]52;c;([A-Za-z0-9+/=]+)(?:\x07|\x1b\\)')
+
+
+def mouse(code, row, col, end='M'):
+    return f'\x1b[<{code};{col + 1};{row + 1}{end}'
+
+
+def drag_copy(view, start, end):
+    view.seen = b''
+    view.send(mouse(0, *start) + mouse(32, *end) + mouse(0, *end, 'm'))
+    pump(view, lambda: OSC52.search(view.seen), 'OSC 52 selection')
+    data, = OSC52.findall(view.seen)
+    return base64.b64decode(data, validate=True).decode('utf-8')
+
+
+def check_selection(h):
+    code = ['    echo 你好', '    if true; then', '        echo 缩进', '', '    fi 结束']
+    block = ['```sh', *code, '```']
+    h.script = ['\n'.join(block) + '\nplaintext marker']
+    sid = h.run('ask', 'select')['session']
+    # Use the terminal transport even on machines with a desktop clipboard.
+    view = Terminal(dict(h.env, SSH_TTY='/dev/pts/test'), 'attach', sid)
+    try:
+        view.wait('```sh', 'plaintext marker')
+        rows = view.screen.text().splitlines()
+        top = rows.index('  ```sh')
+        bottom = top + len(block) - 1
+        assert rows[top:bottom + 1] == ['  ' + line if line else '' for line in block]
+        # Include the first cell of the final wide character and omit UI padding.
+        assert drag_copy(view, (top + 1, 0), (bottom - 1, 11)) == '\n'.join(code)
+        assert b'\x1b[7m' in view.seen
+        assert drag_copy(view, (bottom, 4), (top, 2)) == '\n'.join(block)
+        view.seen = b''
+        view.send(mouse(0, top + 1, 7) + mouse(0, top + 1, 7, 'm') + 'click-check')
+        view.wait('click-check')
+        assert not OSC52.search(view.seen)
+
+        # Another terminal can complete a request before the mouse is released.
+        view.seen = b''
+        view.send(mouse(0, top + 1, 6) + mouse(32, top + 1, 9))
+        pump(view, lambda: b'\x1b[7m' in view.seen, 'selection highlight')
+        h.script = ['new-output']
+        h.run('ask', '--session', sid, 'another-task')
+        view.send(mouse(0, top + 1, 9, 'm'))
+        pump(view, lambda: OSC52.search(view.seen), 'stable selection while streaming')
+        assert base64.b64decode(OSC52.search(view.seen)[1]) == b'echo'
+        view.wait('new-output', 'click-check')
+        view.detach()
+    finally:
+        view.close()
+
 
 def styled_runs(raw):
     chunks = re.split(r'\x1b\[([0-9;?]*[ -/]*[@-~])', raw.decode('utf-8', 'replace'))
@@ -140,3 +194,4 @@ def check(h):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-md-') as tmp, Harness(tmp) as harness:
         check(harness)
+        check_selection(harness)

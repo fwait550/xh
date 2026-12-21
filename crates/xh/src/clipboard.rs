@@ -1,4 +1,4 @@
-//! Read a local clipboard image without exposing command output or paths.
+//! Read images and copy text without exposing clipboard contents in command arguments.
 use crate::{
     protocol::ImageData,
     raster::{MAX_SOURCE_BYTES, Raster},
@@ -7,7 +7,11 @@ use crate::{
 use anyhow::{Result, anyhow, bail, ensure};
 use rustix::fs::{Mode, OFlags, open};
 use std::{ffi::OsStr, fs::File, io::Read, path::Path, process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time::timeout,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -68,6 +72,43 @@ impl Source {
         .await
         .map_err(|_| anyhow!("Could not prepare image"))?
     }
+}
+
+/// Only a desktop helper can confirm a native copy. Remote clients and
+/// local clients without a usable helper send an OSC 52 request instead.
+pub(crate) async fn copy_text(text: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        return write_clipboard("/usr/bin/pbcopy", &[], text).await;
+    }
+    if env_set("WAYLAND_DISPLAY")
+        && write_clipboard("wl-copy", &["--type", "text/plain;charset=utf-8"], text).await
+    {
+        return true;
+    }
+    env_set("DISPLAY")
+        && (write_clipboard("xclip", &["-selection", "clipboard", "-in"], text).await
+            || write_clipboard("xsel", &["--clipboard", "--input"], text).await)
+}
+
+async fn write_clipboard(program: &str, args: &[&str], text: &str) -> bool {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut group) = Group::spawn(command) else {
+        return false;
+    };
+    let Some(mut input) = group.child.stdin.take() else {
+        return false;
+    };
+    let write = async {
+        input.write_all(text.as_bytes()).await?;
+        drop(input);
+        group.wait_clipboard_owner().await
+    };
+    matches!(timeout(Duration::from_secs(2),write).await, Ok(Ok(status)) if status.success())
 }
 
 /// Read a PNG, JPEG, GIF, or WebP image from the local clipboard.
@@ -241,6 +282,26 @@ mod tests {
         let path = dir.join(name);
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn clipboard_writer_sends_only_stdin_and_checks_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let received = dir.path().join("selected");
+        fake(
+            dir.path(),
+            "writer",
+            &format!(
+                "test \"$#\" -eq 0 || exit 1\n/bin/cat > {}",
+                shell_quote(&received)
+            ),
+        );
+        let program = dir.path().join("writer");
+        let program = program.to_str().unwrap();
+        let text = "选中内容\n  $HOME && 'literal'";
+        assert!(write_clipboard(program, &[], text).await);
+        assert_eq!(fs::read_to_string(received).unwrap(), text);
+        assert!(!write_clipboard(program, &["bad"], text).await);
     }
 
     fn fixture(dir: &Path, bytes: &[u8]) -> PathBuf {

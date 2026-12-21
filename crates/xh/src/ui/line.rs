@@ -5,6 +5,10 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Line {
     pub text: String,
+    /// Display-only left margin, in ASCII spaces.
+    pub inset: usize,
+    /// A soft wrap continues the previous row with this many omitted spaces.
+    pub continuation: Option<u32>,
     // Each run ends on a UTF-8 boundary in text. Colors are part of the diff.
     runs: Vec<(usize, Tone)>,
 }
@@ -15,6 +19,7 @@ impl Line {
         Self {
             runs: vec![(text.len(), tone)],
             text,
+            ..Self::default()
         }
     }
 
@@ -59,6 +64,7 @@ impl Line {
         if columns == 0 || self.text.is_empty() {
             return;
         }
+        self.inset += columns;
         self.text.insert_str(0, &" ".repeat(columns));
         for (end, _) in &mut self.runs {
             *end += columns;

@@ -99,8 +99,16 @@ pub(super) fn wrap_plain(text: &str, width: usize) -> Vec<String> {
 
 pub(super) fn wrap_line(line: &super::Line, width: usize) -> Vec<super::Line> {
     let mut rows = Vec::new();
+    let mut previous_end = None;
     layout(&line.text, None, width, |range, replacement| {
         let mut row = super::Line::default();
+        if let Some(end) = previous_end {
+            let gap = &line.text[end..range.start];
+            if !gap.contains('\n') {
+                row.continuation = Some(gap.len() as u32);
+            }
+        }
+        previous_end = Some(range.end);
         if replacement {
             row.push(super::Tone::Text, "?");
         } else {

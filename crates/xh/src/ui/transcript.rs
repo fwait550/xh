@@ -293,9 +293,10 @@ fn toggle_one<T: Copy + Ord>(map: &mut BTreeMap<String, BTreeSet<T>>, turn: &str
 
 #[derive(Debug, Clone, Copy)]
 enum Row {
-    Prompt,
+    Prompt(Option<u32>),
     Styled {
         runs: (u32, u32),
+        continuation: Option<u32>,
     },
     Space,
     Activity {
@@ -340,9 +341,9 @@ impl Block {
             runs: Vec::new(),
             clocks: BTreeMap::new(),
         };
-        block.push("", Row::Prompt);
-        block.wrap(turn.prompt.trim_end_matches('\n'), inner, Row::Prompt);
-        block.push("", Row::Prompt);
+        block.push("", Row::Prompt(None));
+        block.prompt(&turn.prompt, inner);
+        block.push("", Row::Prompt(None));
         // Tools are durable and previews are volatile. Anchor both against the
         // same assistant byte stream, even when the two sockets deliver out of order.
         let mut parts = Vec::new();
@@ -378,9 +379,9 @@ impl Block {
                 Part::User(text) => {
                     block.flush_activity(&mut pending, inner, view);
                     block.spacer();
-                    block.push("", Row::Prompt);
-                    block.wrap(text.trim_end_matches('\n'), inner, Row::Prompt);
-                    block.push("", Row::Prompt);
+                    block.push("", Row::Prompt(None));
+                    block.prompt(text, inner);
+                    block.push("", Row::Prompt(None));
                 }
                 Part::Step(step) => {
                     let (call, result) = calls.remove(&step.index).unwrap_or_default();
@@ -457,9 +458,10 @@ impl Block {
         self.text.push_str(s);
         self.rows.push((self.text.len() as u32, role));
     }
-    fn wrap(&mut self, s: &str, width: usize, role: Row) {
-        for row in wrap_plain(&safe_text(s), width) {
-            self.push(&row, role);
+    fn prompt(&mut self, s: &str, width: usize) {
+        let text = safe_text(s.trim_end_matches('\n')).replace('\t', "    ");
+        for row in super::text::wrap_line(&Line::new(Tone::Prompt, text), width) {
+            self.push(&row.text, Row::Prompt(row.continuation));
         }
     }
     fn answer(&mut self, s: &str, width: usize) {
@@ -469,7 +471,7 @@ impl Block {
         }
         if matches!(
             self.rows.last(),
-            Some((_, Row::Prompt | Row::Activity { .. }))
+            Some((_, Row::Prompt(_) | Row::Activity { .. }))
         ) {
             self.spacer();
         }
@@ -504,6 +506,7 @@ impl Block {
             &line.text,
             Row::Styled {
                 runs: (start, self.runs.len() as u32),
+                continuation: line.continuation,
             },
         );
     }
@@ -520,12 +523,14 @@ impl Block {
         let text = &self.text[start..end as usize];
         let mut line = Line::default();
         match role {
-            Row::Prompt => {
+            Row::Prompt(continuation) => {
+                line.continuation = continuation;
                 line.push(Tone::Prompt, text);
                 line.fill(Tone::Prompt, width);
             }
             Row::Status(tone) => line.push(tone, &truncate_line(text, width)),
-            Row::Styled { runs } => {
+            Row::Styled { runs, continuation } => {
+                line.continuation = continuation;
                 let mut previous = 0;
                 for &(end, tone) in &self.runs[runs.0 as usize..runs.1 as usize] {
                     let end = end as usize;

@@ -9,6 +9,7 @@ mod menu;
 mod picker;
 mod pictures;
 mod queue;
+mod selection;
 mod terminal_image;
 mod text;
 mod tool_card;
@@ -168,13 +169,18 @@ impl Terminal {
                 if self.state.focus.is_some() {
                     return Ok(self.state.hint("Images are not supported in agent view"));
                 }
-                if self.screen.can_paste_image() {
+                if self.screen.input.is_remote() {
                     self.expecting_image |= self.screen.begin_image_paste()?;
                     continue;
                 }
                 return Ok(Action::PasteImage(crate::clipboard::Source::Clipboard));
             }
+            let click = matches!(&event, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)));
             if let Some(action) = self.state.input(event, main) {
+                if click {
+                    // Interactive rows remain clickable on repeated presses.
+                    self.screen.selection.clear();
+                }
                 if !matches!(action, Action::Redraw)
                     || self.state.switcher.is_open()
                     || self.state.queue.is_open()
@@ -982,6 +988,9 @@ struct Screen {
     stdout: io::Stdout,
     input: input::Input,
     previous: Frame,
+    selection: selection::Selection,
+    deferred: Option<Frame>,
+    copies: tokio::task::JoinSet<Option<String>>,
     animation: tokio::time::Interval,
     step: usize,
     palette: Palette,
@@ -1004,6 +1013,9 @@ impl Screen {
             stdout: io::stdout(),
             input,
             previous: Frame::default(),
+            selection: selection::Selection::default(),
+            deferred: None,
+            copies: tokio::task::JoinSet::new(),
             animation,
             step: 0,
             palette,
@@ -1024,23 +1036,104 @@ impl Screen {
     }
 
     async fn next_event(&mut self) -> Result<Option<input::InputEvent>> {
-        let event = loop {
-            tokio::select! {
-                _ = self.animation.tick(), if self.previous.spinner.is_some() => self.draw_spinner()?,
-                _ = self.terminate.recv() => break None,
-                _ = self.hangup.recv() => break None,
-                _ = tokio::signal::ctrl_c() => break None,
-                event = self.input.next() => break event?,
+        loop {
+            let event = tokio::select! {
+                _ = self.animation.tick(), if self.previous.spinner.is_some() && !self.selection.pressed() => {
+                    self.draw_spinner()?;
+                    continue;
+                }
+                _ = self.terminate.recv() => return Ok(None),
+                _ = self.hangup.recv() => return Ok(None),
+                _ = tokio::signal::ctrl_c() => return Ok(None),
+                result = self.copies.join_next(), if !self.copies.is_empty() => {
+                    if let Some(Ok(Some(text))) = result {
+                        self.copy_osc52(&text)?;
+                    }
+                    continue;
+                }
+                event = self.input.next() => event?,
+            };
+            let Some(input::InputEvent::Event(mut event)) = event else {
+                return Ok(event);
+            };
+            if matches!(event, Event::Resize(..)) {
+                self.previous = Frame::default();
+                self.deferred = None;
+                self.selection.clear();
+                return Ok(Some(input::InputEvent::Event(event)));
             }
-        };
-        if matches!(event, Some(input::InputEvent::Event(Event::Resize(..)))) {
-            self.previous = Frame::default();
+            let before = self.selection.span;
+            let action = self.selection.input(&mut event, &self.previous.lines);
+            if before != self.selection.span {
+                self.paint_selection(before)?;
+            }
+            if !self.selection.pressed()
+                && let Some(frame) = self.deferred.take()
+            {
+                self.draw(frame)?;
+            }
+            match action {
+                selection::Outcome::Pass => return Ok(Some(input::InputEvent::Event(event))),
+                selection::Outcome::Handled => (),
+                selection::Outcome::Copy(text) => {
+                    if self.input.is_remote() {
+                        self.copy_osc52(&text)?;
+                    } else {
+                        // Drop both outstanding and already completed older writes.
+                        self.copies = tokio::task::JoinSet::new();
+                        self.copies.spawn(async move {
+                            (!crate::clipboard::copy_text(&text).await).then_some(text)
+                        });
+                    }
+                }
+            }
         }
-        Ok(event)
     }
 
-    fn can_paste_image(&self) -> bool {
-        self.input.can_paste_image()
+    fn copy_osc52(&mut self, text: &str) -> Result<()> {
+        use base64::prelude::{BASE64_STANDARD, Engine as _};
+        write!(
+            self.stdout,
+            "\x1b]52;c;{}\x07",
+            BASE64_STANDARD.encode(text)
+        )?;
+        self.stdout.flush()?;
+        Ok(())
+    }
+
+    // Highlight the same byte ranges used for copying. Repaint only changed
+    // rows, without rebuilding the transcript or modifying the backing text.
+    fn paint_selection(&mut self, before: Option<selection::Span>) -> Result<()> {
+        let mut out = Vec::new();
+        crossterm::queue!(out, BeginSynchronizedUpdate)?;
+        for (row, line) in self.previous.lines.iter().enumerate() {
+            let old = before.and_then(|span| span.range(row, line));
+            let new = self.selection.span.and_then(|span| span.range(row, line));
+            if new == old {
+                continue;
+            }
+            crossterm::queue!(out, MoveTo(0, row as u16))?;
+            if let Some(range) = new {
+                let mut prefix = Line::default();
+                prefix.append_range(line, 0..range.start);
+                prefix.write(&mut out, &self.palette);
+                out.extend_from_slice(b"\x1b[7m");
+                out.extend_from_slice(line.text[range.clone()].as_bytes());
+                out.extend_from_slice(b"\x1b[0m");
+                let mut suffix = Line::default();
+                suffix.append_range(line, range.end..line.text.len());
+                suffix.write(&mut out, &self.palette);
+            } else {
+                line.write(&mut out, &self.palette);
+            }
+        }
+        if let Some((x, y)) = self.previous.cursor {
+            crossterm::queue!(out, MoveTo(x, y))?;
+        }
+        crossterm::queue!(out, EndSynchronizedUpdate)?;
+        self.stdout.write_all(&out)?;
+        self.stdout.flush()?;
+        Ok(())
     }
 
     fn begin_image_paste(&mut self) -> Result<bool> {
@@ -1074,6 +1167,19 @@ impl Screen {
     }
 
     fn draw(&mut self, frame: Frame) -> Result<()> {
+        // Keep the visible rows stable while dragging, even as another
+        // terminal streams output. Only retain the latest pending frame.
+        if self.selection.pressed() {
+            self.deferred = Some(frame);
+            return Ok(());
+        }
+        if self.selection.changed(&self.previous.lines, &frame.lines) {
+            let before = self.selection.span;
+            self.selection.clear();
+            if before.is_some() {
+                self.paint_selection(before)?;
+            }
+        }
         let mut out: Vec<u8> = Vec::new();
         crossterm::queue!(out, BeginSynchronizedUpdate)?;
         for (row, line) in frame.lines.iter().enumerate() {
