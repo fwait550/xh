@@ -14,14 +14,19 @@ impl Terminal {
     }
     pub(crate) async fn picker_event(&mut self, picker: &mut Picker) -> Result<Pick> {
         loop {
-            let Some(next) = self.screen.next_event().await? else {
+            let Some(next) = self.screen.next_event(picker.confirm.is_none()).await? else {
                 return Ok(Pick::Exit);
             };
             let event = match next {
                 super::input::InputEvent::Event(event) => event,
+                super::input::InputEvent::Clipboard(Ok(Some(text))) => Event::Paste(text),
+                super::input::InputEvent::Clipboard(_) => {
+                    picker.notice = "Clipboard text unavailable".into();
+                    return Ok(Pick::Redraw);
+                }
                 super::input::InputEvent::Selection
                 | super::input::InputEvent::ImageTooLarge
-                | super::input::InputEvent::ImagePasteFailed
+                | super::input::InputEvent::PasteFailed
                 | super::input::InputEvent::Image(_) => {
                     continue;
                 }

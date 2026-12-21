@@ -66,6 +66,8 @@ def check(h):
     bindir.mkdir()
     script = bindir / 'wl-paste'
     png_path = shlex.quote(str(clipboard))
+    text_file = h.profile.parent / 'clipboard.txt'
+    text_path = shlex.quote(str(text_file))
     script.write_text(
         '#!/bin/sh\n'
         'case " $* " in *" --version "*) printf "wl-paste 1.0\\n"; exit 0 ;; esac\n'
@@ -74,6 +76,7 @@ def check(h):
         'done\n'
         'for arg in "$@"; do\n'
         '  case "$arg" in\n'
+        f'    text) [ -f {text_path} ] || exit 1; exec /bin/cat {text_path} ;;\n'
         '    *text/*) exit 0 ;;\n'
         f'    *image/png*) /bin/cat {png_path}; exit 0 ;;\n'
         '  esac\n'
@@ -106,6 +109,22 @@ def check(h):
     view = Terminal(h.env, 'attach', sid, size=(45, 120))
     try:
         view.wait('────')
+        # A forwarded paste inserts text at the cursor once, before later keys.
+        text_file.write_bytes('你好\r\n  pasted'.encode())
+        view.send('LR\x1b[D\x1b[118;6u!')
+        view.wait('  L你好\n    pasted!R')
+        view.send('\x03\x1b[118:86;6u\x1b[118;6:2u.')
+        view.wait('  你好\n    pasted.', absent=('pasted!R',))
+        view.send('\x03\x1b[200~native-text\x1b[201~!')
+        view.wait('  native-text!', absent=('pasted',))
+        text_file.unlink()
+        set_clipboard(0)
+        view.send('\x03\x1b[118;6u')
+        wait_composer(view, '[Image #1]')
+        view.send('\x03')
+        pump(view, lambda: composer(view) == '', 'clear pasted image')
+        assert not h.requests
+
         # Ctrl+V image plus text.
         set_clipboard(0)
         view.send('\x16')

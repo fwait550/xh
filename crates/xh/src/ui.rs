@@ -44,7 +44,7 @@ use crate::provider::{DisplaySettings, ThinkingDisplay};
 
 const NO_THINKING: &str = "Thinking enabled · no provider thinking text available yet";
 const NO_CALLS: &str = "Tool details enabled · no calls available yet";
-const IMAGE_PASTE_HINT: &str = "Image paste unavailable · use /image";
+const PASTE_HINT: &str = "Clipboard unavailable · paste text in the terminal or use /image PATH";
 const MAX_INLINE_CHARS: usize = 256;
 const MAX_COMPOSER_LINES: usize = 5;
 const SCROLL_STEP: usize = 3;
@@ -79,7 +79,7 @@ pub(crate) struct Terminal {
     screen: Screen,
     state: State,
     tree: Option<tree::Tree>,
-    expecting_image: bool,
+    expecting_paste: bool,
     saved: std::collections::HashMap<String, Drafts>,
 }
 
@@ -90,7 +90,7 @@ impl Terminal {
             screen,
             state: State::new(display.padding, display.thinking_display),
             tree: None,
-            expecting_image: false,
+            expecting_paste: false,
             saved: Default::default(),
         })
     }
@@ -121,8 +121,9 @@ impl Terminal {
                 || transcript.ticking()
                 || self.state.switcher.is_open()
                     && self.state.roster.iter().any(|agent| agent.running);
+            let allow_paste = !self.state.queue.is_open() && !self.state.switcher.is_open();
             let next = tokio::select! {
-                result=self.screen.next_event()=>result?,
+                result=self.screen.next_event(allow_paste)=>result?,
                 _=input::wait_until(self.state.exit_until)=>{
                     self.state.exit_until = None;
                     return Ok(Action::Redraw);
@@ -144,32 +145,49 @@ impl Terminal {
                     }
                     continue;
                 }
+                input::InputEvent::Clipboard(result) => {
+                    if self.screen.input.is_remote() && !std::mem::take(&mut self.expecting_paste) {
+                        continue;
+                    }
+                    self.state.exit_until = None;
+                    self.state.last_escape = None;
+                    match result {
+                        Ok(Some(text)) => Event::Paste(text),
+                        Ok(None)
+                            if self.state.focus.is_none() && self.tree.is_none() && allow_paste =>
+                        {
+                            return Ok(Action::PasteImage(crate::clipboard::Source::Clipboard));
+                        }
+                        Ok(None) => return Ok(self.state.hint("No clipboard text available")),
+                        Err(e) => return Ok(self.state.hint(&e.to_string())),
+                    }
+                }
                 input::InputEvent::Image(bytes) => {
-                    if !std::mem::take(&mut self.expecting_image)
+                    if !std::mem::take(&mut self.expecting_paste)
                         || self.tree.is_some()
-                        || self.state.focus.is_some()
-                        || self.state.switcher.is_open()
-                        || self.state.queue.is_open()
+                        || !allow_paste
                     {
                         continue;
+                    }
+                    if self.state.focus.is_some() {
+                        return Ok(self.state.hint("Images are not supported in agent view"));
                     }
                     return Ok(Action::PasteImage(crate::clipboard::Source::Terminal(
                         bytes,
                     )));
                 }
                 input::InputEvent::ImageTooLarge => {
-                    self.expecting_image = false;
+                    self.expecting_paste = false;
                     return Ok(self
                         .state
                         .hint("Image exceeds 64 MiB · use a smaller image"));
                 }
-                input::InputEvent::ImagePasteFailed => {
-                    if !std::mem::take(&mut self.expecting_image) {
+                input::InputEvent::PasteFailed => {
+                    if !std::mem::take(&mut self.expecting_paste) {
                         continue;
                     }
 
-                    self.state.menu.hint = IMAGE_PASTE_HINT.into();
-                    return Ok(Action::Redraw);
+                    return Ok(self.state.hint(PASTE_HINT));
                 }
                 input::InputEvent::Event(event) => event,
             };
@@ -183,21 +201,28 @@ impl Terminal {
                 self.tree = None;
                 return Ok(action);
             }
-            if is_ctrl_v(&event) && !self.state.queue.is_open() && !self.state.switcher.is_open() {
+            if allow_paste
+                && let Event::Key(key) = &event
+                && key.kind == KeyEventKind::Press
+                && (shifted_ctrl(*key, 'v')
+                    || (key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::CONTROL))
+            {
                 self.state.exit_until = None;
                 self.state.last_escape = None;
-                if self.state.focus.is_some() {
+                let prefer_text = shifted_ctrl(*key, 'v');
+                if self.state.focus.is_some() && !prefer_text {
                     return Ok(self.state.hint("Images are not supported in agent view"));
                 }
                 if self.screen.input.is_remote() {
-                    self.expecting_image |= self.screen.begin_image_paste()?;
-                    continue;
+                    self.expecting_paste |= self.screen.begin_paste(prefer_text)?;
+                    return Ok(Action::Redraw);
                 }
                 return Ok(Action::PasteImage(crate::clipboard::Source::Clipboard));
             }
-            if matches!(&event, Event::Key(key) if plain_ctrl_c(*key) && key.kind == KeyEventKind::Press)
+            if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press
+                && (plain_ctrl_c(*key) || (key.code == KeyCode::Char('u') && key.modifiers == KeyModifiers::CONTROL)))
             {
-                self.expecting_image = false;
+                self.expecting_paste = false;
             }
             let click = matches!(&event, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)));
             if let Some(action) = self.state.input(event, main) {
@@ -209,7 +234,7 @@ impl Terminal {
                     || self.state.switcher.is_open()
                     || self.state.queue.is_open()
                 {
-                    self.expecting_image = false;
+                    self.expecting_paste = false;
                 }
                 return Ok(action);
             }
@@ -1062,6 +1087,7 @@ struct Screen {
     selection: selection::Selection,
     deferred: Option<Frame>,
     copies: tokio::task::JoinSet<Option<String>>,
+    paste: Option<futures_core::future::BoxFuture<'static, Result<Option<String>>>>,
     animation: tokio::time::Interval,
     dot_visible: bool,
     palette: Palette,
@@ -1087,6 +1113,7 @@ impl Screen {
             selection: selection::Selection::default(),
             deferred: None,
             copies: tokio::task::JoinSet::new(),
+            paste: None,
             animation,
             dot_visible: true,
             palette,
@@ -1110,7 +1137,7 @@ impl Screen {
         Ok(screen)
     }
 
-    async fn next_event(&mut self) -> Result<Option<input::InputEvent>> {
+    async fn next_event(&mut self, allow_paste: bool) -> Result<Option<input::InputEvent>> {
         loop {
             let event = tokio::select! {
                 _ = self.animation.tick(), if self.previous.dot.is_some() && !self.selection.pressed() => {
@@ -1126,7 +1153,17 @@ impl Screen {
                     }
                     continue;
                 }
-                event = self.input.next() => event?,
+                // Finish any copy before starting a queued paste. Keep that read
+                // across redraws so subsequent keystrokes cannot overtake it.
+                event = async {
+                    if let Some(paste) = &mut self.paste {
+                        let result = paste.await;
+                        self.paste = None;
+                        Ok(Some(input::InputEvent::Clipboard(result)))
+                    } else {
+                        self.input.next().await
+                    }
+                }, if self.paste.is_none() || self.copies.is_empty() => event?,
             };
             let Some(input::InputEvent::Event(mut event)) = event else {
                 return Ok(event);
@@ -1151,6 +1188,13 @@ impl Screen {
                 selection::Outcome::Pass if matches!(event, Event::Key(key) if shifted_ctrl(key, 'c')) =>
                 {
                     return Ok(Some(input::InputEvent::Selection));
+                }
+                selection::Outcome::Pass
+                    if allow_paste
+                        && !self.input.is_remote()
+                        && matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press && shifted_ctrl(key, 'v')) =>
+                {
+                    self.paste = Some(Box::pin(crate::clipboard::read_text()));
                 }
                 selection::Outcome::Pass => return Ok(Some(input::InputEvent::Event(event))),
                 selection::Outcome::Handled => (),
@@ -1216,12 +1260,12 @@ impl Screen {
         Ok(())
     }
 
-    fn begin_image_paste(&mut self) -> Result<bool> {
-        if let Some(request) = self.input.begin_image_paste() {
+    fn begin_paste(&mut self, prefer_text: bool) -> Result<bool> {
+        if let Some(request) = self.input.begin_paste(prefer_text) {
             self.stdout
                 .write_all(request)
-                .context("write image request")?;
-            self.stdout.flush().context("flush image request")?;
+                .context("write clipboard request")?;
+            self.stdout.flush().context("flush clipboard request")?;
             return Ok(true);
         }
         Ok(false)
@@ -1327,17 +1371,6 @@ fn shifted_ctrl(key: KeyEvent, letter: char) -> bool {
     matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&letter)
         && (key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
             || key.modifiers == KeyModifiers::CONTROL && c.is_ascii_uppercase()))
-}
-
-fn is_ctrl_v(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Key(key)
-            if key.kind == KeyEventKind::Press
-                && matches!(key.code, KeyCode::Char('v' | 'V'))
-                && key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::ALT)
-    )
 }
 
 fn terminal_size() -> (usize, usize) {

@@ -22,12 +22,9 @@ use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use crate::raster::MAX_SOURCE_BYTES;
+use crate::{clipboard::MAX_TEXT_PASTE_BYTES, raster::MAX_SOURCE_BYTES};
 const ESCAPE_TIMEOUT: Duration = Duration::from_millis(50);
 const PASTE_END: &[u8] = b"\x1b[201~";
-/// Ordinary text pastes keep the previous 2 MiB per-event buffer cap. Larger
-/// text pastes continue as ordered paste events instead of losing bytes.
-const MAX_TEXT_PASTE_BYTES: usize = 2 * 1024 * 1024;
 /// Base64 encoding overhead of a full source image, plus data-URL prefix and
 /// whitespace slack. Only data:image/ pastes may grow past the text limit.
 const MAX_IMAGE_DATA_URL_BYTES: usize = MAX_SOURCE_BYTES.div_ceil(3) * 4 + 256;
@@ -37,9 +34,10 @@ const MAX_CSI_BYTES: usize = 64;
 pub(super) enum InputEvent {
     Event(Event),
     Selection,
+    Clipboard(Result<Option<String>>),
     Image(Vec<u8>),
     ImageTooLarge,
-    ImagePasteFailed,
+    PasteFailed,
 }
 
 pub(super) enum Input {
@@ -65,9 +63,9 @@ impl Input {
         matches!(self, Self::Raw(_))
     }
 
-    pub(super) fn begin_image_paste(&mut self) -> Option<&'static [u8]> {
+    pub(super) fn begin_paste(&mut self, prefer_text: bool) -> Option<&'static [u8]> {
         match self {
-            Self::Raw(raw) => raw.begin_image(),
+            Self::Raw(raw) => raw.paste.begin(raw.now_ms(), prefer_text).ok(),
             Self::Crossterm(_) => None,
         }
     }
@@ -118,11 +116,6 @@ impl RawInput {
 
     fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
-    }
-
-    fn begin_image(&mut self) -> Option<&'static [u8]> {
-        let now = self.now_ms();
-        self.paste.begin(now).ok()
     }
 
     async fn next(&mut self) -> Result<Option<InputEvent>> {
@@ -207,7 +200,7 @@ impl RawInput {
             };
         }
         if let Some(outcome) = outcome {
-            self.queue.push_back(image_event(outcome));
+            self.queue.push_back(paste_event(outcome));
         }
     }
 
@@ -249,11 +242,15 @@ fn image_accepts_len(len: usize) -> bool {
     len <= MAX_SOURCE_BYTES
 }
 
-fn image_event(outcome: Outcome) -> InputEvent {
+fn paste_event(outcome: Outcome) -> InputEvent {
     match outcome {
+        Outcome::Text(text) => InputEvent::Clipboard(Ok(Some(text))),
+        Outcome::TextTooLarge => {
+            InputEvent::Clipboard(Err(anyhow::anyhow!("Clipboard text exceeds 2 MiB")))
+        }
         Outcome::Image(bytes) if image_accepts_len(bytes.len()) => InputEvent::Image(bytes),
         Outcome::Image(_) | Outcome::TooLarge => InputEvent::ImageTooLarge,
-        _ => InputEvent::ImagePasteFailed,
+        _ => InputEvent::PasteFailed,
     }
 }
 
@@ -569,8 +566,19 @@ fn parse_csi_tilde(text: &str) -> Option<Event> {
         11..=15 => KeyCode::F((number - 10) as u8),
         17..=21 => KeyCode::F((number - 11) as u8),
         23..=26 => KeyCode::F((number - 12) as u8),
-        // xterm modifyOtherKeys encodes modified Return as CSI 27;modifier;13~.
-        27 if parts.next() == Some("13") && parts.next().is_none() => KeyCode::Enter,
+        // xterm modifyOtherKeys sends CSI 27;modifier;code~.
+        27 => {
+            let code = match parts.next()? {
+                "13" => KeyCode::Enter,
+                "99" | "67" => KeyCode::Char('c'),
+                "118" | "86" => KeyCode::Char('v'),
+                _ => return None,
+            };
+            if parts.next().is_some() {
+                return None;
+            }
+            code
+        }
         28 | 29 => KeyCode::F((number - 15) as u8),
         31..=34 => KeyCode::F((number - 17) as u8),
         _ => return None,
@@ -1073,6 +1081,18 @@ mod tests {
     }
 
     #[test]
+    fn xterm_clipboard_keys_preserve_the_shift_modifier() {
+        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(
+            decode(b"\x1b[27;6;67~\x1b[27;6;118~"),
+            vec![
+                press(KeyCode::Char('c'), mods),
+                press(KeyCode::Char('v'), mods)
+            ]
+        );
+    }
+
+    #[test]
     fn csi_u_and_functional_keys_handle_shift_and_kinds() {
         assert_eq!(
             decode(b"\x1b[97;5u\x1b[97:65;2u\x1b[27;1:3u"),
@@ -1107,19 +1127,19 @@ mod tests {
     #[test]
     fn image_outcomes_distinguish_too_large_from_failure_and_accept_large_pngs() {
         let png = b"\x89PNG\r\n\x1a\nsynthetic";
-        let InputEvent::Image(bytes) = image_event(Outcome::Image(png.to_vec())) else {
+        let InputEvent::Image(bytes) = paste_event(Outcome::Image(png.to_vec())) else {
             panic!("expected image")
         };
         assert_eq!(bytes, png);
         assert!(image_accepts_len(1536 * 1024));
         assert!(image_accepts_len(MAX_SOURCE_BYTES));
         assert!(!image_accepts_len(MAX_SOURCE_BYTES + 1));
-        let InputEvent::Image(bytes) = image_event(Outcome::Image(vec![7; 1536 * 1024])) else {
+        let InputEvent::Image(bytes) = paste_event(Outcome::Image(vec![7; 1536 * 1024])) else {
             panic!("expected 1.5 MiB image");
         };
         assert_eq!(bytes.len(), 1536 * 1024);
         assert!(matches!(
-            image_event(Outcome::TooLarge),
+            paste_event(Outcome::TooLarge),
             InputEvent::ImageTooLarge
         ));
         for outcome in [
@@ -1131,7 +1151,7 @@ mod tests {
             Outcome::TimedOut,
             Outcome::Cancelled,
         ] {
-            assert!(matches!(image_event(outcome), InputEvent::ImagePasteFailed));
+            assert!(matches!(paste_event(outcome), InputEvent::PasteFailed));
         }
         assert_eq!(MAX_SOURCE_BYTES, 64 * 1024 * 1024);
         assert_eq!(MAX_TEXT_PASTE_BYTES, 2 * 1024 * 1024);

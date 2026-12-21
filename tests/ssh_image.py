@@ -137,6 +137,35 @@ def test_raw_owner_keys_paste_resize_and_no_auto_query(h):
         term.close()
 
 
+def test_shift_paste_prefers_text_and_discards_late_replies(h):
+    term = Terminal(h.env, 'attach', new_session(h))
+    request = MODE_QUERY + b'\x1b]5522;type=read;' + base64.b64encode(b'text/plain image/png') + b'\x1b\\'
+    mime = base64.b64encode(b'text/plain')
+    text = '第一行\r\nsecond'.encode()
+    reply = MODE_SUPPORTED + packet('OK') + data_packet(PNG)
+    for part in (text[:2], text[2:]):
+        reply += packet('DATA', base64.b64encode(part), mime)
+    reply += packet('DONE')
+    try:
+        term.wait('────')
+        term.send('left\x1b[118;6u')
+        pump(term, lambda: request in term.seen)
+        send(term, reply + b'!')
+        term.wait('  left第一行\n  second!', absent=('[Image #',))
+        term.send('\x1b[118:86;6u')
+        pump(term, lambda: term.seen.count(request) == 2)
+        send(term, b'\x03' + reply + b'after-clear')
+        term.wait('  after-clear', absent=('第一行', 'second!', '[Image #'))
+        term.send('\x1b[118;6u')
+        pump(term, lambda: term.seen.count(request) == 3)
+        send(term, full_reply())
+        term.wait('after-clear[Image #1]')
+        assert not h.requests
+        term.detach()
+    finally:
+        term.close()
+
+
 def test_ctrl_v_main_chat_only_and_success_synthesis(h):
     sid = new_session(h)
     term = Terminal(h.env, "attach", sid, size=(30, 120))
@@ -320,6 +349,7 @@ def test_oversized_packet_keeps_next_key(h):
 def main():
     tests = [
         test_raw_owner_keys_paste_resize_and_no_auto_query,
+        test_shift_paste_prefers_text_and_discards_late_replies,
         test_ctrl_v_main_chat_only_and_success_synthesis,
         test_failure_hint_timeout_and_late_data_isolation,
         test_large_image_retains_dimensions_and_input_order,

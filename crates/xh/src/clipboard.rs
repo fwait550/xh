@@ -1,4 +1,4 @@
-//! Read images and copy text without exposing clipboard contents in command arguments.
+//! Read images and transfer text without exposing clipboard contents in command arguments.
 use crate::{
     protocol::ImageData,
     raster::{MAX_SOURCE_BYTES, Raster},
@@ -14,6 +14,7 @@ use tokio::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const MAX_TEXT_PASTE_BYTES: usize = 2 * 1024 * 1024;
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,15 +114,61 @@ async fn write_clipboard(program: &str, args: &[&str], text: &str) -> bool {
 
 /// Read a PNG, JPEG, GIF, or WebP image from the local clipboard.
 async fn read() -> Result<Vec<u8>> {
-    let path = std::env::var_os("PATH");
-    let wayland = env_set("WAYLAND_DISPLAY");
-    let display = env_set("DISPLAY");
-    let platform = if cfg!(target_os = "macos") {
+    read_with(
+        platform(),
+        None,
+        env_set("WAYLAND_DISPLAY"),
+        env_set("DISPLAY"),
+    )
+    .await
+}
+
+fn platform() -> Platform {
+    if cfg!(target_os = "macos") {
         Platform::Macos
     } else {
         Platform::Linux
-    };
-    read_with(platform, path.as_deref(), wayland, display).await
+    }
+}
+
+/// A missing format lets the composer fall back to its image paste action.
+pub(crate) async fn read_text() -> Result<Option<String>> {
+    let available = backends(platform(), env_set("WAYLAND_DISPLAY"), env_set("DISPLAY"));
+    read_text_with(available, None).await
+}
+
+async fn read_text_with(backends: &[Backend], path: Option<&OsStr>) -> Result<Option<String>> {
+    for backend in backends {
+        let (program, args): (_, &[&str]) = match backend {
+            Backend::Wayland => ("wl-paste", &["--no-newline", "--type", "text"]),
+            Backend::X11 => (
+                "xclip",
+                &["-selection", "clipboard", "-t", "UTF8_STRING", "-o"],
+            ),
+            Backend::Macos => ("pbpaste", &[]),
+        };
+        match read_output(
+            program,
+            args,
+            path,
+            Duration::from_secs(2),
+            MAX_TEXT_PASTE_BYTES,
+        )
+        .await
+        {
+            Ok(bytes) if bytes.is_empty() => continue,
+            Ok(bytes) => {
+                return String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|_| anyhow!("Clipboard text is not valid UTF-8"));
+            }
+            Err(Error::Unavailable | Error::Exit) => continue,
+            Err(Error::Timeout) => bail!("Clipboard command timed out"),
+            Err(Error::TooLarge) => bail!("Clipboard text exceeds 2 MiB"),
+            Err(Error::Invalid) => bail!("Invalid clipboard data"),
+        }
+    }
+    Ok(None)
 }
 
 /// Read an explicit local image path without opening devices or pipes.
@@ -154,25 +201,22 @@ fn env_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
+fn backends(platform: Platform, wayland: bool, display: bool) -> &'static [Backend] {
+    match (platform, wayland, display) {
+        (Platform::Macos, ..) => &[Backend::Macos],
+        (Platform::Linux, true, false) => &[Backend::Wayland],
+        (Platform::Linux, false, true) => &[Backend::X11],
+        (Platform::Linux, _, _) => &[Backend::Wayland, Backend::X11],
+    }
+}
+
 async fn read_with(
     platform: Platform,
     path: Option<&OsStr>,
     wayland: bool,
     display: bool,
 ) -> Result<Vec<u8>> {
-    let mut backends = Vec::new();
-    match platform {
-        Platform::Macos => backends.push(Backend::Macos),
-        Platform::Linux => {
-            if wayland || !display {
-                backends.push(Backend::Wayland);
-            }
-            if display || !wayland {
-                backends.push(Backend::X11);
-            }
-        }
-    }
-    for backend in backends {
+    for &backend in backends(platform, wayland, display) {
         match read_backend(backend, path).await {
             Ok(bytes) => return Ok(bytes),
             Err(Error::Timeout) => bail!("clipboard command timed out"),
@@ -217,6 +261,18 @@ async fn run(
     path: Option<&OsStr>,
     deadline: Duration,
 ) -> Result<Vec<u8>, Error> {
+    let bytes = read_output(program, args, path, deadline, MAX_SOURCE_BYTES).await?;
+    image_mime(&bytes).ok_or(Error::Invalid)?;
+    Ok(bytes)
+}
+
+async fn read_output(
+    program: &str,
+    args: &[&str],
+    path: Option<&OsStr>,
+    deadline: Duration,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -239,7 +295,7 @@ async fn run(
             if count == 0 {
                 break;
             }
-            if bytes.len() + count > MAX_SOURCE_BYTES {
+            if bytes.len() + count > limit {
                 return Err(Error::TooLarge);
             }
             bytes.extend_from_slice(&chunk[..count]);
@@ -247,9 +303,6 @@ async fn run(
         let status = group.wait().await.map_err(|_| Error::Unavailable)?;
         if !status.success() {
             return Err(Error::Exit);
-        }
-        if image_mime(&bytes).is_none() {
-            return Err(Error::Invalid);
         }
         Ok(bytes)
     };
@@ -312,6 +365,55 @@ mod tests {
 
     fn path(dir: &Path) -> Option<&OsStr> {
         Some(dir.as_os_str())
+    }
+
+    #[tokio::test]
+    async fn text_helpers_are_explicit_bounded_and_do_not_disclose_contents() {
+        for (backend, program, args) in [
+            (Backend::Wayland, "wl-paste", "--no-newline --type text"),
+            (
+                Backend::X11,
+                "xclip",
+                "-selection clipboard -t UTF8_STRING -o",
+            ),
+            (Backend::Macos, "pbpaste", ""),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = path(tmp.path());
+            let text = "内容\n  preserved\n";
+            let file = fixture(tmp.path(), text.as_bytes());
+            fake(
+                tmp.path(),
+                program,
+                &format!(
+                    r#"[ "$*" = "{args}" ] && exec /bin/cat {}"#,
+                    shell_quote(&file)
+                ),
+            );
+            assert_eq!(
+                read_text_with(&[backend], path).await.unwrap().as_deref(),
+                Some(text)
+            );
+            fs::write(&file, b"private\xff").unwrap();
+            let error = read_text_with(&[backend], path)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("UTF-8") && !error.contains("private"));
+            File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_len(MAX_TEXT_PASTE_BYTES as u64 + 1)
+                .unwrap();
+            let error = read_text_with(&[backend], path)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("2 MiB") && !error.contains("private"));
+            fake(tmp.path(), program, "exit 1");
+            assert!(read_text_with(&[backend], path).await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]
