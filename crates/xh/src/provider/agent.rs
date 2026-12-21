@@ -489,16 +489,9 @@ impl Remote {
             mail,
             mut steer,
         } = runtime;
-        let role = match name {
-            "default" => "Investigate the assigned question and report concise evidence.",
-            _ => tools
-                .catalog
-                .agents
-                .get(name)
-                .context("unknown agent profile")?
-                .body
-                .as_str(),
-        };
+        let role = tools.catalog.agent_role(name).with_context(|| {
+            format!("Saved agent profile '{name}' is unavailable. Restore the profile or start a worker with a new name.")
+        })?;
         let system = format!(
             "{}\nYou are a read-only subagent. Do not delegate. Return your findings to the main agent.\nTo message the main agent, use read with an agent message addressed to parent. progress updates only your view; findings, blockers and questions reach the main agent, and a question waits for its reply.\n{role}",
             tools.instructions().unwrap_or_default()

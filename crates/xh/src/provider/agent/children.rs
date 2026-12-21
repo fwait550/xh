@@ -10,6 +10,7 @@ use super::{
 use crate::{
     protocol::{AgentInfo, AgentOp, validate_id, validate_prompt},
     store::roster::{Roster, Ticket},
+    tools::DEFAULT_AGENT_PROFILE,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -169,14 +170,15 @@ impl Children {
         let scope = tools.child()?;
         if let Some(profile) = profile {
             ensure!(
-                profile == "default" || scope.catalog.agents.contains_key(profile),
-                "unknown agent profile"
+                scope.catalog.agent_role(profile).is_some(),
+                "unknown agent profile. No task was sent. Retry with the same name and omit profile. Available roles include {}.",
+                scope.catalog.profile_names().join(", ")
             );
         }
         let fallback = if scope.catalog.agents.contains_key(name) {
             name
         } else {
-            "default"
+            DEFAULT_AGENT_PROFILE
         };
         let ticket = self.roster.reserve(name, profile, fallback).await?;
         Ok((ticket, scope))
@@ -536,7 +538,7 @@ impl Remote {
             return self
                 .delegate(
                     tools,
-                    "default",
+                    DEFAULT_AGENT_PROFILE,
                     &[],
                     task,
                     super::ChildRuntime {

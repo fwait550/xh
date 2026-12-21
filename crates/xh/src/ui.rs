@@ -19,6 +19,7 @@ mod tree;
 pub(crate) use picker::{Pick, Picker};
 
 use crate::theme::{Palette, Tone};
+use crate::tools::DEFAULT_AGENT_PROFILE;
 use line::Line;
 use std::io::{self, IsTerminal, Write};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -349,7 +350,7 @@ impl Terminal {
             .iter()
             .map(|a| {
                 let mut label = agents::state_text(a, now);
-                if !a.profile.is_empty() && a.profile != "default" {
+                if !a.profile.is_empty() && a.profile != DEFAULT_AGENT_PROFILE {
                     label.push_str(" · ");
                     label.push_str(&sanitize_inline(&a.profile));
                 }
@@ -366,14 +367,9 @@ impl Terminal {
             .into_iter()
             .map(|(n, d)| (n, d.description))
             .collect();
-        menu.agents = vec![("default".into(), "General investigation".into())];
-        menu.agents.extend(
-            catalog
-                .agents
-                .into_iter()
-                .filter(|(n, _)| n != "default")
-                .map(|(n, d)| (n, d.description)),
-        );
+        menu.agents = vec![(DEFAULT_AGENT_PROFILE.into(), "General investigation".into())];
+        menu.agents
+            .extend(catalog.agents.into_iter().map(|(n, d)| (n, d.description)));
     }
 
     pub(crate) fn details(&mut self, reset: bool, rows: Vec<crate::detail::Detail>) {

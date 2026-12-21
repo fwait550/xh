@@ -12,6 +12,7 @@ use std::{
     path::Path,
 };
 
+pub(crate) const DEFAULT_AGENT_PROFILE: &str = "default";
 const MAX_ENTRIES: usize = 64;
 const MAX_DOCUMENT: u64 = 64 * 1024;
 
@@ -163,6 +164,8 @@ impl Catalog {
             scan(home, "skills", true, &mut catalog.skills)?;
             scan(home, "agents", false, &mut catalog.agents)?;
         }
+        // The built-in role is always available and cannot be shadowed by a file.
+        catalog.agents.remove(DEFAULT_AGENT_PROFILE);
         Ok(catalog)
     }
     fn rules(&mut self, dir: &File, source: &str) -> Result<()> {
@@ -172,21 +175,41 @@ impl Catalog {
         }
         Ok(())
     }
-    pub fn instructions(&self) -> String {
-        let mut prompt = self.rules.clone();
-        for (label, entries) in [
-            (
-                "Available skills (read with the skill parameter)",
-                &self.skills,
-            ),
-            ("Named agents", &self.agents),
-        ] {
-            if !entries.is_empty() {
-                prompt.push_str(&format!("\n\n{label}"));
-                for (name, doc) in entries {
-                    prompt.push_str(&format!("\n- {name}: {}", doc.description));
-                }
+    pub fn profile_names(&self) -> Vec<&str> {
+        std::iter::once(DEFAULT_AGENT_PROFILE)
+            .chain(self.agents.keys().map(String::as_str))
+            .collect()
+    }
+
+    pub fn agent_role(&self, profile: &str) -> Option<&str> {
+        match profile {
+            DEFAULT_AGENT_PROFILE => {
+                Some("Investigate the assigned question and report concise evidence.")
             }
+            other => self.agents.get(other).map(|doc| doc.body.as_str()),
+        }
+    }
+
+    pub fn instructions(&self, delegate: bool) -> String {
+        let mut prompt = self.rules.clone();
+        let mut list = |label: &str, entries: &BTreeMap<String, Document>| {
+            if entries.is_empty() {
+                return;
+            }
+            prompt.push_str(&format!("\n\n{label}"));
+            for (name, doc) in entries {
+                prompt.push_str(&format!("\n- {name}: {}", doc.description));
+            }
+        };
+        list(
+            "Available skills (read with the skill parameter)",
+            &self.skills,
+        );
+        if delegate {
+            list(
+                "Optional agent profiles for new workers. Omit profile unless a listed role fits the task.",
+                &self.agents,
+            );
         }
         prompt
     }
@@ -225,7 +248,7 @@ mod tests {
         )?;
         assert_eq!(catalog.skills.len(), 1);
         assert_eq!(catalog.skills["demo"].body, "secret-body");
-        let prompt = catalog.instructions();
+        let prompt = catalog.instructions(true);
         assert!(
             prompt.contains("project skill")
                 && prompt.contains("personal instructions")

@@ -4,6 +4,39 @@ import tempfile
 from tools import Harness, MODEL, names, results, delegate, can_delegate
 
 
+def agent_fields(body):
+    read = next(t['function'] for t in body['tools'] if t['function']['name'] == 'read')
+    return read['parameters']['properties']['agent']['properties']
+
+
+def check_creation(h):
+    # No profiles installed. The task name is free-form and shouldn't be used as a profile.
+    parent, child = [], []
+
+    def respond(body):
+        if not can_delegate(body):
+            child.append(body)
+            return 'worker-report'
+        parent.append(body)
+        if len(parent) == 1:
+            return [delegate(action='message', name='p0_survey', profile='scout', message='inspect')]
+        if len(parent) == 2:
+            return [delegate(action='message', name='p0_survey', message='inspect')]
+        if 'worker-report' in str(body['messages']):
+            return 'received'
+        return 'waiting'
+
+    h.script = respond
+    turn = h.run('ask', '--tools', 'full', 'create a worker')['turn']
+    fields = agent_fields(parent[0])
+    assert 'profile' not in fields and 'name' in fields and 'message' in fields, fields
+    error, = results(parent[1])
+    assert 'unknown agent profile' in error and 'omit profile' in error.lower(), error
+    assert [s['status'] for s in turn['tools']] == ['failed', 'done'] and turn['output'].endswith('received')
+    assert len(child) == 1 and names(child[0]) == {'read'} and not can_delegate(child[0])
+    assert 'inspect' in str(child[0]['messages'])
+
+
 def check(h):
     fx = h.profile.parent / 'fx'
     fx.mkdir(mode=0o700)
@@ -33,6 +66,11 @@ def check(h):
     assert [s.get('agent') for s in answer['tools']] == [None, 'delegate']
     assert all(s['status'] == 'done' for s in answer['tools'])
     main, after, child, follow, last = h.requests
+    fields = agent_fields(main)
+    assert fields['profile']['enum'] == ['default', 'reviewer'], fields
+    assert 'profile' not in agent_fields(child)
+    assert 'reviewer: review' in main['messages'][0]['content']
+    assert 'reviewer: review' not in child['messages'][0]['content']
     for r in h.requests:
         assert r['model'] == MODEL and r['reasoning_effort'] == 'persistent'
         assert 'project-marker' in r['messages'][0]['content'] and 'profile-marker' in r['messages'][0]['content']
@@ -61,10 +99,22 @@ def check(h):
     h.script = [[delegate(action='message', name='analyst', profile='missing', message='task')], 'rejected']
     missing = h.run('ask', '--tools', 'read', 'missing profile')['turn']
     assert len(h.requests) == before + 2 and missing['tools'][0]['status'] == 'failed'
-    assert 'unknown agent' in results(h.requests[-1])[0]
+    error, = results(h.requests[-1])
+    assert 'unknown agent' in error and 'reviewer' in error and 'omit profile' in error.lower(), error
+    # A custom profile assigns a role to a separate name. Follow-up messages keep that role.
+    h.script = [[delegate(name='inspector', profile='reviewer', task='first')], 'first-report', 'done']
+    sid = h.run('ask', '--tools', 'read', 'inspect')['session']
+    assert 'reviewer-marker' in h.requests[-2]['messages'][0]['content']
+    h.run('server', 'stop')
+    h.script = ['next-report']
+    h.run('ask', '--session', sid, '/agent inspector follow-up')
+    assert 'reviewer-marker' in h.requests[-1]['messages'][0]['content']
+    assert 'first-report' in str(h.requests[-1]['messages'])
     print('PASS: AGENTS.md, skill discovery, direct invocation, isolated DeepSeek subagent and nested file read')
 
 
 if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(prefix='xh-default-agent-') as tmp, Harness(tmp) as harness:
+        check_creation(harness)
     with tempfile.TemporaryDirectory(prefix='xh-agents-') as tmp, Harness(tmp) as harness:
         check(harness)

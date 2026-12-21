@@ -282,7 +282,9 @@ impl RowData {
                 profile: String::new(),
             },
             Some(agent) => {
-                let profile = if agent.profile.is_empty() || agent.profile == "default" {
+                let profile = if agent.profile.is_empty()
+                    || agent.profile == crate::tools::DEFAULT_AGENT_PROFILE
+                {
                     String::new()
                 } else {
                     sanitize_inline(&agent.profile)

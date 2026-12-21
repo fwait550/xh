@@ -1,5 +1,5 @@
 //! Resolve paths from open directory descriptors without following links.
-use super::function;
+use super::{Catalog, function};
 use crate::{detail::Preview, protocol::Workspace};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
@@ -32,12 +32,18 @@ pub(crate) enum Output {
     },
 }
 
-pub(super) fn definitions(can_edit: bool, delegate: bool, mail: bool, skills: bool) -> Vec<Value> {
+pub(super) fn definitions(
+    can_edit: bool,
+    delegate: bool,
+    mail: bool,
+    catalog: &Catalog,
+) -> Vec<Value> {
     let path = json!({"type":"string","description":"Absolute path or path relative to the session directory. Use an absolute path outside the project, without .. or symlinks."});
     let mut properties = json!({"path":path,"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}});
     let mut description = String::from(
         "Read a file, an image (PNG/JPEG/GIF/WebP), or a directory listing with path. Use . for the project root. Lines start at 1. Up to 200 per call.",
     );
+    let skills = !catalog.skills.is_empty();
     if skills {
         properties["skill"] = json!({"type":"string","description":"Name of a listed skill"});
         description.push_str(" Or supply skill instead of path to load instructions.");
@@ -45,8 +51,21 @@ pub(super) fn definitions(can_edit: bool, delegate: bool, mail: bool, skills: bo
     if delegate {
         properties["agent"] = json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
             "action":{"type":"string","enum":["message","reply","steer","wait","status","stop","close"]},
-            "name":{"type":"string"},"message":{"type":"string"},"profile":{"type":"string"}}});
-        description.push_str(" Or use agent instead of path to delegate a read-only investigation. agent={action:message,name,message} starts or queues work for a named DeepSeek agent and returns immediately. Choose profile at creation. Reports arrive automatically. reply answers a named agent that is waiting for a reply. steer appends an instruction to the active asynchronous task at its next safe boundary without queuing another task; it fails if the agent is idle or waiting for a reply. wait waits for any or a named message or report. status shows task, stage, reported progress and tool counts; specify name for one agent. stop cancels work. close forgets a named agent.");
+            "name":{"type":"string","description":"Choose a short worker name, e.g. scout. Reuse it for follow-ups.","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+            "message":{"type":"string","description":"Task for this worker or a follow-up message."}}});
+        if !catalog.agents.is_empty() {
+            properties["agent"]["properties"]["profile"] = json!({
+                "type":"string", "enum":catalog.profile_names(),
+                "description":"Optional role for a new worker only. Omit for follow-ups."
+            });
+        }
+        description.push_str(concat!(
+            r#" Or delegate a read-only investigation with {"agent":{"action":"message","name":"scout","message":"Find the entry point"}}."#,
+            " This starts a worker or queues work for an existing one and returns immediately. No setup is required.",
+            " Workers use DeepSeek Flash with persistent effort. Reports arrive automatically.",
+            " Use reply to answer a waiting worker. Use steer to guide a running worker at its next safe boundary.",
+            " Use wait for a message or report, status for progress, stop to cancel, and close to forget a worker."
+        ));
     }
     if mail {
         properties["agent"] = json!({"type":"object","additionalProperties":false,"required":["action","name","kind","message"],"properties":{
@@ -710,7 +729,7 @@ mod tests {
     #[test]
     fn definitions_expose_edit_not_write() -> Result<()> {
         let names = |can_edit| {
-            definitions(can_edit, false, false, false)
+            definitions(can_edit, false, false, &Catalog::default())
                 .into_iter()
                 .filter_map(|d| d["function"]["name"].as_str().map(str::to_owned))
                 .collect::<Vec<_>>()
