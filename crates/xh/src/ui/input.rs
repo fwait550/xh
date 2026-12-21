@@ -568,6 +568,8 @@ fn parse_csi_tilde(text: &str) -> Option<Event> {
         11..=15 => KeyCode::F((number - 10) as u8),
         17..=21 => KeyCode::F((number - 11) as u8),
         23..=26 => KeyCode::F((number - 12) as u8),
+        // xterm modifyOtherKeys encodes modified Return as CSI 27;modifier;13~.
+        27 if parts.next() == Some("13") && parts.next().is_none() => KeyCode::Enter,
         28 | 29 => KeyCode::F((number - 15) as u8),
         31..=34 => KeyCode::F((number - 17) as u8),
         _ => return None,
@@ -1053,6 +1055,20 @@ mod tests {
 
         let events = decode(b"\x1b[200~a\x1b[20xb\x1b[201~");
         assert_eq!(events, vec![Event::Paste("a\x1b[20xb".to_string())]);
+    }
+
+    #[test]
+    fn decode_modified_enter_separately_from_submit_and_queue() {
+        assert_eq!(
+            decode(b"\x1b[13;2u\x1b[27;2;13~\x1b[13;3u\r\n"),
+            vec![
+                press(KeyCode::Enter, KeyModifiers::SHIFT),
+                press(KeyCode::Enter, KeyModifiers::SHIFT),
+                press(KeyCode::Enter, KeyModifiers::ALT),
+                press(KeyCode::Enter, KeyModifiers::NONE),
+                press(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            ]
+        );
     }
 
     #[test]

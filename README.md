@@ -50,6 +50,7 @@ cargo build --release --locked
 | 操作 | 效果 |
 | --- | --- |
 | Enter | 空闲时开始任务。主代理工作时，把普通文字追加到当前任务。带图片的消息和直接调用技能或代理的命令单独排队 |
+| Shift+Enter 或 Ctrl+J | 在光标处换行，不发送。终端无法区分 Shift+Enter 和 Enter 时使用 Ctrl+J |
 | Alt+Enter | 按接收顺序提交为独立任务，等待前面的工作完成 |
 | Alt+↑ | 撤回共享队列中最后一条尚未开始的消息，放回本终端的草稿 |
 | `/queue` | 用 ↑ ↓ 选择待处理消息，Enter 撤回，Esc 返回 |

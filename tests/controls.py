@@ -66,6 +66,35 @@ def check(h):
     print('PASS: slash completion, direct Ctrl+P wrap, /model picker, Shift+Tab colors, shared selection and local drafts')
 
 
+def check_newlines(h, raw):
+    env = dict(h.env)
+    if raw:
+        env['SSH_TTY'] = '/dev/pts/test'
+    sid = h.run('new')['session']
+    v = Terminal(env, 'attach', sid)
+    try:
+        v.wait(MODEL, '────')
+        assert b'\x1b[>1u' in v.seen, 'request distinct modified keys'
+        h.script = ['multiline-ok']
+        v.send('first行\x1b[D\x1b[13;2u第二\x1b[F\x0athird')
+        v.wait('  first\n  第二行\n  third')
+        assert not h.requests and not h.run('history', sid)['turns']
+        v.send('\r')
+        v.wait('multiline-ok', absent=('Working',))
+        assert h.requests[-1]['messages'][-1]['content'] == 'first\n第二行\nthird'
+        v.send('/st\x1b[13;2unext')
+        v.wait('  /st\n  next', absent=('connected', 'Tab complete'))
+        assert len(h.requests) == 1
+        v.detach()
+        assert b'\x1b[<1u' in v.seen, 'restore terminal keyboard mode'
+    finally:
+        v.close()
+    print('PASS: Shift+Enter and Ctrl+J edit multiline drafts', 'raw' if raw else 'local')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-keys-') as tmp, Harness(tmp) as harness:
         check(harness)
+    for raw in (False, True):
+        with tempfile.TemporaryDirectory(prefix='xh-lines-') as tmp, Harness(tmp) as harness:
+            check_newlines(harness, raw)

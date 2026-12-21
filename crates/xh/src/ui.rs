@@ -26,7 +26,8 @@ use anyhow::{Context, Result};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     self, BeginSynchronizedUpdate, Clear, ClearType, DisableLineWrap, EnableLineWrap,
@@ -570,6 +571,16 @@ impl State {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Resolve newlines before slash completion, submission and live steering.
+        if matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'))
+            && key.modifiers == KeyModifiers::SHIFT
+            || matches!(key.code, KeyCode::Char('j' | 'J')) && ctrl && !alt
+            || key.code == KeyCode::Char('\n') && !alt
+        {
+            self.show_status = false;
+            self.menu.reset();
+            return self.editor.insert_text("\n").then_some(Action::Redraw);
+        }
         if alt && !ctrl {
             match key.code {
                 KeyCode::Up if self.focus.is_none() => {
@@ -664,7 +675,7 @@ impl State {
         }
         match key.code {
             KeyCode::Enter => self.submit(),
-            KeyCode::Char('\r' | '\n') if !ctrl && !alt => self.submit(),
+            KeyCode::Char('\r') if !ctrl && !alt => self.submit(),
             KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right
                 if self.image_key(key.code) =>
             {
@@ -1005,6 +1016,7 @@ impl Screen {
             DisableLineWrap,
             EnableMouseCapture,
             EnableBracketedPaste,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
             Hide
         )
         .context("enter terminal screen")?;
@@ -1092,6 +1104,7 @@ impl Drop for Screen {
         let _ = crossterm::execute!(
             self.stdout,
             Show,
+            PopKeyboardEnhancementFlags,
             DisableBracketedPaste,
             DisableMouseCapture,
             EnableLineWrap,
