@@ -3,7 +3,7 @@ import json
 import socket
 import tempfile
 import threading
-from tools import Harness, MODEL
+from tools import Harness, MODEL, OTHER, LAB
 
 
 def request(h, **fields):
@@ -16,14 +16,15 @@ def request(h, **fields):
 
 
 def configure(h):
-    fx = h.profile.parent / 'fx'
-    fx.mkdir(mode=0o700)
     choices = {level: {'reasoning_effort': level} for level in ('low', 'high', 'persistent')}
-    catalog = {MODEL: {'reasoning_efforts': choices}, 'group/example-2': {'reasoning_efforts': {'low': choices['low']}}}
-    provider = {'base_url': h.url, 'protocol': 'openai-chat-completions', 'auth': {'type': 'none'},
-                'model_metadata': catalog}
-    (fx / 'settings.json').write_text(json.dumps({'providers': {'magpie': provider}}))
-    h.config = {'provider': {'source': 'fx', 'fx_home': str(fx)}}
+    catalog = {
+        MODEL: {'default_effort': 'persistent', 'reasoning_efforts': choices},
+        OTHER: {'default_effort': 'low', 'reasoning_efforts': {
+            'low': {'reasoning_effort': 'low'}, 'medium': {'reasoning_effort': 'medium'}}},
+    }
+    h.config = {'provider': LAB, 'model': MODEL, 'mode': 'read'}
+    h.providers = {LAB: {'base_url': h.url, 'model_metadata': catalog}}
+    h.models = set(catalog)
     h.save()
 
 
@@ -31,29 +32,30 @@ def check(h):
     configure(h)
     sid = h.run('new')['session']
     other = h.run('new')['session']
-    route = {'model': MODEL, 'endpoint': h.url + '/chat/completions'}
+    route = {'provider': LAB, 'model': MODEL, 'endpoint': h.url + '/chat/completions'}
 
     def change(model, effort):
         return request(h, op='select', route=route, session=sid, choice=dict(model=model, effort=effort))
 
     assert change(MODEL, 'high')['type'] == 'selected'
     assert change('nonexistent', 'low')['type'] == 'error'
-    assert change('group/example-2', 'high')['type'] == 'error'
+    assert change(OTHER, 'high')['type'] == 'error'
     assert not h.requests
     h.run('server', 'stop')
     h.script = ['first']
     h.run('ask', '--session', sid, 'first')
     assert h.requests[-1]['reasoning_effort'] == 'high'
-    assert change('group/example-2', 'low')['type'] == 'selected'
+    selected = change(OTHER, None)
+    assert selected['type'] == 'selected' and selected['choice']['effort'] == 'low', selected
     assert not h.run('history', other)['turns']
     assert len(h.run('history', sid)['turns']) == 1
     h.run('server', 'stop')
     # The simple gateway accepts only the default model. Inspect the selection on restart.
     h.run('server', 'start')
     state = request(h, op='watch', session=sid, after=None)['session']
-    assert state['choice'] == {'model': 'group/example-2', 'effort': 'low'}
+    assert state['choice'] == {'model': OTHER, 'effort': 'low'}
     ready = request(h, op='watch', session=sid, after=state['seq'])
-    assert ready['type'] == 'ready' and ready['model'] == 'group/example-2' and ready['effort'] == 'low', ready
+    assert ready['type'] == 'ready' and ready['model'] == OTHER and ready['effort'] == 'low', ready
     assert change(MODEL, 'low')['type'] == 'selected'
     h.script = ['low', 'default']
     h.run('ask', '--session', sid, 'low')

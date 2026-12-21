@@ -146,12 +146,14 @@ def check(home, binary):
     gateway = Gateway()
     profile = Path(home) / 'profile'
     profile.mkdir(mode=0o700)
-    settings = {'provider': {
+    settings = {'provider': 'lab', 'model': MODEL, 'mode': 'read'}
+    models = {'providers': {'lab': {
         'base_url': f'http://127.0.0.1:{gateway.port}/v1',
-        'model': MODEL,
         'api_key_env': 'XH_TEST_KEY',
-    }}
+        'model_metadata': {MODEL: {'reasoning_efforts': {}}, 'other-model': {'reasoning_efforts': {}}},
+    }}}
     (profile / 'settings.json').write_text(json.dumps(settings, separators=(',', ':')))
+    (profile / 'models.json').write_text(json.dumps(models, separators=(',', ':')))
     env = {
         'HOME': home,
         'XH_HOME': str(profile),
@@ -304,7 +306,7 @@ def check(home, binary):
         status = json.loads(ok('server', 'status', '--json').stdout)
         assert status['running'] is True and status['pid'] == pid and status['busy'] == 0, status
         # Changing an endpoint cannot silently forward a saved conversation.
-        settings['provider']['model'] = 'other-model'
+        settings['model'] = 'other-model'
         (profile / 'settings.json').write_text(json.dumps(settings))
         assert b'server stop' in fail('ask', '--session', session, 'before restart').stderr
         ok('server', 'stop')
@@ -393,8 +395,12 @@ def check_missing_model(home, binary):
         run('server', 'stop').check_returncode()
         gateway = Gateway()
         try:
-            config = {'provider': {'base_url': f'http://127.0.0.1:{gateway.port}/v1', 'model': MODEL}}
+            config = {'provider': 'lab', 'model': MODEL, 'mode': 'read'}
             (profile / 'settings.json').write_text(json.dumps(config))
+            (profile / 'models.json').write_text(json.dumps({'providers': {'lab': {
+                'base_url': f'http://127.0.0.1:{gateway.port}/v1',
+                'model_metadata': {MODEL: {'reasoning_efforts': {}}},
+            }}}))
             result = run('ask', '--session', sid, 'old session', '--json')
             assert result.returncode != 0 and b'xh new' in result.stderr
             assert not gateway.requests
