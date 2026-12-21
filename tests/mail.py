@@ -5,7 +5,7 @@ from tools import Harness, results, delegate, can_delegate
 
 
 def report(kind, message, name='parent'):
-    return ('read', {'agent': {'action': 'message', 'name': name, 'kind': kind, 'message': message}})
+    return ('subagent', {'action': 'message', 'name': name, 'kind': kind, 'message': message})
 
 
 def send(name, text):

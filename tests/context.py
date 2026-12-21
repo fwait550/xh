@@ -2,7 +2,7 @@
 import json
 import tempfile
 from models import configure
-from tools import Handler, Harness, MODEL
+from tools import Handler, Harness, MODEL, OTHER
 from terminal import Terminal
 
 
@@ -32,12 +32,10 @@ def respond(self):
 
 def check(h):
     configure(h)
-    path = h.profile.parent / 'fx' / 'settings.json'
-    config = json.loads(path.read_text())
-    catalog = config['providers']['magpie']['model_metadata']
+    catalog = h.providers['lab']['model_metadata']
     catalog[MODEL]['context_window'] = 10000
-    catalog['group/example-2']['context_window'] = 20000
-    path.write_text(json.dumps(config))
+    catalog[OTHER]['context_window'] = 20000
+    h.save()
     sid = h.run('new', '--tools', 'read')['session']
     a, b = (Terminal(h.env, 'attach', sid) for _ in range(2))
     try:
@@ -51,7 +49,7 @@ def check(h):
         a.send('\x18\x1b[B\r')
         a.wait('@worker', '3,500 / 10,000 (35%)')
         b.send('\x10')
-        b.wait('group/example-2', '20,000', absent=('25%',))
+        b.wait(OTHER, '20,000', absent=('25%',))
         b.send('\x10')
         b.wait('2,500 / 10,000 (25%)')
         a.detach()

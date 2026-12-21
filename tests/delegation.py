@@ -3,7 +3,7 @@ import tempfile
 import threading
 from models import configure
 from terminal import Terminal
-from tools import Harness, MODEL, names, results, delegate, can_delegate
+from tools import EDIT_TOOLS, FULL_TOOLS, READ_TOOLS, Harness, MODEL, names, results, delegate, can_delegate
 
 
 def send(name, text):
@@ -14,7 +14,7 @@ def child(body):
     if can_delegate(body):
         return False
     assert body['model'] == MODEL and body['reasoning_effort'] == 'persistent'
-    assert names(body) == {'read'}
+    assert names(body) == READ_TOOLS
     return True
 
 
@@ -108,7 +108,8 @@ def stop(h):
                 blocked.set()
                 assert release.wait(8)
                 return 'obsolete-result'
-            assert 'blocked' not in str(body['messages'])
+            # 'blocked' is also a valid message kind in the worker instructions.
+            assert all(m.get('content') != 'blocked' for m in body['messages'] if m['role'] == 'user')
             return 'new-result'
         parent.append(body)
         if len(parent) == 1:
@@ -132,19 +133,31 @@ def mode_changes(h):
     sid = h.run('new', '--mode', 'full')['session']
     h.script = ['remember-this']
     h.run('ask', '--session', sid, '/agent other original')
-    assert names(h.requests[-1]) == {'read', 'edit', 'shell'}
+    assert names(h.requests[-1]) == FULL_TOOLS
     h.run('server', 'stop')
     viewer = Terminal(h.env, 'attach', sid)
     try:
         viewer.wait('remember-this')
-        for mode, expected in [('read', {'read'}), ('edit', {'read', 'edit'}),
-                               ('full', {'read', 'edit', 'shell'})]:
+        for mode, expected in [('read', READ_TOOLS), ('edit', EDIT_TOOLS), ('full', FULL_TOOLS)]:
             viewer.send(f'/mode {mode}\r')
             viewer.wait(f'Mode · {mode}')
             h.script = ['reply-' + mode]
             h.run('ask', '--session', sid, '/agent other next-' + mode)
             assert names(h.requests[-1]) == expected and not can_delegate(h.requests[-1])
             assert 'remember-this' in str(h.requests[-1]['messages'])
+            if mode == 'read':
+                h.script = ['read-only']
+                h.run('ask', '--session', sid, '/agent restricted inspect')
+        # A worker first created under read must keep that ceiling in full.
+        h.script = [[('write', {'path': 'never', 'content': 'denied'}),
+                     ('edit', {'path': 'never', 'old_string': 'a', 'new_string': 'b'}),
+                     ('move', {'path': 'never', 'destination': 'never-moved'}),
+                     ('delete', {'path': 'never'}),
+                     ('shell', {'command': 'touch never'})], 'still read-only']
+        h.run('ask', '--session', sid, '/agent restricted check access')
+        assert names(h.requests[-1]) == READ_TOOLS
+        assert all('not enabled' in item for item in results(h.requests[-1]))
+        assert not (h.root / 'never').exists()
         viewer.detach()
     finally:
         viewer.close()
@@ -179,39 +192,91 @@ def inheritance(h):
         assert reply['turn']['output'] == 'main-done'
         kids = [r for r in h.requests[start:] if not can_delegate(r)]
         assert len(kids) == 2
+        for request in (parent[0], kids[0]):
+            system = request['messages'][0]['content']
+            for tool in ('read', 'grep', 'glob', 'stat', 'edit', 'write', 'move', 'delete', 'shell'):
+                assert (f'Use {tool} ' in system) == (tool in names(request)), (tool, names(request))
+            assert ('for_edit=true' in system) == ({'read', 'edit'} <= names(request))
+            assert ('grep to locate relevant lines' in system) == ({'read', 'grep'} <= names(request))
+            assert ('apply and verify the change promptly' in system) == ({'read', 'edit'} <= names(request))
+            assert ('Start with read' not in system)
+            assert ('only when you need a directory listing' in system) == ('read' in names(request))
+            assert ('delegate in the first tool batch' in system) == can_delegate(request)
+            assert ('Prefer synchronous' in system) == can_delegate(request)
+            assert ('request rework from the same worker' in system) == can_delegate(request)
+            assert ('Use wait only when you have no independent work' in system) == can_delegate(request)
+            assert ('Review actual changes yourself' in system) == can_delegate(request)
+            if 'shell' in names(request):
+                assert 'instead of shell commands' in system
         return kids
 
     kids = run('read', 'reader', [('read', {'path': 'notes.txt'}),
-                                  ('edit', {'path': 'read-write.txt', 'content': 'bad'})])
+                                  ('stat', {'path': 'notes.txt'}),
+                                  ('write', {'path': 'read-write.txt', 'content': 'bad'}),
+                                  ('edit', {'path': 'notes.txt', 'old_string': 'note-visible', 'new_string': 'bad'}),
+                                  ('move', {'path': 'notes.txt', 'destination': 'moved.txt'}),
+                                  ('delete', {'path': 'notes.txt'})])
     res = results(kids[1])
-    assert names(kids[0]) == {'read'} and not can_delegate(kids[0])
-    assert 'note-visible' in res[0] and res[1].startswith('Tool error')
-    assert not (h.root / 'read-write.txt').exists()
+    assert names(kids[0]) == READ_TOOLS and not can_delegate(kids[0])
+    assert 'note-visible' in res[0] and '"kind":' in res[1] and all(
+        r.startswith('Tool error') for r in res[2:])
+    assert not (h.root / 'read-write.txt').exists() and not (h.root / 'moved.txt').exists()
+    assert (h.root / 'notes.txt').read_text() == 'note-visible'
 
-    kids = run('edit', 'editor', [('edit', {'path': 'edit-child.txt', 'content': 'edit-value'}),
+    kids = run('edit', 'editor', [('write', {'path': 'edit-child.txt', 'content': 'edit-value'}),
+                                  ('edit', {'path': 'edit-child.txt', 'old_string': 'edit-value',
+                                            'new_string': 'edit-edited'}),
                                   ('shell', {'command': 'touch edit-shell'})])
     res = results(kids[1])
-    assert names(kids[0]) == {'read', 'edit'} and not can_delegate(kids[0])
-    assert res[0].startswith('Wrote') and res[1].startswith('Tool error')
-    assert (h.root / 'edit-child.txt').read_text() == 'edit-value'
+    assert names(kids[0]) == EDIT_TOOLS and not can_delegate(kids[0])
+    assert res[0].startswith('Wrote') and all(r.startswith('Tool error') for r in res[2:])
+    assert (h.root / 'edit-child.txt').read_text() == 'edit-edited'
     assert not (h.root / 'edit-shell').exists()
 
-    kids = run('full', 'fuller', [('edit', {'path': 'full-child.txt', 'content': 'full-edit'}),
-                                  ('shell', {'command': 'printf full-shell > full-shell.txt'})])
-    assert names(kids[0]) == {'read', 'edit', 'shell'} and not can_delegate(kids[0])
-    assert (h.root / 'full-child.txt').read_text() == 'full-edit'
+    kids = run('full', 'fuller', [
+        ('write', {'path': 'full-child.txt', 'content': 'alpha\nbeta\nalpha\n'}),
+        ('edit', {'path': 'full-child.txt', 'old_string': 'alpha', 'new_string': 'ALPHA',
+                  'replace_all': True}),
+        ('edit', {'path': 'full-child.txt', 'edits': [
+            {'old_string': 'beta', 'new_string': 'BETA'},
+            {'old_string': 'ALPHA', 'new_string': 'omega', 'replace_all': True}]}),
+        ('shell', {'command': 'printf full-shell > full-shell.txt'})])
+    res = results(kids[1])
+    assert names(kids[0]) == FULL_TOOLS and not can_delegate(kids[0])
+    assert res[0].startswith('Wrote') and all(not r.startswith('Tool error') for r in res[1:3])
+    assert (h.root / 'full-child.txt').read_text() == 'omega\nBETA\nomega\n'
     assert (h.root / 'full-shell.txt').read_text() == 'full-shell'
 
     kids = run('full', 'scout', [('read', {'path': 'notes.txt'}),
-                                 ('edit', {'path': 'inspector-edit', 'content': 'no'}),
+                                 ('grep', {'pattern': 'note-visible'}),
+                                 ('glob', {'pattern': '*.txt'}),
+                                 ('write', {'path': 'inspector-write', 'content': 'no'}),
+                                 ('edit', {'path': 'notes.txt', 'old_string': 'note-visible',
+                                           'new_string': 'no'}),
                                  ('shell', {'command': 'touch inspector-shell'})],
                profile='inspector')
     res = results(kids[1])
     assert names(kids[0]) == {'read'} and not can_delegate(kids[0])
     assert 'note-visible' in res[0] and all(r.startswith('Tool error') for r in res[1:])
     assert 'inspector-body-marker' in str(kids[0]['messages'][0])
-    assert not (h.root / 'inspector-edit').exists() and not (h.root / 'inspector-shell').exists()
-    print('PASS: subagent mode inheritance, editable/shell roles, role narrowing and no recursion')
+    assert (h.root / 'notes.txt').read_text() == 'note-visible'
+    assert not (h.root / 'inspector-write').exists() and not (h.root / 'inspector-shell').exists()
+    (agents / 'patcher.md').write_text(
+        '---\ndescription: Patch existing files\ntools: [read, grep, glob, edit]\nmcp_servers: []\n---\n'
+        'Keep changes small.\n'
+    )
+    kids = run('full', 'patch', [('glob', {'pattern': 'notes.*'}),
+                                 ('grep', {'pattern': 'note-visible', 'include': '*.txt'}),
+                                 ('read', {'path': 'notes.txt'}),
+                                 ('edit', {'path': 'notes.txt', 'old_string': 'visible', 'new_string': 'updated'}),
+                                 ('write', {'path': 'notes.txt', 'content': 'overwritten'}),
+                                 ('shell', {'command': 'touch patcher-shell'})], profile='patcher')
+    res = results(kids[1])
+    assert names(kids[0]) == {'read', 'grep', 'glob', 'edit'}
+    assert 'notes.txt' in res[0] and 'notes.txt:1:note-visible' in res[1] and 'note-visible' in res[2]
+    assert res[3].startswith('Wrote') and all('not enabled' in s for s in res[4:])
+    assert (h.root / 'notes.txt').read_text() == 'note-updated' and not (h.root / 'patcher-shell').exists()
+    print('PASS: subagent mode inheritance, targeted changes without write or shell, role narrowing and no recursion')
 
 
 if __name__ == '__main__':

@@ -6,13 +6,19 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from terminal import BINARY
 
-MODEL = 'group/deepseek-flash'
+MODEL = 'demo/solver'
+OTHER = 'demo/other'
+LAB = 'lab'
 PRIVATE = 'private-fixture-reasoning'
+READ_TOOLS = {'read', 'grep', 'glob', 'stat', 'subagent'}
+EDIT_TOOLS = READ_TOOLS | {'edit', 'write', 'move', 'delete'}
+FULL_TOOLS = EDIT_TOOLS | {'shell'}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -21,9 +27,35 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         app = self.server.app
-        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        assert self.path == '/v1/chat/completions' and body['model'] == MODEL and body['stream']
-        app.requests.append(body)
+        raw = self.rfile.read(int(self.headers['Content-Length']))
+        body = json.loads(raw)
+        assert self.path == '/v1/chat/completions' and body['model'] in app.models and body['stream']
+        with app.lock:
+            app.requests.append(body)
+            app.request_sizes.append(len(raw))
+            fail = app.fail_next > 0
+            usage = None
+            if fail:
+                app.fail_next -= 1
+            elif app.emit_usage:
+                app.usage_seq += 1
+                total = app.usage_step * app.usage_seq
+                usage = {'prompt_tokens': total - app.usage_completion,
+                         'completion_tokens': app.usage_completion,
+                         'total_tokens': total}
+        if app.delay:
+            time.sleep(app.delay)
+        if fail:
+            payload = json.dumps({'error': {'message': 'fixture failure'}}).encode()
+            self.send_response(500)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -49,13 +81,40 @@ class Handler(BaseHTTPRequestHandler):
                         assert app.release.wait(10)
                     emit({'tool_calls': [{'index': i, 'function': {'arguments': data[cut:]}}]})
                 emit({}, 'tool_calls')
+            if usage is not None:
+                with app.lock:
+                    app.usage_totals.append(usage['total_tokens'])
+                frame = {'choices': [], 'usage': usage}
+                self.wfile.write(b'data: ' + json.dumps(frame).encode() + b'\n\n')
             self.wfile.write(b'data: [DONE]\n\n')
         except (BrokenPipeError, ConnectionResetError):
             pass
 
 
-class Harness:
+class ModelTraffic:
+    """Shared loopback state for the main harness and additional gateways."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.requests, self.script = [], []
+        self.hold = None
+        self.started, self.release = threading.Event(), threading.Event()
+        self.fail_next = 0
+        self.delay = 0.0
+        self.emit_usage = False
+        self.usage_step = 100
+        self.usage_completion = 20
+        self.reset_metrics()
+
+    def reset_metrics(self):
+        with self.lock:
+            self.request_sizes = []
+            self.usage_totals = []
+            self.usage_seq = 0
+
+
+class Harness(ModelTraffic):
     def __init__(self, tmp):
+        super().__init__()
         self.root = Path(tmp) / 'project'
         self.profile = Path(tmp) / 'profile'
         self.profile.mkdir(mode=0o700)
@@ -64,14 +123,17 @@ class Harness:
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.app = self
         self.url = f'http://127.0.0.1:{self.server.server_port}/v1'
-        self.config = {'provider': {'base_url': self.url, 'model': MODEL}}
-        self.requests, self.script = [], []
-        self.hold = None
-        self.started, self.release = threading.Event(), threading.Event()
+        efforts = {level: {'reasoning_effort': level} for level in ('low', 'high', 'persistent')}
+        self.config = {'provider': LAB, 'model': MODEL}
+        self.providers = {LAB: {'base_url': self.url, 'model_metadata': {
+            MODEL: {'default_effort': 'persistent', 'reasoning_efforts': efforts},
+        }}}
+        self.models = {MODEL}
         self.save()
 
     def save(self):
         (self.profile / 'settings.json').write_text(json.dumps(self.config))
+        (self.profile / 'models.json').write_text(json.dumps({'providers': self.providers}))
 
     def __enter__(self):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -101,17 +163,23 @@ def names(request):
 
 
 def delegate(**options):
-    return ('read', {'agent': options})
+    return ('subagent', options)
+
+
+def schema(request, name):
+    tool = next((tool['function'] for tool in request.get('tools', [])
+                 if tool['function']['name'] == name), None)
+    return tool['parameters'] if tool else None
+
+
+def properties(request, name):
+    found = schema(request, name)
+    return found['properties'] if found else None
 
 
 def can_delegate(request):
-    for tool in request.get('tools', []):
-        agent = tool['function']['parameters']['properties'].get('agent')
-        if isinstance(agent, dict):
-            actions = agent.get('properties', {}).get('action', {}).get('enum', [])
-            if 'wait' in actions:
-                return True
-    return False
+    action = (properties(request, 'subagent') or {}).get('action', {})
+    return 'wait' in action.get('enum', [])
 
 
 def results(request):
@@ -124,12 +192,12 @@ def results(request):
 
 def check_defaults(h):
     for configured, flag, expected in [
-        (None, None, {'read'}),
-        ('edit', None, {'read', 'edit'}),
-        ('full', None, {'read', 'edit', 'shell'}),
-        ('full', 'read', {'read'}),
-        ('read', 'edit', {'read', 'edit'}),
-        ('read', 'full', {'read', 'edit', 'shell'}),
+        (None, None, READ_TOOLS),
+        ('edit', None, EDIT_TOOLS),
+        ('full', None, FULL_TOOLS),
+        ('full', 'read', READ_TOOLS),
+        ('read', 'edit', EDIT_TOOLS),
+        ('read', 'full', FULL_TOOLS),
     ]:
         if configured is not None:
             h.config['mode'] = configured
@@ -145,19 +213,24 @@ def check_defaults(h):
 def check(h):
     file = h.root / 'notes.txt'
     command = 'printf "ran\\n" >> count; printf "shell-result"'
-    h.script = [[('edit', {'path': file.name, 'content': 'first 内容'})],
-                [('edit', {'path': file.name, 'content': 'second 内容'})],
-                [('read', {'path': file.name}), ('read', {'path': '.'})],
+    h.script = [[('write', {'path': file.name, 'content': 'first 内容\nkeep line\n'})],
+                [('edit', {'path': file.name, 'old_string': 'first', 'new_string': 'second'})],
+                [('read', {'path': file.name}), ('read', {'path': '.'}),
+                 ('grep', {'pattern': 'second', 'path': '.'}), ('glob', {'pattern': '*', 'path': '.'})],
                 [('shell', {'command': command})], 'complete']
     reply = h.run('ask', '--tools', 'full', 'test')
-    assert reply['turn']['output'] == 'complete' and file.read_text() == 'second 内容'
+    assert reply['turn']['output'] == 'complete' and file.read_text() == 'second 内容\nkeep line\n'
     assert len(h.requests) == 5
-    assert names(h.requests[0]) == {'read', 'edit', 'shell'}
+    assert names(h.requests[0]) == FULL_TOOLS
     messages = h.requests[-1]['messages']
     assert all(m['reasoning_content'] == PRIVATE for m in messages if m['role'] == 'assistant')
     contents = results(h.requests[-1])
-    assert 'second 内容' in contents[2] and 'notes.txt' in contents[3] and 'shell-result' in contents[4]
-    assert [s['status'] for s in reply['turn']['tools']] == ['done'] * 5
+    assert 'second 内容' in contents[2] and 'keep line' in contents[2]
+    assert 'notes.txt' in contents[3]
+    assert 'notes.txt' in contents[4] and 'second 内容' in contents[4]
+    assert 'notes.txt' in contents[5]
+    assert 'shell-result' in contents[6]
+    assert [s['status'] for s in reply['turn']['tools']] == ['done'] * 7
     assert PRIVATE not in json.dumps(reply)
     same = h.run('ask', '--session', reply['session'], '--request-id', reply['turn']['id'], 'test')
     assert same == reply and len(h.requests) == 5 and (h.root / 'count').read_text() == 'ran\n'
@@ -167,11 +240,16 @@ def check(h):
     for db in h.profile.glob('sessions.sqlite3*'):
         assert PRIVATE.encode() not in db.read_bytes() and b'shell-result' not in db.read_bytes()
 
-    h.script = [[('shell', {'command': 'touch forbidden'}), ('edit', {'path': 'bad', 'content': 'bad'})], 'denied']
+    h.script = [[('shell', {'command': 'touch forbidden'}),
+                 ('write', {'path': 'bad', 'content': 'bad'}),
+                 ('edit', {'path': 'bad', 'old_string': 'bad', 'new_string': 'worse'}),
+                 ('move', {'path': file.name, 'destination': 'moved.txt'}),
+                 ('delete', {'path': file.name})], 'denied']
     read = h.run('ask', '--tools', 'read', 'read only')
     assert all(s['status'] == 'failed' for s in read['turn']['tools'])
-    assert names(h.requests[-1]) == {'read'}
+    assert names(h.requests[-1]) == READ_TOOLS
     assert not (h.root / 'forbidden').exists() and not (h.root / 'bad').exists()
+    assert not (h.root / 'moved.txt').exists() and file.exists()
 
     h.hold = 'shell'
     h.script = [[('shell', {'command': 'touch never'})]]
@@ -211,7 +289,7 @@ def check_modes(h):
         h.script = ['first-answer']
         a.send('first-question\r')
         a.wait_status(None, 'first-answer')
-        assert names(h.requests[-1]) == {'read', 'edit'}
+        assert names(h.requests[-1]) == EDIT_TOOLS
         assert [s['id'] for s in h.run('sessions')['sessions']] == [sid]
 
         # Never promote an accepted turn, including a message still queued.
@@ -223,9 +301,13 @@ def check_modes(h):
         a.wait('1 queued')
         a.send('/mode full\r')
         a.wait('Wait for running and queued tasks')
+        a.send('new-draft')
+        a.wait('new-draft', absent=('Wait for running and queued tasks',))
+        a.send('\x15')
+        a.wait(absent=('new-draft',))
         h.release.set()
         a.wait_status(None, 'queued-answer', absent=('1 queued',))
-        assert len(h.requests) == 4 and all(names(r) == {'read', 'edit'} for r in h.requests)
+        assert len(h.requests) == 4 and all(names(r) == EDIT_TOOLS for r in h.requests)
 
         before = request(h, op='watch', session=sid, after=None)['session']['seq']
         a.send('/mode full\r')
@@ -249,7 +331,7 @@ def check_modes(h):
     h.run('server', 'stop')
     h.script = ['persisted']
     h.run('ask', '--session', sid, 'persisted-question')
-    assert names(h.requests[-1]) == {'read', 'edit', 'shell'}
+    assert names(h.requests[-1]) == FULL_TOOLS
     viewer = terminal(h, 'attach', sid)
     try:
         viewer.wait('persisted')
@@ -259,13 +341,14 @@ def check_modes(h):
         viewer.wait('/mode read')
         viewer.send('\r')
         viewer.wait('Mode · read')
-        h.script = [[('edit', {'path': 'blocked', 'content': 'bad'}),
+        h.script = [[('edit', {'path': 'blocked', 'old_string': 'a', 'new_string': 'b'}),
+                     ('write', {'path': 'blocked', 'content': 'bad'}),
                      ('shell', {'command': 'touch blocked'})], 'denied']
         turn = h.run('ask', '--session', sid, 'downgraded')['turn']
-        assert names(h.requests[-1]) == {'read'}
+        assert names(h.requests[-1]) == READ_TOOLS
         viewer.send('/tools edit\r')
         viewer.wait('Mode · edit')
-        assert [s['status'] for s in turn['tools']] == ['failed', 'failed']
+        assert [s['status'] for s in turn['tools']] == ['failed', 'failed', 'failed']
         assert not (h.root / 'blocked').exists()
         viewer.detach()
     finally:

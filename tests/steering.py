@@ -147,7 +147,7 @@ def generation(h):
     turn=h.run('history',sid)['turns'][0]
     assert turn['output']=='updated-answer'
     update=turn['guidance'][0]
-    route={'model':h.config['provider']['model'],'endpoint':h.url+'/chat/completions'}
+    route={'provider':'lab','model':h.config['model'],'endpoint':h.url+'/chat/completions'}
     assert request(h,session=sid,op='steer',id=update['id'],prompt='new-direction',route=route)['type']=='accepted'
     h.run('server','stop')
     assert h.run('history',sid)['turns']==[turn]

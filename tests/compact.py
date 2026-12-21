@@ -1,4 +1,4 @@
-"""End-to-end compaction regression against a local fake Chat Completions server.
+"""End-to-end compaction regression against a local openai-completion fixture.
 
 Run: python3 -B tests/compact.py .build/debug/xh
 """
@@ -18,8 +18,8 @@ from pathlib import Path
 
 from terminal import BINARY, Terminal
 
-MODEL = 'group/deepseek-flash'
-OTHER = 'group/example-2'
+MODEL = 'demo/solver'
+OTHER = 'demo/other'
 SYSTEM_MARK = 'You compact an earlier part'
 
 
@@ -50,7 +50,7 @@ class Gateway:
         self.server.server_close()
 
     def route(self, model=MODEL):
-        return {'model': model, 'endpoint': self.url + '/chat/completions'}
+        return {'provider': 'lab', 'model': model, 'endpoint': self.url + '/chat/completions'}
 
     def arm_compaction(self, hold=False, responses=(), fail=False):
         gate = threading.Event() if hold else None
@@ -178,21 +178,18 @@ class Harness:
         self.configure(window, other_window)
 
     def configure(self, window, other_window):
-        fx = self.tmp / 'fx'
-        fx.mkdir(mode=0o700, exist_ok=True)
         choices = {level: {'reasoning_effort': level} for level in ('low', 'high', 'persistent')}
-        main = {'reasoning_efforts': choices}
+        main = {'default_effort': 'persistent', 'reasoning_efforts': choices}
         if window is not None:
             main['context_window'] = window
         other = {'reasoning_efforts': {'low': choices['low']}}
         if other_window is not None:
             other['context_window'] = other_window
         catalog = {MODEL: main, OTHER: other}
-        provider = {'base_url': self.gateway.url, 'protocol': 'openai-chat-completions',
-                    'auth': {'type': 'none'}, 'model_metadata': catalog}
-        (fx / 'settings.json').write_text(json.dumps({'providers': {'magpie': provider}}))
-        settings = {'provider': {'source': 'fx', 'fx_home': str(fx)}}
+        provider = {'base_url': self.gateway.url, 'model_metadata': catalog}
+        settings = {'provider': 'lab', 'model': MODEL, 'mode': 'read'}
         (self.profile / 'settings.json').write_text(json.dumps(settings))
+        (self.profile / 'models.json').write_text(json.dumps({'providers': {'lab': provider}}))
 
     def manual_only(self):
         path=self.profile / 'settings.json'
@@ -738,6 +735,24 @@ def test_large_summary_not_truncated(h):
     assert content_bytes(second) <= 128 * 1024
 
 
+def test_capped_turn_does_not_send_an_extra_summary(h):
+    gw = h.gateway
+    gw.usage = {'prompt_tokens': 900, 'completion_tokens': 100}
+    sid = h.run('new')['session']
+    for i in range(3):
+        gw.script = [f'capped answer {i}']
+        turn = h.run('ask', '--session', sid, '--max-requests', '1', f'question {i}')['turn']
+        assert turn['stats']['requests'] == turn['stats']['max_requests'] == 1
+    h.wait_idle()
+    assert not gw.compact_requests and len(gw.normal_requests) == 3
+    # The same context with a subsequent unlimited turn must compact normally.
+    gw.script = ['one more answer']
+    h.run('ask', '--session', sid, 'no cap')
+    gw.wait_compactions(1)
+    h.wait_idle()
+    assert h.summary_count(sid) == 1
+
+
 def test_auto_compact_false(h):
     h.manual_only()
     gw = h.gateway
@@ -783,6 +798,8 @@ def test_missing_usage_uses_estimate(h):
 def main():
     with tempfile.TemporaryDirectory(prefix='xh-summary-size-') as tmp, Harness(tmp) as h:
         test_large_summary_not_truncated(h)
+    with tempfile.TemporaryDirectory(prefix='xh-auto-cap-') as tmp, Harness(tmp, window=1000) as h:
+        test_capped_turn_does_not_send_an_extra_summary(h)
     with tempfile.TemporaryDirectory(prefix='xh-auto-off-') as tmp, Harness(tmp, window=1000) as h:
         test_auto_compact_false(h)
     with tempfile.TemporaryDirectory(prefix='xh-no-window-') as tmp, Harness(tmp, window=None) as h:

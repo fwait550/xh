@@ -48,11 +48,8 @@ def messages_parts(body):
 
 
 def check(h):
-    h.config = {
-        'provider': {
-            'base_url': h.url, 'model': MODEL, 'context_window': 1_000_000_000,
-        },
-    }
+    h.config = {'provider': 'lab', 'model': MODEL, 'mode': 'read'}
+    h.providers['lab']['model_metadata'][MODEL]['context_window'] = 1_000_000_000
     h.save()
     compactions = []
 

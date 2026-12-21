@@ -1,4 +1,4 @@
-"""Parent read.agent steer reaches only the active async child attempt at safe boundaries."""
+"""Parent subagent steer reaches only the active async child attempt at safe boundaries."""
 import tempfile
 import threading
 from tools import Harness, results, delegate, can_delegate
@@ -111,8 +111,8 @@ def waiting_and_idle_errors(h):
         last = body['messages'][-1]
         if len(child_requests) == 1:
             assert last['content'] == 'waiting-task'
-            return [('read', {'agent': {'action': 'message', 'name': 'parent',
-                                        'kind': 'question', 'message': 'question-wait-marker'}})]
+            return [('subagent', {'action': 'message', 'name': 'parent',
+                                  'kind': 'question', 'message': 'question-wait-marker'})]
         assert len(child_requests) == 2
         assert last['role'] == 'tool' and 'answer-ok' in last['content'], last
         assert 'must-not-queue' not in str(body['messages'])
