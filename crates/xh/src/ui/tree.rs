@@ -54,9 +54,7 @@ impl Tree {
                         .map(|(text, _)| text.trim())
                         .filter(|text| !text.is_empty())
                         .unwrap_or(&node.label);
-                    node.label = super::markdown::Markdown::default()
-                        .render(summary, usize::MAX)
-                        .text;
+                    node.label = super::markdown::Markdown::default().render(summary).text;
                 }
                 Entry {
                     node,

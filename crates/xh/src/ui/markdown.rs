@@ -41,39 +41,25 @@ impl Markdown {
     }
     /// Render one raw answer line into width-bounded styled rows.
     pub(super) fn line(&mut self, raw: &str, width: usize) -> Vec<Line> {
-        let styled = self.render(raw, width);
+        let styled = self.render(raw);
         wrap_line(&styled, width)
     }
-    pub(super) fn render(&mut self, raw: &str, width: usize) -> Line {
+    pub(super) fn render(&mut self, raw: &str) -> Line {
         let expanded = if raw.contains('\t') {
             std::borrow::Cow::Owned(raw.replace('\t', "    "))
         } else {
             std::borrow::Cow::Borrowed(raw)
         };
         let raw = expanded.as_ref();
-        let mut next = *self;
-        next.advance(raw);
+        let previous = self.fence;
+        self.advance(raw);
+        if previous != self.fence {
+            return Line::new(Tone::Rule, raw);
+        }
+        if self.in_code() {
+            return Line::new(Tone::Code, raw);
+        }
         let mut styled = Line::default();
-        if self.fence != next.fence {
-            if let Some((_, _, language)) = fence(raw) {
-                let opening = next.fence.is_some();
-                styled.push(Tone::Rule, if opening { "╭─ " } else { "╰──" });
-                if opening {
-                    styled.push(Tone::Muted, language);
-                }
-            }
-            *self = next;
-            return styled;
-        }
-        if self.fence.is_some() {
-            if 2 + unicode_width::UnicodeWidthStr::width(raw) <= width {
-                styled.push(Tone::Rule, "│ ");
-            }
-            styled.push(Tone::Code, raw);
-            *self = next;
-            return styled;
-        }
-        *self = next;
         let trimmed = raw.trim_start_matches(' ');
         let indent = raw.len() - trimmed.len();
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
@@ -261,9 +247,9 @@ mod tests {
         for (raw, expected) in [
             ("## 标题", "标题"),
             ("- **粗体** 和 `a  b`", "- 粗体 和 a  b"),
-            ("```rust", "╭─ rust"),
+            ("```rust", "```rust"),
             ("  let x = `a` + **n**;", "  let x = `a` + **n**;"),
-            ("```", "╰──"),
+            ("```", "```"),
             ("__init__ **open", "__init__ **open"),
             ("**************", "**************"),
             ("**`*literal*`**", "*literal*"),
@@ -333,17 +319,21 @@ mod tests {
     #[test]
     fn fences_keep_code_verbatim_and_wrap_with_code_tone() {
         let mut md = Markdown::default();
-        assert_eq!(md.line("```rust", 80)[0].text, "╭─ rust");
+        assert_eq!(md.line("```rust", 80)[0].text, "```rust");
         let rows = md.line("let x = `**not inline**`;", 80);
-        assert_eq!(rows[0].text, "│ let x = `**not inline**`;");
+        assert_eq!(rows[0].text, "let x = `**not inline**`;");
         assert_eq!(tone_text(&rows, Tone::Code), "let x = `**not inline**`;");
+        assert_eq!(
+            md.line("    return value;", 80)[0].text,
+            "    return value;"
+        );
         let rows = md.line("`abcdefghijklmnop`", 6);
         assert!(rows.len() > 1);
         for row in &rows {
             assert!(row.width() <= 6);
         }
         assert_eq!(tone_text(&rows, Tone::Code), "`abcdefghijklmnop`");
-        assert_eq!(md.line("```", 80)[0].text, "╰──");
+        assert_eq!(md.line("```", 80)[0].text, "```");
     }
 
     #[test]

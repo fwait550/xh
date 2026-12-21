@@ -70,9 +70,9 @@ def check(h):
         v.send('long\r')
         v.wait('表格结束', absent=('Working', 'Running'))
         text = v.screen.text()
-        assert '`' not in text and '**' not in text, text
+        assert text.count('```') == 2 and '`' not in text.replace('```', '') and '**' not in text, text
         assert any('usql' in line and '`' not in line for line in text.splitlines()), text
-        assert 'let alpha = 1;' in text and 'let beta = 2;' in text, text
+        assert '  ```rust\n  let alpha = 1;\n  let beta = 2;\n  ```' in text, text
         assert h.run('history', sid)['turns'][0]['output'] == source
 
         rows = [''.join(row).rstrip() for row in v.screen.grid]
