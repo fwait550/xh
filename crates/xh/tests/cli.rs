@@ -1,12 +1,15 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 use tempfile::{Builder, TempDir};
 
 fn private_xh_home() -> TempDir {
-    Builder::new()
+    let mut builder = Builder::new();
+    #[cfg(unix)]
+    builder.permissions(fs::Permissions::from_mode(0o700));
+    builder
         .prefix("xh-cli-test-")
-        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()
         .expect("create private XH_HOME")
 }
@@ -84,6 +87,7 @@ fn invalid_arguments_exit_with_usage_error() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn profile_must_be_private_and_an_existing_file_is_never_replaced() {
     let home = private_xh_home();

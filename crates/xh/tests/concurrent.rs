@@ -1,11 +1,11 @@
 mod support;
 use std::collections::HashSet;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::Barrier;
 use std::thread;
+#[cfg(unix)]
+use std::{fs, os::unix::fs::PermissionsExt};
 use support::{Loopback, Reply};
 use tempfile::TempDir;
 
@@ -56,6 +56,7 @@ fn concurrent_new_and_idempotent_ask_share_one_service() {
     const N: usize = 6;
     let model = Loopback::start([Reply::Complete("known concurrent reply")]);
     let dir = tempfile::tempdir().expect("create XH_HOME");
+    #[cfg(unix)]
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod XH_HOME");
     let mut home = TestHome(dir, None);
     model.configure(home.0.path());

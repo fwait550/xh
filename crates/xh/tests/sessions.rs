@@ -1,4 +1,5 @@
-//! Exercise the actual socket protocol, durable state and executable in a
+#![cfg(unix)]
+//! Exercise the actual Unix socket protocol, durable state and executable in a
 //! private profile. No test relies on another user's daemon or credentials.
 mod support;
 use serde_json::{Value, json};
