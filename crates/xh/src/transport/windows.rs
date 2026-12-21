@@ -41,7 +41,14 @@ pub(super) fn system_environment(command: &mut tokio::process::Command) {
 }
 
 fn endpoint(path: &Path) -> Result<Option<(u32, Uuid)>> {
-    let file = match crate::winfs::open_file(path) {
+    // Windows may use a short alias in %TEMP%. Resolve the profile directory
+    // once, then open only the fixed record name using its verified handle.
+    let parent = crate::winfs::open_dir(path.parent().context("missing profile directory")?)?;
+    let leaf = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid pipe record name")?;
+    let file = match crate::winfs::open_child(&parent, leaf, false) {
         Ok(file) => file,
         Err(error) if crate::winfs::missing(&error) => return Ok(None),
         Err(error) => return Err(error),
@@ -106,7 +113,9 @@ impl Listener {
             write!(file, "{} {nonce}", std::process::id())?;
             file.sync_all()?;
             drop(file);
-            fs::hard_link(&temp, path)?;
+            // Publish a single-link record atomically so concurrent clients never
+            // mistake a second temporary link for an invalid profile file.
+            fs::rename(&temp, path)?;
             Ok(())
         })();
         let _ = fs::remove_file(temp);
