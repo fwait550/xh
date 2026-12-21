@@ -7,7 +7,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 if sys.argv[-1] != 'stdio':
-    from tools import Harness, can_delegate, delegate, names, results
+    from tools import FULL_TOOLS, READ_TOOLS, Harness, can_delegate, delegate, names, results
 
 
 def reply(request):
@@ -80,7 +80,7 @@ def check(h, port):
     h.script = ['no tools']
     h.run('ask', '--tools', 'read', 'read')
     assert not (h.root / 'mcp.pid').exists()
-    assert not any(n.startswith('mcp__') for n in names(h.requests[-1]))
+    assert names(h.requests[-1]) == READ_TOOLS
     pipe, web = 'mcp__pipe__lookup_item', 'mcp__web__lookup_item'
     assert h.run('mcp', 'tools') == [pipe, web]
     h.script = [[(pipe, {'name': 'local'}), (web, {'name': 'remote'}), (pipe, {'name': 'error'})], 'ok']
@@ -114,8 +114,9 @@ def agent_roles(h):
 
     h.script = respond
     sid = h.run('ask', '--mode', 'full', 'create workers')['session']
-    assert 'mode' not in next(t for t in parent[0]['tools'] if t['function']['name']=='read')['function']['parameters']['properties']['agent']['properties']
-    assert names(children['inherit'][0]) == {'read', 'edit', 'shell', pipe, web}
+    fields = next(t for t in parent[0]['tools'] if t['function']['name'] == 'subagent')['function']['parameters']['properties']
+    assert 'mode' not in fields and fields['profile']['enum'] == ['default', 'limited', 'offline'], fields
+    assert names(children['inherit'][0]) == FULL_TOOLS | {pipe, web}
     assert names(children['limited'][0]) == {'read', web}
     assert results(children['inherit'][1]) == ['MCP says inherit'] * 2
     web_result, denied = results(children['limited'][1])
@@ -126,7 +127,7 @@ def agent_roles(h):
     assert all('not enabled' in t for t in results(children['offline'][1]))
     assert not (h.root / 'mcp.pid').exists(), 'restricted direct worker started a blocked server'
     h.run('ask', '--session', sid, '/agent helper direct')
-    assert names(children['direct'][0]) == {'read', 'edit', 'shell', pipe, web}
+    assert names(children['direct'][0]) == FULL_TOOLS | {pipe, web}
     assert results(children['direct'][1]) == ['MCP says direct'] * 2
     print('PASS: inherited MCP, role filters and rejected plain/forged calls')
 
