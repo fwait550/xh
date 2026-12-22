@@ -43,7 +43,7 @@ struct Cli {
     /// Print JSON. Watch commands emit one JSON object per line.
     #[arg(long, global = true)]
     json: bool,
-    /// Override settings.json for a new session (default read). Use /mode in chat. Full enables shell and configured MCP servers. Shell runs as your user unless shell_sandbox is enabled.
+    /// Override settings.json for a new session (default read). Use /mode in chat. Full enables shell and configured MCP servers. Tools run with your account's permissions, including outside the project.
     #[arg(long, global = true, value_enum, alias = "tools")]
     mode: Option<ToolMode>,
     #[command(subcommand)]

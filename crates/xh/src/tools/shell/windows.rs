@@ -237,10 +237,6 @@ impl Shell {
         view: Option<Arc<Run>>,
     ) -> Result<String> {
         ws.verify()?;
-        ensure!(
-            !self.sandbox,
-            "shell sandbox requires Linux with /usr/bin/bwrap"
-        );
         let login = Login::resolve(&self.client, self.configured.as_deref())?;
         let clean = args.profile == Profile::Clean;
         let mut cmd = login.command(self.client.as_ref(), &ws.root);
@@ -293,13 +289,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let ws = Workspace::at(root.path().canonicalize()?, ToolMode::Full)?;
         let client = Environment::decode(&Environment::current_bytes())?;
-        let shell = Shell::new(
-            ws.root.clone(),
-            client,
-            None,
-            false,
-            root.path().join("profile"),
-        );
+        let shell = Shell::new(ws.root.clone(), client, None);
         for (command, expected) in [
             ("exit 7", "exit code: 7"),
             ("cmd /c exit 5", "exit code: 5"),

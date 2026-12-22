@@ -5,8 +5,6 @@ pub(crate) use windows::Environment;
 #[cfg(unix)]
 mod environment;
 #[cfg(unix)]
-mod sandbox;
-#[cfg(unix)]
 mod snapshot;
 #[cfg(unix)]
 mod startup;
@@ -18,8 +16,6 @@ use anyhow::{Context, Result, ensure};
 pub(crate) use environment::Environment;
 #[cfg(unix)]
 use environment::Login;
-#[cfg(unix)]
-use sandbox::Sandbox;
 use serde::Deserialize;
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -40,19 +36,11 @@ use {
 const LIMIT: usize = 30 * 1024;
 const MAX_MS: u64 = 600_000;
 
-pub(super) fn definition(shell: Option<&Shell>) -> Tool {
+pub(super) fn definition() -> Tool {
     #[cfg(windows)]
-    let environment = if shell.is_some_and(|shell| shell.sandbox) {
-        "Shell sandbox requires Linux. Windows shell calls will fail until disabled."
-    } else {
-        "Windows uses PowerShell by default. The user can configure cmd.exe."
-    };
+    let environment = "Windows uses PowerShell by default. The user can configure cmd.exe.";
     #[cfg(unix)]
-    let environment = if shell.is_some_and(|shell| shell.sandbox) {
-        "Linux sandbox enabled. Only the project is writable on the host. Network, host login settings, credentials and home directory are unavailable."
-    } else {
-        "Runs as the current user. The user profile restores login settings."
-    };
+    let environment = "Runs as the current user. The user profile restores login settings.";
     function(
         "shell",
         &format!(
@@ -61,7 +49,7 @@ pub(super) fn definition(shell: Option<&Shell>) -> Tool {
         json!({
             "command":{"type":"string"},
             "timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_MS},
-            "profile":{"type":"string","enum":["user","clean"],"default":"user","description":"clean skips shell startup files. It cannot disable a configured sandbox."},
+            "profile":{"type":"string","enum":["user","clean"],"default":"user","description":"clean skips shell startup files."},
             "reload":{"type":"boolean","description":"Refresh the user profile after changing shell configuration or installing tools"}
         }),
         &["command"],
@@ -124,9 +112,6 @@ pub(crate) struct Shell {
     root: PathBuf,
     client: Arc<Environment>,
     configured: Option<PathBuf>,
-    sandbox: bool,
-    #[cfg(unix)]
-    profile: PathBuf,
     #[cfg(unix)]
     login: OnceCell<Login>,
     #[cfg(unix)]
@@ -156,22 +141,11 @@ impl Login {
 }
 
 impl Shell {
-    fn new(
-        root: PathBuf,
-        client: Environment,
-        configured: Option<PathBuf>,
-        sandbox: bool,
-        profile: PathBuf,
-    ) -> Self {
-        #[cfg(windows)]
-        let _ = profile;
+    fn new(root: PathBuf, client: Environment, configured: Option<PathBuf>) -> Self {
         Self {
             root,
             client: Arc::new(client),
             configured,
-            sandbox,
-            #[cfg(unix)]
-            profile,
             #[cfg(unix)]
             login: OnceCell::new(),
             #[cfg(unix)]
@@ -223,40 +197,21 @@ impl Shell {
                     .await?
             })
             .await?;
-        let sandbox = if self.sandbox {
-            Some(Sandbox::prepare(
-                &ws.root,
-                Some(&login.home),
-                &self.profile,
-            )?)
-        } else {
-            None
-        };
         let snapshot = if args.profile == Profile::User && login.kind != Kind::Sh {
-            if !self.sandbox && login.kind == Kind::Zsh {
+            if login.kind == Kind::Zsh {
                 ensure!(
                     self.client.path("ZDOTDIR").is_none_or(Path::is_absolute),
                     "ZDOTDIR must be absolute to avoid loading startup files from the project"
                 );
             }
-            Some(
-                self.snapshot(login, ws, args.reload, sandbox.as_ref())
-                    .await?,
-            )
+            Some(self.snapshot(login, ws, args.reload).await?)
         } else {
             None
         };
-        let sandbox_env = sandbox
+        let env = snapshot
             .as_ref()
-            .map(|sandbox| sandbox.environment(snapshot.as_ref().map(|snapshot| &snapshot.env)));
-        let env = match &sandbox_env {
-            Some(env) => env,
-            None => snapshot.as_ref().map_or(self.client.as_ref(), |s| &s.env),
-        };
-        let mut cmd = match &sandbox {
-            Some(sandbox) => sandbox.command(login, env)?,
-            None => login.command(env, &ws.root),
-        };
+            .map_or(self.client.as_ref(), |snapshot| &snapshot.env);
+        let mut cmd = login.command(env, &ws.root);
         match login.kind {
             Kind::Bash => {
                 cmd.args(["--noprofile", "--norc", "-O", "expand_aliases"]);
@@ -318,17 +273,13 @@ async fn run_command(mut cmd: Command, replay: &[u8], view: Option<Arc<Run>>) ->
 #[derive(Clone, Default)]
 pub(crate) struct Shells {
     configured: Option<PathBuf>,
-    sandbox: bool,
-    profile: PathBuf,
     sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<Shell>>>>,
 }
 
 impl Shells {
-    pub(crate) fn new(configured: Option<PathBuf>, sandbox: bool, profile: PathBuf) -> Self {
+    pub(crate) fn new(configured: Option<PathBuf>) -> Self {
         Self {
             configured,
-            sandbox,
-            profile,
             ..Self::default()
         }
     }
@@ -344,15 +295,7 @@ impl Shells {
             .values()
             .find(|shell| shell.root == root && *shell.client == env)
             .cloned()
-            .unwrap_or_else(|| {
-                Arc::new(Shell::new(
-                    root,
-                    env,
-                    self.configured.clone(),
-                    self.sandbox,
-                    self.profile.clone(),
-                ))
-            });
+            .unwrap_or_else(|| Arc::new(Shell::new(root, env, self.configured.clone())));
         sessions.insert(session.to_owned(), shell);
     }
 
@@ -366,115 +309,4 @@ impl Shells {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    async fn execute(root: &Path, args: Value) -> Result<String> {
-        let ws = Workspace::at(root.canonicalize()?, crate::protocol::ToolMode::Full)?;
-        let client = Environment::decode(b"PATH=/usr/bin:/bin\0HOME=/nonexistent\0")?;
-        Shell::new(
-            ws.root.clone(),
-            client,
-            Some("/bin/sh".into()),
-            false,
-            ws.root.join("profile"),
-        )
-        .execute(&ws, args, None)
-        .await
-    }
-
-    #[tokio::test]
-    async fn feedback_includes_both_pipes_and_exit_code() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let failure = execute(
-            root.path(),
-            json!({"command":"printf abc; printf def >&2; exit 7"}),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(
-            failure.contains("abc") && failure.contains("def") && failure.contains("exit code: 7")
-        );
-        let out = execute(
-            root.path(),
-            json!({"command":"pwd; env; head -c 160000 /dev/zero; head -c 160000 /dev/zero >&2"}),
-        )
-        .await?;
-        assert!(out.contains(root.path().to_str().unwrap()));
-        assert_eq!(out.matches("truncated").count(), 2);
-        assert!(!out.contains("XH_SERVER_") && out.len() < 65536);
-        Ok(())
-    }
-    #[tokio::test]
-    async fn worker_shell_reports_pipe_activity_and_clears_timing() -> Result<()> {
-        use crate::{
-            protocol::{AgentPhase, ToolStatus, ToolStep},
-            store::feed::Feed,
-        };
-        use tokio::sync::watch;
-        let root = tempfile::tempdir()?;
-        let ws = Workspace::at(root.path().canonicalize()?, crate::protocol::ToolMode::Full)?;
-        let client = Environment::decode(b"PATH=/usr/bin:/bin\0HOME=/nonexistent\0")?;
-        let shell = Shell::new(
-            ws.root.clone(),
-            client,
-            Some("/bin/sh".into()),
-            false,
-            ws.root.join("profile"),
-        );
-        let (tx, _rx) = watch::channel(false);
-        let feed = Feed::new(tx, None);
-        let run = Arc::new(feed.start("key", &[], "worker task"));
-        let running = ToolStep {
-            agent: None,
-            at: Default::default(),
-            index: 0,
-            name: "shell".into(),
-            status: ToolStatus::Running,
-        };
-        run.tool(&running);
-        let started = feed.progress().unwrap().tool_started_at_ms.unwrap();
-        let output = shell
-            .execute(
-                &ws,
-                json!({"command":"printf secret-output; printf secret-error >&2"}),
-                Some(run.clone()),
-            )
-            .await?;
-        assert!(output.contains("secret-output") && output.contains("secret-error"));
-        let progress = feed.progress().unwrap();
-        assert_eq!(progress.phase, AgentPhase::RunningTool);
-        assert_eq!(progress.tool_started_at_ms, Some(started));
-        assert!(progress.tool_elapsed_ms.is_some());
-        let last_output = progress.last_output_ms.unwrap();
-        assert!(last_output >= started);
-        let debug = format!("{progress:?}");
-        assert!(!debug.contains("secret-output") && !debug.contains("secret-error"));
-        assert!(!debug.contains("printf"));
-
-        let mut done = running;
-        done.status = ToolStatus::Done;
-        run.tool(&done);
-        let progress = feed.progress().unwrap();
-        assert!(progress.tool_started_at_ms.is_none());
-        assert!(progress.tool_elapsed_ms.is_none());
-        assert_eq!(progress.last_output_ms, Some(last_output));
-        Ok(())
-    }
-    #[tokio::test]
-    async fn stop_background_descendants_and_time_out() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let out = execute(
-            root.path(),
-            json!({"command":"sleep 30 & echo done","timeout_ms":2000}),
-        )
-        .await?;
-        assert!(out.contains("done"));
-        let timeout = execute(root.path(), json!({"command":"sleep 30","timeout_ms":50}))
-            .await
-            .unwrap_err();
-        assert!(timeout.to_string().contains("timed out"));
-        Ok(())
-    }
-}
+mod tests;

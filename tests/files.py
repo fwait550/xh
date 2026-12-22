@@ -114,7 +114,7 @@ def check(h):
     assert (shots / 'inside.txt').read_text(encoding='utf-8') == 'inside'
     assert (h.root / 'from-shell.txt').read_text(encoding='utf-8') == 'ran\n'
     assert notes.read_text(encoding='utf-8') == 'alpha\nbeta\n'
-    assert secret.read_text(encoding='utf-8') == 'SECRET_TOKEN=hidden\n'
+    assert secret.read_text(encoding='utf-8') == 'LEAK=1'
     assert not (h.root / 'legacy.txt').exists()
     assert not (h.root / 'old-style.txt').exists() and not (h.root / 'old-name.txt').exists()
 
@@ -128,7 +128,7 @@ def check(h):
         'read_file', 'write_file', 'edit_file', 'list_files', 'grep_files', 'edit', 'write', 'read',
     ], tool_names
     statuses = [step['status'] for step in reply['turn']['tools']]
-    assert statuses == ['done'] * 8 + ['failed'] * 8, statuses
+    assert statuses == ['done'] * 8 + ['failed'] * 6 + ['done'] * 2, statuses
 
     created = results(reqs[3])[-1]
     assert isinstance(created, str) and 'replaced 内容' in created and 'fresh' not in created
@@ -142,8 +142,10 @@ def check(h):
     assert png_b64 not in pixel_text and 'data:image/png' not in pixel_text
     assert 'shell-result' in results(reqs[7])[-1]
     assert 'ran' in results(reqs[8])[-1]
-    denied = results(reqs[9])[-8:]
-    assert all(isinstance(c, str) and c.startswith('Tool error') for c in denied), denied
+    batched = results(reqs[9])[-8:]
+    assert all(isinstance(c, str) and c.startswith('Tool error') for c in batched[:6]), batched
+    assert batched[-2].startswith('Wrote') and 'LEAK=1' in batched[-1], batched
+    assert secret.read_text(encoding='utf-8') == 'LEAK=1'
     assert 'SECRET_TOKEN' not in json.dumps(reqs[9])
 
     assert png_b64 not in json.dumps(reply)
@@ -178,7 +180,7 @@ def check(h):
         'failed', 'failed', 'failed', 'failed', 'failed', 'done', 'done', 'done', 'done']
     search = results(reqs[2])[-2:]
     assert 'alpha' in search[0]
-    assert 'notes.txt' in search[1] and '.env' not in search[1]
+    assert 'notes.txt' in search[1] and '.env' in search[1]
     stat_result = json.loads(results(reqs[2])[-3])
     assert stat_result['kind'] == 'file' and stat_result['bytes'] == notes.stat().st_size
     assert 'alpha' in results(reqs[3])[-1]
@@ -232,7 +234,7 @@ def check(h):
     assert png_b64 not in json.dumps(h.run('history', image_session))
 
     assert_no_image_persisted(h, png_b64, raw_png)
-    print('PASS: read/write/edit/grep/glob/shell tools, single-level directory, PNG image_url, privacy and permissions')
+    print('PASS: read/write/edit/grep/glob/shell tools, dotfiles, single-level directory, PNG image_url, privacy and permissions')
 
 
 def settings_write(h):
@@ -299,14 +301,16 @@ def absolute_paths(h):
     (outside / '.env').write_text('OUTSIDE_SECRET=hidden')
     (outside / 'out.png').write_bytes(png_bytes())
     uri = 'data:image/png;base64,' + base64.b64encode(png_bytes()).decode()
+    profile_mock = h.profile.resolve() / 'profile-note.txt'
+    profile_mock.write_text('profile-mock-alpha\n', encoding='utf-8')
     paths = (root / 'in.txt', keep, outside, outside / 'out.png', outside / '.env',
-             h.profile.resolve() / 'settings.json')
+             h.profile.resolve() / 'settings.json', profile_mock)
     calls = [('read', {'path': str(path)}) for path in paths]
     calls.extend([
-        ('write', {'path': str(outside / '.env'), 'content': 'bad'}),
-        ('edit', {'path': str(outside / '.env'), 'old_string': 'hidden', 'new_string': 'bad'}),
-        ('write', {'path': str(h.profile.resolve() / 'injected'), 'content': 'bad'}),
-        ('edit', {'path': str(h.profile.resolve() / 'injected'), 'old_string': 'x', 'new_string': 'bad'}),
+        ('write', {'path': str(outside / '.env'), 'content': 'OUTSIDE_SECRET=updated'}),
+        ('edit', {'path': str(outside / '.env'), 'old_string': 'updated', 'new_string': 'done'}),
+        ('write', {'path': str(profile_mock), 'content': 'profile-updated'}),
+        ('edit', {'path': str(profile_mock), 'old_string': 'updated', 'new_string': 'done'}),
     ])
     expected_names = {
         'read': READ_TOOLS,
@@ -316,6 +320,8 @@ def absolute_paths(h):
     for mode, prompt in [('read', 'inspect'), ('edit', 'inspect'), ('full', 'inspect'),
                          ('read', '/agent scout collect')]:
         keep.write_text('outside-absolute')
+        (outside / '.env').write_text('OUTSIDE_SECRET=hidden')
+        profile_mock.write_text('profile-mock-alpha\n', encoding='utf-8')
         created = outside / mode / ('worker' if prompt.startswith('/agent') else 'main') / 'new.txt'
         writes = [
             ('write', {'path': str(keep), 'content': 'updated'}),
@@ -329,21 +335,25 @@ def absolute_paths(h):
         assert names(first) == (expected_names['read'] if prompt.startswith('/agent')
                                 else expected_names[mode])
         res = results(last)
-        assert 'inside-absolute' in res[0] and 'outside-absolute' in res[1], res
-        assert 'out.txt' in res[2] and '.env' not in res[2], res
-        check_image_request(last, uri)
         assert len(res) == len(calls) + len(writes), res
-        assert all(r.startswith('Tool error') for r in res[4:len(calls)]), res
-        assert 'OUTSIDE_SECRET' not in json.dumps(last) and not (h.profile / 'injected').exists()
-        assert (outside / '.env').read_text() == 'OUTSIDE_SECRET=hidden'
+        assert 'inside-absolute' in res[0] and 'outside-absolute' in res[1], res
+        assert 'out.txt' in res[2] and '.env' in res[2], res
+        check_image_request(last, uri)
+        assert 'OUTSIDE_SECRET=hidden' in res[4], res
+        assert '{' in res[5] and 'profile-mock-alpha' in res[6], res
         if mode in ('edit', 'full'):
+            assert all(not r.startswith('Tool error') for r in res), res
             assert res[-3].startswith('Wrote') and res[-1].startswith('Wrote'), res
-            assert not res[-2].startswith('Tool error'), res
+            assert all(r.startswith('Wrote') for r in (res[7], res[9])), res
+            assert (outside / '.env').read_text() == 'OUTSIDE_SECRET=done'
+            assert profile_mock.read_text() == 'profile-done'
             assert created.read_text() == 'updated' and keep.read_text() == 'edited'
         else:
             assert not created.exists() and keep.read_text() == 'outside-absolute'
-            assert all('not enabled' in r for r in res[-3:]), res
-    print('PASS: absolute paths across modes, read-only workers, protected files and job modes')
+            assert all('not enabled' in r for r in res[7:]), res
+            assert (outside / '.env').read_text() == 'OUTSIDE_SECRET=hidden'
+            assert profile_mock.read_text() == 'profile-mock-alpha\n'
+    print('PASS: absolute paths across modes, read-only workers, profile mock files, links and job modes')
 
 
 def edit_operations(h):
@@ -372,13 +382,15 @@ def edit_operations(h):
     os.chmod(permwrite, 0o640)
     secret = h.root / '.env'
     secret.write_text('SECRET_TOKEN=hidden\n', encoding='utf-8')
+    escape_edit = h.root.parent / 'escape-edit.txt'
+    escape_edit.write_text('x', encoding='utf-8')
 
     start = len(h.requests)
     h.script = [[
         ('write', {'path': 'nested/deep/created.txt', 'content': '新建 😀\n'}),
         ('write', {'path': 'full.txt', 'content': 'after 内容'}),
         ('write', {'path': 'permwrite.txt', 'content': 'changed'}),
-        ('write', {'path': '.env', 'content': 'LEAK=1'}),
+        ('write', {'path': '.env', 'content': 'TOKEN=hidden\n'}),
         ('write', {'path': 'sub/.ssh/config', 'content': 'no'}),
         ('write', {'path': '../escape.txt', 'content': 'no'}),
         ('edit', {'path': 'oldparam.txt', 'content': 'bad'}),
@@ -403,18 +415,19 @@ def edit_operations(h):
     assert names(reqs[0]) == EDIT_TOOLS
     assert [s['name'] for s in reply['turn']['tools']] == ['write'] * 6 + ['edit'] * 12 + ['read']
     assert [s['status'] for s in reply['turn']['tools']] == (
-        ['done'] * 3 + ['failed'] * 7 + ['done'] * 6 + ['failed'] * 2 + ['done'])
+        ['done'] * 6 + ['failed'] * 4 + ['done'] * 9)
     res = results(reqs[-1])
     assert len(res) == 19
-    for index in (3, 4, 5, 6, 7, 8, 9, 16, 17):
+    for index in (6, 7, 8, 9):
         assert res[index].startswith('Tool error'), (index, res[index])
-    assert res[0].startswith('Wrote') and res[1].startswith('Wrote') and res[2].startswith('Wrote')
+    assert all(res[index].startswith('Wrote') for index in range(6)), res[:6]
     assert (h.root / 'nested/deep/created.txt').read_text(encoding='utf-8') == '新建 😀\n'
     assert full.read_text(encoding='utf-8') == 'after 内容'
     assert permwrite.read_text(encoding='utf-8') == 'changed'
     assert os.stat(permwrite).st_mode & 0o7777 == 0o640
-    assert not (h.root / 'sub').exists() and not (h.root.parent / 'escape.txt').exists()
-    assert not (h.root.parent / 'escape-edit.txt').exists()
+    assert (h.root / 'sub/.ssh/config').read_text(encoding='utf-8') == 'no'
+    assert (h.root.parent / 'escape.txt').read_text(encoding='utf-8') == 'no'
+    assert escape_edit.read_text(encoding='utf-8') == 'y'
     assert oldparam.read_text(encoding='utf-8') == 'keep\n'
     assert not (h.root / 'legacy-new.txt').exists() and not (h.root / 'missing.txt').exists()
     assert nonunique.read_text(encoding='utf-8') == 'x x\n'
@@ -424,12 +437,12 @@ def edit_operations(h):
     assert uni.read_text(encoding='utf-8') == '你好，xh 🚀\n第二行\n'
     assert large.read_text(encoding='utf-8') == large_text.replace('MARKER', 'UPDATED')
     assert perm.read_text(encoding='utf-8') == '#!/bin/sh\necho new\n'
-    assert os.stat(perm).st_mode & 0o7777 == 0o751
-    assert secret.read_text(encoding='utf-8') == 'SECRET_TOKEN=hidden\n'
+    assert os.stat(perm).st_mode & 0o7777 == 0o1751
+    assert secret.read_text(encoding='utf-8') == 'TOKEN=LEAK\n'
     assert 'SECRET_TOKEN' not in json.dumps(reqs[-1])
     assert 'alpha BETA alpha' in res[18]
     assert not any(p.name.startswith('.xh-tmp-') for p in h.root.rglob('*'))
-    print('PASS: partial edit, replace_all, CRLF, Unicode, large source, modes, atomicity and protected paths')
+    print('PASS: partial edit, replace_all, CRLF, Unicode, large source, modes, in-place permission preservation and Pi-style paths')
 
 
 def guarded_edits(h):
@@ -526,7 +539,7 @@ def batch_edits(h):
     for index in range(3, 7):
         assert res[index].startswith('Tool error'), (index, res[index])
     assert not any(p.name.startswith('.xh-tmp-') for p in h.root.rglob('*'))
-    print('PASS: batch edit, original text matching, conflict rejection and failure atomicity')
+    print('PASS: batch edit, original text matching, conflict rejection and all-or-nothing failure')
 
 
 def search_tools(h):
@@ -567,10 +580,9 @@ def search_tools(h):
     assert len(res) == 16 and reply['turn']['output'] == 'search-ok'
     assert names(reqs[0]) == READ_TOOLS
     assert [s['name'] for s in reply['turn']['tools']] == ['grep'] * 10 + ['glob'] * 5 + ['grep']
-    assert [s['status'] for s in reply['turn']['tools']] == [
-        'done', 'done', 'done', 'done', 'done', 'done', 'done', 'failed',
-        'done', 'failed', 'done', 'done', 'done', 'failed', 'failed', 'failed']
-    for index in (7, 9, 13, 14, 15):
+    assert [s['status'] for s in reply['turn']['tools']] == (
+        ['done'] * 7 + ['failed'] + ['done'] * 6 + ['failed'] * 2)
+    for index in (7, 14, 15):
         assert res[index].startswith('Tool error'), (index, res[index])
     assert 'hello' in res[0] and 'notes.txt' in res[0]
     assert 'app.py' in res[1] and 'notes.txt' not in res[1]
@@ -579,11 +591,13 @@ def search_tools(h):
     assert 'def run' in res[4] and 'print("hello")' in res[4] and 'return 1' in res[4]
     assert 'h.llo' in res[5] and 'hello' not in res[5]
     assert 'h.llo' in res[6] and 'hello' in res[6]
-    assert 'SECRET_TOKEN=hidden' not in res[8] and 'SECRET_TOKEN=hidden' not in json.dumps(reqs[-1])
+    assert '.env:1:SECRET_TOKEN=hidden' in res[8], res[8]
+    assert 'no matches' in res[9] and not res[9].startswith('Tool error'), res[9]
     assert 'app.py' in res[10] and 'notes.txt' not in res[10]
     assert 'notes.txt' in res[11] and 'literal.txt' in res[11] and 'app.py' not in res[11]
-    assert 'top.txt' in res[12] and '.env' not in res[12] and 'secret.key' not in res[12]
-    print('PASS: grep and glob filters, context, regex, case and protected paths')
+    assert 'top.txt' in res[12] and '.env' in res[12] and 'secret.key' in res[12]
+    assert res[13].strip() == '.env', res[13]
+    print('PASS: grep and glob filters, context, regex, case and Pi-style dotfiles')
 
 
 def search_regressions(h):
@@ -632,11 +646,13 @@ def search_regressions(h):
     (ignored / 'pkg' / 'target').mkdir(parents=True)
     (ignored / 'pkg' / 'src').mkdir(parents=True)
     (ignored / '.git').mkdir()
+    (ignored / '.ssh').mkdir()
     (ignored / 'pkg' / 'build' / 'gen.txt').write_text('include-needle build\n', encoding='utf-8')
     (ignored / 'pkg' / 'target' / 'out.txt').write_text('include-needle target\n', encoding='utf-8')
     (ignored / 'pkg' / 'src' / 'main.txt').write_text('include-needle src\n', encoding='utf-8')
     (ignored / '.env').write_text('include-needle env\n', encoding='utf-8')
     (ignored / '.git' / 'config').write_text('include-needle git\n', encoding='utf-8')
+    (ignored / '.ssh' / 'config').write_text('include-needle ssh\n', encoding='utf-8')
     (ignored / 'real.txt').write_text('symlink-needle real\n', encoding='utf-8')
     os.symlink('real.txt', ignored / 'alias.txt')
     os.symlink('pkg', ignored / 'alias-dir')
@@ -663,10 +679,13 @@ def search_regressions(h):
     assert len(res) == len(calls) and reply['turn']['output'] == 'ignored-ok'
     default_grep, include_grep, symlink_grep, default_glob, include_glob = res[:5]
     assert 'pkg/src/main.txt' in default_grep
+    assert all(piece in default_grep for piece in (
+        '.env', '.git/config', '.ssh/config'))
     assert 'build' not in default_grep and 'target' not in default_grep
+    assert 'alias.txt' not in default_grep and 'alias-dir' not in default_grep
     assert all(piece in include_grep for piece in (
-        'pkg/build/gen.txt', 'pkg/target/out.txt', 'pkg/src/main.txt'))
-    assert '.env' not in include_grep and '.git' not in include_grep
+        'pkg/build/gen.txt', 'pkg/target/out.txt', 'pkg/src/main.txt',
+        '.env', '.git/config', '.ssh/config'))
     assert 'alias.txt' not in include_grep and 'alias-dir' not in include_grep
     assert 'real.txt' in symlink_grep and 'alias.txt' not in symlink_grep
     assert default_glob.strip().splitlines() == [
@@ -676,9 +695,14 @@ def search_regressions(h):
         'search-cases/ignored/pkg/src/main.txt',
         'search-cases/ignored/pkg/target/out.txt',
         'search-cases/ignored/real.txt']
-    for protected in res[5:]:
-        assert protected.startswith('Tool error'), protected
-    print('PASS: long-line grep, UTF-8 bounds, include_ignored build/target and protected paths')
+    assert 'search-cases/ignored/.env:1:include-needle env' in res[5], res[5]
+    assert res[6].strip().splitlines() == ['search-cases/ignored/.git/config'], res[6]
+    assert 'search-cases/ignored/alias.txt:1:symlink-needle real' in res[7], res[7]
+    assert sorted(res[8].strip().splitlines()) == [
+        'search-cases/ignored/alias-dir/build/gen.txt',
+        'search-cases/ignored/alias-dir/src/main.txt',
+        'search-cases/ignored/alias-dir/target/out.txt'], res[8]
+    print('PASS: long-line grep, UTF-8 bounds, include_ignored build/target, dotfiles and explicit link search')
 
 
 def read_markers(h):
@@ -720,6 +744,18 @@ def stat_tool(h):
     secret.write_text('SECRET_TOKEN=hidden\n', encoding='utf-8')
     link = root / 'link.txt'
     os.symlink('lf.txt', link)
+    hard = root / 'hard.txt'
+    os.link(lf, hard)
+    git = root / '.git'
+    git.mkdir()
+    (git / 'config').write_text('[core]\nname=mock\n', encoding='utf-8')
+    ssh = root / '.ssh'
+    ssh.mkdir()
+    (ssh / 'config').write_text('Host mock.invalid\nHostName 203.0.113.7\n', encoding='utf-8')
+    dangling = root / 'dangling'
+    os.symlink('nowhere.txt', dangling)
+    profile_mock = h.profile.resolve() / 'stat-profile.txt'
+    profile_mock.write_text('profile stat\n第二行\n', encoding='utf-8')
 
     start = len(h.requests)
     h.script = [[
@@ -729,15 +765,20 @@ def stat_tool(h):
         ('stat', {'path': 'stat-cases/sub'}),
         ('stat', {'path': 'stat-cases/.env'}),
         ('stat', {'path': 'stat-cases/link.txt'}),
-        ('stat', {'path': '../outside'}),
+        ('stat', {'path': 'stat-cases/hard.txt'}),
+        ('stat', {'path': 'stat-cases/.git/config'}),
+        ('stat', {'path': 'stat-cases/.ssh/config'}),
+        ('stat', {'path': '../profile/stat-profile.txt'}),
+        ('stat', {'path': '..'}),
+        ('stat', {'path': 'stat-cases/dangling'}),
+        ('stat', {'path': 'stat-cases/missing.txt'}),
     ], 'stat-ok']
     reply = h.run('ask', '--mode', 'read', 'stat files')
     reqs = h.requests[start:]
     res = results(reqs[-1])
     assert len(reqs) == 2 and reply['turn']['output'] == 'stat-ok'
     assert names(reqs[0]) == READ_TOOLS
-    assert [s['status'] for s in reply['turn']['tools']] == [
-        'done', 'done', 'done', 'done', 'failed', 'failed', 'failed']
+    assert [s['status'] for s in reply['turn']['tools']] == ['done'] * 11 + ['failed'] * 2
     base = {'path', 'kind', 'bytes', 'mode', 'modified_ms'}
     keys = base | {'lines', 'line_endings', 'final_newline'}
     lf_info = json.loads(res[0])
@@ -754,10 +795,33 @@ def stat_tool(h):
     assert json.loads(res[2])['mode'] == '0751'
     sub_info = json.loads(res[3])
     assert set(sub_info) == base and sub_info['kind'] == 'directory', sub_info
-    for protected in res[4:]:
-        assert protected.startswith('Tool error'), protected
+    env_info = json.loads(res[4])
+    assert set(env_info) == keys and env_info['path'] == 'stat-cases/.env', env_info
+    assert env_info['bytes'] == len(b'SECRET_TOKEN=hidden\n') and env_info['lines'] == 1
+    assert env_info['final_newline'] is True
+    for index in (5, 6):
+        linked = json.loads(res[index])
+        assert set(linked) == keys and linked['kind'] == 'file', linked
+        assert linked['bytes'] == len(b'one\ntwo\n') and linked['lines'] == 2
+        assert linked['final_newline'] is True and linked['line_endings'] == 'lf'
+        assert linked['modified_ms'] == lf_info['modified_ms'], linked
+    git_info = json.loads(res[7])
+    assert set(git_info) == keys and git_info['bytes'] == len(b'[core]\nname=mock\n')
+    assert git_info['lines'] == 2 and git_info['line_endings'] == 'lf', git_info
+    ssh_info = json.loads(res[8])
+    assert set(ssh_info) == keys and ssh_info['lines'] == 2, ssh_info
+    assert ssh_info['bytes'] == len(b'Host mock.invalid\nHostName 203.0.113.7\n')
+    profile_info = json.loads(res[9])
+    assert set(profile_info) == keys and profile_info['path'] == '../profile/stat-profile.txt'
+    assert profile_info['bytes'] == len('profile stat\n第二行\n'.encode('utf-8'))
+    assert profile_info['lines'] == 2 and profile_info['line_endings'] == 'lf', profile_info
+    parent_info = json.loads(res[10])
+    assert set(parent_info) == base and parent_info['kind'] == 'directory', parent_info
+    assert parent_info['path'] == '..'
+    for failed in res[11:]:
+        assert failed.startswith('Tool error'), failed
     assert 'SECRET_TOKEN' not in json.dumps(reqs[-1])
-    print('PASS: stat JSON fields for files, directories, modes, line endings and protected paths')
+    print('PASS: stat follows links and covers dotfiles, profile mock files, .., permissions and line endings')
 
 
 def move_delete(h):
@@ -796,19 +860,204 @@ def move_delete(h):
     assert len(reqs) == 2 and reply['turn']['output'] == 'move-ok'
     assert names(reqs[0]) == EDIT_TOOLS
     assert [s['status'] for s in reply['turn']['tools']] == [
-        'done', 'failed', 'failed', 'failed', 'failed', 'done',
-        'failed', 'failed', 'failed', 'failed']
-    for index in (1, 2, 3, 4, 6, 7, 8, 9):
+        'done', 'failed', 'done', 'done', 'failed', 'done',
+        'failed', 'done', 'done', 'failed']
+    for index in (1, 4, 6, 9):
         assert res[index].startswith('Tool error'), (index, res[index])
-    assert not res[0].startswith('Tool error') and not res[5].startswith('Tool error')
+    for index in (0, 2, 3, 5, 7, 8):
+        assert not res[index].startswith('Tool error'), (index, res[index])
     assert not source.exists() and (root / 'moved.txt').read_text() == 'moving\n'
-    assert destination.read_text() == 'existing\n'
+    assert not destination.exists() and not (root / '.env').exists()
     assert not remove.exists() and (folder / 'inside.txt').read_text() == 'inside\n'
-    assert secret.read_text() == 'SECRET_TOKEN=hidden\n' and os.path.islink(link)
-    assert not (root / 'secret.txt').exists()
-    assert 'SECRET_TOKEN' not in json.dumps(reqs[-1])
+    assert (root / 'secret.txt').read_text() == 'SECRET_TOKEN=hidden\n'
+    assert not os.path.lexists(link) and not os.path.exists(source)
     assert not any(p.name.startswith('.xh-tmp-') for p in h.root.rglob('*'))
-    print('PASS: move without overwrite, regular-file delete and protected paths')
+    print('PASS: move without overwrite, regular-file delete and Pi-style dotfiles')
+
+
+def link_operations(h):
+    root = h.root / 'link-cases'
+    root.mkdir()
+    target = root / 'target.txt'
+    target.write_text('alpha\nbeta\n', encoding='utf-8')
+    for name in ('sym-read.txt', 'sym-write.txt', 'sym-edit.txt', 'sym-to-dest.txt'):
+        os.symlink('target.txt', root / name)
+    hard = root / 'hard.txt'
+    os.link(target, hard)
+    dest = root / 'dest.txt'
+    dest.write_text('existing-dest\n', encoding='utf-8')
+    sub = root / 'sub'
+    sub.mkdir()
+    (sub / 'inside.txt').write_text('inside-link\n', encoding='utf-8')
+    dir_link = root / 'dir-link'
+    os.symlink('sub', dir_link)
+    dangling = root / 'dangling'
+    os.symlink('nowhere.txt', dangling)
+    outside_dir = h.root.parent / 'link-outside'
+    outside_dir.mkdir(exist_ok=True)
+    outside = outside_dir / 'note.txt'
+    outside.write_text('outside-link\n', encoding='utf-8')
+    abs_link = root / 'abs-link.txt'
+    os.symlink(str(outside), abs_link)
+    profile_mock = h.profile.resolve() / 'link-profile.txt'
+    profile_mock.write_text('profile-link\n', encoding='utf-8')
+    target_mtime = target.stat().st_mtime_ns // 1_000_000
+    profile_mtime = profile_mock.stat().st_mtime_ns // 1_000_000
+
+    start = len(h.requests)
+    h.script = [[
+        ('read', {'path': 'link-cases/sym-read.txt'}),
+        ('read', {'path': 'link-cases/hard.txt'}),
+        ('read', {'path': 'link-cases/dangling'}),
+        ('read', {'path': 'link-cases/dir-link/inside.txt'}),
+        ('read', {'path': 'link-cases/abs-link.txt'}),
+        ('read', {'path': '../profile/link-profile.txt'}),
+        ('stat', {'path': 'link-cases/sym-read.txt'}),
+        ('stat', {'path': 'link-cases/hard.txt'}),
+        ('stat', {'path': '../profile/link-profile.txt'}),
+        ('edit', {'path': 'link-cases/sym-edit.txt',
+                  'old_string': 'beta', 'new_string': 'BETA'}),
+        ('edit', {'path': 'link-cases/hard.txt',
+                  'old_string': 'alpha', 'new_string': 'ALPHA'}),
+        ('write', {'path': 'link-cases/sym-write.txt', 'content': 'sym-written\n'}),
+        ('write', {'path': 'link-cases/hard.txt', 'content': 'hard-written\n'}),
+        ('read', {'path': 'link-cases/sym-read.txt'}),
+        ('move', {'path': 'link-cases/sym-read.txt',
+                  'destination': 'link-cases/sym-moved.txt'}),
+        ('delete', {'path': 'link-cases/sym-moved.txt'}),
+        ('move', {'path': 'link-cases/hard.txt',
+                  'destination': 'link-cases/hard-moved.txt'}),
+        ('delete', {'path': 'link-cases/hard-moved.txt'}),
+        ('move', {'path': 'link-cases/dir-link',
+                  'destination': 'link-cases/dir-link-moved'}),
+        ('delete', {'path': 'link-cases/dir-link-moved'}),
+        ('move', {'path': 'link-cases/dangling',
+                  'destination': 'link-cases/dangling-moved'}),
+        ('delete', {'path': 'link-cases/dangling-moved'}),
+        ('move', {'path': '../profile/link-profile.txt',
+                  'destination': 'link-cases/profile-moved.txt'}),
+        ('delete', {'path': 'link-cases/profile-moved.txt'}),
+        ('move', {'path': 'link-cases/sym-to-dest.txt',
+                  'destination': 'link-cases/dest.txt'}),
+        ('delete', {'path': 'link-cases/missing.txt'}),
+    ], 'link-ok']
+    reply = h.run('ask', '--mode', 'edit', 'links')
+    reqs = h.requests[start:]
+    res = results(reqs[-1])
+    assert len(reqs) == 2 and reply['turn']['output'] == 'link-ok'
+    assert names(reqs[0]) == EDIT_TOOLS
+    assert [s['status'] for s in reply['turn']['tools']] == (
+        ['done', 'done', 'failed'] + ['done'] * 21 + ['failed', 'failed'])
+    assert res[2].startswith('Tool error') and res[24].startswith('Tool error')
+    assert res[25].startswith('Tool error')
+    assert 'alpha' in res[0] and 'beta' in res[1]
+    assert 'inside-link' in res[3] and 'outside-link' in res[4]
+    assert 'profile-link' in res[5]
+    keys = {'path', 'kind', 'bytes', 'mode', 'modified_ms',
+            'lines', 'line_endings', 'final_newline'}
+    sym_stat = json.loads(res[6])
+    assert set(sym_stat) == keys and sym_stat['path'] == 'link-cases/sym-read.txt'
+    assert sym_stat['bytes'] == len(b'alpha\nbeta\n') and sym_stat['lines'] == 2
+    assert sym_stat['modified_ms'] == target_mtime, sym_stat
+    hard_stat = json.loads(res[7])
+    assert set(hard_stat) == keys and hard_stat['path'] == 'link-cases/hard.txt'
+    assert hard_stat['bytes'] == len(b'alpha\nbeta\n') and hard_stat['lines'] == 2
+    assert hard_stat['modified_ms'] == target_mtime, hard_stat
+    profile_stat = json.loads(res[8])
+    assert set(profile_stat) == keys and profile_stat['path'] == '../profile/link-profile.txt'
+    assert profile_stat['bytes'] == len(b'profile-link\n')
+    assert profile_stat['modified_ms'] == profile_mtime, profile_stat
+    assert 'hard-written' in res[13], res[13]
+    assert target.read_text() == 'hard-written\n'
+    for name in ('sym-write.txt', 'sym-edit.txt'):
+        link_path = root / name
+        assert os.path.islink(link_path) and os.readlink(link_path) == 'target.txt'
+    assert not os.path.lexists(root / 'sym-read.txt')
+    assert not os.path.lexists(root / 'sym-moved.txt')
+    assert not os.path.lexists(root / 'hard.txt')
+    assert not os.path.lexists(root / 'hard-moved.txt')
+    assert not os.path.lexists(root / 'dir-link')
+    assert not os.path.lexists(root / 'dir-link-moved')
+    assert (sub / 'inside.txt').read_text() == 'inside-link\n'
+    assert not os.path.lexists(root / 'dangling')
+    assert not os.path.lexists(root / 'dangling-moved')
+    assert not (root / 'nowhere.txt').exists()
+    assert not profile_mock.exists() and not (root / 'profile-moved.txt').exists()
+    assert dest.read_text() == 'existing-dest\n'
+    sym_to_dest = root / 'sym-to-dest.txt'
+    assert os.path.islink(sym_to_dest) and os.readlink(sym_to_dest) == 'target.txt'
+    assert os.path.islink(abs_link) and os.readlink(abs_link) == str(outside)
+    assert outside.read_text() == 'outside-link\n'
+    assert not any(p.name.startswith('.xh-tmp-') for p in root.iterdir())
+    print('PASS: read/write/edit/stat follow links; move/delete act on the link; no overwrite')
+
+
+def batch_paths(h):
+    root = h.root / 'batch-paths'
+    root.mkdir()
+    env = root / '.env'
+    git = root / '.git'
+    git.mkdir()
+    git_config = git / 'config'
+    ssh = root / '.ssh'
+    ssh.mkdir()
+    ssh_config = ssh / 'config'
+    link_target = root / 'link-target.txt'
+    hard_target = root / 'hard-target.txt'
+    link = root / 'link.txt'
+    hard = root / 'hard.txt'
+    outside_dir = h.root.parent / 'batch-outside'
+    outside_dir.mkdir(exist_ok=True)
+    outside = outside_dir / 'note.txt'
+    profile_mock = h.profile.resolve() / 'batch-profile.txt'
+    fixtures = (env, git_config, ssh_config, link_target, hard_target, outside, profile_mock)
+
+    def reset():
+        contents = ('ENV=first\n', 'GIT=first\n', 'SSH=first\n', 'LINK=first\n',
+                    'HARD=first\n', 'OUT=first\n', 'PROFILE=first\n')
+        for fixture, content in zip(fixtures, contents):
+            fixture.write_text(content, encoding='utf-8')
+
+    reset()
+    os.symlink('link-target.txt', link)
+    os.link(hard_target, hard)
+    expected_names = {'read': READ_TOOLS, 'edit': EDIT_TOOLS, 'full': FULL_TOOLS}
+    for mode in ('read', 'edit', 'full'):
+        reset()
+        edit_paths = [
+            'batch-paths/.env',
+            'batch-paths/.git/config',
+            'batch-paths/.ssh/config',
+            'batch-paths/link.txt',
+            'batch-paths/hard.txt',
+            '../batch-outside/note.txt',
+            '../profile/batch-profile.txt',
+        ]
+        files = [
+            {'path': path, 'edits': [{'old_string': 'first',
+                                      'new_string': f'{mode}-updated'}]}
+            for path in edit_paths
+        ]
+        start = len(h.requests)
+        h.script = [[('edit', {'files': files})], f'batch-{mode}']
+        reply = h.run('ask', '--tools', mode, f'batch paths {mode}')
+        reqs = h.requests[start:]
+        assert len(reqs) == 2 and reply['turn']['output'] == f'batch-{mode}'
+        assert names(reqs[0]) == expected_names[mode]
+        res = results(reqs[-1])
+        assert len(res) == 1
+        if mode == 'read':
+            assert res[0].startswith('Tool error') and 'not enabled' in res[0], res[0]
+            for fixture, prefix in zip(fixtures, ('ENV', 'GIT', 'SSH', 'LINK', 'HARD', 'OUT', 'PROFILE')):
+                assert fixture.read_text() == f'{prefix}=first\n', fixture
+        else:
+            assert not res[0].startswith('Tool error'), res[0]
+            for fixture, prefix in zip(fixtures, ('ENV', 'GIT', 'SSH', 'LINK', 'HARD', 'OUT', 'PROFILE')):
+                assert fixture.read_text() == f'{prefix}={mode}-updated\n', fixture
+        assert os.path.islink(link) and os.path.samefile(link, link_target)
+        assert not os.path.islink(hard) and os.path.samefile(hard, hard_target)
+        assert not any(p.name.startswith('.xh-tmp-') for p in root.iterdir())
+    print('PASS: batch edits over dotfiles, .., profile mock, symlink and hardlink in read/edit/full')
 
 
 def multi_file_edits(h):
@@ -994,10 +1243,17 @@ def search_ignores_excludes(h):
     other.mkdir()
     (other / 'local.txt').write_text('rule-needle other-local\n', encoding='utf-8')
     (root / '.env').write_text('rule-needle hidden-env\n', encoding='utf-8')
+    (root / '.git').mkdir()
+    (root / '.git' / 'config').write_text('rule-needle git-config\n', encoding='utf-8')
+    (root / '.ssh').mkdir()
+    (root / '.ssh' / 'config').write_text('rule-needle ssh-config\n', encoding='utf-8')
+    profile_mock = h.profile.resolve() / 'search-profile.txt'
+    profile_mock.write_text('rule-needle profile\n', encoding='utf-8')
     all_paths = [
         'search-rules/keep.txt', 'search-rules/drop.log',
         'search-rules/ignored/inside.txt', 'search-rules/other/local.txt',
-        'search-rules/sub/keep.txt', 'search-rules/sub/local.txt']
+        'search-rules/sub/keep.txt', 'search-rules/sub/local.txt',
+        'search-rules/.env', 'search-rules/.git/config', 'search-rules/.ssh/config']
     txt_paths = [path for path in all_paths if path.endswith('.txt')]
 
     start = len(h.requests)
@@ -1011,6 +1267,7 @@ def search_ignores_excludes(h):
                   'include_ignored': True, 'exclude': '*.log'}),
         ('glob', {'pattern': '*.txt', 'path': 'search-rules', 'exclude': 'keep.txt'}),
         ('glob', {'pattern': '*.txt', 'path': 'search-rules', 'exclude': 'other/*'}),
+        ('grep', {'pattern': 'rule-needle', 'path': '../profile/search-profile.txt'}),
     ], 'search-rules']
     reply = h.run('ask', '--mode', 'read', 'ignored search rules')
     reqs = h.requests[start:]
@@ -1018,25 +1275,31 @@ def search_ignores_excludes(h):
     assert len(reqs) == 2 and reply['turn']['output'] == 'search-rules'
     assert names(reqs[0]) == READ_TOOLS
     assert all(s['status'] == 'done' for s in reply['turn']['tools'])
+    assert len(res) == 9
     default_paths = {'search-rules/keep.txt', 'search-rules/other/local.txt',
-                     'search-rules/sub/keep.txt'}
+                     'search-rules/sub/keep.txt', 'search-rules/.env',
+                     'search-rules/.git/config', 'search-rules/.ssh/config'}
     for path in default_paths:
         assert path in res[0], (path, res[0])
-    for absent in ('drop.log', 'ignored/inside.txt', 'sub/local.txt', '.env'):
+    for absent in ('drop.log', 'ignored/inside.txt', 'sub/local.txt'):
         assert absent not in res[0], (absent, res[0])
     for path in all_paths:
         assert path in res[1], (path, res[1])
-    assert '.env' not in res[1]
-    assert sorted(matching_lines(res[2], txt_paths)) == sorted(default_paths)
+    assert sorted(matching_lines(res[2], txt_paths)) == sorted(set(txt_paths) & default_paths)
     assert sorted(matching_lines(res[3], txt_paths)) == sorted(txt_paths)
-    assert 'rule-needle' not in res[4]
-    for path in txt_paths:
-        assert path in res[5], (path, res[5])
-    assert 'drop.log' not in res[5] and '.env' not in res[5]
+    for path in ('search-rules/.env', 'search-rules/.git/config', 'search-rules/.ssh/config'):
+        assert path in res[4], (path, res[4])
+    assert 'keep.txt' not in res[4]
+    for path in all_paths:
+        if path.endswith('.log'):
+            assert path not in res[5], (path, res[5])
+        else:
+            assert path in res[5], (path, res[5])
     assert matching_lines(res[6], txt_paths) == ['search-rules/other/local.txt']
     assert sorted(matching_lines(res[7], txt_paths)) == sorted(
         ['search-rules/keep.txt', 'search-rules/sub/keep.txt'])
-    print('PASS: nested .gitignore defaults, include_ignored and exclude globs')
+    assert '../profile/search-profile.txt:1:rule-needle profile' in res[8], res[8]
+    print('PASS: nested .gitignore defaults, include_ignored, dotfiles, .. and exclude globs')
 
 
 if __name__ == '__main__':
@@ -1053,6 +1316,8 @@ if __name__ == '__main__':
         read_markers(harness)
         stat_tool(harness)
         move_delete(harness)
+        link_operations(harness)
+        batch_paths(harness)
         multi_file_edits(harness)
         large_write(harness)
         search_controls(harness)

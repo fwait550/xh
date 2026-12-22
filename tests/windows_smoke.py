@@ -141,13 +141,16 @@ def main():
         assert 'last line' in (root / file_name).read_text(encoding='utf-8')
         assert not (root / second).exists() and not (root / 'moved.txt').exists()
         assert not list(root.rglob('.xh-tmp-*'))
-        (root / '.env').write_text('not-for-the-model', encoding='utf-8')
+        (root / '.env').write_text('fixture-env', encoding='utf-8')
+        (root.parent / 'outside').write_text('fixture-parent', encoding='utf-8')
         os.link(root / file_name, root / 'alias.txt')
-        model.script = [[('read', {'path': p}) for p in ['.ENV', 'alias.txt', 'NUL', '../escape',
-            'test.txt:stream', str(profile / 'settings.json')]], 'paths-protected']
-        protected = ask('--session', sid, 'reject unsafe Windows paths')
-        assert [s['status'] for s in protected['tools']] == ['failed'] * 6
-        assert 'not-for-the-model' not in str(model.requests[-1])
+        paths = ['.env', 'alias.txt', '../outside', str(profile / 'settings.json')]
+        model.script = [[('read', {'path': p}) for p in paths], 'paths-complete']
+        accessed = ask('--session', sid, 'read project and external files')
+        assert [s['status'] for s in accessed['tools']] == ['done'] * len(paths)
+        results = [m['content'] for m in model.requests[-1]['messages'] if m['role'] == 'tool']
+        for result, marker in zip(results[-4:], ['fixture-env', 'last line', 'fixture-parent', MODEL], strict=True):
+            assert marker in result, result
         data('server', 'stop')
         assert data('server', 'status')['running'] is False
         model.script = ['reviewer-ok']

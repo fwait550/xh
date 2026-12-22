@@ -1,13 +1,14 @@
 //! A continuation holds offsets into sorted directory chunks, never paths to open.
 //! Rebuild each ancestor using the same chunk boundaries and all ordinary filters.
-use super::{MAX_DEPTH, MAX_ENTRIES, Search, load_gitignore};
-use crate::tools::files::directory_entries;
+use super::{MAX_ENTRIES, Search, load_gitignore};
+use crate::tools::files::{DirectoryEntries, directory_entries};
 use anyhow::{Context, Result, ensure};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -32,13 +33,14 @@ impl Cursor {
     }
 
     pub fn decode(encoded: &str) -> Result<Self> {
-        ensure!(encoded.len() <= 16 * 1024, "invalid cursor");
+        // Deep trees can have thousands of directory positions in a checkpoint.
+        ensure!(encoded.len() <= 192 * 1024, "invalid cursor");
         let bytes = BASE64_URL_SAFE_NO_PAD
             .decode(encoded)
             .context("invalid cursor")?;
         let cursor: Self = serde_json::from_slice(&bytes).context("invalid cursor")?;
         ensure!(
-            (1..=MAX_DEPTH + 1).contains(&cursor.stack.len())
+            !cursor.stack.is_empty()
                 && cursor
                     .stack
                     .iter()
@@ -53,13 +55,16 @@ impl Cursor {
 }
 
 impl Search {
-    fn query_key(&self, root: &File) -> Result<u64> {
+    fn query_key(&self, root: &Path) -> Result<u64> {
         // Detect accidental reuse after changing projects, filters or the search root.
-        // Authorization always happens again when opening entries, even on resume.
-        let meta = root.metadata()?;
+        let meta = std::fs::metadata(root)?;
+        let identity = File::open(root)
+            .ok()
+            .and_then(|file| super::super::identity(&file).ok());
         let mut key = DefaultHasher::new();
         (
-            super::super::identity(root)?,
+            identity,
+            root,
             meta.modified()?,
             &self.display_root,
             self.mode,
@@ -95,7 +100,7 @@ impl Search {
         self.stop = true;
     }
 
-    pub(super) fn walk_dir(&mut self, dir: &File, relative: &str, depth: usize) -> Result<()> {
+    pub(super) fn walk_dir(&mut self, dir: &Path, relative: &str, depth: usize) -> Result<()> {
         if depth == 0 {
             self.key = self.query_key(dir)?;
             if let Some(cursor) = &self.resume {
@@ -105,32 +110,44 @@ impl Search {
                 );
             }
         }
-        let layer = if self.include_ignored {
-            None
-        } else {
-            load_gitignore(dir, relative, self.profile)
-        };
-        if let Some(rules) = layer {
-            self.ignores.push((depth, rules));
+        let mut frames =
+            vec![self.enter_frame(dir.to_path_buf(), relative.to_owned(), depth, false)];
+        while let Some(mut frame) = frames.pop() {
+            if self.stop {
+                break;
+            }
+            if let Some(next) = self.advance_frame(&mut frame)? {
+                frames.push(frame);
+                frames.push(next);
+            }
         }
-        let result = self.walk_chunks(dir, relative, depth);
-        if self
-            .ignores
-            .last()
-            .is_some_and(|(level, _)| *level == depth)
-        {
-            self.ignores.pop();
-        }
-        result
+        Ok(())
     }
 
-    fn walk_chunks(&mut self, dir: &File, relative: &str, depth: usize) -> Result<()> {
+    fn enter_frame(
+        &mut self,
+        dir: PathBuf,
+        relative: String,
+        depth: usize,
+        pop_parent: bool,
+    ) -> WalkFrame {
+        let rules = if self.include_ignored {
+            None
+        } else {
+            load_gitignore(&dir, &relative)
+        };
+        let ignore_pushed = if let Some(rules) = rules {
+            self.ignores.push((depth, rules));
+            true
+        } else {
+            false
+        };
         let resume = self
             .resume
             .as_ref()
             .and_then(|c| c.stack.get(depth))
             .copied();
-        let mut position = resume.unwrap_or_default();
+        let position = resume.unwrap_or_default();
         if self
             .resume
             .as_ref()
@@ -138,58 +155,130 @@ impl Search {
         {
             self.resume = None;
         }
-        loop {
-            let replay = position.size > 0;
-            if !replay {
-                position.size = MAX_ENTRIES.saturating_sub(self.entries);
-                if position.size == 0 {
-                    self.stack.push(position);
-                    self.budget_stop();
-                    self.stack.pop();
-                    return Ok(());
-                }
-            }
-            let Ok(chunk) = directory_entries(dir, position.start, position.size) else {
-                self.skips.unreadable += 1;
-                return Ok(());
-            };
-            if replay {
-                ensure!(position.slot < chunk.names.len(), "stale cursor");
-            } else {
-                self.entries += chunk.scanned;
-            }
-            self.skips.unreadable += chunk.unreadable;
-            for (index, entry) in chunk.names.iter().enumerate().skip(position.slot) {
-                position.slot = index;
-                self.stack.push(position);
-                if replay && self.entries == MAX_ENTRIES {
-                    self.budget_stop();
-                } else {
-                    if replay {
-                        self.entries += 1;
-                    }
-                    let name = entry.strip_suffix('/');
-                    self.process_entry(
-                        dir,
-                        relative,
-                        depth,
-                        name.unwrap_or(entry),
-                        name.is_some(),
-                    )?;
-                    ensure!(self.resume.is_none() || self.stop, "stale cursor");
-                }
-                self.stack.pop();
-                if self.stop {
-                    return Ok(());
-                }
-            }
-            if !chunk.truncated {
-                return Ok(());
-            }
-            position = Position {
-                start: position.start + chunk.scanned,
-                ..Default::default()
-            };
+        let replay = position.size > 0;
+        WalkFrame {
+            dir,
+            relative,
+            depth,
+            position,
+            chunk: None,
+            next: position.slot,
+            replay,
+            pop_parent,
+            ignore_pushed,
         }
     }
+
+    fn exit_frame(&mut self, frame: &WalkFrame) -> Result<()> {
+        if frame.ignore_pushed {
+            self.ignores.pop();
+        }
+        if frame.pop_parent {
+            ensure!(self.resume.is_none() || self.stop, "stale cursor");
+            self.stack.pop();
+        }
+        Ok(())
+    }
+
+    fn advance_frame(&mut self, frame: &mut WalkFrame) -> Result<Option<WalkFrame>> {
+        loop {
+            if frame.chunk.is_none() {
+                if !frame.replay {
+                    frame.position.size = MAX_ENTRIES.saturating_sub(self.entries);
+                    frame.position.slot = 0;
+                    frame.next = 0;
+                    if frame.position.size == 0 {
+                        self.stack.push(frame.position);
+                        self.budget_stop();
+                        self.stack.pop();
+                        self.exit_frame(frame)?;
+                        return Ok(None);
+                    }
+                }
+                let chunk = match directory_entries(
+                    &frame.dir,
+                    frame.position.start,
+                    frame.position.size,
+                    true,
+                ) {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        self.skips.unreadable += 1;
+                        self.exit_frame(frame)?;
+                        return Ok(None);
+                    }
+                };
+                if frame.replay {
+                    ensure!(frame.position.slot < chunk.names.len(), "stale cursor");
+                } else {
+                    self.entries += chunk.scanned;
+                }
+                self.skips.unreadable += chunk.unreadable;
+                frame.next = frame.position.slot;
+                frame.chunk = Some(chunk);
+            }
+            let exhausted = {
+                let chunk = frame.chunk.as_ref().expect("chunk");
+                frame.next >= chunk.names.len()
+            };
+            if exhausted {
+                let chunk = frame.chunk.take().expect("chunk");
+                if chunk.truncated {
+                    frame.position = Position {
+                        start: frame.position.start + chunk.scanned,
+                        ..Default::default()
+                    };
+                    frame.replay = false;
+                    continue;
+                }
+                self.exit_frame(frame)?;
+                return Ok(None);
+            }
+            let (index, name, is_dir) = {
+                let chunk = frame.chunk.as_ref().expect("chunk");
+                let index = frame.next;
+                frame.next += 1;
+                let entry = &chunk.names[index];
+                let (name, is_dir) = match entry.strip_suffix('/') {
+                    Some(name) => (name, true),
+                    None => (entry.as_str(), false),
+                };
+                (index, name.to_owned(), is_dir)
+            };
+            frame.position.slot = index;
+            self.stack.push(frame.position);
+            if frame.replay && self.entries == MAX_ENTRIES {
+                self.budget_stop();
+                self.stack.pop();
+                self.exit_frame(frame)?;
+                return Ok(None);
+            }
+            if frame.replay {
+                self.entries += 1;
+            }
+            let child =
+                self.process_entry(&frame.dir, &frame.relative, frame.depth, &name, is_dir)?;
+            if let Some((dir, relative, depth)) = child {
+                return Ok(Some(self.enter_frame(dir, relative, depth, true)));
+            }
+            self.stack.pop();
+            ensure!(self.resume.is_none() || self.stop, "stale cursor");
+            if self.stop {
+                self.exit_frame(frame)?;
+                return Ok(None);
+            }
+        }
+    }
+}
+
+struct WalkFrame {
+    dir: PathBuf,
+    relative: String,
+    depth: usize,
+    position: Position,
+    chunk: Option<DirectoryEntries>,
+    next: usize,
+    replay: bool,
+    pop_parent: bool,
+    ignore_pushed: bool,
 }

@@ -1,5 +1,4 @@
-//! Bounded, descriptor-relative file search for glob and grep.
-use super::{MAX_DEPTH, MAX_PATH};
+//! Bounded file search for glob and grep.
 use anyhow::{Context, Result, bail, ensure};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::Match;
@@ -8,10 +7,11 @@ use regex::{Regex, RegexBuilder};
 mod walk;
 use std::{
     collections::VecDeque,
+    ffi::OsStr,
     fs::File,
     io::Read,
     ops::Range,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use walk::{Cursor, Position};
 
@@ -247,7 +247,6 @@ impl Results {
 struct Skips {
     binary: usize,
     oversized: usize,
-    protected: usize,
     unreadable: usize,
 }
 
@@ -260,9 +259,6 @@ impl Skips {
         if self.oversized > 0 {
             parts.push(format!("{} oversized", self.oversized));
         }
-        if self.protected > 0 {
-            parts.push(format!("{} protected", self.protected));
-        }
         if self.unreadable > 0 {
             parts.push(format!("{} unreadable", self.unreadable));
         }
@@ -270,13 +266,13 @@ impl Skips {
     }
 }
 
-fn load_gitignore(dir: &File, relative: &str, profile: Option<(u64, u64)>) -> Option<Gitignore> {
-    let mut file = super::open(dir, ".gitignore", false).ok()?;
-    super::check_profile(&file, profile).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_IGNORE_FILE {
+fn load_gitignore(dir: &Path, relative: &str) -> Option<Gitignore> {
+    let path = dir.join(".gitignore");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_IGNORE_FILE {
         return None;
     }
+    let mut file = File::open(path).ok()?;
     let mut data = Vec::new();
     file.by_ref()
         .take(MAX_IGNORE_FILE + 1)
@@ -302,7 +298,6 @@ fn load_gitignore(dir: &File, relative: &str, profile: Option<(u64, u64)>) -> Op
 
 #[derive(Default)]
 struct Search {
-    profile: Option<(u64, u64)>,
     filter: Option<GlobFilter>,
     exclude: Option<GlobFilter>,
     grep: Option<Grep>,
@@ -311,8 +306,6 @@ struct Search {
     offset: usize,
     limit: usize,
     display_root: String,
-    depth_base: usize,
-    at_fs_root: bool,
     include_ignored: bool,
     skipped_build_dirs: bool,
     skipped_ignored: bool,
@@ -354,12 +347,12 @@ impl Search {
 
     fn process_entry(
         &mut self,
-        dir: &File,
+        dir: &Path,
         relative: &str,
         depth: usize,
         name: &str,
         is_dir: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<(PathBuf, String, usize)>> {
         let next_depth = depth + 1;
         let next_relative = if relative.is_empty() {
             name.to_owned()
@@ -367,52 +360,45 @@ impl Search {
             format!("{relative}/{name}")
         };
         let display = join_path(&self.display_root, &next_relative);
-        if is_dir {
-            if self.at_fs_root && depth == 0 && matches!(name, "proc" | "sys" | "dev") {
-                return Ok(());
-            }
-            if ignored_dir(name) && !self.include_ignored {
-                self.skipped_build_dirs = true;
-                return Ok(());
-            }
-        }
-        if self.depth_base + next_depth > MAX_DEPTH || display.len() > MAX_PATH {
-            self.scan_truncated = true;
-            return Ok(());
+        if is_dir && ignored_dir(name) && !self.include_ignored {
+            self.skipped_build_dirs = true;
+            return Ok(None);
         }
         if self
             .exclude
             .as_ref()
             .is_some_and(|filter| filter.excludes(&next_relative, name, is_dir))
         {
-            return Ok(());
+            return Ok(None);
         }
         if self.is_ignored(&next_relative, is_dir) {
             self.skipped_ignored = true;
-            return Ok(());
+            return Ok(None);
         }
         if !is_dir && !self.matches(&next_relative, name) {
+            return Ok(None);
+        }
+        let child = dir.join(name);
+        if is_dir {
+            Ok(Some((child, next_relative, next_depth)))
+        } else {
+            self.visit_file(&child, &display)?;
+            Ok(None)
+        }
+    }
+
+    fn visit_file(&mut self, path: &Path, display: &str) -> Result<()> {
+        if self.grep.is_none() {
+            self.emit_file(display, 0);
             return Ok(());
         }
-        let child = match super::open(dir, name, is_dir) {
-            Ok(child) => child,
+        let file = match File::open(path) {
+            Ok(file) => file,
             Err(_) => {
                 self.skips.unreadable += 1;
                 return Ok(());
             }
         };
-        if super::check_profile(&child, self.profile).is_err() {
-            self.skips.protected += 1;
-            return Ok(());
-        }
-        if is_dir {
-            self.walk_dir(&child, &next_relative, next_depth)
-        } else {
-            self.visit_file(&child, &display)
-        }
-    }
-
-    fn visit_file(&mut self, file: &File, display: &str) -> Result<()> {
         let meta = match file.metadata() {
             Ok(meta) => meta,
             Err(_) => {
@@ -420,11 +406,7 @@ impl Search {
                 return Ok(());
             }
         };
-        if !meta.is_file() || !super::single_link(file, &meta)? {
-            return Ok(());
-        }
-        if self.grep.is_none() {
-            self.emit_file(display, 0);
+        if !meta.is_file() {
             return Ok(());
         }
         if meta.len() > super::MAX_FILE {
@@ -646,32 +628,14 @@ impl Search {
 }
 
 pub(super) fn run(
-    root: &std::fs::File,
+    root: &Path,
     path: &str,
-    profile: Option<(u64, u64)>,
     query: Query<'_>,
     options: Options<'_>,
 ) -> Result<super::Output> {
-    let parts = super::components(path)?;
-    let absolute = Path::new(path).is_absolute();
-    let mut display_root = if absolute {
-        #[cfg(windows)]
-        let root = crate::winfs::drive_root(Path::new(path))?
-            .to_string_lossy()
-            .replace('\\', "/");
-        #[cfg(unix)]
-        let root = "/".to_owned();
-        root
-    } else {
-        String::new()
-    };
-    display_root.push_str(&parts.join("/"));
-    super::check_profile(root, profile)?;
-    let meta = root.metadata()?;
-    ensure!(
-        meta.is_dir() || meta.is_file() && super::single_link(root, &meta)?,
-        "linked or special file"
-    );
+    let display_root = display_root(path);
+    let meta = std::fs::metadata(root)?;
+    ensure!(meta.is_dir() || meta.is_file(), "not a file or directory");
     let is_glob = matches!(query, Query::Glob { .. });
     let mode = parse_mode(is_glob, options.mode)?;
     let (filter, grep) = match query {
@@ -722,7 +686,6 @@ pub(super) fn run(
     let results = Results::from_cursor(resume.as_ref(), mode);
     let display_for_file = display_root.clone();
     let mut search = Search {
-        profile,
         filter,
         exclude,
         grep,
@@ -737,8 +700,6 @@ pub(super) fn run(
         offset,
         limit: options.limit,
         display_root,
-        depth_base: parts.len(),
-        at_fs_root: absolute && parts.is_empty(),
         include_ignored: options.include_ignored,
         results,
         resume,
@@ -746,7 +707,7 @@ pub(super) fn run(
     };
     if meta.is_dir() {
         search.walk_dir(root, "", 0)?;
-    } else if let Some(name) = parts.last()
+    } else if let Some(name) = root.file_name().and_then(OsStr::to_str)
         && search.matches(name, name)
         && !search
             .exclude
@@ -780,11 +741,54 @@ fn ignored_dir(name: &str) -> bool {
     )
 }
 
+fn display_root(path: &str) -> String {
+    if path
+        .strip_prefix('@')
+        .unwrap_or(path)
+        .starts_with("file://")
+    {
+        return path.to_owned();
+    }
+    fn os_str(value: &OsStr) -> String {
+        #[cfg(windows)]
+        {
+            value.to_string_lossy().replace('\\', "/")
+        }
+        #[cfg(not(windows))]
+        {
+            value.to_string_lossy().into_owned()
+        }
+    }
+
+    fn push(out: &mut String, part: &str) {
+        if !out.is_empty() && !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+
+    let mut root = String::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::CurDir => (),
+            Component::ParentDir => push(&mut root, ".."),
+            Component::Normal(name) => push(&mut root, &os_str(name)),
+            Component::RootDir => {
+                if !root.ends_with('/') {
+                    root.push('/');
+                }
+            }
+            Component::Prefix(prefix) => root.push_str(&os_str(prefix.as_os_str())),
+        }
+    }
+    root
+}
+
 fn join_path(root: &str, relative: &str) -> String {
     if root.is_empty() {
         relative.to_owned()
-    } else if root == "/" {
-        format!("/{relative}")
+    } else if root.ends_with('/') {
+        format!("{root}{relative}")
     } else {
         format!("{root}/{relative}")
     }

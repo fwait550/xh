@@ -231,191 +231,128 @@ def check_bash_env(h):
     print('PASS: BASH_ENV reload and clean retain the client variable')
 
 
-def check_sandbox(h):
+def check_account_access(h):
     home = Path(h.env['HOME'])
     h.config['shell_path'] = '/bin/bash'
-    h.config['shell_sandbox'] = False
-    h.save()
     startup_log = home / 'login.log'
-    (home / '.bash_profile').write_text('echo host-startup >> "$HOME/login.log"\nexport HOST_STARTUP=loaded\n')
-    (home / '.bashrc').write_text('export HOST_BASHRC=loaded\n')
+    (home / '.bash_profile').write_text(
+        'echo host-startup >> "$HOME/login.log"\nexport HOST_STARTUP=loaded\n'
+    )
     private = home / 'private'
     private.mkdir()
     outside = private / 'outside-sentinel'
     outside.write_text('HOST-OUTSIDE\n')
-    env_file = home / 'bash-env-sentinel'
-    env_file.write_text('echo host-bash-env >> "$HOME/login.log"\nexport BASH_ENV_MARK=loaded\n')
+    profile_file = h.profile / 'settings.json'
     h.env.update(
         XH_TOKEN='client-sandbox-secret',
         XH_SHELL_API_KEY='api-sandbox-secret',
         SANDBOX_SECRET='host-env-secret',
-        BASH_ENV=str(env_file),
     )
+    probe = ('printf "%s|%s|%s|%s|%s|%s" "$HOME" "${XH_TOKEN-unset}" '
+             '"${XH_SHELL_API_KEY-unset}" "${SANDBOX_SECRET-unset}" "$PWD" '
+             f'"${{HOST_STARTUP-unset}}"; printf "|"; cat {outside}')
+    expected = (f'{home}|client-sandbox-secret|api-sandbox-secret|host-env-secret'
+                f'|{h.root.resolve()}|loaded|HOST-OUTSIDE')
+    expected_clean = (f'{home}|client-sandbox-secret|api-sandbox-secret|host-env-secret'
+                      f'|{h.root.resolve()}|unset|HOST-OUTSIDE')
 
-    # Default off keeps the client HOME, startup files, environment and host
-    # filesystem behavior intact.
-    sid = h.run('new', '--mode', 'full')['session']
-    off_probe = ('printf "%s|%s|%s|%s|%s" "$HOME" "${XH_TOKEN-unset}" "$PWD" '
-                 f'"${{HOST_STARTUP-unset}}" "$(cat {outside} 2>/dev/null)"')
-    out = ask(h, sid, off_probe)
-    expected_off = f'{home}|client-sandbox-secret|{h.root.resolve()}|loaded|HOST-OUTSIDE'
-    assert expected_off in out, out
-    assert 'host-startup' in startup_log.read_text().splitlines()
-
-    h.run('server', 'stop')
-    startup_log.unlink(missing_ok=True)
-    h.config['shell_sandbox'] = True
-    h.save()
-    (h.root / 'work.txt').write_text('original\n')
-    for name in ('.git', '.xh'):
-        protected = h.root / name
-        protected.mkdir()
-        (protected / 'keep').write_text(f'{name}-original\n')
-    (h.root / '.fx').write_text('.fx-original\n')
-
-    if not os.access('/usr/bin/bwrap', os.X_OK):
+    for sandbox in (False, True):
+        if h.run('server', 'status')['running']:
+            h.run('server', 'stop')
+        startup_log.unlink(missing_ok=True)
+        # Legacy shell_sandbox values are accepted and ignored.
+        h.config['shell_sandbox'] = sandbox
+        h.save()
         sid = h.run('new', '--mode', 'full')['session']
-        out = ask(h, sid, 'echo should-not-run')
-        assert '/usr/bin/bwrap' in out, out
-        assert not (h.root / 'should-not-run').exists()
-        print('PASS: unavailable shell sandbox fails explicitly')
-        return
 
-    sid = h.run('new', '--mode', 'full')['session']
-    probe = ('printf "%s|%s|%s|%s|%s|%s|%s|%s|%s" "$HOME" "$PWD" "$PATH" '
-             '"${XH_TOKEN-unset}" "${XH_SHELL_API_KEY-unset}" "${SANDBOX_SECRET-unset}" '
-             '"${HOST_STARTUP-unset}" "${BASH_ENV-unset}" "${BASH_ENV_MARK-unset}"')
-    expected = f'/tmp/home|{h.root.resolve()}|/usr/bin:/bin|unset|unset|unset|unset|unset|unset'
-    for options in ({}, {'reload': True}, {'profile': 'clean'}):
-        out = ask(h, sid, probe, **options)
-        assert expected in out, (options, out)
-    assert not startup_log.exists()
-    environment = ask(h, sid, 'env')
-    for secret in ('client-sandbox-secret', 'api-sandbox-secret', 'host-env-secret', 'HOST-OUTSIDE'):
-        assert secret not in environment, environment
-    out = ask(h, sid, 'test ! -e /etc/profile && test -e /etc/passwd && echo etc-minimal')
-    assert 'etc-minimal' in out, out
+        out = ask(h, sid, probe)
+        assert expected in out, (sandbox, out)
+        assert 'host-startup' in startup_log.read_text().splitlines()
 
-    # Host files outside the workspace bind, including the xh profile, stay
-    # invisible and unchanged.
-    profile_file = h.profile / 'settings.json'
-    guard = (f'if cat {outside} >/dev/null 2>&1; then echo LEAKED; else echo HIDDEN; fi; '
-             f'if printf x >> {outside} 2>/dev/null; then echo WROTE; else echo BLOCKED; fi; '
-             f'if cat {profile_file} >/dev/null 2>&1; then echo PROFILE-LEAKED; else echo PROFILE-HIDDEN; fi; '
-             f'if printf x >> {profile_file} 2>/dev/null; then echo PROFILE-WROTE; else echo PROFILE-BLOCKED; fi')
-    out = ask(h, sid, guard)
-    assert ('HIDDEN' in out and 'BLOCKED' in out and 'LEAKED' not in out and 'WROTE' not in out
-            and 'PROFILE-HIDDEN' in out and 'PROFILE-BLOCKED' in out
-            and 'PROFILE-LEAKED' not in out and 'PROFILE-WROTE' not in out), out
-    assert outside.read_text() == 'HOST-OUTSIDE\n'
-    assert '"provider"' in profile_file.read_text()
+        # Files outside the temporary project, including the xh profile
+        # directory, are readable and writable by the account running xh.
+        existing = private / f'existing-{int(sandbox)}'
+        created = private / f'created-{int(sandbox)}'
+        profile_created = h.profile / f'created-{int(sandbox)}'
+        existing.write_text('before\n')
+        out = ask(
+            h, sid,
+            f'printf "after\\n" > {existing}; printf "created\\n" > {created}; '
+            f'printf "profile\\n" > {profile_created}; '
+            f'cat {outside}; cat {existing}; cat {created}; cat {profile_created}; '
+            f'cat {profile_file}',
+        )
+        for value in ('HOST-OUTSIDE', 'after', 'created', 'profile', '"provider"'):
+            assert value in out, (sandbox, value, out)
+        assert existing.read_text() == 'after\n'
+        assert created.read_text() == 'created\n'
+        assert profile_created.read_text() == 'profile\n'
+        assert '"provider"' in profile_file.read_text()
 
-    # The workspace stays writable while existing .git/.xh/.fx stay read-only.
-    out = ask(h, sid, 'pwd; printf "updated\\n" > work.txt; printf "new\\n" > created.txt; cat work.txt')
-    assert str(h.root.resolve()) in out and 'updated' in out, out
-    assert (h.root / 'work.txt').read_text() == 'updated\n'
-    assert (h.root / 'created.txt').read_text() == 'new\n'
-    out = ask(h, sid, 'for f in .git/keep .xh/keep .fx; do '
-                      'if printf x >> "$f" 2>/dev/null; then echo WRITABLE; else echo READONLY; fi; done; '
-                      'for d in .git .xh; do '
-                      'if printf x > "$d/new" 2>/dev/null; then echo CREATED; else echo BLOCKED; fi; done')
-    assert out.count('READONLY') == 3 and out.count('BLOCKED') == 2, out
-    assert (h.root / '.git' / 'keep').read_text() == '.git-original\n'
-    assert (h.root / '.xh' / 'keep').read_text() == '.xh-original\n'
-    assert (h.root / '.fx').read_text() == '.fx-original\n'
-    assert not (h.root / '.git' / 'new').exists() and not (h.root / '.xh' / 'new').exists()
+        before = startup_log.read_text()
+        clean_created = private / f'clean-{int(sandbox)}'
+        clean = ask(
+            h, sid,
+            f'printf "clean" > {clean_created}; printf "%s|%s|%s|%s|%s|%s" "$HOME" '
+            '"${XH_TOKEN-unset}" "${XH_SHELL_API_KEY-unset}" "${SANDBOX_SECRET-unset}" '
+            f'"$PWD" "${{HOST_STARTUP-unset}}"; printf "|"; cat {outside}',
+            profile='clean',
+        )
+        assert expected_clean in clean, (sandbox, clean)
+        assert clean_created.read_text() == 'clean'
+        assert startup_log.read_text() == before
 
-    # Main and worker agents use the same sandbox without host startup files.
-    probe_agent = 'printf "%s|%s|%s|%s" "$HOME" "${XH_TOKEN-unset}" "$PWD" "${HOST_STARTUP-unset}"'
-    expected_agent = f'/tmp/home|unset|{h.root.resolve()}|unset'
-    parent, child = [], []
+        reloaded = ask(h, sid, probe, reload=True)
+        assert expected in reloaded, (sandbox, reloaded)
 
-    def respond(body):
-        if not can_delegate(body):
-            child.append(body)
-            return [('shell', {'command': probe_agent})] if len(child) == 1 else 'child-report'
-        parent.append(body)
-        if len(parent) in (1, 4):
-            return [('shell', {'command': probe_agent})]
-        if len(parent) == 2:
-            return [delegate(action='message', name='worker', message='inspect sandbox shell')]
-        if len(parent) == 3:
-            return [delegate(action='wait', name='worker')]
-        return 'agent-done'
+        out = ask(h, sid, 'sleep 30 & printf done', timeout_ms=2000)
+        assert 'done' in out, (sandbox, out)
+        timed = ask(h, sid, 'sleep 30', timeout_ms=50)
+        assert 'timed out' in timed, (sandbox, timed)
 
-    h.script = respond
-    reply = h.run('ask', '--mode', 'full', 'sandbox agents')
-    assert reply['turn']['output'] == 'agent-done'
-    assert sum(expected_agent in text for text in results(parent[-1])) == 2
-    assert expected_agent in results(child[-1])[-1]
-    assert not startup_log.exists()
+        # Parent and child agents both use the account shell without isolation.
+        parent_file = private / f'parent-{int(sandbox)}'
+        child_file = private / f'child-{int(sandbox)}'
+        parent, child = [], []
 
-    # Isolated PID and network namespaces.
-    host_pid1 = Path('/proc/1/comm').read_text().strip()
-    host_interfaces = {
-        line.split(':', 1)[0].strip()
-        for line in Path('/proc/net/dev').read_text().splitlines()[2:]
-        if ':' in line
-    }
-    out = ask(h, sid, 'printf "PID1:%s\\n" "$(cat /proc/1/comm)"; cat /proc/net/dev')
-    assert f'PID1:{host_pid1}' not in out and 'PID1:bwrap' in out, out
-    assert 'lo:' in out
-    for interface in host_interfaces - {'lo'}:
-        assert f'{interface}:' not in out, (interface, out)
+        def agent_probe(tag, written):
+            return ('printf "%s|%s|%s|%s|%s|%s" "$HOME" "${XH_TOKEN-unset}" "$PWD" '
+                    f'"${{HOST_STARTUP-unset}}" "$(cat {outside})" '
+                    f'"$(printf {tag} > {written}; cat {written})"')
 
-    # bwrap stays inside the owned process group for timeout cleanup.
-    out = ask(h, sid, 'sleep 30 & printf done', timeout_ms=2000)
-    assert 'done' in out
-    timed = ask(h, sid, 'sleep 30', timeout_ms=50)
-    assert 'timed out' in timed
+        def respond(body):
+            if not can_delegate(body):
+                child.append(body)
+                if len(child) == 1:
+                    return [('shell', {'command': agent_probe('child', child_file)})]
+                return 'child-report'
+            parent.append(body)
+            if len(parent) in (1, 4):
+                return [('shell', {'command': agent_probe('parent', parent_file)})]
+            if len(parent) == 2:
+                return [delegate(action='message', name='worker', message='check outside access')]
+            if len(parent) == 3:
+                return [delegate(action='wait', name='worker')]
+            return 'agent-done'
 
-    # Configured shells must come from read-only system paths.
-    h.run('server', 'stop')
-    unsafe_shell = h.root / 'bash'
-    unsafe_log = home / 'unsafe-shell.log'
-    unsafe_shell.write_text(f'#!/bin/sh\necho unsafe >> {unsafe_log}\nexec /bin/bash "$@"\n')
-    unsafe_shell.chmod(0o755)
-    h.config['shell_path'] = str(unsafe_shell)
-    h.save()
-    bad = h.run('new', '--mode', 'full')['session']
-    out = ask(h, bad, 'echo should-not-run')
-    assert 'read-only system paths' in out or 'unsafe shell path' in out, out
-    assert not unsafe_log.exists() and not (h.root / 'should-not-run').exists()
+        h.script = respond
+        reply = h.run('ask', '--mode', 'full', 'account access agents')
+        assert reply['turn']['output'] == 'agent-done'
+        expected_parent = (f'{home}|client-sandbox-secret|{h.root.resolve()}'
+                           f'|loaded|HOST-OUTSIDE|parent')
+        expected_child = (f'{home}|client-sandbox-secret|{h.root.resolve()}'
+                          f'|loaded|HOST-OUTSIDE|child')
+        assert sum(expected_parent in text for text in results(parent[-1])) == 2
+        assert expected_child in results(child[-1])[-1]
+        assert parent_file.read_text() == 'parent'
+        assert child_file.read_text() == 'child'
 
-    # The client HOME itself cannot become the writable workspace.
-    h.run('server', 'stop')
-    h.config['shell_path'] = '/bin/bash'
-    h.save()
-    bad = h.run('new', '--mode', 'full', cwd=home)['session']
-    out = ask(h, bad, 'echo should-not-run', cwd=home)
-    assert 'refuses to expose the client HOME directory' in out, out
-    assert not (home / 'should-not-run').exists()
-
-    # A workspace containing the xh profile is refused too.
-    with tempfile.TemporaryDirectory(prefix='xh-client-home-') as client_home:
-        h.env['HOME'] = client_home
-        bad = h.run('new', '--mode', 'full', cwd=home)['session']
-        out = ask(h, bad, 'echo should-not-run', cwd=home)
-        assert 'overlapping the xh profile directory' in out, out
-        assert not (home / 'should-not-run').exists()
-    h.env['HOME'] = str(home)
-
-    # Symlinked protected paths are refused rather than resolved on the host.
-    target = home / 'outside-target'
-    target.mkdir()
-    symlink_root = home / 'symlink-project'
-    symlink_root.mkdir()
-    (symlink_root / '.git').symlink_to(target)
-    bad = h.run('new', '--mode', 'full', cwd=symlink_root)['session']
-    out = ask(h, bad, 'echo should-not-run', cwd=symlink_root)
-    assert 'refuses symlinked workspace .git' in out, out
-    assert not (symlink_root / 'should-not-run').exists()
-    print('PASS: bwrap sandbox isolation, protected workspace paths and explicit failures')
+    print('PASS: ordinary account and subagents access outside files with shell_sandbox ignored')
 
 
 if __name__ == '__main__':
     for check in (check_default, check_environment, check_agents, check_foreground,
-                  check_bash_env, check_workspace_cache, check_sandbox):
+                  check_bash_env, check_workspace_cache, check_account_access):
         with tempfile.TemporaryDirectory(prefix='xh-shell-') as tmp, Harness(tmp) as harness:
             check(harness)
     for name in ('bash', 'zsh'):

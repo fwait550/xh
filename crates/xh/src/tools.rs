@@ -15,15 +15,12 @@ pub(crate) use crate::provider::message::Tool;
 use crate::protocol::{ToolMode, Workspace};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
 pub(crate) struct Toolbox {
     pub definitions: Vec<Tool>,
     workspace: Option<Workspace>,
     shell: Option<Arc<shell::Shell>>,
-    profile_id: Option<(u64, u64)>,
     pub catalog: Arc<Catalog>,
     servers: Arc<mcp::Servers>,
     mcp: mcp::Pool,
@@ -48,23 +45,12 @@ impl Toolbox {
     ) -> Result<Self> {
         let mut servers = mcp::Servers::new();
         let mut catalog = Catalog::default();
-        let mut profile_id = None;
         if let Some(ws) = &workspace {
             ws.verify()?;
             let profile_dir = profile.to_owned();
             let scope = ws.clone();
-            (catalog, profile_id) = tokio::task::spawn_blocking(move || {
-                #[cfg(unix)]
-                let id = {
-                    let meta = profile_dir.metadata()?;
-                    (meta.dev(), meta.ino())
-                };
-                #[cfg(windows)]
-                let id = crate::winfs::id(&crate::winfs::open_dir(&profile_dir)?)?;
-                let catalog = Catalog::load(&scope, &profile_dir)?;
-                Ok::<_, anyhow::Error>((catalog, Some(id)))
-            })
-            .await??;
+            catalog =
+                tokio::task::spawn_blocking(move || Catalog::load(&scope, &profile_dir)).await??;
             if supports_tools && ws.mode == ToolMode::Full {
                 servers = crate::provider::mcp_servers(profile)?;
             }
@@ -74,7 +60,6 @@ impl Toolbox {
             delegate: supports_tools && workspace.is_some(),
             workspace,
             shell,
-            profile_id,
             catalog: Arc::new(catalog),
             servers: Arc::new(servers),
             mcp: mcp::Pool::default(),
@@ -113,7 +98,7 @@ impl Toolbox {
             definitions.push(subagent::worker());
         }
         if ws.mode == ToolMode::Full {
-            definitions.push(shell::definition(self.shell.as_deref()));
+            definitions.push(shell::definition());
         }
         definitions
             .retain(|definition| access.tool(&definition.name) && ceiling.tool(&definition.name));
@@ -211,7 +196,6 @@ impl Toolbox {
         Ok(Self {
             workspace: Some(scope),
             shell: self.shell.clone(),
-            profile_id: self.profile_id,
             delegate: false,
             catalog: self.catalog.clone(),
             servers: self.servers.clone(),
@@ -295,8 +279,7 @@ impl Toolbox {
         }
         let ws = ws.clone();
         let name = name.to_string();
-        let profile = self.profile_id;
-        tokio::task::spawn_blocking(move || files::execute(&ws, profile, &name, args))
+        tokio::task::spawn_blocking(move || files::execute(&ws, &name, args))
             .await
             .context("file worker failed")?
     }

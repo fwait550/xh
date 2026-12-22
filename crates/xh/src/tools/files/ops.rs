@@ -1,23 +1,16 @@
-//! Bounded file metadata and conservative file move/delete operations.
+//! File metadata and single-file move/delete operations.
 //!
-//! Paths are resolved relative to open directory descriptors without following
-//! links. Mutations only touch existing single-link regular files and never
-//! overwrite a destination or delete recursively.
+//! `stat` follows symbolic links. Moves and deletes act on the named entry
+//! itself, including symbolic links (also dangling ones), never recurse into
+//! directories, and moves never overwrite an existing destination.
 use super::{MAX_FILE, Output, edit, image_mime};
-use crate::protocol::Workspace;
-use anyhow::Result;
+use crate::protocol::{ToolMode, Workspace};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    fs::{File, Metadata},
+    fs::{self, File, Metadata},
     io::Read,
-};
-#[cfg(unix)]
-use {
-    super::{EditLock, check_profile, open, open_parent},
-    crate::protocol::ToolMode,
-    anyhow::{Context, bail, ensure},
-    rustix::fs::{self, AtFlags, FileType, RenameFlags},
-    std::os::unix::fs::MetadataExt,
+    path::Path,
 };
 
 const STAT_HEAD: u64 = 12;
@@ -96,9 +89,10 @@ fn inspect_file(file: &File, meta: &Metadata, value: &mut Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn stat(ws: &Workspace, profile: Option<(u64, u64)>, path: &str) -> Result<Output> {
-    let file = super::open_source(ws, profile, path)?;
-    let meta = file.metadata()?;
+pub(super) fn stat(ws: &Workspace, path: &str) -> Result<Output> {
+    let resolved = super::resolve(ws, path)?;
+    // Follow links so metadata describes the target, as readers observe it.
+    let meta = fs::metadata(&resolved)?;
     let kind = if meta.is_dir() { "directory" } else { "file" };
     let mut value = json!({
         "path": path,
@@ -108,6 +102,7 @@ pub(super) fn stat(ws: &Workspace, profile: Option<(u64, u64)>, path: &str) -> R
     });
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
         value["mode"] = json!(format!("{:04o}", meta.mode() & 0o7777));
     }
     #[cfg(windows)]
@@ -115,12 +110,12 @@ pub(super) fn stat(ws: &Workspace, profile: Option<(u64, u64)>, path: &str) -> R
         value["readonly"] = json!(meta.permissions().readonly());
     }
     if meta.is_file() {
+        let file = File::open(&resolved)?;
         inspect_file(&file, &meta, &mut value)?;
     }
     Ok(Output::Text(serde_json::to_string(&value)?))
 }
 
-#[cfg(unix)]
 fn require_edit(ws: &Workspace) -> Result<()> {
     ensure!(
         matches!(ws.mode, ToolMode::Edit | ToolMode::Full),
@@ -129,136 +124,140 @@ fn require_edit(ws: &Workspace) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn open_existing_file(
-    dir: &File,
-    name: &str,
-    profile: Option<(u64, u64)>,
-    action: &str,
-) -> Result<File> {
-    let info = match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(info) => info,
-        Err(rustix::io::Errno::NOENT) => {
-            bail!("{action} requires an existing regular file")
-        }
-        Err(e) => return Err(e.into()),
-    };
-    ensure!(
-        FileType::from_raw_mode(info.st_mode) == FileType::RegularFile,
-        "{action} requires an existing regular file, no directories or links"
-    );
-    ensure!(info.st_nlink == 1, "linked or special file");
-    let file = open(dir, name, false)?;
-    check_profile(&file, profile)?;
-    Ok(file)
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "redox"
+))]
+fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    // Atomic no-replace rename: fails with EEXIST instead of replacing any
+    // destination entry, including dangling symbolic links.
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        source,
+        rustix::fs::CWD,
+        destination,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(std::io::Error::from)
 }
 
-#[cfg(unix)]
-fn ensure_no_destination(dir: &File, name: &str) -> Result<()> {
-    match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Err(rustix::io::Errno::NOENT) => Ok(()),
-        Ok(_) => bail!("destination already exists"),
-        Err(e) => Err(e.into()),
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "redox"
+    ))
+))]
+fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    // linkat without AT_SYMLINK_FOLLOW links the entry itself and fails
+    // atomically if the destination already exists.
+    fs::hard_link(source, destination)?;
+    if let Err(error) = fs::remove_file(source) {
+        let _ = fs::remove_file(destination);
+        return Err(error);
     }
-}
-
-// Re-open the path immediately before committing and require the same inode
-// with unchanged metadata. The caller holds the original file's EditLock.
-#[cfg(unix)]
-fn verify_unchanged(
-    dir: &File,
-    name: &str,
-    profile: Option<(u64, u64)>,
-    before: &Metadata,
-    action: &str,
-) -> Result<()> {
-    let current = open_existing_file(dir, name, profile, action)?;
-    let meta = current.metadata()?;
-    ensure!(
-        meta.dev() == before.dev()
-            && meta.ino() == before.ino()
-            && meta.len() == before.len()
-            && meta.ctime() == before.ctime()
-            && meta.ctime_nsec() == before.ctime_nsec()
-            && meta.mtime() == before.mtime()
-            && meta.mtime_nsec() == before.mtime_nsec(),
-        "file changed during {action}"
-    );
     Ok(())
 }
 
-#[cfg(unix)]
-pub(super) fn move_file(
-    ws: &Workspace,
-    profile: Option<(u64, u64)>,
-    path: &str,
-    destination: &str,
-) -> Result<Output> {
-    require_edit(ws)?;
-    let (source_dir, source_leaf) = open_parent(ws, profile, path, false)?;
-    let source_leaf = source_leaf.context("move requires an existing file path")?;
-    let source = open_existing_file(&source_dir, source_leaf, profile, "move")?;
-    let lock = EditLock::acquire(&source)?;
-    let before = source.metadata()?;
-    ensure!(
-        before.is_file() && before.nlink() == 1,
-        "linked or special file"
-    );
-
-    let (dest_dir, dest_leaf) = open_parent(ws, profile, destination, false)?;
-    let dest_leaf = dest_leaf.context("move requires a destination file path")?;
-    ensure_no_destination(&dest_dir, dest_leaf)?;
-    let dest_dev = dest_dir.metadata()?.dev();
-    ensure!(
-        before.dev() == dest_dev,
-        "move requires source and destination on the same filesystem"
-    );
-
-    verify_unchanged(&source_dir, source_leaf, profile, &before, "move")?;
-    ensure_no_destination(&dest_dir, dest_leaf)?;
-    match fs::renameat_with(
-        &source_dir,
-        source_leaf,
-        &dest_dir,
-        dest_leaf,
-        RenameFlags::NOREPLACE,
-    ) {
-        Ok(()) => (),
-        Err(rustix::io::Errno::XDEV) => {
-            bail!("move requires source and destination on the same filesystem")
+#[cfg(windows)]
+fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::FileTypeExt;
+    let meta = fs::symlink_metadata(source)?;
+    if meta.file_type().is_symlink() {
+        // Recreate the link at the destination first; symlink creation refuses
+        // to replace an existing entry, including a dangling link.
+        let target = fs::read_link(source)?;
+        let created = if meta.file_type().is_symlink_dir() {
+            std::os::windows::fs::symlink_dir(&target, destination)
+        } else {
+            std::os::windows::fs::symlink_file(&target, destination)
+        };
+        created?;
+        if let Err(error) = remove_entry(source) {
+            let _ = remove_entry(destination);
+            return Err(error);
         }
-        Err(rustix::io::Errno::EXIST) => bail!("destination already exists"),
-        Err(e) => return Err(e.into()),
+        Ok(())
+    } else {
+        // A hard link is atomically refused if the destination name exists.
+        fs::hard_link(source, destination)?;
+        if let Err(error) = fs::remove_file(source) {
+            let _ = fs::remove_file(destination);
+            return Err(error);
+        }
+        Ok(())
     }
-    drop(lock);
+}
+
+fn crosses_devices(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::CrossesDevices
+        || (cfg!(windows) && error.raw_os_error() == Some(17))
+}
+
+pub(super) fn move_file(ws: &Workspace, path: &str, destination: &str) -> Result<Output> {
+    require_edit(ws)?;
+    let source = super::resolve(ws, path)?;
+    let destination_path = super::resolve(ws, destination)?;
+    // Inspect the named entry without following links: moving a symlink moves
+    // the link itself, and a dangling link is still an existing entry.
+    let meta = fs::symlink_metadata(&source)
+        .with_context(|| format!("move requires an existing file: {path}"))?;
+    ensure!(!meta.is_dir(), "move does not support directories");
+    if let Err(error) = rename_noreplace(&source, &destination_path) {
+        if crosses_devices(&error) {
+            bail!("move requires source and destination on the same filesystem");
+        }
+        if error.kind() == std::io::ErrorKind::AlreadyExists
+            || fs::symlink_metadata(&destination_path).is_ok()
+        {
+            bail!("destination already exists");
+        }
+        return Err(error.into());
+    }
     Ok(Output::Text(format!("Moved {path} to {destination}")))
 }
 
 #[cfg(unix)]
-pub(super) fn delete(ws: &Workspace, profile: Option<(u64, u64)>, path: &str) -> Result<Output> {
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path)
+}
+
+#[cfg(windows)]
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::FileTypeExt;
+    if fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+pub(super) fn delete(ws: &Workspace, path: &str) -> Result<Output> {
     require_edit(ws)?;
-    let (dir, leaf) = open_parent(ws, profile, path, false)?;
-    let leaf = leaf.context("delete requires an existing file path")?;
-    let file = open_existing_file(&dir, leaf, profile, "delete")?;
-    let lock = EditLock::acquire(&file)?;
-    let before = file.metadata()?;
-    ensure!(
-        before.is_file() && before.nlink() == 1,
-        "linked or special file"
-    );
-    verify_unchanged(&dir, leaf, profile, &before, "delete")?;
-    fs::unlinkat(&dir, leaf, AtFlags::empty())?;
-    drop(lock);
+    let resolved = super::resolve(ws, path)?;
+    let meta = fs::symlink_metadata(&resolved)
+        .with_context(|| format!("delete requires an existing file: {path}"))?;
+    ensure!(!meta.is_dir(), "delete does not support directories");
+    remove_entry(&resolved)?;
     Ok(Output::Text(format!("Deleted {path}")))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs::File,
-        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
-    };
+    use std::path::PathBuf;
 
     fn setup(mode: ToolMode) -> Result<(tempfile::TempDir, Workspace)> {
         let tmp = tempfile::tempdir()?;
@@ -276,10 +275,51 @@ mod tests {
     }
 
     fn stat_json(ws: &Workspace, path: &str) -> Result<Value> {
-        let Output::Text(text) = stat(ws, None, path)? else {
+        let Output::Text(text) = stat(ws, path)? else {
             panic!("expected JSON text");
         };
         Ok(serde_json::from_str(&text)?)
+    }
+
+    fn try_symlink_file(target: &Path, link: &Path) -> Result<bool> {
+        let result = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link)
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(target, link)
+            }
+        };
+        match result {
+            Ok(()) => Ok(true),
+            Err(_) if cfg!(windows) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn try_symlink_dir(target: &Path, link: &Path) -> Result<bool> {
+        let result = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link)
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(target, link)
+            }
+        };
+        match result {
+            Ok(()) => Ok(true),
+            Err(_) if cfg!(windows) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn hard_link(source: &Path, link: &Path) -> Result<()> {
+        std::fs::hard_link(source, link)?;
+        Ok(())
     }
 
     #[test]
@@ -287,12 +327,19 @@ mod tests {
         let (_tmp, ws) = setup(ToolMode::Read)?;
         let lf = ws.root.join("lf.txt");
         std::fs::write(&lf, "one\ntwo\n")?;
-        std::fs::set_permissions(&lf, std::fs::Permissions::from_mode(0o640))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&lf, std::fs::Permissions::from_mode(0o640))?;
+        }
         let value = stat_json(&ws, "lf.txt")?;
         assert_eq!(value["path"].as_str(), Some("lf.txt"));
         assert_eq!(value["kind"].as_str(), Some("file"));
         assert_eq!(value["bytes"].as_u64(), Some(8));
+        #[cfg(unix)]
         assert_eq!(value["mode"].as_str(), Some("0640"));
+        #[cfg(windows)]
+        assert_eq!(value["readonly"].as_bool(), Some(false));
         assert!(value["modified_ms"].as_i64().is_some_and(|ms| ms > 0));
         assert_eq!(value["lines"].as_u64(), Some(2));
         assert_eq!(value["line_endings"].as_str(), Some("lf"));
@@ -349,179 +396,248 @@ mod tests {
 
         let docs = ws.root.join("docs");
         std::fs::create_dir(&docs)?;
-        std::fs::set_permissions(&docs, std::fs::Permissions::from_mode(0o750))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&docs, std::fs::Permissions::from_mode(0o750))?;
+        }
         let value = stat_json(&ws, "docs")?;
         assert_eq!(value["kind"].as_str(), Some("directory"));
+        #[cfg(unix)]
         assert_eq!(value["mode"].as_str(), Some("0750"));
         assert!(value.get("lines").is_none());
         Ok(())
     }
 
     #[test]
-    fn stat_rejects_links_special_and_protected_paths() -> Result<()> {
+    fn stat_follows_links_and_allows_hardlinks_protected_names_and_outside_paths() -> Result<()> {
         let (tmp, ws) = setup(ToolMode::Read)?;
         let outside = tmp.path().join("outside");
-        std::fs::write(&outside, "secret")?;
-        symlink(&outside, ws.root.join("link"))?;
-        assert!(stat(&ws, None, "link").is_err());
+        std::fs::write(&outside, "outside data")?;
+        let link = ws.root.join("link");
+        if try_symlink_file(&outside, &link)? {
+            let value = stat_json(&ws, "link")?;
+            assert_eq!(value["kind"].as_str(), Some("file"));
+            assert_eq!(value["bytes"].as_u64(), Some(12));
+            assert!(value.get("lines").is_some());
 
-        std::fs::write(ws.root.join("real"), "data")?;
-        std::fs::hard_link(ws.root.join("real"), ws.root.join("hard"))?;
-        assert!(stat(&ws, None, "hard").is_err());
+            let dir_link = ws.root.join("dir-link");
+            assert!(try_symlink_dir(tmp.path(), &dir_link)?);
+            let value = stat_json(&ws, "dir-link")?;
+            assert_eq!(value["kind"].as_str(), Some("directory"));
+
+            // A dangling link has no target to report.
+            let dangling = ws.root.join("dangling");
+            assert!(try_symlink_file(Path::new("missing-target"), &dangling)?);
+            assert!(stat(&ws, "dangling").is_err());
+        }
+
+        let real = ws.root.join("real");
+        std::fs::write(&real, "linked")?;
+        let hard = ws.root.join("hard");
+        hard_link(&real, &hard)?;
+        let value = stat_json(&ws, "hard")?;
+        assert_eq!(value["bytes"].as_u64(), Some(6));
 
         std::fs::create_dir(ws.root.join(".git"))?;
         std::fs::write(ws.root.join(".git/config"), "x")?;
-        assert!(stat(&ws, None, ".git/config").is_err());
-        assert!(stat(&ws, None, "missing").is_err());
-
-        std::fs::create_dir(ws.root.join("profile"))?;
-        std::fs::write(ws.root.join("profile/private"), "x")?;
-        let id = std::fs::metadata(ws.root.join("profile"))?;
-        assert!(stat(&ws, Some((id.dev(), id.ino())), "profile/private").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn move_renames_existing_files_without_overwriting() -> Result<()> {
-        let (_tmp, ws) = setup(ToolMode::Full)?;
-        std::fs::create_dir(ws.root.join("src"))?;
-        std::fs::create_dir(ws.root.join("dst"))?;
-        std::fs::write(ws.root.join("src/a.txt"), "data")?;
-        let inode = std::fs::metadata(ws.root.join("src/a.txt"))?.ino();
-        let output = move_file(&ws, None, "src/a.txt", "dst/b.txt")?;
-        assert!(text(output).contains("Moved"));
-        assert!(!ws.root.join("src/a.txt").exists());
-        assert_eq!(std::fs::read_to_string(ws.root.join("dst/b.txt"))?, "data");
-        assert_eq!(std::fs::metadata(ws.root.join("dst/b.txt"))?.ino(), inode);
-
-        std::fs::write(ws.root.join("src/c.txt"), "new")?;
-        std::fs::write(ws.root.join("dst/c.txt"), "keep")?;
-        assert!(move_file(&ws, None, "src/c.txt", "dst/c.txt").is_err());
-        assert_eq!(std::fs::read_to_string(ws.root.join("dst/c.txt"))?, "keep");
-        assert_eq!(std::fs::read_to_string(ws.root.join("src/c.txt"))?, "new");
-
-        assert!(move_file(&ws, None, "src/c.txt", "missing/c.txt").is_err());
-        assert!(move_file(&ws, None, "src/c.txt", ".").is_err());
-        assert!(move_file(&ws, None, "src/c.txt", ".env").is_err());
-        assert!(move_file(&ws, None, "src/c.txt", "dst").is_err());
-        assert!(ws.root.join("src/c.txt").exists());
-        assert!(ws.root.join("dst").is_dir());
-
-        let outside = ws.root.join("outside");
-        std::fs::write(&outside, "keep")?;
-        symlink(&outside, ws.root.join("src/link"))?;
-        assert!(move_file(&ws, None, "src/link", "dst/link-out").is_err());
-        assert!(outside.exists());
-        assert!(!ws.root.join("dst/link-out").exists());
-
-        symlink("nowhere", ws.root.join("dst/dangling"))?;
-        assert!(move_file(&ws, None, "src/c.txt", "dst/dangling").is_err());
-        assert!(ws.root.join("src/c.txt").exists());
-
-        std::fs::write(ws.root.join("src/hard"), "x")?;
-        std::fs::hard_link(ws.root.join("src/hard"), ws.root.join("src/hard2"))?;
-        assert!(move_file(&ws, None, "src/hard", "dst/hard").is_err());
-        assert!(ws.root.join("src/hard").exists());
-
-        std::fs::create_dir(ws.root.join("src/dir"))?;
-        assert!(move_file(&ws, None, "src/dir", "dst/dir").is_err());
-        assert!(ws.root.join("src/dir").is_dir());
-
-        std::fs::write(ws.root.join("src/locked"), "x")?;
-        let held = File::open(ws.root.join("src/locked"))?;
-        held.try_lock()?;
-        assert!(move_file(&ws, None, "src/locked", "dst/locked").is_err());
-        drop(held);
-        assert!(ws.root.join("src/locked").exists());
-
-        std::fs::create_dir(ws.root.join("profile"))?;
-        let id = std::fs::metadata(ws.root.join("profile"))?;
-        std::fs::write(ws.root.join("src/protected"), "x")?;
-        assert!(
-            move_file(
-                &ws,
-                Some((id.dev(), id.ino())),
-                "src/protected",
-                "profile/protected"
-            )
-            .is_err()
+        std::fs::write(ws.root.join(".env"), "SECRET=1")?;
+        assert_eq!(
+            stat_json(&ws, ".git/config")?["kind"].as_str(),
+            Some("file")
         );
-        assert!(ws.root.join("src/protected").exists());
-
-        let (_tmp_read, read_ws) = setup(ToolMode::Read)?;
-        std::fs::write(read_ws.root.join("a"), "x")?;
-        assert!(move_file(&read_ws, None, "a", "b").is_err());
-        assert!(read_ws.root.join("a").exists());
+        assert_eq!(stat_json(&ws, ".env")?["bytes"].as_u64(), Some(8));
+        assert!(stat(&ws, "missing").is_err());
         Ok(())
     }
 
     #[test]
-    fn delete_removes_only_existing_single_link_regular_files() -> Result<()> {
-        let (_tmp, ws) = setup(ToolMode::Full)?;
-        std::fs::write(ws.root.join("one"), "data")?;
-        let output = delete(&ws, None, "one")?;
-        assert!(text(output).contains("Deleted"));
-        assert!(!ws.root.join("one").exists());
-        assert!(delete(&ws, None, "one").is_err());
+    fn move_renames_files_without_overwriting() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Edit)?;
+        let source = ws.root.join("source.txt");
+        std::fs::write(&source, "moving\n")?;
+        let destination = ws.root.join("destination.txt");
+        std::fs::write(&destination, "existing\n")?;
+
+        assert_eq!(
+            text(move_file(&ws, "source.txt", "moved.txt")?),
+            "Moved source.txt to moved.txt"
+        );
+        assert!(!source.exists());
+        assert_eq!(
+            std::fs::read_to_string(ws.root.join("moved.txt"))?,
+            "moving\n"
+        );
+
+        let error = move_file(&ws, "moved.txt", "destination.txt")
+            .expect_err("must not overwrite destination")
+            .to_string();
+        assert!(error.contains("destination already exists"), "{error}");
+        assert_eq!(std::fs::read_to_string(&destination)?, "existing\n");
+        assert_eq!(
+            std::fs::read_to_string(ws.root.join("moved.txt"))?,
+            "moving\n"
+        );
+
+        let moved = move_file(&ws, "moved.txt", "nested/moved.txt");
+        assert!(moved.is_err());
+        assert!(ws.root.join("moved.txt").exists());
+        assert!(move_file(&ws, "missing", "other.txt").is_err());
 
         std::fs::create_dir(ws.root.join("dir"))?;
-        std::fs::write(ws.root.join("dir/child"), "keep")?;
-        assert!(delete(&ws, None, "dir").is_err());
-        assert!(ws.root.join("dir/child").exists());
-        assert!(delete(&ws, None, ".").is_err());
-        assert!(ws.root.join("dir/child").exists());
+        std::fs::write(ws.root.join("dir/inside"), "inside")?;
+        assert!(move_file(&ws, "dir", "renamed-dir").is_err());
+        assert_eq!(
+            std::fs::read_to_string(ws.root.join("dir/inside"))?,
+            "inside"
+        );
 
-        let outside = ws.root.join("outside");
-        std::fs::write(&outside, "keep")?;
-        symlink(&outside, ws.root.join("link"))?;
-        assert!(delete(&ws, None, "link").is_err());
-        assert!(outside.exists());
-        assert!(ws.root.join("link").symlink_metadata().is_ok());
+        // Moving a hard link touches only that name; the other name and data remain.
+        hard_link(&destination, &ws.root.join("hard"))?;
+        text(move_file(&ws, "hard", "hard-moved")?);
+        assert!(!ws.root.join("hard").exists());
+        assert_eq!(
+            std::fs::read_to_string(ws.root.join("hard-moved"))?,
+            "existing\n"
+        );
+        assert_eq!(std::fs::read_to_string(&destination)?, "existing\n");
 
-        std::fs::write(ws.root.join("hard"), "keep")?;
-        std::fs::hard_link(ws.root.join("hard"), ws.root.join("hard2"))?;
-        assert!(delete(&ws, None, "hard").is_err());
-        assert!(ws.root.join("hard").exists());
-        assert!(ws.root.join("hard2").exists());
-
-        std::fs::write(ws.root.join(".env"), "x")?;
-        assert!(delete(&ws, None, ".env").is_err());
-        assert!(ws.root.join(".env").exists());
-
-        std::fs::write(ws.root.join("locked"), "x")?;
-        let held = File::open(ws.root.join("locked"))?;
-        held.try_lock()?;
-        assert!(delete(&ws, None, "locked").is_err());
-        drop(held);
-        assert!(ws.root.join("locked").exists());
-
-        let (_tmp_read, read_ws) = setup(ToolMode::Read)?;
-        std::fs::write(read_ws.root.join("f"), "x")?;
-        assert!(delete(&read_ws, None, "f").is_err());
-        assert!(read_ws.root.join("f").exists());
+        // Protected names have no special treatment.
+        std::fs::create_dir(ws.root.join(".git"))?;
+        std::fs::write(ws.root.join(".git/config"), "config\n")?;
+        std::fs::write(ws.root.join(".env"), "secret\n")?;
+        text(move_file(&ws, ".env", "renamed.env")?);
+        text(move_file(&ws, ".git/config", "config")?);
+        assert_eq!(
+            std::fs::read_to_string(ws.root.join("renamed.env"))?,
+            "secret\n"
+        );
+        assert_eq!(std::fs::read_to_string(ws.root.join("config"))?, "config\n");
         Ok(())
     }
 
     #[test]
-    fn commit_verification_detects_modified_or_replaced_files() -> Result<()> {
+    fn move_and_delete_act_on_symlinks_and_dangling_links() -> Result<()> {
         let (_tmp, ws) = setup(ToolMode::Full)?;
-        std::fs::write(ws.root.join("f"), "one")?;
-        let (dir, leaf) = open_parent(&ws, None, "f", false)?;
-        let leaf = leaf.unwrap();
-        let file = open(&dir, leaf, false)?;
-        let before = file.metadata()?;
-        verify_unchanged(&dir, leaf, None, &before, "move")?;
+        let target = ws.root.join("target.txt");
+        std::fs::write(&target, "target\n")?;
 
-        std::fs::write(ws.root.join("f"), "changed")?;
-        let err = match verify_unchanged(&dir, leaf, None, &before, "move") {
-            Ok(()) => panic!("expected change detection"),
-            Err(err) => err.to_string(),
-        };
-        assert!(err.contains("changed during move"), "{err}");
+        let link = ws.root.join("link");
+        if try_symlink_file(&target, &link)? {
+            text(move_file(&ws, "link", "moved-link")?);
+            let moved = ws.root.join("moved-link");
+            assert!(!link.exists());
+            assert!(std::fs::symlink_metadata(&moved)?.file_type().is_symlink());
+            assert_eq!(std::fs::read_to_string(&moved)?, "target\n");
+            assert_eq!(std::fs::read_link(&moved)?, target);
 
-        std::fs::remove_file(ws.root.join("f"))?;
-        std::fs::write(ws.root.join("f"), "one")?;
-        assert!(verify_unchanged(&dir, leaf, None, &before, "move").is_err());
+            // Existing dangling destinations are not overwritten.
+            let dangling_dest = ws.root.join("dangling-dest");
+            assert!(try_symlink_file(Path::new("nowhere"), &dangling_dest)?);
+            let error = move_file(&ws, "moved-link", "dangling-dest")
+                .expect_err("must not overwrite dangling link")
+                .to_string();
+            assert!(error.contains("destination already exists"), "{error}");
+            assert!(
+                std::fs::symlink_metadata(&dangling_dest)?
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(std::fs::read_to_string(ws.root.join("moved-link"))?.starts_with("target"));
+
+            text(delete(&ws, "moved-link")?);
+            assert!(std::fs::symlink_metadata(ws.root.join("moved-link")).is_err());
+            assert_eq!(std::fs::read_to_string(&target)?, "target\n");
+        }
+
+        let dangling = ws.root.join("dangling");
+        if try_symlink_file(Path::new("nowhere"), &dangling)? {
+            text(move_file(&ws, "dangling", "moved-dangling")?);
+            assert!(std::fs::symlink_metadata(&dangling).is_err());
+            let moved = ws.root.join("moved-dangling");
+            assert!(std::fs::symlink_metadata(&moved)?.file_type().is_symlink());
+            assert_eq!(std::fs::read_link(&moved)?, PathBuf::from("nowhere"));
+            assert!(std::fs::metadata(&moved).is_err());
+
+            text(delete(&ws, "moved-dangling")?);
+            assert!(std::fs::symlink_metadata(&moved).is_err());
+        }
+
+        let folder = ws.root.join("folder");
+        std::fs::create_dir(&folder)?;
+        std::fs::write(folder.join("keep"), "keep\n")?;
+        let dir_link = ws.root.join("dir-link");
+        if try_symlink_dir(&folder, &dir_link)? {
+            text(move_file(&ws, "dir-link", "moved-dir-link")?);
+            assert!(std::fs::symlink_metadata(&dir_link).is_err());
+            text(delete(&ws, "moved-dir-link")?);
+            assert!(std::fs::symlink_metadata(ws.root.join("moved-dir-link")).is_err());
+            assert_eq!(std::fs::read_to_string(folder.join("keep"))?, "keep\n");
+        }
+
+        // Links in parent components are ordinary path resolution.
+        let alias = ws.root.join("alias");
+        if try_symlink_dir(&folder, &alias)? {
+            let value = stat_json(&ws, "alias/keep")?;
+            assert_eq!(value["bytes"].as_u64(), Some(5));
+            text(delete(&ws, "alias/keep")?);
+            assert!(!folder.join("keep").exists());
+            std::fs::write(folder.join("move"), "move\n")?;
+            text(move_file(&ws, "alias/move", "moved-via-alias")?);
+            assert!(!folder.join("move").exists());
+            assert_eq!(
+                std::fs::read_to_string(ws.root.join("moved-via-alias"))?,
+                "move\n"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delete_removes_single_files_only() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Edit)?;
+        let file = ws.root.join("remove.txt");
+        std::fs::write(&file, "remove\n")?;
+        assert_eq!(text(delete(&ws, "remove.txt")?), "Deleted remove.txt");
+        assert!(!file.exists());
+        assert!(delete(&ws, "remove.txt").is_err());
+
+        std::fs::write(&file, "kept\n")?;
+        hard_link(&file, &ws.root.join("link.txt"))?;
+        text(delete(&ws, "link.txt")?);
+        assert!(!ws.root.join("link.txt").exists());
+        assert_eq!(std::fs::read_to_string(&file)?, "kept\n");
+
+        std::fs::write(ws.root.join(".env"), "secret\n")?;
+        text(delete(&ws, ".env")?);
+        assert!(!ws.root.join(".env").exists());
+
+        let dir = ws.root.join("dir");
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("inside.txt"), "inside\n")?;
+        assert!(delete(&ws, "dir").is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("inside.txt"))?, "inside\n");
+        Ok(())
+    }
+
+    #[test]
+    fn mutations_require_edit_mode_but_stat_works_in_read_mode() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Read)?;
+        std::fs::write(ws.root.join("file"), "data")?;
+        assert_eq!(stat_json(&ws, "file")?["bytes"].as_u64(), Some(4));
+        assert!(move_file(&ws, "file", "moved").is_err());
+        assert!(delete(&ws, "file").is_err());
+        assert!(ws.root.join("file").exists());
+
+        let (_tmp, ws) = setup(ToolMode::Edit)?;
+        std::fs::write(ws.root.join("file"), "data")?;
+        text(move_file(&ws, "file", "moved")?);
+        text(delete(&ws, "moved")?);
+
+        let (_tmp, ws) = setup(ToolMode::Full)?;
+        std::fs::write(ws.root.join("file"), "data")?;
+        text(move_file(&ws, "file", "moved")?);
+        text(delete(&ws, "moved")?);
         Ok(())
     }
 }

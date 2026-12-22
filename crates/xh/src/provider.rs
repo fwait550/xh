@@ -37,8 +37,9 @@ struct Settings {
     model: Option<String>,
     effort: Option<String>,
     shell_path: Option<std::path::PathBuf>,
-    #[serde(default)]
-    shell_sandbox: bool,
+    // Accept the retired setting so existing profiles still load.
+    #[serde(default, rename = "shell_sandbox")]
+    _legacy_shell_sandbox: bool,
     #[serde(default)]
     subagent: worker::Subagent,
     padding: Option<u16>,
@@ -110,10 +111,8 @@ pub(crate) fn display_settings(dir: &Path) -> Result<DisplaySettings> {
     })
 }
 
-pub(crate) fn shell_settings(dir: &Path) -> Result<(Option<std::path::PathBuf>, bool)> {
-    Ok(settings(dir)?
-        .map(|s| (s.shell_path, s.shell_sandbox))
-        .unwrap_or_default())
+pub(crate) fn shell_path(dir: &Path) -> Result<Option<std::path::PathBuf>> {
+    Ok(settings(dir)?.and_then(|s| s.shell_path))
 }
 
 pub(crate) fn mcp_servers(dir: &Path) -> Result<crate::tools::mcp::Servers> {

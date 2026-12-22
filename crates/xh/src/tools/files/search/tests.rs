@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::symlink;
 
 fn text(output: super::super::Output) -> String {
     match output {
@@ -22,10 +22,6 @@ fn preview(output: &super::super::Output) -> (usize, usize, bool) {
     }
 }
 
-fn open(path: &Path) -> Result<File> {
-    Ok(File::open(path)?)
-}
-
 fn opts() -> Options<'static> {
     Options::default()
 }
@@ -38,32 +34,32 @@ fn ignored_opts() -> Options<'static> {
 }
 
 fn glob_with(
-    root: &File,
+    root: &Path,
     path: &str,
     pattern: &str,
     options: Options<'_>,
 ) -> Result<super::super::Output> {
-    run(root, path, None, Query::Glob { pattern }, options)
+    run(root, path, Query::Glob { pattern }, options)
 }
 
-fn glob(root: &File, path: &str, pattern: &str) -> Result<String> {
+fn glob(root: &Path, path: &str, pattern: &str) -> Result<String> {
     Ok(text(glob_with(root, path, pattern, opts())?))
 }
 
 fn grep_with(
-    root: &File,
+    root: &Path,
     path: &str,
     query: Query<'_>,
     options: Options<'_>,
 ) -> Result<super::super::Output> {
-    run(root, path, None, query, options)
+    run(root, path, query, options)
 }
 
-fn grep(root: &File, path: &str, query: Query<'_>) -> Result<String> {
+fn grep(root: &Path, path: &str, query: Query<'_>) -> Result<String> {
     Ok(text(grep_with(root, path, query, opts())?))
 }
 
-fn grep_ignored(root: &File, path: &str, query: Query<'_>) -> Result<String> {
+fn grep_ignored(root: &Path, path: &str, query: Query<'_>) -> Result<String> {
     Ok(text(grep_with(root, path, query, ignored_opts())?))
 }
 
@@ -109,16 +105,41 @@ fn glob_matches_basenames_recursively_in_stable_order() -> Result<()> {
     std::fs::write(path.join("hard_source"), "x")?;
     std::fs::hard_link(path.join("hard_source"), path.join("hard.rs"))?;
     symlink(path.join("main.rs"), path.join("sym.rs"))?;
-    let root = open(path)?;
+    let root = path.to_path_buf();
 
-    let expected = ".hidden/y.rs\nmain.rs\nsrc/a.rs\nsrc/a/x.rs\nsrc/lib.rs\n";
+    let expected = ".hidden/y.rs\nhard.rs\nmain.rs\nsrc/a.rs\nsrc/a/x.rs\nsrc/lib.rs\n";
     assert_eq!(glob(&root, ".", "*.rs")?, expected);
     assert_eq!(glob(&root, ".", "**/*.rs")?, expected);
     assert_eq!(glob(&root, ".", "src/*.rs")?, "src/a.rs\nsrc/lib.rs\n");
-    let target = open(&path.join("target"))?;
+    let target = path.join("target");
     assert_eq!(glob(&target, "target", "*.rs")?, "target/gen.rs\n");
-    let file = open(&path.join("main.rs"))?;
+    let file = path.join("main.rs");
     assert_eq!(glob(&file, "main.rs", "*.rs")?, "main.rs\n");
+    Ok(())
+}
+
+#[test]
+fn explicit_symlink_roots_are_searched_and_nested_symlinks_are_not_followed() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path();
+    std::fs::create_dir(path.join("real"))?;
+    std::fs::write(path.join("real/ok.txt"), "needle\n")?;
+    symlink(path.join("real/ok.txt"), path.join("real/nested-file.txt"))?;
+    symlink(path.join("real"), path.join("real/nested-dir"))?;
+    let dir_link = path.join("dir-link");
+    symlink(path.join("real"), &dir_link)?;
+    let file_link = path.join("file-link.txt");
+    symlink(path.join("real/ok.txt"), &file_link)?;
+    let needle = query("needle");
+    assert_eq!(grep(&dir_link, ".", needle)?, "ok.txt:1:needle\n");
+    assert_eq!(
+        grep(&file_link, "file-link.txt", needle)?,
+        "file-link.txt:1:needle\n"
+    );
+    assert_eq!(
+        text(run(&dir_link, "./", needle, opts())?),
+        "ok.txt:1:needle\n"
+    );
     Ok(())
 }
 
@@ -128,7 +149,7 @@ fn scan_limits_preserve_the_results_already_found() -> Result<()> {
     for file in ["a", "b", "c"] {
         std::fs::write(tmp.path().join(file), "hit\n")?;
     }
-    let root = open(tmp.path())?;
+    let root = tmp.path().to_path_buf();
     let mut search = Search {
         entries: MAX_ENTRIES - 2,
         ..Default::default()
@@ -166,7 +187,7 @@ fn scan_limits_preserve_the_results_already_found() -> Result<()> {
 fn overlapping_context_emits_each_line_once_and_counts_files() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     std::fs::write(tmp.path().join("a:b"), "a\nhit\nmiddle\nhit\nhit\nz\nend\n")?;
-    let root = open(tmp.path())?;
+    let root = tmp.path().to_path_buf();
     let output = grep_with(
         &root,
         ".",
@@ -193,7 +214,7 @@ fn glob_truncates_large_result_sets() -> Result<()> {
     for i in 0..(super::super::MAX_LINES + 5) {
         std::fs::write(tmp.path().join(format!("f{i:03}.txt")), "")?;
     }
-    let root = open(tmp.path())?;
+    let root = tmp.path().to_path_buf();
     let output = glob(&root, ".", "*.txt")?;
     assert_eq!(
         output,
@@ -223,7 +244,7 @@ fn grep_supports_literals_regex_case_include_and_context() -> Result<()> {
     std::fs::write(path.join("docs/note.txt"), "alpha in docs\n")?;
     std::fs::write(path.join("ctx.txt"), "one\ntwo\nthree match\nfour\nfive\n")?;
     std::fs::write(path.join(".env"), "alpha secret\n")?;
-    let root = open(path)?;
+    let root = path.to_path_buf();
 
     let literal = Query::Grep {
         pattern: "alpha",
@@ -234,7 +255,7 @@ fn grep_supports_literals_regex_case_include_and_context() -> Result<()> {
     };
     assert_eq!(
         grep(&root, ".", literal)?,
-        "docs/note.txt:1:alpha in docs\nsrc/lib.rs:1:fn alpha() {}\n"
+        ".env:1:alpha secret\ndocs/note.txt:1:alpha in docs\nsrc/lib.rs:1:fn alpha() {}\n"
     );
     let insensitive = Query::Grep {
         pattern: "BETA",
@@ -280,9 +301,9 @@ fn grep_supports_literals_regex_case_include_and_context() -> Result<()> {
         grep(&root, ".", context)?,
         "ctx.txt-2-two\nctx.txt:3:three match\nctx.txt-4-four\n"
     );
-    let src = open(&path.join("src"))?;
+    let src = path.join("src");
     assert_eq!(grep(&src, "src", literal)?, "src/lib.rs:1:fn alpha() {}\n");
-    let file = open(&path.join("src/lib.rs"))?;
+    let file = path.join("src/lib.rs");
     assert_eq!(
         grep(&file, "src/lib.rs", literal)?,
         "src/lib.rs:1:fn alpha() {}\n"
@@ -291,7 +312,6 @@ fn grep_supports_literals_regex_case_include_and_context() -> Result<()> {
         run(
             &root,
             ".",
-            None,
             Query::Grep {
                 pattern: "alpha",
                 include: None,
@@ -307,7 +327,6 @@ fn grep_supports_literals_regex_case_include_and_context() -> Result<()> {
         run(
             &root,
             ".",
-            None,
             Query::Grep {
                 pattern: "(",
                 include: None,
@@ -323,7 +342,7 @@ fn grep_supports_literals_regex_case_include_and_context() -> Result<()> {
 }
 
 #[test]
-fn grep_skips_binary_oversized_and_linked_files() -> Result<()> {
+fn grep_skips_binary_oversized_and_symlink_files() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path();
     std::fs::create_dir_all(path.join("real"))?;
@@ -339,10 +358,10 @@ fn grep_skips_binary_oversized_and_linked_files() -> Result<()> {
     std::fs::hard_link(path.join("hard_source"), path.join("hard.txt"))?;
     symlink(path.join("real/a.txt"), path.join("sym.txt"))?;
     symlink(path.join("real"), path.join("link"))?;
-    let root = open(path)?;
+    let root = path.to_path_buf();
     assert_eq!(
         grep(&root, ".", query("needle"))?,
-        "ok.txt:1:needle\nreal/a.txt:1:needle\n[skipped: 2 binary, 1 oversized]\n"
+        "hard.txt:1:needle\nhard_source:1:needle\nok.txt:1:needle\nreal/a.txt:1:needle\n[skipped: 2 binary, 1 oversized]\n"
     );
     Ok(())
 }
@@ -354,7 +373,7 @@ fn grep_truncates_output_at_line_limit() -> Result<()> {
         .map(|i| format!("hit {i}\n"))
         .collect();
     std::fs::write(tmp.path().join("many.txt"), many)?;
-    let root = open(tmp.path())?;
+    let root = tmp.path().to_path_buf();
     let output = grep(&root, ".", query("hit"))?;
     assert_eq!(
         output,
@@ -371,44 +390,36 @@ fn grep_truncates_output_at_line_limit() -> Result<()> {
 }
 
 #[test]
-fn nested_and_root_profiles_are_protected() -> Result<()> {
+fn nested_paths_are_searched_and_relative_prefixes_are_preserved() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path();
     std::fs::create_dir(path.join("private"))?;
     std::fs::write(path.join("private/secret.txt"), "needle secret\n")?;
     std::fs::write(path.join("public.txt"), "needle public\n")?;
-    let root = open(path)?;
+    let root = path.to_path_buf();
     let needle = query("needle");
     assert_eq!(
         grep(&root, ".", needle)?,
         "private/secret.txt:1:needle secret\npublic.txt:1:needle public\n"
     );
-    let private = std::fs::metadata(path.join("private"))?;
-    let profile = Some((private.dev(), private.ino()));
     assert_eq!(
-        text(run(&root, ".", profile, needle, opts())?),
-        "public.txt:1:needle public\n[skipped: 1 protected]\n"
+        text(run(&root, "../workspace", needle, opts())?),
+        "../workspace/private/secret.txt:1:needle secret\n../workspace/public.txt:1:needle public\n"
+    );
+    let url = reqwest::Url::from_file_path(path.join("public.txt")).unwrap();
+    assert_eq!(
+        grep(&path.join("public.txt"), url.as_str(), needle)?,
+        format!("{url}:1:needle public\n")
     );
     assert_eq!(
-        text(run(&root, ".", profile, needle, ignored_opts())?),
-        "public.txt:1:needle public\n[skipped: 1 protected]\n"
-    );
-    let root_meta = root.metadata()?;
-    assert!(
-        run(
-            &root,
-            ".",
-            Some((root_meta.dev(), root_meta.ino())),
-            needle,
-            opts()
-        )
-        .is_err()
+        text(run(&root, "~/workspace", needle, ignored_opts())?),
+        "~/workspace/private/secret.txt:1:needle secret\n~/workspace/public.txt:1:needle public\n"
     );
     Ok(())
 }
 
 #[test]
-fn search_skips_fs_device_dirs_and_depth_overflow() -> Result<()> {
+fn search_enters_proc_sys_dev_and_deep_directories() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path();
     for dir in ["proc", "sys", "dev", "etc"] {
@@ -416,23 +427,68 @@ fn search_skips_fs_device_dirs_and_depth_overflow() -> Result<()> {
     }
     std::fs::write(path.join("proc/x"), "needle\n")?;
     std::fs::write(path.join("etc/ok"), "needle\n")?;
-    let root = open(path)?;
+    let root = path.to_path_buf();
     let needle = query("needle");
-    assert_eq!(grep(&root, "/", needle)?, "/etc/ok:1:needle\n");
-    assert_eq!(grep_ignored(&root, "/", needle)?, "/etc/ok:1:needle\n");
+    assert_eq!(
+        grep(&root, "/", needle)?,
+        "/etc/ok:1:needle\n/proc/x:1:needle\n"
+    );
+    assert_eq!(
+        grep_ignored(&root, "/", needle)?,
+        "/etc/ok:1:needle\n/proc/x:1:needle\n"
+    );
 
     let deep = tempfile::tempdir()?;
     let mut dir = deep.path().to_path_buf();
-    for _ in 0..MAX_DEPTH + 1 {
+    for _ in 0..65 {
         dir.push("d");
         std::fs::create_dir(&dir)?;
     }
     std::fs::write(dir.join("deep.txt"), "needle\n")?;
-    let deep_root = open(deep.path())?;
+    let deep_root = deep.path().to_path_buf();
+    let relative = format!("{}deep.txt", "d/".repeat(65));
     assert_eq!(
         grep(&deep_root, ".", needle)?,
-        "[no matches]\n[scan truncated, partial results]\n"
+        format!("{relative}:1:needle\n")
     );
+
+    Ok(())
+}
+
+// Exercise the explicit stack on a filesystem with a 4096-byte PATH_MAX.
+#[cfg(target_os = "linux")]
+#[test]
+fn deep_search_paginates_without_call_stack_recursion() -> Result<()> {
+    let needle = query("needle");
+    let stack = tempfile::tempdir()?;
+    let mut dir = stack.path().to_path_buf();
+    let mut relative = String::new();
+    for _ in 0..1_500 {
+        dir.push("d");
+        std::fs::create_dir(&dir)?;
+        relative.push_str("d/");
+    }
+    std::fs::write(dir.join("a.txt"), "needle a\n")?;
+    std::fs::write(dir.join("b.txt"), "needle b\n")?;
+    std::fs::write(stack.path().join("z.txt"), "needle z\n")?;
+    let stack_root = stack.path().to_path_buf();
+    let a = format!("{relative}a.txt:1:needle a");
+    let b = format!("{relative}b.txt:1:needle b");
+    assert_eq!(
+        grep(&stack_root, ".", needle)?,
+        format!("{a}\n{b}\nz.txt:1:needle z\n")
+    );
+    let page = grep_with(
+        &stack_root,
+        ".",
+        needle,
+        Options {
+            offset: 1,
+            limit: 1,
+            ..opts()
+        },
+    )?;
+    assert_eq!(text(page), format!("{b}\n[next_offset: 2]\n"));
     Ok(())
 }
 
@@ -442,7 +498,7 @@ fn grep_keeps_matches_near_the_end_of_long_lines_and_limits_them() -> Result<()>
     let path = tmp.path();
     let long = format!("{}needleNearEnd{}", "a".repeat(60_000), "b".repeat(5_000));
     std::fs::write(path.join("long.txt"), format!("{long}\nneedle normal\n"))?;
-    let root = open(path)?;
+    let root = path.to_path_buf();
     let output = grep(&root, ".", query("needle"))?;
     let lines: Vec<_> = output.lines().collect();
     assert_eq!(lines.len(), 2);
@@ -493,7 +549,7 @@ fn grep_limits_long_context_lines_without_hiding_the_match() -> Result<()> {
         path.join("ctx.txt"),
         format!("{}\nhit line\n", "c".repeat(60_000)),
     )?;
-    let root = open(path)?;
+    let root = path.to_path_buf();
     let output = grep(
         &root,
         ".",
@@ -572,7 +628,7 @@ fn context_does_not_consume_room_reserved_for_the_match() -> Result<()> {
 }
 
 #[test]
-fn include_ignored_searches_skipped_directories_without_weakening_guards() -> Result<()> {
+fn include_ignored_searches_build_and_cache_directories() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path();
     std::fs::create_dir_all(path.join("build/gen"))?;
@@ -580,7 +636,7 @@ fn include_ignored_searches_skipped_directories_without_weakening_guards() -> Re
     std::fs::write(path.join("build/gen/a.rs"), "needle in build\n")?;
     std::fs::write(path.join("target/t.rs"), "needle in target\n")?;
     std::fs::write(path.join("src.rs"), "")?;
-    let root = open(path)?;
+    let root = path.to_path_buf();
     let hint =
         "[no matches]\n[build or cache directories skipped, retry with include_ignored=true]\n";
     assert_eq!(glob(&root, ".", "build/**")?, hint);
@@ -615,7 +671,7 @@ fn pagination_offsets_and_modes() -> Result<()> {
     for name in names {
         std::fs::write(path.join(name), format!("needle {name}\nsecond {name}\n"))?;
     }
-    let root = open(path)?;
+    let root = path.to_path_buf();
     let paths: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
     let grep_lines: Vec<_> = names
         .iter()
@@ -778,7 +834,7 @@ fn pagination_long_lines_and_context_do_not_consume_match_slots() -> Result<()> 
         path.join("long.txt"),
         format!("{long}\nno\nhit\nmid\nhit\n"),
     )?;
-    let root = open(path)?;
+    let root = path.to_path_buf();
     let hit = Query::Grep {
         pattern: "hit",
         include: None,
@@ -824,7 +880,7 @@ fn count_mode_pages_files_but_reports_full_scanned_totals() -> Result<()> {
     std::fs::write(path.join("a.txt"), "hit\nhit\n")?;
     std::fs::write(path.join("b.txt"), "hit\n")?;
     std::fs::write(path.join("c.txt"), "hit\nhit\nhit\n")?;
-    let root = open(path)?;
+    let root = path.to_path_buf();
     let out = text(grep_with(
         &root,
         ".",
@@ -860,10 +916,11 @@ fn gitignore_layers_negation_include_ignored_and_exclude() -> Result<()> {
     std::fs::write(path.join("sub/keep.txt"), "rule-needle nested-keep\n")?;
     std::fs::write(path.join("sub/keep.log"), "rule-needle nested-negated\n")?;
     std::fs::write(path.join(".env"), "rule-needle env\n")?;
-    let root = open(path)?;
+    let root = path.to_path_buf();
 
     let default = grep(&root, ".", query("rule-needle"))?;
     for present in [
+        ".env",
         "keep.txt",
         "other/local.txt",
         "sub/keep.txt",
@@ -871,11 +928,12 @@ fn gitignore_layers_negation_include_ignored_and_exclude() -> Result<()> {
     ] {
         assert!(default.contains(present), "{default}");
     }
-    for absent in ["drop.log", "ignored/inside.txt", "sub/local.txt", ".env"] {
+    for absent in ["drop.log", "ignored/inside.txt", "sub/local.txt"] {
         assert!(!default.contains(absent), "{default}");
     }
     let ignored = grep_ignored(&root, ".", query("rule-needle"))?;
     for present in [
+        ".env",
         "keep.txt",
         "drop.log",
         "ignored/inside.txt",
@@ -886,7 +944,6 @@ fn gitignore_layers_negation_include_ignored_and_exclude() -> Result<()> {
     ] {
         assert!(ignored.contains(present), "{ignored}");
     }
-    assert!(!ignored.contains(".env"));
     assert_eq!(
         glob(&root, ".", "*.txt")?,
         "keep.txt\nother/local.txt\nsub/keep.txt\n"
@@ -953,7 +1010,7 @@ fn gitignore_layers_negation_include_ignored_and_exclude() -> Result<()> {
 }
 
 #[test]
-fn gitignore_never_reopens_links_or_protected_files() -> Result<()> {
+fn gitignore_does_not_follow_symlinks() -> Result<()> {
     let outer = tempfile::tempdir()?;
     let ignored_target = outer.path().join("ignore");
     std::fs::write(&ignored_target, "private.txt\n")?;
@@ -961,32 +1018,10 @@ fn gitignore_never_reopens_links_or_protected_files() -> Result<()> {
     let path = tmp.path();
     std::fs::write(path.join("private.txt"), "rule-needle visible\n")?;
     symlink(&ignored_target, path.join(".gitignore"))?;
-    let root = open(path)?;
+    let root = path.to_path_buf();
     assert_eq!(
         grep(&root, ".", query("rule-needle"))?,
         "private.txt:1:rule-needle visible\n"
-    );
-
-    let protected_dir = tempfile::tempdir()?;
-    let protected_path = protected_dir.path();
-    std::fs::write(protected_path.join(".gitignore"), "secret.txt\n")?;
-    std::fs::write(protected_path.join("secret.txt"), "rule-needle secret\n")?;
-    let ignore_meta = std::fs::metadata(protected_path.join(".gitignore"))?;
-    let profile = Some((ignore_meta.dev(), ignore_meta.ino()));
-    let root = open(protected_path)?;
-    assert_eq!(
-        text(run(&root, ".", profile, query("rule-needle"), opts())?),
-        "secret.txt:1:rule-needle secret\n[skipped: 1 protected]\n"
-    );
-    assert_eq!(
-        text(run(
-            &root,
-            ".",
-            profile,
-            query("rule-needle"),
-            ignored_opts()
-        )?),
-        "secret.txt:1:rule-needle secret\n[skipped: 1 protected]\n"
     );
     Ok(())
 }
@@ -997,7 +1032,7 @@ fn budget_cursor_resumes_entries_files_bytes_and_counts() -> Result<()> {
     for name in ["a.txt", "b.txt", "c.txt"] {
         std::fs::write(tmp.path().join(name), "hit\n")?;
     }
-    let root = open(tmp.path())?;
+    let root = tmp.path().to_path_buf();
     let pattern = Regex::new("hit")?;
 
     let mut entries = Search {
@@ -1158,7 +1193,7 @@ fn count_pagination_with_budget_cursor_does_not_skip_or_duplicate() -> Result<()
     for name in ["a.txt", "b.txt", "c.txt"] {
         std::fs::write(tmp.path().join(name), "hit\n")?;
     }
-    let root = open(tmp.path())?;
+    let root = tmp.path().to_path_buf();
     let pattern = Regex::new("hit")?;
     let mut search = Search {
         grep: Some(Grep {

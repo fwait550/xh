@@ -136,7 +136,7 @@ fn parse(command: &str, allow_globs: bool) -> Option<(Option<String>, Vec<String
 }
 
 fn valid_path(path: &str) -> bool {
-    !path.starts_with('-') && super::files::components(path).is_ok()
+    !path.is_empty() && !path.starts_with('-')
 }
 
 fn strip_dot_prefix(mut path: &str) -> &str {
@@ -476,6 +476,17 @@ mod tests {
             }),
         );
         expect("ls -la", "read", json!({"path": "."}));
+        expect("cat .env", "read", json!({"path": ".env"}));
+        expect(
+            "cd .. && cat src/main.rs",
+            "read",
+            json!({"path": "../src/main.rs"}),
+        );
+        expect(
+            "cd src && cat ../main.rs",
+            "read",
+            json!({"path": "src/../main.rs"}),
+        );
         expect(
             "cd crates/xh && ls -la",
             "read",
@@ -605,16 +616,6 @@ mod tests {
             "cat ~/secret",
             "cat 'a\nb'",
             "cat src/main.rs\nls",
-            "cat src/../secret",
-            "cat .env",
-            "cat .env.local",
-            "cat id_rsa",
-            "cat key.pem",
-            "cat .git/config",
-            "ls .ssh",
-            "stat .config/x",
-            "cd .git && cat config",
-            "cat /proc/self/environ",
             "stat -c %s src/main.rs",
             "find . -name '*.rs'",
             "find . -type d -name src",
@@ -633,8 +634,6 @@ mod tests {
             "rg -g '*.rs' 'literal' .",
             "rg -r x 'literal' .",
             "rg 'literal' a b",
-            "cd .. && cat src/main.rs",
-            "cd src && cat ../main.rs",
             "cd src && grep -n 'literal' .",
             "cd src && cd tests && ls",
             "git status",

@@ -1,6 +1,5 @@
 //! Project and profile instruction files. Only the catalog is sent by default.
 //! A role can narrow the session tools and MCP servers. It cannot grant extras.
-use super::files::open;
 use crate::protocol::{ApprovalPolicy, ReportPolicy, Workspace};
 use anyhow::{Context as _, Result, ensure};
 #[cfg(unix)]
@@ -346,8 +345,31 @@ impl Document {
     }
 }
 
+// Automatic instruction discovery has its own rules, independent of tool paths.
 #[cfg(windows)]
-use crate::winfs::missing;
+use crate::winfs::{missing, open_child as open};
+#[cfg(unix)]
+fn open(parent: &File, name: &str, directory: bool) -> Result<File> {
+    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+    let kind =
+        FileType::from_raw_mode(fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode);
+    ensure!(
+        kind == FileType::Directory || !directory && kind == FileType::RegularFile,
+        "expected a regular file or directory, no symlinks"
+    );
+    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    if directory {
+        flags |= OFlags::DIRECTORY;
+    }
+    let file = File::from(fs::openat(parent, name, flags, Mode::empty())?);
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_dir() || meta.is_file() && meta.nlink() == 1,
+        "linked or special file"
+    );
+    Ok(file)
+}
 #[cfg(unix)]
 fn missing(error: &anyhow::Error) -> bool {
     error

@@ -138,13 +138,13 @@ impl Hub {
         provider: Provider,
     ) -> Result<Self> {
         let store = Store::open(profile.dir.join("sessions.sqlite3")).await?;
-        let (shell_path, sandbox) = crate::provider::shell_settings(&profile.dir)?;
+        let shell_path = crate::provider::shell_path(&profile.dir)?;
         let mut hub = Self {
             profile_dir: profile.dir.clone(),
             provider,
             store,
             live: HashMap::new(),
-            shells: Shells::new(shell_path, sandbox, profile.dir.clone()),
+            shells: Shells::new(shell_path),
             closing,
             last_active: Instant::now(),
         };

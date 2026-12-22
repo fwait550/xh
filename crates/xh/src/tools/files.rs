@@ -1,37 +1,21 @@
-//! Resolve paths from open directory descriptors without following links.
+//! File tools run with the current account's filesystem permissions.
 use super::{Tool, function};
 use crate::{detail::Preview, protocol::Workspace};
 use anyhow::{Context, Result, bail, ensure};
-#[cfg(unix)]
-use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     fmt::Write as _,
-    fs::File,
-    io::Read,
-    path::{Component, Path},
+    fs::{self, File},
+    io::{Read, Seek, Write},
+    path::Path,
 };
-#[cfg(unix)]
-use std::{
-    fs::Permissions,
-    io::Write,
-    os::unix::fs::{MetadataExt, PermissionsExt},
-};
-#[cfg(unix)]
-use uuid::Uuid;
 
-#[cfg(unix)]
 mod batch;
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-use windows::{apply as apply_batch, delete, move_file, mutate};
-#[cfg(unix)]
-use {
-    batch::apply as apply_batch,
-    ops::{delete, move_file},
-};
+mod paths;
+use paths::resolve;
 mod edit;
 mod edit_diff;
 mod guard;
@@ -40,8 +24,6 @@ mod search;
 
 use edit::Replacement;
 
-const MAX_PATH: usize = 4096;
-const MAX_DEPTH: usize = 64;
 const MAX_FILE: u64 = 1024 * 1024;
 const MAX_TEXT: usize = 48 * 1024;
 const MAX_ENTRIES: usize = 4000;
@@ -68,8 +50,8 @@ pub(crate) enum Output {
 }
 
 pub(super) fn definitions(can_edit: bool) -> Vec<Tool> {
-    let path = json!({"type":"string","description":"Absolute path or path relative to the session directory. Use an absolute path outside the project, without .. or symlinks."});
-    let include_ignored = json!({"type":"boolean","description":"Include paths skipped by .gitignore and build/cache filters. Protected paths and links stay excluded."});
+    let path = json!({"type":"string","description":"Absolute path, file URL, ~/ path or path relative to the session directory. Parent directories and links are supported."});
+    let include_ignored = json!({"type":"boolean","description":"Include paths skipped by .gitignore and build/cache filters. Recursive searches do not follow symlinks. Pass a link as path to search its target."});
     let exclude = json!({"type":"string","description":"Skip matching files or subdirectories using a glob relative to path."});
     let offset = json!({"type":"integer","minimum":0,"description":"Number of results to skip. Reuse next_offset with the same filters."});
     let cursor = json!({"type":"string","description":"Copy next_cursor from a partial scan to resume it with the same path, pattern and filters."});
@@ -142,8 +124,8 @@ pub(super) fn definitions(can_edit: bool) -> Vec<Tool> {
             json!({"path":path,"content":{"type":"string"}}),
             &["path", "content"],
         ));
-        tools.push(function("move", "Move or rename one regular file to a new path on the same filesystem. The destination directory must exist. Never overwrites.",json!({"path":path,"destination":path}), &["path","destination"]));
-        tools.push(function("delete", "Delete one regular file only when the user requested its removal. Directories and links are rejected.", json!({"path":path}), &["path"]));
+        tools.push(function("move", "Move or rename one file or symlink to a new path on the same filesystem. The destination directory must exist. Never overwrites.",json!({"path":path,"destination":path}), &["path","destination"]));
+        tools.push(function("delete", "Delete one file or symlink when the user requests its removal. A symlink's target is unchanged.", json!({"path":path}), &["path"]));
     }
     tools
 }
@@ -224,13 +206,6 @@ fn root_path() -> String {
     ".".into()
 }
 
-fn check_profile(file: &File, profile: Option<(u64, u64)>) -> Result<()> {
-    if let Some(id) = profile {
-        ensure!(identity(file)? != id, "protected path");
-    }
-    Ok(())
-}
-
 #[cfg(unix)]
 fn identity(file: &File) -> Result<(u64, u64)> {
     let meta = file.metadata()?;
@@ -239,113 +214,9 @@ fn identity(file: &File) -> Result<(u64, u64)> {
 #[cfg(windows)]
 use crate::winfs::id as identity;
 
-fn allowed(name: &str) -> bool {
-    #[cfg(windows)]
-    let lowered = name.to_ascii_lowercase();
-    #[cfg(windows)]
-    let name = lowered.as_str();
-    #[cfg(windows)]
-    if !crate::winfs::valid_name(name) {
-        return false;
-    }
-    !matches!(
-        name,
-        ".git"
-            | ".xh"
-            | ".fx"
-            | ".ssh"
-            | ".aws"
-            | ".gnupg"
-            | ".config"
-            | ".netrc"
-            | ".npmrc"
-            | ".magpie"
-            | "id_rsa"
-            | "id_ed25519"
-    ) && !name.starts_with(".env")
-        && !name.ends_with(".pem")
-        && !name.ends_with(".key")
-        && !name.starts_with(".xh-tmp-")
-        && !name.chars().any(char::is_control)
-}
-
-pub(super) fn components(path: &str) -> Result<Vec<&str>> {
-    ensure!(!path.is_empty() && path.len() <= MAX_PATH, "invalid path");
-    #[cfg(windows)]
-    if Path::new(path).has_root()
-        || matches!(
-            Path::new(path).components().next(),
-            Some(Component::Prefix(_))
-        )
-    {
-        crate::winfs::drive_root(Path::new(path))?;
-    }
-    let mut parts = Vec::new();
-    for piece in Path::new(path).components() {
-        match piece {
-            Component::CurDir | Component::RootDir => (),
-            Component::Normal(name) => {
-                let name = name.to_str().context("invalid path")?;
-                ensure!(allowed(name), "protected path");
-                parts.push(name);
-            }
-            Component::ParentDir => bail!("parent components (..) are not supported"),
-            #[cfg(unix)]
-            Component::Prefix(_) => bail!("invalid path prefix"),
-            #[cfg(windows)]
-            Component::Prefix(_) => (),
-        }
-    }
-    // Virtual files can look regular and expose live process data.
-    #[cfg(unix)]
-    if Path::new(path).is_absolute() {
-        ensure!(
-            !matches!(parts.first(), Some(&"proc" | &"sys" | &"dev")),
-            "protected path"
-        );
-    }
-    ensure!(parts.len() <= MAX_DEPTH, "path too deep");
-    Ok(parts)
-}
-
-#[cfg(windows)]
-pub(super) use crate::winfs::open_child as open;
-
-#[cfg(windows)]
-fn single_link(file: &File, _: &std::fs::Metadata) -> Result<bool> {
-    Ok(winx::winapi_util::file::information(file)?.number_of_links() == 1)
-}
-#[cfg(unix)]
-fn single_link(_: &File, meta: &std::fs::Metadata) -> Result<bool> {
-    Ok(meta.nlink() == 1)
-}
-
-#[cfg(unix)]
-pub(super) fn open(parent: &File, name: &str, directory: bool) -> Result<File> {
-    let kind =
-        FileType::from_raw_mode(fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode);
-    ensure!(
-        kind == FileType::Directory || !directory && kind == FileType::RegularFile,
-        "expected a regular file or directory, no symlinks"
-    );
-    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    if directory {
-        flags |= OFlags::DIRECTORY;
-    }
-    let f = File::from(fs::openat(parent, name, flags, Mode::empty())?);
-    let meta = f.metadata()?;
-    ensure!(
-        meta.is_dir() || meta.is_file() && meta.nlink() == 1,
-        "linked or special file"
-    );
-    Ok(f)
-}
-
 fn bytes(mut file: &File) -> Result<Vec<u8>> {
     let meta = file.metadata()?;
-    ensure!(meta.is_file(), "expected a regular file");
-    // Read the signature from the verified descriptor. A .png suffix alone
-    // must not expand the text file budget or authorize a second open.
+    // Detect images from their bytes so a .png suffix alone cannot expand the text budget.
     let mut data = Vec::new();
     Read::by_ref(&mut file).take(12).read_to_end(&mut data)?;
     let image = image_mime(&data).is_some();
@@ -432,80 +303,46 @@ struct DirectoryEntries {
     truncated: bool,
 }
 
-#[cfg(windows)]
-fn directory_entries(file: &File, skip: usize, limit: usize) -> Result<DirectoryEntries> {
+fn directory_entries(
+    dir: &Path,
+    skip: usize,
+    limit: usize,
+    recursive: bool,
+) -> Result<DirectoryEntries> {
     let mut entries = DirectoryEntries::default();
-    for entry in std::fs::read_dir(crate::winfs::path(file)?)?.skip(skip) {
+    for entry in fs::read_dir(dir)?.skip(skip) {
         if entries.scanned == limit {
             entries.truncated = true;
             break;
         }
         entries.scanned += 1;
-        let Ok(name) = entry?.file_name().into_string() else {
-            continue;
-        };
-        if !allowed(&name) {
-            continue;
-        }
-        match open(file, &name, false) {
-            Ok(child) if child.metadata()?.is_dir() => entries.names.push(format!("{name}/")),
-            Ok(_) => entries.names.push(name),
-            Err(_) => entries.unreadable += 1,
-        }
-    }
-    entries.names.sort_unstable();
-    Ok(entries)
-}
-
-// A trailing slash marks directories and keeps the order of full paths stable.
-#[cfg(unix)]
-fn directory_entries(file: &File, mut skip: usize, limit: usize) -> Result<DirectoryEntries> {
-    let mut entries = DirectoryEntries::default();
-    for entry in Dir::read_from(file)? {
         let entry = entry?;
-        if matches!(entry.file_name().to_bytes(), b"." | b"..") {
-            continue;
-        }
-        if skip != 0 {
-            skip -= 1;
-            continue;
-        }
-        if entries.scanned == limit {
-            entries.truncated = true;
-            break;
-        }
-        entries.scanned += 1;
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        if !allowed(name) {
-            continue;
-        }
-        let Ok(stat) = fs::statat(file, name, AtFlags::SYMLINK_NOFOLLOW) else {
+        let (Ok(mut name), Ok(kind)) = (entry.file_name().into_string(), entry.file_type()) else {
             entries.unreadable += 1;
             continue;
         };
-        match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Directory => entries.names.push(format!("{name}/")),
-            FileType::RegularFile if stat.st_nlink == 1 => entries.names.push(name.to_owned()),
-            _ => (),
+        if kind.is_dir() {
+            name.push('/');
+        } else if recursive && !kind.is_file() {
+            continue;
         }
+        entries.names.push(name);
     }
     entries.names.sort_unstable();
     Ok(entries)
 }
 
-fn read(file: &File, start: usize, end: usize, column: Option<usize>) -> Result<Output> {
-    if file.metadata()?.is_dir() {
+fn read(path: &Path, start: usize, end: usize, column: Option<usize>) -> Result<Output> {
+    if path.is_dir() {
         ensure!(column.is_none(), "start_column requires a text file");
-        let entries = directory_entries(file, 0, MAX_ENTRIES)?;
+        let entries = directory_entries(path, 0, MAX_ENTRIES, false)?;
         let mut out = page(entries.names.iter().map(String::as_str), start, end, None)?;
         if entries.truncated {
             out.push_str("[directory truncated]\n");
         }
         return Ok(Output::Annotated(out, Preview::Directory));
     }
-    let data = bytes(file)?;
+    let data = bytes(&File::open(path)?)?;
     if let Some(mime) = image_mime(&data) {
         ensure!(column.is_none(), "start_column requires a text file");
         let data = match crate::raster::prepare(&data)? {
@@ -574,52 +411,12 @@ fn preview_text(file: &File) -> Option<String> {
     String::from_utf8(data).ok()
 }
 
-#[cfg(unix)]
-fn write_file(
-    parent: &File,
-    name: &str,
-    content: &str,
-    expected: Option<std::fs::Metadata>,
-) -> Result<String> {
-    ensure!(
-        content.len() <= MAX_FILE as usize && !content.contains('\0'),
-        "oversized or binary file"
-    );
-    let tmp = format!(".xh-tmp-{}", Uuid::new_v4().simple());
-    let mut file = File::from(fs::openat(
-        parent,
-        tmp.as_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )?);
-    let result = (|| -> Result<()> {
-        file.write_all(content.as_bytes())?;
-        if let Some(meta) = &expected {
-            ensure!(meta.is_file(), "expected an existing regular file");
-            file.set_permissions(Permissions::from_mode(meta.mode() & 0o777))?;
-        }
-        file.sync_all()?;
-        if let Some(existing) = expected {
-            let current = open(parent, name, false)?.metadata()?;
-            ensure!(
-                current.ino() == existing.ino()
-                    && current.dev() == existing.dev()
-                    && current.len() == existing.len()
-                    && current.ctime() == existing.ctime()
-                    && current.ctime_nsec() == existing.ctime_nsec()
-                    && current.modified()? == existing.modified()?,
-                "file changed during edit"
-            );
-            fs::renameat(parent, tmp.as_str(), parent, name)?;
-        } else {
-            // Atomic create-if-absent. Never clobber a concurrently created file.
-            fs::linkat(parent, tmp.as_str(), parent, name, AtFlags::empty())?;
-        }
-        Ok(())
-    })();
-    let _ = fs::unlinkat(parent, tmp.as_str(), AtFlags::empty());
-    result?;
-    Ok(format!("Wrote {} bytes", content.len()))
+// An in-place write preserves all aliases of the opened file.
+fn overwrite(mut file: &File, content: &str) -> Result<()> {
+    file.rewind()?;
+    file.write_all(content.as_bytes())?;
+    file.set_len(content.len() as u64)?;
+    Ok(())
 }
 
 // Closing the descriptor need not release flock immediately: a concurrent
@@ -638,102 +435,38 @@ impl Drop for EditLock<'_> {
     }
 }
 
-fn open_parent<'a>(
-    ws: &Workspace,
-    profile: Option<(u64, u64)>,
-    path: &'a str,
-    create_dirs: bool,
-) -> Result<(File, Option<&'a str>)> {
-    let mut parts = components(path)?;
-    let leaf = parts.pop();
-    let mut dir = if Path::new(path).is_absolute() {
-        ws.verify()?;
-        #[cfg(unix)]
-        let root = File::open("/")?;
-        #[cfg(windows)]
-        let root = crate::winfs::open_dir(&crate::winfs::drive_root(Path::new(path))?)?;
-        root
-    } else {
-        ws.open_root()?
-    };
-    // A custom XH_HOME need not be named .xh. Check each opened directory.
-    check_profile(&dir, profile)?;
-    for part in &parts {
-        dir = match open(&dir, part, true) {
-            #[cfg(windows)]
-            Err(e) if create_dirs && crate::winfs::missing(&e) => {
-                let child = crate::winfs::path(&dir)?.join(part);
-                if let Err(err) = std::fs::create_dir(child)
-                    && err.kind() != std::io::ErrorKind::AlreadyExists
-                {
-                    return Err(err.into());
-                }
-                open(&dir, part, true)?
-            }
-            #[cfg(unix)]
-            Err(e)
-                if create_dirs
-                    && e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
-            {
-                match fs::mkdirat(&dir, *part, Mode::from_raw_mode(0o755)) {
-                    Ok(()) | Err(rustix::io::Errno::EXIST) => (),
-                    Err(e) => return Err(e.into()),
-                }
-                open(&dir, part, true)?
-            }
-            result => result?,
-        };
-        check_profile(&dir, profile)?;
-    }
-    Ok((dir, leaf))
-}
-
-fn open_source(ws: &Workspace, profile: Option<(u64, u64)>, path: &str) -> Result<File> {
-    let (dir, leaf) = open_parent(ws, profile, path, false)?;
-    let file = match leaf {
-        Some(name) => open(&dir, name, false)?,
-        None => dir,
-    };
-    check_profile(&file, profile)?;
-    Ok(file)
-}
-
-// Lock the original inode while building a replacement. The final identity
-// check detects a renamed target. New paths use atomic create-if-absent.
-#[cfg(unix)]
-fn mutate(
-    ws: &Workspace,
-    profile: Option<(u64, u64)>,
-    path: &str,
-    create: bool,
-    transform: impl FnOnce(Option<&str>) -> Result<String>,
-) -> Result<Output> {
+fn write_file(ws: &Workspace, path: &str, content: &str) -> Result<Output> {
     use crate::protocol::ToolMode;
     ensure!(
         matches!(ws.mode, ToolMode::Edit | ToolMode::Full),
         "file changes are disabled"
     );
-    let (dir, leaf) = open_parent(ws, profile, path, create)?;
-    let leaf = leaf.context("file path required")?;
-    let file = match fs::statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-        Err(rustix::io::Errno::NOENT) if create => None,
-        Err(rustix::io::Errno::NOENT) => bail!("edit requires an existing file"),
-        Err(e) => return Err(e.into()),
-        Ok(_) => Some(open(&dir, leaf, false)?),
-    };
-    let previous = file.as_ref().map(File::metadata).transpose()?;
-    if let Some(meta) = &previous {
-        ensure!(meta.is_file(), "expected an existing regular file");
+    let target = resolve(ws, path)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
     }
-    let lock = file.as_ref().map(EditLock::acquire).transpose()?;
-    let created = previous.is_none();
-    let before = file.as_ref().and_then(preview_text);
-    let content = transform(before.as_deref())?;
-    let result = write_file(&dir, leaf, &content, previous)?;
-    drop(lock);
-    let diff = edit_diff::build(created, before.as_deref(), &content);
+    let created = !target.try_exists()?;
+    let before = if !created && target.is_file() {
+        File::open(&target)
+            .ok()
+            .and_then(|file| preview_text(&file))
+    } else {
+        None
+    };
+    let mut file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(target)?;
+    if file.metadata()?.is_file() {
+        let _lock = EditLock::acquire(&file)?;
+        overwrite(&file, content)?;
+    } else {
+        file.write_all(content.as_bytes())?;
+    }
+    let diff = edit_diff::build(created, before.as_deref(), content);
     Ok(Output::Annotated(
-        result,
+        format!("Wrote {} bytes", content.len()),
         Preview::Write {
             path: path.to_owned(),
             created,
@@ -744,12 +477,7 @@ fn mutate(
     ))
 }
 
-pub(super) fn execute(
-    ws: &Workspace,
-    profile: Option<(u64, u64)>,
-    name: &str,
-    args: Value,
-) -> Result<Output> {
+pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output> {
     // Report how to correct the call without echoing argument values into the error.
     let request: Request = serde_json::from_value(json!({"name":name,"args":args}))
         .context(match name {
@@ -762,15 +490,15 @@ pub(super) fn execute(
             _ => "unknown file tool",
         })?;
     match request {
-        Request::Stat { path } => ops::stat(ws, profile, &path),
-        Request::Move { path, destination } => move_file(ws, profile, &path, &destination),
-        Request::Delete { path } => delete(ws, profile, &path),
+        Request::Stat { path } => ops::stat(ws, &path),
+        Request::Move { path, destination } => ops::move_file(ws, &path, &destination),
+        Request::Delete { path } => ops::delete(ws, &path),
         Request::Write { path, content } => {
             ensure!(
                 content.len() <= MAX_FILE as usize && !content.contains('\0'),
                 "oversized or binary file"
             );
-            mutate(ws, profile, &path, true, |_| Ok(content))
+            write_file(ws, &path, &content)
         }
         Request::Edit {
             files: Some(files),
@@ -780,7 +508,7 @@ pub(super) fn execute(
             replace_all: None,
             edits: None,
             edit_range: None,
-        } => apply_batch(ws, profile, files),
+        } => batch::apply(ws, files),
         Request::Edit { files: Some(_), .. } => bail!("files must be supplied alone"),
         Request::Edit {
             files: None,
@@ -801,13 +529,14 @@ pub(super) fn execute(
                 }],
                 _ => bail!("provide old_string and new_string or an edits array, not both"),
             };
-            mutate(ws, profile, &path, false, |before| {
-                let original = before.context("edit requires a UTF-8 text file up to 1 MiB")?;
-                match edit_range {
-                    Some(token) => guard::apply(&path, original, &token, &edits),
-                    None => edit::apply(original, &edits),
-                }
-            })
+            batch::single(
+                ws,
+                FileEdit {
+                    path,
+                    edits,
+                    edit_range,
+                },
+            )
         }
         Request::Read {
             path,
@@ -826,12 +555,12 @@ pub(super) fn execute(
                     "start_column requires one start_line, a positive column and no for_edit"
                 );
             }
-            let file = open_source(ws, profile, &path)?;
+            let resolved = resolve(ws, &path)?;
             if for_edit {
-                return guard::read(&file, &path, start, end_line);
+                return guard::read(&File::open(resolved)?, &path, start, end_line);
             }
             read(
-                &file,
+                &resolved,
                 start,
                 if start_column.is_some() { start } else { end },
                 start_column,
@@ -847,9 +576,8 @@ pub(super) fn execute(
             limit,
             cursor,
         } => search::run(
-            &open_source(ws, profile, &path)?,
+            &resolve(ws, &path)?,
             &path,
-            profile,
             search::Query::Glob { pattern: &pattern },
             search::Options {
                 include_ignored,
@@ -874,9 +602,8 @@ pub(super) fn execute(
             case_insensitive,
             regex,
         } => search::run(
-            &open_source(ws, profile, &path)?,
+            &resolve(ws, &path)?,
             &path,
-            profile,
             search::Query::Grep {
                 pattern: &pattern,
                 include: include.as_deref(),
@@ -900,7 +627,10 @@ pub(super) fn execute(
 mod tests {
     use super::*;
     use crate::protocol::ToolMode;
-    use std::os::unix::fs::symlink;
+    use std::{
+        fs::Permissions,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
 
     fn setup(mode: ToolMode) -> Result<(tempfile::TempDir, Workspace)> {
         let tmp = tempfile::tempdir()?;
@@ -918,17 +648,7 @@ mod tests {
     }
 
     fn run(ws: &Workspace, name: &str, args: Value) -> Result<Output> {
-        execute(ws, None, name, args)
-    }
-
-    fn no_temp(dir: &Path) -> Result<bool> {
-        Ok(std::fs::read_dir(dir)?.all(|entry| {
-            !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".xh-tmp-")
-        }))
+        execute(ws, name, args)
     }
 
     #[test]
@@ -1051,45 +771,50 @@ mod tests {
         symlink(tmp.path(), root.join("escape"))?;
         symlink(root.join("dir/note"), root.join("note_link"))?;
         std::fs::hard_link(root.join(".env"), root.join("link"))?;
-        assert!(components("/")?.is_empty());
-        assert!(run(&ws, "write", json!({"path":"/", "content":"bad"})).is_err());
+        assert_eq!(
+            text(run(&ws, "read", json!({"path":"."}))?),
+            "1\t.env\n2\tdir/\n3\tescape\n4\tlink\n5\tmany\n6\tnote_link\n"
+        );
         for path in [
-            "..",
-            "/../",
-            "/proc",
-            "/sys",
-            "/dev",
             "escape/note",
-            ".env",
             ".git/config",
             "./.xh/settings.json",
             "link",
             "note_link",
         ] {
-            assert!(run(&ws, "read", json!({"path":path})).is_err());
-            assert!(run(&ws, "write", json!({"path":path,"content":"bad"})).is_err());
-            assert!(
-                run(
-                    &ws,
-                    "edit",
-                    json!({"path":path,"old_string":"hidden","new_string":"bad"})
-                )
-                .is_err()
+            run(&ws, "write", json!({"path":path,"content":"updated"}))?;
+            assert_eq!(
+                text(run(&ws, "read", json!({"path":path}))?),
+                "1\tupdated\n"
             );
-            for name in ["grep", "glob"] {
-                assert!(run(&ws, name, json!({"path":path, "pattern":"hidden"})).is_err());
-            }
         }
-        assert_eq!(
-            text(run(&ws, "read", json!({"path":"."}))?),
-            "1\tdir/\n2\tmany\n"
-        );
-        assert!(!tmp.path().join("note").exists());
+        for path in ["../note", ".env", "dir/note"] {
+            assert_eq!(
+                text(run(&ws, "read", json!({"path":path}))?),
+                "1\tupdated\n"
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn absolute_reads_and_edits_keep_path_guards() -> Result<()> {
+    fn reads_and_writes_null_device() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ws = Workspace::at(tmp.path().canonicalize()?, ToolMode::Edit)?;
+        run(
+            &ws,
+            "write",
+            json!({"path":"/dev/null", "content":"discard"}),
+        )?;
+        assert_eq!(
+            text(run(&ws, "read", json!({"path":"/dev/null"}))?),
+            "[empty file]\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn absolute_reads_and_edits_follow_links_and_parent_components() -> Result<()> {
         let (_tmp, ws) = setup(ToolMode::Full)?;
         let parent = ws.root.parent().unwrap();
         let file = parent.join("note");
@@ -1105,7 +830,6 @@ mod tests {
         ] {
             run(&ws, "write", json!({"path":target,"content":"changed"}))?;
             assert_eq!(std::fs::read_to_string(target)?, "changed");
-            assert!(no_temp(target.parent().unwrap())?);
         }
         symlink(&file, parent.join("alias"))?;
         symlink(parent, parent.join("linked"))?;
@@ -1120,24 +844,21 @@ mod tests {
             "work/../note",
         ] {
             let path = parent.join(name);
-            assert!(run(&ws, "read", json!({"path":path})).is_err(), "{name}");
-            assert!(
-                run(&ws, "write", json!({"path":path, "content":"bad"})).is_err(),
-                "{name}"
+            run(&ws, "write", json!({"path":path, "content":"changed"}))?;
+            assert_eq!(
+                text(run(&ws, "read", json!({"path":path}))?),
+                "1\tchanged\n"
             );
         }
         std::fs::hard_link(&file, parent.join("other"))?;
-        assert!(run(&ws, "read", json!({"path":file})).is_err());
-        assert!(run(&ws, "write", json!({"path":file,"content":"bad"})).is_err());
-        assert!(
-            run(
-                &ws,
-                "edit",
-                json!({"path":file,"old_string":"changed","new_string":"bad"})
-            )
-            .is_err()
-        );
-        assert_eq!(std::fs::read_to_string(&file)?, "changed");
+        run(
+            &ws,
+            "edit",
+            json!({"path":"../alias","old_string":"changed","new_string":"ok"}),
+        )?;
+        assert!(parent.join("alias").is_symlink());
+        assert_eq!(fs::read_to_string(parent.join("other"))?, "ok");
+        assert_eq!(fs::read_to_string(&file)?, "ok");
         Ok(())
     }
 
@@ -1209,11 +930,11 @@ mod tests {
     }
 
     #[test]
-    fn edit_keeps_executable_bits_without_copying_special_bits() -> Result<()> {
+    fn edit_preserves_executable_bits() -> Result<()> {
         let (_tmp, ws) = setup(ToolMode::Edit)?;
         let path = ws.root.join("script");
         std::fs::write(&path, "before")?;
-        std::fs::set_permissions(&path, Permissions::from_mode(0o1751))?;
+        std::fs::set_permissions(&path, Permissions::from_mode(0o751))?;
         run(
             &ws,
             "edit",
@@ -1224,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_is_atomic_preserves_mode_and_rejects_concurrent_changes() -> Result<()> {
+    fn edit_preserves_mode_and_invalid_writes_leave_content_unchanged() -> Result<()> {
         let (_tmp, ws) = setup(ToolMode::Edit)?;
         let root = &ws.root;
         assert_eq!(
@@ -1241,7 +962,6 @@ mod tests {
             )
         );
         assert_eq!(std::fs::read_to_string(root.join("dir/note"))?, "first");
-        assert!(no_temp(&root.join("dir"))?);
         std::fs::set_permissions(
             root.join("dir/note"),
             std::fs::Permissions::from_mode(0o640),
@@ -1283,21 +1003,6 @@ mod tests {
         assert!(run(&ws, "write", json!({"path":".","content":"x"})).is_err());
         assert!(run(&ws, "write", json!({"path":"dir","content":"x"})).is_err());
 
-        let dir = ws.open_root()?;
-        let parent = open(&dir, "dir", true)?;
-        let before = std::fs::metadata(root.join("dir/note"))?;
-        std::fs::write(root.join("dir/note"), "changed elsewhere")?;
-        assert!(write_file(&parent, "note", "lost", Some(before)).is_err());
-        assert_eq!(
-            std::fs::read_to_string(root.join("dir/note"))?,
-            "changed elsewhere"
-        );
-        assert!(write_file(&parent, "note", "clobber", None).is_err());
-        assert_eq!(
-            std::fs::read_to_string(root.join("dir/note"))?,
-            "changed elsewhere"
-        );
-        assert!(no_temp(&root.join("dir"))?);
         Ok(())
     }
 

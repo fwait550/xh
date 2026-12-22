@@ -1,6 +1,5 @@
 //! Lazily capture login state once, then replay it in fresh non-interactive
 //! shells. Neither startup output nor the replay script is tool output.
-use super::sandbox::Sandbox;
 use super::{Environment, Group, Kind, Login, Shell, startup::StartupFiles};
 use crate::protocol::Workspace;
 use anyhow::{Context, Result, ensure};
@@ -39,7 +38,6 @@ impl Shell {
         login: &Login,
         ws: &Workspace,
         reload: bool,
-        sandbox: Option<&Sandbox>,
     ) -> Result<Arc<Snapshot>> {
         // Serialize startup, not command execution. A cancelled capture drops
         // the group and lock without publishing a partial snapshot.
@@ -53,12 +51,10 @@ impl Shell {
         }
         *cached = None;
         let before = self.files(login, None);
-        let (env, replay, startup_path) = timeout(
-            STARTUP_TIMEOUT,
-            self.capture_login(login, &ws.root, sandbox),
-        )
-        .await
-        .context("shell startup timed out, try profile clean")??;
+        let (env, replay, startup_path) =
+            timeout(STARTUP_TIMEOUT, self.capture_login(login, &ws.root))
+                .await
+                .context("shell startup timed out, try profile clean")??;
         let files = self.files(login, startup_path.as_deref());
         let snapshot = Arc::new(Snapshot {
             env,
@@ -78,15 +74,8 @@ impl Shell {
         &self,
         login: &Login,
         root: &Path,
-        sandbox: Option<&Sandbox>,
     ) -> Result<(Environment, Vec<u8>, Option<PathBuf>)> {
-        let mut cmd = match sandbox {
-            Some(sandbox) => {
-                let env = sandbox.environment(None);
-                sandbox.command(login, &env)?
-            }
-            None => login.command(&self.client, root),
-        };
+        let mut cmd = login.command(&self.client, root);
         let script = match login.kind {
             Kind::Zsh => {
                 cmd.args(["-l", "-i", "+m"]);
