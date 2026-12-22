@@ -5,7 +5,6 @@ Run: python3 -B tests/compact.py .build/debug/xh
 import json
 import os
 import signal
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -17,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from terminal import BINARY, Terminal
+from xh_ipc import request as ipc_request
 
 MODEL = 'demo/solver'
 OTHER = 'demo/other'
@@ -204,12 +204,7 @@ class Harness:
         return json.loads(result.stdout or result.stderr or b'{}')
 
     def rpc(self, **fields):
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(6)
-            sock.connect(str(self.profile / 'xh.sock'))
-            sock.sendall(json.dumps(fields).encode() + b'\n')
-            with sock.makefile('rb') as reader:
-                return json.loads(reader.readline())
+        return ipc_request(self.profile, timeout=6, **fields)
 
     def submit(self, session, turn_id, prompt):
         reply = self.rpc(op='submit', route=self.gateway.route(), session=session,

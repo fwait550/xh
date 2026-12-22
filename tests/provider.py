@@ -5,7 +5,6 @@ Run: python3 -B tests/provider.py target/debug/xh
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -14,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from terminal import Terminal
+from xh_ipc import request as ipc_request, stream
 
 MODEL = 'fixture-model'
 FAKE_KEY = 'xh-fake-key-7c41d9'
@@ -259,10 +259,7 @@ def check(home, binary):
         mid = json.loads(ok('server', 'status', '--json').stdout)
         assert mid['running'] is True and mid['pid'] == pid and mid['busy'] == 1, mid
         # Observe a committed delta before releasing the response or cancelling.
-        with socket.socket(socket.AF_UNIX) as watch:
-            watch.settimeout(4)
-            watch.connect(str(profile / 'xh.sock'))
-            watch.sendall(json.dumps({'op': 'watch', 'session': session}).encode() + b'\n')
+        with stream(profile, {'op': 'watch', 'session': session}, timeout=4) as watch:
             with watch.makefile('rb') as reader:
                 snap = json.loads(reader.readline())['session']
                 last = snap['turns'][-1]
@@ -363,13 +360,9 @@ def check_missing_model(home, binary):
         assert b'No model' in run('server', 'status').stdout
         reject('--session', sid, '--json')
         for op in ('submit', 'steer'):
-            with socket.socket(socket.AF_UNIX) as client:
-                client.settimeout(5)
-                client.connect(str(profile / 'xh.sock'))
-                message = dict(op=op, route=None, session=sid, id=op, prompt='unsent-private-text')
-                client.sendall(json.dumps(message).encode() + b'\n')
-                reply = json.loads(client.makefile('rb').readline())
-                assert reply['type'] == 'error' and 'No model' in reply['message'], reply
+            reply = ipc_request(profile, op=op, route=None, session=sid, id=op,
+                                prompt='unsent-private-text')
+            assert reply['type'] == 'error' and 'No model' in reply['message'], reply
         viewer = Terminal(env, 'attach', sid, binary=binary)
         try:
             viewer.wait('No model', '────')

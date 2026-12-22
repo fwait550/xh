@@ -1,11 +1,13 @@
 """Exercise a named model connection with a local stub. No real provider is used."""
 import json
+import os
 import socket
 import subprocess
 import tempfile
 import threading
 from pathlib import Path
 
+import xh_ipc as ipc
 from provider import Gateway
 from terminal import BINARY, Terminal
 
@@ -18,18 +20,20 @@ MUTATING_OPS = {
 
 
 class StubService:
-    """A private Unix socket stub with a missing or wrong service protocol."""
+    """A private loopback stub with a missing or wrong service protocol."""
 
     def __init__(self, profile, protocol):
         self.protocol = protocol
-        self.path = profile / 'xh.sock'
+        self._profile = Path(profile)
         self._frames = []
         self._closed = threading.Event()
         self._lock = threading.Lock()
-        self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._listener.bind(str(self.path))
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listener.bind((ipc.HOST, 0))
         self._listener.listen(16)
         self._listener.settimeout(0.1)
+        port = self._listener.getsockname()[1]
+        self.endpoint = ipc.publish(profile, port, pid=os.getpid())
         self._thread = threading.Thread(target=self._accept, daemon=True)
         self._thread.start()
 
@@ -44,6 +48,12 @@ class StubService:
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
     def _serve(self, conn):
+        conn.settimeout(None)
+        try:
+            ipc.server_handshake(conn, self.endpoint.key)
+        except (OSError, EOFError, ipc.AuthenticationError):
+            conn.close()
+            return
         with conn, conn.makefile('rb') as reader:
             while True:
                 line = reader.readline()
@@ -59,7 +69,7 @@ class StubService:
                 with self._lock:
                     self._frames.append(frame)
                 if op == 'status':
-                    reply = {'type': 'server', 'running': True, 'pid': 4242,
+                    reply = {'type': 'server', 'running': True, 'pid': self.endpoint.pid,
                              'connected': 0, 'busy': 0}
                     if self.protocol is not None:
                         reply['protocol'] = self.protocol
@@ -91,7 +101,7 @@ class StubService:
         self._closed.set()
         self._listener.close()
         self._thread.join(timeout=1)
-        self.path.unlink(missing_ok=True)
+        (self._profile / ipc.SERVER_FILE).unlink(missing_ok=True)
 
 
 def run_in(target_env, *args, ok=True):
@@ -131,12 +141,7 @@ def check_service_protocol(root, profile, env, run, source_settings, source_mode
     assert status.get('type') == 'server' and status.get('running') is True, status
     protocol = status.get('protocol')
     assert isinstance(protocol, int) and not isinstance(protocol, bool) and protocol > 0, status
-    with socket.socket(socket.AF_UNIX) as probe:
-        probe.settimeout(5)
-        probe.connect(str(profile / 'xh.sock'))
-        probe.sendall(b'{"op":"status"}\n')
-        with probe.makefile('rb') as reader:
-            raw = json.loads(reader.readline())
+    raw = ipc.request(profile, op='status')
     assert raw.get('type') == 'server' and raw.get('running') is True, raw
     assert raw.get('protocol') == protocol, raw
 
@@ -251,10 +256,7 @@ def check(home):
         sid = json.loads(created)['session']
         run('server', 'stop')
         run('server', 'start')
-        with socket.socket(socket.AF_UNIX) as viewer:
-            viewer.settimeout(5)
-            viewer.connect(str(profile / 'xh.sock'))
-            viewer.sendall(json.dumps({'op': 'watch', 'session': sid}).encode() + b'\n')
+        with ipc.stream(profile, {'op': 'watch', 'session': sid}, timeout=5) as viewer:
             with viewer.makefile('rb') as reader:
                 assert json.loads(reader.readline())['type'] == 'snapshot'
                 ws = json.loads(reader.readline())['workspace']

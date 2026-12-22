@@ -1,6 +1,5 @@
 """Exercise provider and model catalog commands against a local stub."""
 import json
-import socket
 import subprocess
 import tempfile
 import threading
@@ -8,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from terminal import BINARY
+from xh_ipc import stream
 
 SOLVER = {'context_window': 10000, 'max_output_tokens': 2048,
           'supports_tool_use': True, 'supports_vision': False,
@@ -371,10 +371,7 @@ def check_doctor(h, stub):
 
 
 def open_watch(profile, session):
-    sock = socket.socket(socket.AF_UNIX)
-    sock.settimeout(5)
-    sock.connect(str(profile / 'xh.sock'))
-    sock.sendall(json.dumps({'op': 'watch', 'session': session}).encode() + b'\n')
+    sock = stream(profile, {'op': 'watch', 'session': session}, timeout=5)
     return sock, sock.makefile('rb')
 
 

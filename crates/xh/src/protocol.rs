@@ -903,6 +903,13 @@ pub(crate) struct NewSession {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
+    Export {
+        session: String,
+    },
+    Import {
+        init: NewSession,
+        data: serde_json::Value,
+    },
     Tree {
         session: String,
     },
@@ -987,6 +994,14 @@ pub(crate) enum Request {
         session: String,
         after: Option<u64>,
     },
+    Web {
+        action: String,
+        id: Option<String>,
+    },
+    Draft {
+        session: String,
+        text: Option<String>,
+    },
 }
 
 pub(crate) fn validate_id(id: &str) -> Result<()> {
@@ -1014,7 +1029,7 @@ impl Request {
     /// service also checks the stored mode for submissions to existing sessions.
     pub fn shell_session(&self) -> Option<&str> {
         match self {
-            Self::Start(init) | Self::Create(init)
+            Self::Start(init) | Self::Create(init) | Self::Import { init, .. }
                 if init
                     .workspace
                     .as_ref()
@@ -1036,7 +1051,8 @@ impl Request {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Status | Self::RefreshModels | Self::Stop | Self::List | Self::Browse => Ok(()),
-            Self::Create(start) | Self::Start(start) => {
+            Self::Export { session } => validate_id(session),
+            Self::Create(start) | Self::Start(start) | Self::Import { init: start, .. } => {
                 let NewSession {
                     directory,
                     session,
@@ -1077,7 +1093,23 @@ impl Request {
                 validate_id(name)?;
                 validate_id(session)
             }
+            Self::Web { action, id } => {
+                ensure!(
+                    matches!(
+                        action.as_str(),
+                        "status" | "start" | "stop" | "pair" | "pair_view" | "devices" | "revoke"
+                    ),
+                    "unknown web action"
+                );
+                if action == "revoke" {
+                    validate_id(id.as_deref().context("revoke requires a device id")?)?;
+                } else {
+                    ensure!(id.is_none(), "{action} does not accept a device id");
+                }
+                Ok(())
+            }
             Self::Delete { session, .. }
+            | Self::Draft { session, .. }
             | Self::Tree { session }
             | Self::Navigate { session, .. }
             | Self::Agents { session, .. }
@@ -1141,6 +1173,9 @@ pub(crate) struct Node {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    Exported {
+        data: serde_json::Value,
+    },
     /// Private, pre-admission handshake on the requesting client's socket only.
     ShellEnvironment,
     ModelsRefreshed,
@@ -1174,6 +1209,12 @@ pub(crate) enum Reply {
     },
     Selected {
         choice: Choice,
+    },
+    Web {
+        data: serde_json::Value,
+    },
+    Drafts {
+        data: serde_json::Value,
     },
     Server {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1594,5 +1635,144 @@ mod tests {
         assert_eq!(model.turns[0].stats, Some(stats));
         assert_eq!(model.turns[0].context_tokens, Some(42));
         assert_eq!(model.turns[0].max_requests, Some(5));
+    }
+
+    #[test]
+    fn web_requests_and_replies_round_trip_with_exact_actions() {
+        let status = Request::Web {
+            action: "status".into(),
+            id: None,
+        };
+        status.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&status).unwrap(),
+            serde_json::json!({"op": "web", "action": "status", "id": null})
+        );
+        let decoded: Request =
+            serde_json::from_str(r#"{"op":"web","action":"devices","id":null}"#).unwrap();
+        assert!(matches!(
+            decoded,
+            Request::Web { ref action, id: None } if action == "devices"
+        ));
+        Request::Web {
+            action: "pair_view".into(),
+            id: None,
+        }
+        .validate()
+        .unwrap();
+        Request::Web {
+            action: "revoke".into(),
+            id: Some("dev-1".into()),
+        }
+        .validate()
+        .unwrap();
+        assert!(
+            Request::Web {
+                action: "revoke".into(),
+                id: None,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Request::Web {
+                action: "revoke".into(),
+                id: Some("../bad".into()),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Request::Web {
+                action: "status".into(),
+                id: Some("dev-1".into()),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Request::Web {
+                action: "unknown".into(),
+                id: None,
+            }
+            .validate()
+            .is_err()
+        );
+
+        let reply = Reply::Web {
+            data: serde_json::json!({"url": "http://127.0.0.1:4321", "running": true}),
+        };
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            serde_json::json!({
+                "type": "web",
+                "data": {"url": "http://127.0.0.1:4321", "running": true}
+            })
+        );
+        let decoded: Reply = serde_json::from_str(
+            r#"{"type":"web","data":{"url":"http://127.0.0.1:4321","running":false}}"#,
+        )
+        .unwrap();
+        assert!(matches!(decoded, Reply::Web { data } if data["running"].as_bool() == Some(false)));
+    }
+
+    #[test]
+    fn draft_requests_and_replies_round_trip() {
+        let list = Request::Draft {
+            session: "session-1".into(),
+            text: None,
+        };
+        list.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&list).unwrap(),
+            serde_json::json!({"op": "draft", "session": "session-1", "text": null})
+        );
+        let save = Request::Draft {
+            session: "session-1".into(),
+            text: Some("line one\nline two".into()),
+        };
+        save.validate().unwrap();
+        let decoded: Request =
+            serde_json::from_value(serde_json::to_value(&save).unwrap()).unwrap();
+        assert!(matches!(
+            decoded,
+            Request::Draft { session, text: Some(text) }
+                if session == "session-1" && text == "line one\nline two"
+        ));
+        assert!(
+            Request::Draft {
+                session: "../bad".into(),
+                text: None,
+            }
+            .validate()
+            .is_err()
+        );
+
+        let reply = Reply::Drafts {
+            data: serde_json::json!({
+                "drafts": [{
+                    "device": "web",
+                    "name": "laptop",
+                    "text": "hello",
+                    "revision": 2
+                }]
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            serde_json::json!({
+                "type": "drafts",
+                "data": {
+                    "drafts": [{
+                        "device": "web",
+                        "name": "laptop",
+                        "text": "hello",
+                        "revision": 2
+                    }]
+                }
+            })
+        );
+        let decoded: Reply = serde_json::from_value(serde_json::to_value(&reply).unwrap()).unwrap();
+        assert!(matches!(decoded, Reply::Drafts { data } if data["drafts"][0]["text"] == "hello"));
     }
 }

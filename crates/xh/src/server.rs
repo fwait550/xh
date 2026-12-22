@@ -23,24 +23,15 @@ use tokio::{
     time::{Instant, interval, timeout},
 };
 
-#[cfg(windows)]
-use crate::transport::Listener;
 #[cfg(unix)]
-use std::{
-    io,
-    os::unix::fs::{FileTypeExt, OpenOptionsExt},
-};
-#[cfg(unix)]
-use tokio::net::UnixListener as Listener;
+use std::os::unix::fs::OpenOptionsExt;
 
 const IDLE: Duration = Duration::from_secs(60);
 const MAX_CLIENTS: usize = 128;
 
-// Unlink only while we still hold the lock. A stale socket after SIGKILL
-// may be removed only by the next lock holder.
+// Only one service may hold the profile lock at a time.
 struct Owner {
     _lock: File,
-    socket: PathBuf,
 }
 
 impl Owner {
@@ -60,36 +51,7 @@ impl Owner {
             Err(fs::TryLockError::WouldBlock) => return Ok(None),
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
-        let socket = profile.socket();
-        #[cfg(unix)]
-        match socket.symlink_metadata() {
-            Ok(meta) => {
-                ensure!(
-                    meta.file_type().is_socket(),
-                    "refusing to replace a non-socket at xh.sock"
-                );
-                fs::remove_file(&socket)?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-        Ok(Some(Self {
-            _lock: lock,
-            socket,
-        }))
-    }
-}
-
-#[cfg(unix)]
-impl Drop for Owner {
-    fn drop(&mut self) {
-        if self
-            .socket
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_socket())
-        {
-            let _ = fs::remove_file(&self.socket);
-        }
+        Ok(Some(Self { _lock: lock }))
     }
 }
 
@@ -129,6 +91,7 @@ struct Hub {
     shells: Shells,
     closing: watch::Sender<bool>,
     last_active: Instant,
+    web: crate::web::Gateway,
 }
 
 impl Hub {
@@ -147,6 +110,7 @@ impl Hub {
             shells: Shells::new(shell_path),
             closing,
             last_active: Instant::now(),
+            web: crate::web::Gateway::new(profile.clone()),
         };
         for id in hub.store.unfinished().await? {
             hub.session(&id).await?;
@@ -235,7 +199,7 @@ impl Hub {
         if self.shells.get(session).is_some() {
             return Ok(None);
         }
-        if let Request::Start(init) | Request::Create(init) = req {
+        if let Request::Start(init) | Request::Create(init) | Request::Import { init, .. } = req {
             return Ok(init.workspace.as_ref().map(|ws| ws.root.clone()));
         }
         let (_, workspace, directory) = self.store.binding(session).await?;
@@ -292,6 +256,9 @@ impl Hub {
                 }
                 Reply::ModelsRefreshed
             }
+            Request::Web { action, id } => Reply::Web {
+                data: self.web.manage(&action, id.as_deref()).await?,
+            },
             Request::Status => Reply::Server {
                 protocol: Some(crate::protocol::SERVICE_PROTOCOL),
                 model: self.provider.route().map(|r| r.model.clone()),
@@ -323,6 +290,25 @@ impl Hub {
                     self.store.discard_draft(session).await?;
                 }
                 return result;
+            }
+            Request::Draft { session, text } => Reply::Drafts {
+                data: crate::web::drafts::terminal(&self.profile_dir, session, text).await?,
+            },
+            Request::Export { session } => {
+                ensure!(
+                    !self.live.get(&session).is_some_and(|s| s.session.is_busy()),
+                    "wait for this session to finish before exporting"
+                );
+                Reply::Exported {
+                    data: self.store.export_session(&session).await?,
+                }
+            }
+            Request::Import { init, data } => {
+                self.provider.check(init.route.as_ref())?;
+                let session = init.session.clone();
+                self.store.import_session(data, init).await?;
+                self.shells.bind(&session, env);
+                Reply::Created { session }
             }
             Request::Create(init) => {
                 self.provider.check(init.route.as_ref())?;
@@ -547,7 +533,7 @@ impl Hub {
         for id in idle {
             self.release(id, true).await;
         }
-        auto_stop && self.last_active.elapsed() >= IDLE
+        auto_stop && !self.web.pinned() && self.last_active.elapsed() >= IDLE
     }
 }
 
@@ -670,15 +656,13 @@ impl Viewer {
     }
 }
 
-// A successful stop hands its socket back to the owner for acknowledgement
-// after all actors and the profile lock are released.
+// A successful stop returns its stream for acknowledgement after all actors
+// and the profile lock are released.
 async fn serve_one(
     stream: LocalStream,
     hub: Arc<Mutex<Hub>>,
     mut closing: watch::Receiver<bool>,
 ) -> Result<Option<LocalStream>> {
-    #[cfg(unix)]
-    crate::transport::verify_peer(&stream)?;
     let mut io = BufReader::new(stream);
     let request = tokio::select! {
         _ = closing.changed() => return Ok(None),
@@ -770,7 +754,11 @@ pub(crate) async fn serve(profile: Profile, detached: bool) -> Result<()> {
     let hub = Arc::new(Mutex::new(
         Hub::open(&profile, stop.clone(), provider).await?,
     ));
-    let listener = Listener::bind(&owner.socket).context("cannot bind local xh service")?;
+    let listener = crate::transport::Listener::bind(&profile)
+        .await
+        .context("cannot bind local xh service")?;
+    // Web setup errors must never make local sessions inaccessible.
+    hub.lock().await.web.autostart().await;
     let mut connections = JoinSet::new();
     let mut tick = interval(Duration::from_secs(1));
     let interrupt = tokio::signal::ctrl_c();
@@ -786,17 +774,23 @@ pub(crate) async fn serve(profile: Profile, detached: bool) -> Result<()> {
                     break Some(stream);
                 }
             }
-            accepted = listener.accept(), if connections.len() < MAX_CLIENTS => {
-                #[cfg(unix)]
-                let (stream, _) = accepted?;
-                #[cfg(windows)]
-                let stream = accepted?;
-                connections.spawn(serve_one(stream, hub.clone(), closing.clone()));
+            accepted = listener.incoming(), if connections.len() < MAX_CLIENTS => {
+                let accepted = accepted?;
+                let hub = hub.clone();
+                let mut closing = closing.clone();
+                connections.spawn(async move {
+                    let stream = tokio::select! {
+                        _ = closing.changed() => return Ok(None),
+                        stream = accepted => stream?,
+                    };
+                    serve_one(stream, hub, closing).await
+                });
             }
         }
     };
     stop.send_replace(true);
     drop(listener);
+    hub.lock().await.web.stop().await;
     let _ = timeout(Duration::from_secs(1), connections.join_all()).await;
     for (_, live) in hub.lock().await.live.drain() {
         live.session.shutdown().await;

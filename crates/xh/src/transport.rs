@@ -16,14 +16,12 @@ use tokio::{
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-#[cfg(unix)]
-pub(crate) use tokio::net::UnixStream as LocalStream;
+mod endpoint;
+pub(crate) use endpoint::Listener;
+use endpoint::try_connect;
+pub(crate) use tokio::net::TcpStream as LocalStream;
 #[cfg(windows)]
 mod windows;
-#[cfg(windows)]
-use windows::try_connect;
-#[cfg(windows)]
-pub(crate) use windows::{Listener, LocalStream};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 // Both submit and withdrawal carry the prepared images. Source bytes never
@@ -51,12 +49,8 @@ impl Profile {
         Ok(Self { dir })
     }
 
-    pub fn socket(&self) -> PathBuf {
-        self.dir.join(if cfg!(windows) {
-            "server.pipe"
-        } else {
-            "xh.sock"
-        })
+    fn record(&self) -> PathBuf {
+        self.dir.join("server.json")
     }
 
     pub fn prepare(&self, create: bool) -> Result<bool> {
@@ -86,49 +80,51 @@ impl Profile {
                 && meta.mode() & 0o077 == 0,
             "XH_HOME must be a private directory owned by you (mode 0700), not a symlink"
         );
-        #[cfg(unix)]
-        std::os::unix::net::SocketAddr::from_pathname(self.socket())
-            .context("invalid Unix socket path, choose a shorter absolute XH_HOME")?;
         Ok(true)
     }
 }
 
+trait ClientStream: tokio::io::AsyncRead + AsyncWrite + Send + Unpin {}
+impl ClientStream for LocalStream {}
 #[cfg(unix)]
-pub(crate) fn verify_peer(stream: &LocalStream) -> Result<()> {
-    ensure!(
-        stream.peer_cred()?.uid() == rustix::process::geteuid().as_raw(),
-        "different user on xh socket"
-    );
-    Ok(())
-}
+impl ClientStream for tokio::net::UnixStream {}
 
-#[cfg(unix)]
-async fn try_connect(path: &std::path::Path) -> Result<Option<LocalStream>> {
-    match LocalStream::connect(path).await {
-        Ok(stream) => {
-            verify_peer(&stream)?;
-            Ok(Some(stream))
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(e).context("cannot connect to xh service"),
-    }
-}
-
-async fn connect(profile: &Profile, launch: bool) -> Result<Option<LocalStream>> {
+async fn connect(profile: &Profile, launch: bool) -> Result<Option<Box<dyn ClientStream>>> {
     if !profile.prepare(launch)? {
         return Ok(None);
     }
-    let socket = profile.socket();
-    let existing = try_connect(&socket).await?;
-    if existing.is_some() || !launch {
-        return Ok(existing);
+    if let Some(stream) = try_connect(profile).await? {
+        return Ok(Some(Box::new(stream)));
+    }
+    // A pre-TCP daemon can still own the profile during an in-place upgrade.
+    // Never fall back on an authentication failure against a published port.
+    #[cfg(unix)]
+    if !profile.record().try_exists()? {
+        use std::os::unix::fs::FileTypeExt;
+        let socket = profile.dir.join("xh.sock");
+        if socket
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_socket())
+        {
+            match tokio::net::UnixStream::connect(socket).await {
+                Ok(stream) => {
+                    ensure!(
+                        stream.peer_cred()?.uid() == rustix::process::geteuid().as_raw(),
+                        "different user on old xh socket"
+                    );
+                    return Ok(Some(Box::new(stream)));
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    if !launch {
+        return Ok(None);
     }
     // On Linux the path from current_exe may end in " (deleted)" after an
     // upgrade. Execute the running image directly, preserving its protocol.
@@ -142,6 +138,17 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<LocalStream>>
         .arg("__serve")
         .env_clear()
         .env("XH_HOME", &profile.dir);
+    for key in [
+        "XH_WEB_PORT",
+        "XH_WEB_ORIGIN",
+        "XH_WEB_ARCHIVE",
+        "XH_WEB_DISABLE",
+        "XH_WEB_HOSTS",
+    ] {
+        if let Some(value) = env::var_os(key) {
+            command.env(key, value);
+        }
+    }
     if let Some(path) = env::var_os("PATH") {
         command.env("PATH", path);
     }
@@ -161,7 +168,7 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<LocalStream>>
         .spawn()
         .context("cannot start xh service")?;
     let mut stdin = child.stdin.take().context("missing service pipe")?;
-    // A concurrent starter can lose the socket lock and exit without reading.
+    // A concurrent starter can lose the profile lock and exit without reading.
     if let Err(error) = timeout(RPC_TIMEOUT, stdin.write_all(&config))
         .await
         .context("service startup timed out")?
@@ -172,13 +179,13 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<LocalStream>>
     drop(stdin);
     let until = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(stream) = try_connect(&socket).await? {
+        if let Some(stream) = try_connect(profile).await? {
             // A long-lived terminal may outlive its service, including the
             // short-lived contender when two terminals start simultaneously.
             tokio::spawn(async move {
                 let _ = child.wait().await;
             });
-            return Ok(Some(stream));
+            return Ok(Some(Box::new(stream)));
         }
         if let Some(status) = child.try_wait()?
             && !status.success()
@@ -258,7 +265,7 @@ pub(crate) async fn request_environment(io: &mut BufReader<LocalStream>) -> Resu
 }
 
 pub(crate) struct Connection {
-    reader: BufReader<LocalStream>,
+    reader: BufReader<Box<dyn ClientStream>>,
     may_send_environment: bool,
 }
 
@@ -313,9 +320,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_viewer_never_supplies_an_environment() {
-        let (mut server, client) = UnixStream::pair().unwrap();
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = LocalStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
         let mut conn = Connection {
-            reader: BufReader::new(client),
+            reader: BufReader::new(Box::new(client)),
             may_send_environment: false,
         };
         send_reply(&mut server, &Reply::ShellEnvironment)

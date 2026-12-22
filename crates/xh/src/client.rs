@@ -865,13 +865,14 @@ fn apply_frame(
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::{
-        io::BufReader,
-        net::{UnixListener, UnixStream},
-    };
+    use tokio::{io::BufReader, net::TcpStream};
+
+    fn endpoint_exists(profile: &Profile) -> bool {
+        profile.dir.join("server.json").exists()
+    }
 
     #[tokio::test]
     async fn worker_preview_reconnects_and_keeps_explicit_errors() -> Result<()> {
@@ -880,7 +881,7 @@ mod tests {
             dir: tmp.path().join("private"),
         };
         profile.prepare(true)?;
-        let listener = UnixListener::bind(profile.socket())?;
+        let listener = transport::Listener::bind(&profile).await?;
         let mut rx = subscribe(
             &profile,
             Request::Observe {
@@ -891,7 +892,7 @@ mod tests {
         );
         let check = async {
             for seq in [1, 2] {
-                let mut io = BufReader::new(listener.accept().await?.0);
+                let mut io = BufReader::new(listener.accept().await?);
                 let request = transport::read_request(&mut io).await?;
                 assert!(
                     matches!(request, Request::Observe { session, name } if session == "s" && name == "worker")
@@ -966,18 +967,18 @@ mod tests {
         serde_json::from_value(serde_json::json!({"session": SESSION, "title": "t"})).unwrap()
     }
 
-    fn fixture() -> Result<(tempfile::TempDir, Profile, UnixListener)> {
+    async fn fixture() -> Result<(tempfile::TempDir, Profile, transport::Listener)> {
         let tmp = tempfile::tempdir()?;
         let profile = Profile {
             dir: tmp.path().join("private"),
         };
         profile.prepare(true)?;
-        let listener = UnixListener::bind(profile.socket())?;
+        let listener = transport::Listener::bind(&profile).await?;
         Ok((tmp, profile, listener))
     }
 
-    async fn accept(listener: &UnixListener) -> Result<(BufReader<UnixStream>, Request)> {
-        let mut io = BufReader::new(listener.accept().await?.0);
+    async fn accept(listener: &transport::Listener) -> Result<(BufReader<TcpStream>, Request)> {
+        let mut io = BufReader::new(listener.accept().await?);
         let request = transport::read_request(&mut io).await?;
         Ok((io, request))
     }
@@ -992,7 +993,7 @@ mod tests {
 
     #[tokio::test]
     async fn follow_retries_timeout_and_reconnect_from_cursor() -> Result<()> {
-        let (_tmp, profile, listener) = fixture()?;
+        let (_tmp, profile, listener) = fixture().await?;
         let rx = watch(&profile, SESSION, Some(5), false, None);
         let check = async {
             let (slow, request) = accept(&listener).await?;
@@ -1025,7 +1026,7 @@ mod tests {
 
     #[tokio::test]
     async fn follow_stops_after_bounded_retries() -> Result<()> {
-        let (_tmp, profile, listener) = fixture()?;
+        let (_tmp, profile, listener) = fixture().await?;
         let rx = watch(&profile, SESSION, None, false, None);
         let check = async {
             for _ in 0..4 {
@@ -1043,7 +1044,7 @@ mod tests {
 
     #[tokio::test]
     async fn follow_sends_start_once_then_reattaches_with_watch() -> Result<()> {
-        let (_tmp, profile, listener) = fixture()?;
+        let (_tmp, profile, listener) = fixture().await?;
         let rx = watch(&profile, SESSION, None, false, Some(start()));
         let check = async {
             let (io, request) = accept(&listener).await?;
@@ -1065,8 +1066,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn follow_retries_refused_socket_then_recovers() -> Result<()> {
-        let (_tmp, profile, listener) = fixture()?;
+    async fn follow_retries_refused_endpoint_then_recovers() -> Result<()> {
+        let (_tmp, profile, listener) = fixture().await?;
         let rx = watch(&profile, SESSION, None, false, None);
         let check = async {
             let (mut io, _) = accept(&listener).await?;
@@ -1074,9 +1075,16 @@ mod tests {
                 transport::send_reply(io.get_mut(), &reply).await?;
             }
             drop((io, listener));
+            assert!(
+                !endpoint_exists(&profile),
+                "listener drop must remove server.json"
+            );
             sleep(Duration::from_millis(450)).await;
-            std::fs::remove_file(profile.socket())?;
-            let listener = UnixListener::bind(profile.socket())?;
+            let listener = transport::Listener::bind(&profile).await?;
+            assert!(
+                endpoint_exists(&profile),
+                "listener bind must publish server.json"
+            );
             let (mut io, request) = accept(&listener).await?;
             assert!(matches!(request, Request::Watch { after: Some(0), .. }));
             for reply in [snapshot(0), ready(0), Reply::Closing] {
@@ -1090,8 +1098,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn follow_reconnects_after_listener_replacement() -> Result<()> {
+        let (_tmp, profile, listener) = fixture().await?;
+        let rx = watch(&profile, SESSION, None, false, None);
+        let check = async {
+            let (mut io, _) = accept(&listener).await?;
+            for reply in [snapshot(0), ready(0)] {
+                transport::send_reply(io.get_mut(), &reply).await?;
+            }
+            drop((io, listener));
+            assert!(
+                !endpoint_exists(&profile),
+                "listener drop must remove server.json"
+            );
+            let listener = transport::Listener::bind(&profile).await?;
+            assert!(
+                endpoint_exists(&profile),
+                "listener bind must publish server.json"
+            );
+            let (mut io, request) = accept(&listener).await?;
+            assert!(matches!(request, Request::Watch { after: Some(0), .. }));
+            for reply in [snapshot(0), ready(0), delta(1), Reply::Closing] {
+                transport::send_reply(io.get_mut(), &reply).await?;
+            }
+            let seqs = frames(rx)
+                .await?
+                .iter()
+                .filter_map(|frame| match frame {
+                    Reply::Event { event, .. } => Some(event.seq),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(seqs, vec![1]);
+            Ok::<(), anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), check).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn follow_returns_start_failure_without_switching_to_watch() -> Result<()> {
-        let (_tmp, profile, listener) = fixture()?;
+        let (_tmp, profile, listener) = fixture().await?;
         let invalid = serde_json::from_value(serde_json::json!({"session": SESSION, "title": ""}))?;
         let rx = watch(&profile, SESSION, None, false, Some(invalid));
         let error = frames(rx).await.unwrap_err();
@@ -1109,7 +1156,7 @@ mod tests {
 
     #[tokio::test]
     async fn follow_protocol_errors_are_not_retried() -> Result<()> {
-        let (_tmp, profile, listener) = fixture()?;
+        let (_tmp, profile, listener) = fixture().await?;
         let rx = watch(&profile, SESSION, None, false, None);
         let check = async {
             let (mut io, _) = accept(&listener).await?;

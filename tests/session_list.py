@@ -1,10 +1,10 @@
 """Exercise the live session list and guarded deletion in a disposable profile."""
 import json
-import socket
 import sqlite3
 import tempfile
 from models import configure, request
 from tools import Harness
+from xh_ipc import stream
 
 
 def check(h):
@@ -24,10 +24,7 @@ def check(h):
     def delete(seq):
         return request(h, op='delete', session=b, seq=seq)
 
-    with socket.socket(socket.AF_UNIX) as feed:
-        feed.settimeout(5)
-        feed.connect(str(h.profile / 'xh.sock'))
-        feed.sendall(b'{"op":"browse"}\n')
+    with stream(h.profile, {'op': 'browse'}) as feed:
         with feed.makefile('rb') as reader:
             def until(predicate):
                 for _ in range(32):
@@ -38,10 +35,7 @@ def check(h):
                         return found
                 raise AssertionError('missing session state')
             until(lambda s: s and s['connected'] == 0)
-            with socket.socket(socket.AF_UNIX) as viewer:
-                viewer.settimeout(5)
-                viewer.connect(str(h.profile / 'xh.sock'))
-                viewer.sendall(json.dumps(dict(op='watch', session=b)).encode() + b'\n')
+            with stream(h.profile, {'op': 'watch', 'session': b}) as viewer:
                 until(lambda s: s['connected'] == 1)
                 assert 'connected' in delete(0)['message']
             until(lambda s: s['connected'] == 0)

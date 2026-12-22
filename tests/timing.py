@@ -7,6 +7,7 @@ import threading
 import time
 
 from tools import Handler, Harness, MODEL, can_delegate, delegate
+from xh_ipc import request as ipc_request, stream
 
 
 def install(respond):
@@ -53,11 +54,8 @@ def index(row):
 
 class Viewer:
     def __init__(self, h, sid):
-        self.sock = socket.socket(socket.AF_UNIX)
-        self.sock.settimeout(6)
-        self.sock.connect(str(h.profile / 'xh.sock'))
-        self.sock.sendall(json.dumps({'op': 'watch', 'session': sid, 'after': None,
-                                      'interactive': True}).encode() + b'\n')
+        self.sock = stream(h.profile, {'op': 'watch', 'session': sid, 'after': None,
+                                       'interactive': True}, timeout=6)
         self.file = self.sock.makefile('rb')
         self.cond = threading.Condition()
         self.rows, self.finished = [], set()
@@ -136,12 +134,7 @@ def watch_rows(h, sid):
 
 
 def observe_rows(h, sid, name):
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(5)
-        sock.connect(str(h.profile / 'xh.sock'))
-        sock.sendall(json.dumps({'op': 'observe', 'session': sid, 'name': name}).encode() + b'\n')
-        with sock.makefile('rb') as reader:
-            reply = json.loads(reader.readline())
+    reply = ipc_request(h.profile, op='observe', session=sid, name=name)
     assert reply['type'] == 'preview', reply
     return reply['rows']
 
@@ -233,13 +226,8 @@ def background_reconnect(h):
         first.wait(lambda v: any(kind(r) == 'Call' and r.get('started_ms') is not None for r in v.rows),
                    'background call start')
         call_start = next(r['started_ms'] for r in first.rows if kind(r) == 'Call')
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(5)
-            sock.connect(str(h.profile / 'xh.sock'))
-            sock.sendall(json.dumps({'op': 'steer', 'session': sid, 'id': 'bg-update-1',
-                                     'prompt': 'timing-update', 'route': route}).encode() + b'\n')
-            with sock.makefile('rb') as reader:
-                ack = json.loads(reader.readline())
+        ack = ipc_request(h.profile, op='steer', session=sid, id='bg-update-1',
+                          prompt='timing-update', route=route)
         assert ack == {'type': 'accepted', 'id': 'bg-update-1'}, ack
         first.wait(lambda v: any(kind(r) == 'Result' and r.get('preview') == 'background'
                                  and r.get('elapsed_ms') is not None for r in v.rows),

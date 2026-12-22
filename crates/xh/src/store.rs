@@ -1,9 +1,11 @@
 //! The turn projection and replay log advance in the same SQLite transaction.
 //! Only the service holding the profile lock may open this store.
 pub(crate) mod approval;
+pub(crate) mod archive;
 pub(crate) mod compaction;
 pub(crate) mod feed;
 pub(crate) mod roster;
+mod transfer;
 mod tree;
 pub(crate) mod work;
 use crate::protocol::{
@@ -13,7 +15,7 @@ use crate::protocol::{
 use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
@@ -87,12 +89,28 @@ CREATE TABLE IF NOT EXISTS events (
 pub(crate) struct Store {
     conn: Arc<Mutex<Connection>>,
     pub list_changes: watch::Sender<()>,
+    archive_dir: Option<PathBuf>,
 }
 
 impl Store {
+    pub(crate) fn archive_dir(&self) -> Option<&Path> {
+        self.archive_dir.as_deref()
+    }
+
     pub async fn open(path: PathBuf) -> Result<Self> {
         tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(path).context("cannot open session database")?;
+            let archive_dir = (path != Path::new(":memory:"))
+                .then(|| {
+                    path.parent().map(|parent| {
+                        if parent.as_os_str().is_empty() {
+                            PathBuf::from(".")
+                        } else {
+                            parent.to_path_buf()
+                        }
+                    })
+                })
+                .flatten();
+            let conn = Connection::open(&path).context("cannot open session database")?;
             conn.execute_batch(SCHEMA)?;
             // Legacy session_models rows are pre-provider route bindings and must
             // not pin old sessions; current route bindings live in session_routes.
@@ -126,6 +144,7 @@ impl Store {
             Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
                 list_changes: watch::channel(()).0,
+                archive_dir,
             })
         })
         .await?
@@ -264,6 +283,7 @@ impl Store {
     }
 
     pub async fn delete(&self, session: String, seq: u64) -> Result<()> {
+        let archive_session = session.clone();
         self.run(move |db| {
             let tx = db.transaction()?;
             ensure!(
@@ -300,7 +320,12 @@ impl Store {
             tx.commit()?;
             Ok(())
         })
-        .await
+        .await?;
+        if let Some(dir) = self.archive_dir() {
+            archive::delete_session(dir, &archive_session).await;
+            crate::web::drafts::clear(dir, &archive_session).await;
+        }
+        Ok(())
     }
 
     pub async fn guided(&self, session: &str, id: &str, prompt: &str) -> Result<bool> {
@@ -351,14 +376,22 @@ impl Store {
         event: &Event,
         images: Vec<(String, Vec<u8>)>,
     ) -> Result<()> {
+        let archive_session = session.to_owned();
         let (session, event) = (session.to_owned(), event.clone());
-        self.run(move |db| {
-            let tx = db.transaction()?;
-            persist(&tx, &session, &event, &images)?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await
+        let (change, images) = self
+            .run(move |db| {
+                let tx = db.transaction()?;
+                persist(&tx, &session, &event, &images)?;
+                tx.commit()?;
+                Ok((event.change, images))
+            })
+            .await?;
+        if let Change::Queued { id, .. } = change
+            && let Some(dir) = self.archive_dir()
+        {
+            archive::record_images(dir, &archive_session, &id, &images).await;
+        }
+        Ok(())
     }
 
     pub async fn turn_image_digest(&self, session: &str, turn: &str) -> Result<Option<[u8; 32]>> {

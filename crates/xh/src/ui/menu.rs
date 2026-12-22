@@ -1,5 +1,7 @@
 //! Completion stays in the client. Only a finished command reaches dispatch.
-use super::{Action, Line, State, Tone, agents, sanitize_inline, truncate_line};
+use super::{
+    Action, Line, State, Tone, agents, parse_draft_command, sanitize_inline, truncate_line,
+};
 use crate::protocol::{AgentOp, Choice, Model, ToolMode};
 
 const FIXED_AGENT: &str = "Select main to change models or thinking level";
@@ -28,6 +30,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/skill", "Use a skill for this task"),
     ("/skills", "Browse available skills"),
     ("/image", "Attach a local image file"),
+    (
+        "/draft",
+        "Save or load Web text drafts · save TEXT | list | load [INDEX]",
+    ),
     ("/thinking", "Toggle thinking text · Ctrl+T"),
     ("/cancel", "Cancel the running task · Esc"),
     ("/detach", "Leave this terminal"),
@@ -438,6 +444,17 @@ impl State {
                     Err(message) => self.hint(&message),
                 }
             }
+            "/draft" if self.focus.is_some() => self.hint("Select main to manage drafts"),
+            "/draft" => match parse_draft_command(&text) {
+                Ok(command) => {
+                    self.pending_draft = Some(command);
+                    Action::Redraw
+                }
+                Err(message) => {
+                    self.editor.restore(text);
+                    self.hint(&message)
+                }
+            },
             "/queue" => self.open_queue(),
             "/status" => {
                 self.show_status = true;

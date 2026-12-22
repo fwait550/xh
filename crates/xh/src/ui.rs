@@ -236,6 +236,10 @@ impl Terminal {
             }
             let click = matches!(&event, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)));
             if let Some(action) = self.state.input(event, main) {
+                if let Some(command) = self.state.pending_draft.take() {
+                    self.handle_draft(command, &main.id).await;
+                    return Ok(Action::Redraw);
+                }
                 if click {
                     // Interactive rows remain clickable on repeated presses.
                     self.screen.selection.clear();
@@ -448,6 +452,94 @@ impl Terminal {
         self.state.editor.restore(text);
         self.state.images = images;
     }
+    async fn handle_draft(&mut self, command: DraftCommand, session: &str) {
+        let text = match &command {
+            DraftCommand::Save(text) => Some(text.clone()),
+            DraftCommand::List | DraftCommand::Load(_) => None,
+        };
+        let profile = match crate::transport::Profile::resolve() {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.state.menu.reset();
+                self.state.menu.hint = format!("Draft unavailable · {error}");
+                return;
+            }
+        };
+        let request = crate::protocol::Request::Draft {
+            session: session.to_owned(),
+            text,
+        };
+        let reply = match crate::transport::rpc(&profile, request, false).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                self.state.menu.reset();
+                self.state.menu.hint = format!("Draft unavailable · {error}");
+                return;
+            }
+        };
+        let crate::protocol::Reply::Drafts { data } = reply else {
+            self.state.menu.reset();
+            self.state.menu.hint = "Draft unavailable · unexpected server reply".into();
+            return;
+        };
+        match command {
+            DraftCommand::Save(_) => {
+                self.state.menu.reset();
+                self.state.menu.hint = "Draft saved".into();
+            }
+            DraftCommand::List => {
+                let message = match parse_web_drafts(data) {
+                    Ok(drafts) => web_drafts_message(&drafts),
+                    Err(message) => message,
+                };
+                self.state.menu.reset();
+                self.state.menu.hint = message;
+            }
+            DraftCommand::Load(index) => {
+                let drafts = match parse_web_drafts(data) {
+                    Ok(drafts) => drafts,
+                    Err(message) => {
+                        self.state.menu.reset();
+                        self.state.menu.hint = message;
+                        return;
+                    }
+                };
+                let selected = match index {
+                    Some(index) if (1..=drafts.len()).contains(&index) => index - 1,
+                    Some(index) => {
+                        self.state.menu.reset();
+                        self.state.menu.hint = if drafts.is_empty() {
+                            "No saved drafts".into()
+                        } else {
+                            format!("Draft {index} not found · {} saved", drafts.len())
+                        };
+                        return;
+                    }
+                    None if drafts.len() == 1 => 0,
+                    None if drafts.is_empty() => {
+                        self.state.menu.reset();
+                        self.state.menu.hint = "No saved drafts".into();
+                        return;
+                    }
+                    None => {
+                        self.state.menu.reset();
+                        self.state.menu.hint =
+                            format!("{} · Use /draft load INDEX", web_drafts_message(&drafts));
+                        return;
+                    }
+                };
+                let message = match load_web_draft(&mut self.state, &drafts[selected], selected + 1)
+                {
+                    Ok(message) => message,
+                    Err(message) => {
+                        self.state.menu.reset();
+                        message
+                    }
+                };
+                self.state.menu.hint = message;
+            }
+        }
+    }
 }
 
 type Drafts = std::collections::HashMap<Option<String>, (Editor, Vec<ImageData>, usize, usize)>;
@@ -461,6 +553,128 @@ pub(crate) fn stats_summary(stats: &crate::metrics::Stats) -> String {
         "requests {}{limit} · tools {} · elapsed {}ms",
         stats.requests, stats.tool_calls, stats.elapsed_ms
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DraftCommand {
+    List,
+    Save(String),
+    Load(Option<usize>),
+}
+
+fn parse_draft_command(text: &str) -> Result<DraftCommand, String> {
+    let usage = "Usage: /draft save TEXT | list | load [INDEX]";
+    let text = text.trim_start();
+    let Some(after) = text.strip_prefix("/draft") else {
+        return Err(usage.into());
+    };
+    let Some(separator) = after.chars().next().filter(|c| c.is_whitespace()) else {
+        return Err(usage.into());
+    };
+    let after = &after[separator.len_utf8()..];
+    if after.is_empty() {
+        return Err(usage.into());
+    }
+    let mut parts = after.splitn(2, char::is_whitespace);
+    let subcommand = parts.next().unwrap_or("");
+    let arg = parts.next().unwrap_or("");
+    match subcommand {
+        "list" if arg.trim().is_empty() => Ok(DraftCommand::List),
+        "list" => Err("Use /draft list without arguments".into()),
+        "save" if arg.is_empty() => Err("Usage: /draft save TEXT".into()),
+        "save" if arg.len() > 32 * 1024 => Err("Draft is too large (32 KiB max)".into()),
+        "save" => Ok(DraftCommand::Save(arg.to_owned())),
+        "load" if arg.trim().is_empty() => Ok(DraftCommand::Load(None)),
+        "load" => match arg.trim().parse::<usize>() {
+            Ok(index) if index > 0 => Ok(DraftCommand::Load(Some(index))),
+            _ => Err("Usage: /draft load INDEX".into()),
+        },
+        _ => Err(usage.into()),
+    }
+}
+
+fn is_draft_command(text: &str) -> bool {
+    let text = text.trim_start();
+    text.strip_prefix("/draft")
+        .is_some_and(|rest| rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace))
+}
+
+#[derive(serde::Deserialize)]
+struct WebDraft {
+    #[serde(default)]
+    device: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    revision: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct WebDrafts {
+    #[serde(default)]
+    drafts: Vec<WebDraft>,
+}
+
+fn parse_web_drafts(data: serde_json::Value) -> Result<Vec<WebDraft>, String> {
+    serde_json::from_value::<WebDrafts>(data)
+        .map(|reply| reply.drafts)
+        .map_err(|_| "Invalid drafts response".into())
+}
+
+fn web_draft_device(draft: &WebDraft) -> String {
+    let device = sanitize_inline(&draft.device);
+    let name = sanitize_inline(&draft.name);
+    match (device.is_empty(), name.is_empty()) {
+        (true, true) => "unknown".into(),
+        (false, true) => device,
+        (true, false) => name,
+        (false, false) if device == name => device,
+        (false, false) => format!("{device}/{name}"),
+    }
+}
+
+fn web_drafts_message(drafts: &[WebDraft]) -> String {
+    if drafts.is_empty() {
+        return "No saved drafts".into();
+    }
+    let entries = drafts
+        .iter()
+        .enumerate()
+        .map(|(index, draft)| {
+            let preview = if draft.text.is_empty() {
+                "(empty)".to_owned()
+            } else {
+                truncate_line(&sanitize_inline(&draft.text), 32)
+            };
+            format!(
+                "[{}] {} r{}: {preview}",
+                index + 1,
+                web_draft_device(draft),
+                draft.revision
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    format!("Drafts ({}) · {entries}", drafts.len())
+}
+
+fn load_web_draft(state: &mut State, draft: &WebDraft, index: usize) -> Result<String, String> {
+    if !state.editor.text.is_empty() || !state.images.is_empty() {
+        return Err("Draft not loaded · input is not empty".into());
+    }
+    if sanitize_input(&draft.text).len() > MAX_PROMPT_BYTES {
+        return Err(format!(
+            "Draft too large for TUI input ({MAX_PROMPT_BYTES} bytes max)"
+        ));
+    }
+    state.editor.restore(draft.text.clone());
+    state.menu.reset();
+    Ok(format!(
+        "Loaded draft {index} from {}",
+        web_draft_device(draft)
+    ))
 }
 
 #[derive(Debug)]
@@ -498,6 +712,7 @@ struct State {
     max_scroll: usize,
     jump_hit: Option<(usize, std::ops::Range<usize>)>,
     page: usize,
+    pending_draft: Option<DraftCommand>,
 }
 
 impl Default for State {
@@ -542,6 +757,7 @@ impl State {
             max_scroll: 0,
             jump_hit: None,
             page: 1,
+            pending_draft: None,
         }
     }
 }
@@ -1078,6 +1294,9 @@ impl State {
         false
     }
     fn submit(&mut self) -> Option<Action> {
+        if !self.images.is_empty() && is_draft_command(&self.editor.text) {
+            return Some(self.hint("Drafts are text-only · remove images"));
+        }
         if !self.images.is_empty() {
             if self.editor.limit_hit {
                 return None;
@@ -3716,6 +3935,122 @@ mod tests {
         open(&mut state);
         assert_eq!(state.handle_event(ctrl('c')), Some(Action::Redraw));
         assert!(state.tree.is_none());
+    }
+
+    #[test]
+    fn draft_commands_parse_and_dispatch_without_submitting() {
+        assert_eq!(
+            parse_draft_command("/draft save line one\nline two").unwrap(),
+            DraftCommand::Save("line one\nline two".into())
+        );
+        assert_eq!(
+            parse_draft_command("/draft save\n  indented").unwrap(),
+            DraftCommand::Save("  indented".into())
+        );
+        assert_eq!(
+            parse_draft_command("/draft list").unwrap(),
+            DraftCommand::List
+        );
+        assert_eq!(
+            parse_draft_command("/draft load").unwrap(),
+            DraftCommand::Load(None)
+        );
+        assert_eq!(
+            parse_draft_command("/draft load 2").unwrap(),
+            DraftCommand::Load(Some(2))
+        );
+        assert_eq!(
+            parse_draft_command("/draft load 2 ").unwrap(),
+            DraftCommand::Load(Some(2))
+        );
+        assert!(parse_draft_command("/draft save").is_err());
+        assert!(parse_draft_command("/draft load 0").is_err());
+        assert!(parse_draft_command("/draft list extra").is_err());
+        assert!(parse_draft_command("/draft unknown").is_err());
+
+        let mut state = State::default();
+        state.editor.restore("/draft save keep this".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(
+            state.pending_draft,
+            Some(DraftCommand::Save("keep this".into()))
+        );
+        assert!(state.editor.text.is_empty());
+
+        state.pending_draft = None;
+        state.editor.restore("/draft list".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.pending_draft, Some(DraftCommand::List));
+
+        state.pending_draft = None;
+        state.editor.restore("/draft save".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert!(state.pending_draft.is_none());
+        assert_eq!(state.editor.text, "/draft save");
+        assert!(state.menu.hint.contains("Usage: /draft save TEXT"));
+    }
+
+    #[test]
+    fn draft_commands_reject_images_and_preserve_input() {
+        let mut state = State::default();
+        state.editor.restore("/draft save text only".into());
+        state.images.push(crate::protocol::ImageData {
+            mime: "image/png".into(),
+            data: "AA==".into(),
+        });
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "/draft save text only");
+        assert_eq!(state.images.len(), 1);
+        assert!(state.menu.hint.contains("text-only"));
+    }
+
+    #[test]
+    fn web_draft_list_and_load_are_safe_and_text_only() {
+        let drafts = parse_web_drafts(serde_json::json!({
+            "drafts": [
+                {"device": "web", "name": "Laptop", "text": "first\nline", "revision": 3},
+                {"device": "phone", "name": "Phone", "text": "second", "revision": 7}
+            ]
+        }))
+        .unwrap();
+        let message = web_drafts_message(&drafts);
+        assert!(message.contains("[1] web/Laptop r3: first line"));
+        assert!(message.contains("[2] phone/Phone r7: second"));
+        assert!(!message.contains('\n'));
+
+        let mut state = State::default();
+        let loaded = load_web_draft(&mut state, &drafts[0], 1).unwrap();
+        assert_eq!(loaded, "Loaded draft 1 from web/Laptop");
+        assert_eq!(state.editor.text, "first\nline");
+
+        let keep = state.editor.text.clone();
+        assert!(load_web_draft(&mut state, &drafts[1], 2).is_err());
+        assert_eq!(state.editor.text, keep);
+
+        let mut state = State::default();
+        let too_large = WebDraft {
+            device: "web".into(),
+            name: "Laptop".into(),
+            text: "x".repeat(MAX_PROMPT_BYTES + 1),
+            revision: 1,
+        };
+        let error = load_web_draft(&mut state, &too_large, 1).unwrap_err();
+        assert!(error.contains("too large"));
+        assert!(state.editor.text.is_empty());
+        assert!(parse_web_drafts(serde_json::json!({"drafts": "bad"})).is_err());
+        assert_eq!(web_drafts_message(&[]), "No saved drafts");
     }
 
     #[test]

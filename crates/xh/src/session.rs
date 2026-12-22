@@ -302,6 +302,12 @@ impl Actor {
             .append_images(&self.state.id, &event, images)
             .await?;
         self.state.apply(&event)?;
+        if matches!(event.change, Change::Finished { .. })
+            && let Some(dir) = self.store.archive_dir()
+        {
+            let dir = dir.to_owned();
+            tokio::spawn(async move { crate::web::push::notify(&dir).await });
+        }
         if let Change::Finished {
             id,
             status: Status::Cancelled | Status::Interrupted,
@@ -999,7 +1005,17 @@ impl Actor {
                         }
                         Output::Detail(kind,text,preview)=>{
                             let detail=self.details.record(Detail{turn:id,kind,text,at,preview,started_ms:None,elapsed_ms:None},crate::store::feed::now_ms());
-                            let _=self.updates.send(detail);
+                            let archive = !matches!(detail.kind, crate::detail::Kind::Thinking)
+                                && self.store.archive_dir().is_some()
+                                && crate::store::archive::is_enabled();
+                            if archive {
+                                let _=self.updates.send(detail.clone());
+                                if let Some(dir)=self.store.archive_dir() {
+                                    crate::store::archive::record_detail(dir, &self.state.id, &detail).await;
+                                }
+                            } else {
+                                let _=self.updates.send(detail);
+                            }
                             continue;
                         }
                         Output::Usage(context_tokens)=>{

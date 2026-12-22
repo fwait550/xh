@@ -105,6 +105,18 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
           rustc -vV
           test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
+      - name: Check Web dependencies and synchronization
+        shell: bash
+        run: |
+          node --version
+          npm --version
+          if [[ "$TARGET" == x86_64-unknown-linux-gnu ]]; then
+            npm --prefix web ci --ignore-scripts --no-audit --no-fund
+            npm --prefix web test
+            npm install --prefix "$RUNNER_TEMP/browser" agent-browser@0.45.1 --no-fund --no-audit
+            echo "$RUNNER_TEMP/browser/node_modules/.bin" >> "$GITHUB_PATH"
+            echo "AGENT_BROWSER_EXECUTABLE_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
+          fi
       - name: Check formatting and lints
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |

@@ -1,12 +1,17 @@
-#![cfg(unix)]
-//! Exercise the actual Unix socket protocol, durable state and executable in a
+//! Exercise the actual loopback TCP protocol, durable state and executable in a
 //! private profile. No test relies on another user's daemon or credentials.
 mod support;
+use aws_lc_rs::{
+    hmac::{self, HMAC_SHA256, Key},
+    rand,
+};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -14,14 +19,74 @@ use support::{Loopback, Reply};
 
 struct Profile(tempfile::TempDir);
 
+fn decode_token(token: &str) -> [u8; 32] {
+    assert_eq!(token.len(), 64, "token must be 64 lowercase hex characters");
+    assert!(
+        token
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "token must be lowercase hex"
+    );
+    let mut key = [0; 32];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&token[index * 2..index * 2 + 2], 16).unwrap();
+    }
+    key
+}
+
 impl Profile {
     fn new() -> Self {
-        Self(
-            tempfile::Builder::new()
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir()
-                .unwrap(),
-        )
+        #[cfg(unix)]
+        let mut builder = tempfile::Builder::new();
+        #[cfg(not(unix))]
+        let builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        builder.permissions(fs::Permissions::from_mode(0o700));
+        Self(builder.tempdir().unwrap())
+    }
+
+    fn endpoint_path(&self) -> std::path::PathBuf {
+        self.0.path().join("server.json")
+    }
+
+    fn endpoint(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.endpoint_path()).unwrap()).unwrap()
+    }
+
+    fn connect(&self) -> TcpStream {
+        let endpoint = self.endpoint();
+        let port = u16::try_from(endpoint["port"].as_u64().unwrap()).unwrap();
+        assert_ne!(port, 0, "endpoint port must be assigned");
+        let token = endpoint["token"].as_str().unwrap();
+        let key = Key::new(HMAC_SHA256, &decode_token(token));
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(6)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(6)))
+            .unwrap();
+        let mut nonce = [0; 32];
+        rand::fill(&mut nonce).unwrap();
+        stream.write_all(&nonce).unwrap();
+        let mut hello = [0; 64];
+        stream.read_exact(&mut hello).unwrap();
+        let mut transcript = Vec::with_capacity(70);
+        transcript.extend_from_slice(b"server");
+        transcript.extend_from_slice(&nonce);
+        transcript.extend_from_slice(&hello[..32]);
+        assert!(
+            hmac::verify(&key, &transcript, &hello[32..]).is_ok(),
+            "server handshake MAC mismatch"
+        );
+        transcript.clear();
+        transcript.extend_from_slice(b"client");
+        transcript.extend_from_slice(&nonce);
+        transcript.extend_from_slice(&hello[..32]);
+        let response = hmac::sign(&key, &transcript);
+        stream.write_all(response.as_ref()).unwrap();
+        stream.flush().unwrap();
+        stream
     }
 
     fn command(&self) -> Command {
@@ -44,7 +109,7 @@ impl Profile {
     }
 
     fn watch(&self, id: &str, after: Option<u64>) -> Watch {
-        let mut socket = UnixStream::connect(self.0.path().join("xh.sock")).unwrap();
+        let mut socket = self.connect();
         socket
             .set_read_timeout(Some(Duration::from_secs(6)))
             .unwrap();
@@ -76,7 +141,7 @@ impl Drop for Profile {
     }
 }
 
-struct Watch(BufReader<UnixStream>);
+struct Watch(BufReader<TcpStream>);
 
 impl Watch {
     fn read(&mut self) -> Value {
@@ -98,14 +163,47 @@ impl Watch {
 }
 
 #[test]
+fn server_start_publishes_loopback_endpoint_and_stop_cleans_it_up() {
+    let profile = Profile::new();
+    let endpoint = profile.endpoint_path();
+    assert!(!endpoint.exists());
+    let started = profile.run(&["server", "start"]);
+    assert_eq!(started["running"], true);
+    let info = profile.endpoint();
+    let port = info["port"].as_u64().unwrap();
+    assert!((1..=65535).contains(&port));
+    assert!(info["pid"].as_u64().is_some_and(|pid| pid > 0));
+    assert_eq!(info["pid"], started["pid"]);
+    let token = info["token"].as_str().unwrap();
+    assert_eq!(token.len(), 64);
+    assert!(
+        token
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "token must be lowercase hex"
+    );
+    let mut stream = profile.connect();
+    writeln!(stream, "{}", json!({"op":"status"})).unwrap();
+    stream.flush().unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    assert!(reader.read_line(&mut line).unwrap() > 0);
+    let status: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(status["type"], "server");
+    assert_eq!(status["running"], true);
+    assert_eq!(profile.run(&["server", "stop"])["running"], false);
+    assert!(!endpoint.exists(), "stop returned before endpoint cleanup");
+}
+
+#[test]
 fn stop_releases_profile_before_acknowledging_even_with_a_partial_request() {
     let profile = Profile::new();
     let started = profile.run(&["server", "start"]);
-    let socket = profile.0.path().join("xh.sock");
-    let mut partial = UnixStream::connect(&socket).unwrap();
+    let endpoint = profile.endpoint_path();
+    let mut partial = profile.connect();
     partial.write_all(b"{").unwrap();
     assert_eq!(profile.run(&["server", "stop"])["running"], false);
-    assert!(!socket.exists(), "stop returned before socket cleanup");
+    assert!(!endpoint.exists(), "stop returned before endpoint cleanup");
     let restarted = profile.run(&["server", "start"]);
     assert_eq!(restarted["running"], true);
     assert_ne!(restarted["pid"], started["pid"]);
@@ -260,7 +358,7 @@ fn crash_preserves_partial_output_and_restarts_only_the_queue() {
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(6);
-    while !profile.0.path().join("xh.sock").exists() {
+    while !profile.endpoint_path().exists() {
         assert!(child.try_wait().unwrap().is_none());
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
@@ -290,8 +388,13 @@ fn crash_preserves_partial_output_and_restarts_only_the_queue() {
     child.kill().unwrap();
     child.wait().unwrap();
     drop(reader);
+    let stale = profile.endpoint();
+    assert_eq!(profile.run(&["server", "status"])["running"], false);
     let status = profile.run(&["server", "start"]);
     assert!(status["running"].as_bool().unwrap());
+    let fresh = profile.endpoint();
+    assert_eq!(fresh["pid"], status["pid"]);
+    assert_ne!(fresh["pid"], stale["pid"]);
     let mut resumed = profile.watch(id, Some(partial["seq"].as_u64().unwrap()));
     let mut completed = vec![];
     while completed.len() < 2 {

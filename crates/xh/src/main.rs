@@ -6,6 +6,7 @@ mod metrics;
 mod protocol;
 mod provider;
 mod raster;
+mod remote;
 mod server;
 mod session;
 mod store;
@@ -16,6 +17,7 @@ mod theme;
 mod tools;
 mod transport;
 mod ui;
+mod web;
 #[cfg(windows)]
 mod winfs;
 
@@ -128,6 +130,13 @@ enum Command {
         #[command(subcommand)]
         action: ServerCommand,
     },
+    /// Manage the local web interface.
+    Web {
+        #[command(subcommand)]
+        action: Option<web::Action>,
+    },
+    /// Connect to a remote xh server.
+    Remote(remote::Args),
     #[command(name = "__serve", hide = true)]
     Serve,
 }
@@ -323,6 +332,10 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
             return Ok(());
         }
         Command::Serve => return server::serve(profile, true).await,
+        Command::Web { action } => {
+            return web::run(&profile, action.unwrap_or(web::Action::Status), json).await;
+        }
+        Command::Remote(args) => return remote::run(&profile, args, json).await,
         Command::Server { action } => match action {
             ServerCommand::Start { foreground: true } => {
                 return server::serve(profile, false).await;
@@ -580,5 +593,62 @@ mod tests {
             cli.command,
             Some(Command::History { stats: true, .. })
         ));
+    }
+
+    #[test]
+    fn web_subcommands_parse_actions_and_view_pairing() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["xh"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv).unwrap().command
+        };
+        assert!(matches!(
+            parse(&["web"]),
+            Some(Command::Web { action: None })
+        ));
+        assert!(matches!(
+            parse(&["web", "status"]),
+            Some(Command::Web {
+                action: Some(web::Action::Status)
+            })
+        ));
+        assert!(matches!(
+            parse(&["web", "start"]),
+            Some(Command::Web {
+                action: Some(web::Action::Start)
+            })
+        ));
+        assert!(matches!(
+            parse(&["web", "stop"]),
+            Some(Command::Web {
+                action: Some(web::Action::Stop)
+            })
+        ));
+        assert!(matches!(
+            parse(&["web", "devices"]),
+            Some(Command::Web {
+                action: Some(web::Action::Devices)
+            })
+        ));
+        assert!(matches!(
+            parse(&["web", "pair"]),
+            Some(Command::Web {
+                action: Some(web::Action::Pair { view: false })
+            })
+        ));
+        assert!(matches!(
+            parse(&["web", "pair", "--view"]),
+            Some(Command::Web {
+                action: Some(web::Action::Pair { view: true })
+            })
+        ));
+        assert!(matches!(
+            parse(&["web", "revoke", "dev-1"]),
+            Some(Command::Web {
+                action: Some(web::Action::Revoke { id })
+            }) if id == "dev-1"
+        ));
+        assert!(Cli::try_parse_from(["xh", "web", "revoke"]).is_err());
+        assert!(Cli::try_parse_from(["xh", "web", "unknown"]).is_err());
     }
 }

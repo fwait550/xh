@@ -97,7 +97,7 @@ fn profile_must_be_private_and_an_existing_file_is_never_replaced() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("private directory"));
     assert!(fs::read_dir(home.path()).unwrap().next().is_none());
     fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let slot = home.path().join("xh.sock");
+    let slot = home.path().join("server.json");
     fs::write(&slot, "keep me").unwrap();
     let output = run_xh(&home, &["server", "start", "--foreground"]);
     assert!(!output.status.success());
@@ -137,8 +137,8 @@ fn server_status_json_reports_not_running_without_starting_service() {
     assert_eq!(status["busy"], 0);
 
     assert!(
-        !home.path().join("xh.sock").exists(),
-        "server status must not create xh.sock"
+        !home.path().join("server.json").exists(),
+        "server status must not create server.json"
     );
     let entries: Vec<_> = fs::read_dir(home.path())
         .expect("read XH_HOME")

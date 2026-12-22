@@ -1,18 +1,12 @@
 """Use synthetic model metadata and a private loopback endpoint only."""
-import json
-import socket
 import tempfile
 import threading
 from tools import Harness, MODEL, OTHER, LAB
+from xh_ipc import request as ipc_request
 
 
 def request(h, **fields):
-    with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(5)
-        s.connect(str(h.profile / 'xh.sock'))
-        s.sendall(json.dumps(fields).encode() + b'\n')
-        with s.makefile('rb') as r:
-            return json.loads(r.readline())
+    return ipc_request(h.profile, **fields)
 
 
 def configure(h):

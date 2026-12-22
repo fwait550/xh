@@ -555,11 +555,65 @@ session=$("$xh_bin" new --detach --title script-demo)
 
 每个会话同时运行一个任务，最多排队 32 个。单条输入最多 8192 字节。终端可以滚动查看最近 64 个任务的完整问答。更早的记录可通过 `history` 分页查看。
 
+## Web 和远程访问
+
+`xh` 的二进制内置 Vue 3、Vue Router、Splitpanes 和 vue-sonner 构建的 Web 应用。启动后台时自动提供页面，不弹出浏览器。Web 与本机 RPC 分别监听系统分配的 `127.0.0.1` 端口，复用同一套任务、工具和事件。普通用户无需安装 Node.js。
+
+```sh
+xh web status          # 查看 Web 地址
+xh web pair            # 启动服务并生成一次性链接，2 分钟有效
+xh web pair --view     # 只读设备
+xh web devices
+xh web revoke DEVICE_ID
+xh web stop            # 仅停止 Web，已有任务和本机终端继续工作
+xh web start
+```
+
+用浏览器打开配对链接并填写设备名。设备凭证有效 30 天。配对码和链接能授权访问，请勿公开。只读设备可以查看该后台的所有会话、项目路径、图片和工具详情。控制设备还能发送任务、创建会话、调整工具模式、审批和取消。授予控制权限意味着允许以后台账号读写文件和执行命令。只有本机 CLI 可以配对新设备、管理其他设备及启停后台。
+
+网页支持历史分页、实时输出、消息排队、图片上传、工具展开、子代理观察、审批、分支跳转、上下文状态和变更预览。分支跳转和模型选择会影响所有设备。浏览器断线后按序号恢复，无法回放时获取新快照。未发出第一条消息的会话不会显示在历史列表中。CLI 和 Web 的滚动、面板、展开状态相互独立。
+
+### 手机和长期访问
+
+启动前设置环境变量，已有服务需要在任务结束、保存草稿后重启才能读取新配置。固定端口或使用 `xh web start`、`xh web pair` 后，服务持续运行，直到停止 Web 或停止后台。`XH_WEB_DISABLE=1` 可关闭自动开启页面服务。
+
+```sh
+XH_WEB_PORT=8787 XH_WEB_ORIGIN=https://xh.example.com xh web start
+```
+
+把示例域名改为自己的 HTTPS 源（不含路径和末尾斜杠），通过私有网络或受信任的 HTTPS 反向代理指向 `127.0.0.1:8787`。代理需要支持 WebSocket 并保留原始 `Host` 和 `Origin`。不要转发 `server.json` 中的 RPC 端口。也可仅设 `XH_WEB_PORT=8787`，通过 `ssh -L 8787:127.0.0.1:8787 user@host` 访问 `http://127.0.0.1:8787`。请为各个实例使用不同的专用域名，浏览器 Cookie 不区分同一域名的不同端口。
+
+网页可添加到手机主屏幕。铃铛可申请系统通知。Web Push 仅发送通用任务结束提醒，需要浏览器、系统和推送服务支持。在线页面还会提示子代理审批。离线历史由侧栏的硬盘按钮开启，在本机 IndexedDB 保留最多 10 个最近会话快照，每份不超过 1 MiB，排除工具详情和图片。启用后离线也能查看文字，远程撤销无法清除此时断网设备的本地副本。仅在可信设备开启。
+
+输入框的云按钮可开启文字草稿同步。服务器按会话和设备保存最多 32 KiB 文字，30 天后在下次访问时清理。其他设备可手动追加草稿。终端通过 `/draft save TEXT`、`/draft list` 和 `/draft load INDEX` 交接，多个终端共用 Terminal 草稿。草稿不会自动提交给模型。图片和工具详情归档默认关闭，启动时设 `XH_WEB_ARCHIVE=1` 可保存之后产生的记录，按需读取，保留最长 7 天，归档内容预算 40 MiB。归档不含思考详情。注意草稿和归档均为本机明文数据。
+
+### 多主机和会话迁移
+
+```sh
+xh remote --url https://xh.example.com pair --name desktop  # 从标准输入读取一次性配对码
+xh remote hosts
+xh remote overview
+xh remote --host desktop list
+xh remote --host desktop watch SESSION_ID
+xh remote --host desktop send SESSION_ID '请继续检查'
+xh remote --host desktop cancel SESSION_ID
+xh remote --host desktop transfer SESSION_ID --to laptop --directory /home/me/project
+xh remote forget desktop
+```
+
+`overview` 并行查询已配对主机的活动会话。启动时设置 `XH_WEB_HOSTS=1` 后，Web 控制设备也能查看后台账号已配对的主机地址和活动任务摘要，点击可跳转到对应主机，仍需在该站点配对。`forget` 删除本机凭证，若要撤销设备请在对应服务端执行 `web revoke`。
+
+Web 标题栏可下载当前分支的已完成文本问答，创建会话时可从可信的 JSON 导入。`transfer` 在目标主机以只读工具模式创建新会话，保留源会话。请先结束任务。迁移上限 2 MiB、4096 轮，每条回复至多 64 KiB。不包含图片、工具记录、中途追加消息、其他分支、运行进程、凭证或项目文件。导入不会执行任何工具，后续发送消息会使用导入的历史。
+
 ## 服务和数据
 
 默认目录是 `~/.xh`。要隔离测试环境，请在两个终端设置相同的绝对路径，例如 `export XH_HOME="$HOME/.xh-demo"`。Linux 目录必须属于当前用户，权限设为 `0700`。Windows 默认使用 `%USERPROFILE%\.xh`，可用 `$env:XH_HOME = "$env:USERPROFILE\.xh-demo"` 指定当前用户的私有目录。请使用本地文件系统。输入和输出以明文保存在 `sessions.sqlite3`，不要输入密钥。
 
-Linux 客户端通过本地 Unix 套接字 `xh.sock` 通信，Windows 通过仅所有者可访问的本地命名管道通信。每个会话按顺序处理命令，任务和回复事件先在 SQLite 事务中保存，再广播变化。草稿、滚动位置和终端尺寸仅保存在各自客户端。服务意外退出后，下一次启动会保留已写入的输出，把原本运行中的任务标为 `interrupted`，仅继续执行尚未开始的队列。
+Linux 和 Windows 客户端统一通过本机 TCP 连接后台。第一个需要服务的客户端自动启动后台，后台独占 `server.lock`，监听 `127.0.0.1:0`，由操作系统分配空闲端口。监听就绪后，后台将端口、进程号和本次启动的随机密钥原子写入 `$XH_HOME/server.json`。后续客户端及断线重连时重新读取该文件，双向验证身份后才发送请求。同一目录的多个终端共享一份会话状态。服务正常退出时移除记录，异常退出后由下一次启动的服务替换失效记录。
+
+请将 `server.json` 保存在当前用户的私有目录内，不要复制、同步或公开其中的密钥。这个端口仅用于本机通信，握手后的数据未加密，不要对外转发。Linux 上升级时，已有的旧版 `xh.sock` 服务可继续使用至停止。Windows 请先用旧版停止命名管道服务再切换。
+
+每个会话按顺序处理命令，任务和回复事件先在 SQLite 事务中保存，再广播变化。未主动同步的草稿、滚动位置和终端尺寸保存在各自客户端。服务意外退出后，下一次启动会保留已写入的输出，把原本运行中的任务标为 `interrupted`，仅继续执行尚未开始的队列。
 
 - `./target/release/xh server status` 查看状态，不会启动服务。
 - `./target/release/xh server stop` 在没有未完成任务时停止服务并断开所有订阅。先处理各终端的草稿。
@@ -601,7 +655,7 @@ gh api --method POST repos/fwait550/xh/dispatches -f event_type=release-tag -f '
 
 在 Windows 上使用 MSVC 工具链和 Python 3，运行 `cargo build --release --locked`、`cargo test --locked --test cli --test concurrent`、`cargo test --locked --bin xh -- tools::shell::windows::tests` 和 `python -B tests/windows_smoke.py target/release/xh.exe`。
 
-下面是 Linux 的验证命令，在项目根目录运行。双终端测试需要 Python 3.11 或更新版本，使用临时目录和独立伪终端，包含强制终止测试服务并重连的场景。
+从源码构建需要 Rust、Node.js 22.12 或更高的受支持版本和 npm。Cargo 构建脚本根据 `web/package-lock.json` 安装前端依赖并把 Vite 输出嵌入二进制，首次构建需要访问 npm 仓库。浏览器集成测试使用 `agent-browser` 和 Chrome 或 Chromium，可设置 `AGENT_BROWSER_EXECUTABLE_PATH`。下面是 Linux 的验证命令，在项目根目录运行。双终端测试需要 Python 3.11 或更新版本，使用临时目录和独立伪终端，包含强制终止测试服务并重连的场景。
 
 ```sh
 cargo fmt --all -- --check
@@ -611,6 +665,11 @@ cargo build --release --locked
 python3 -B tests/terminal.py target/release/xh
 python3 -B tests/provider.py target/release/xh
 python3 -B tests/connections.py target/release/xh
+python3 -B tests/service_ipc.py target/release/xh
+npm --prefix web test
+python3 -B tests/web_gateway.py target/release/xh
+python3 -B tests/web_browser.py target/release/xh
+python3 -B tests/web_remote.py target/release/xh
 python3 -B tests/registry.py target/release/xh
 python3 -B tests/model_commands.py target/release/xh
 python3 -B tests/protocols.py target/release/xh

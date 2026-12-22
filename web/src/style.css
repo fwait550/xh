@@ -1,0 +1,367 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fff;
+  --panel: #f6f8f8;
+  --fg: #1f2b30;
+  --muted: #657378;
+  --accent: #0c7667;
+  --line: #dfe6e6;
+  --soft: #dff2ec;
+  --danger: #be403c;
+  color: var(--fg);
+  background: var(--bg);
+  font:
+    14px/1.45 Inter,
+    system-ui,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141819;
+    --panel: #191f20;
+    --fg: #e4ebea;
+    --muted: #9eaead;
+    --accent: #68d4bf;
+    --line: #2e3a3b;
+    --soft: #163b35;
+    --danger: #ff948d;
+  }
+}
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+body,
+#app,
+.desk {
+  height: 100dvh;
+  margin: 0;
+  overflow: hidden;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+button,
+input {
+  background: none;
+  border: 0;
+}
+input {
+  outline: none;
+}
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  cursor: pointer;
+  border-radius: 8px;
+  color: var(--muted);
+  padding: 7px;
+  transition: background-color 0.12s;
+}
+button svg,
+.search svg,
+.people svg,
+.pair label svg {
+  width: 17px;
+  height: 17px;
+  flex: none;
+}
+button:enabled:hover {
+  background: var(--soft);
+  color: var(--accent);
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+button.primary {
+  background: #0c7667;
+  color: white;
+  padding: 10px 14px;
+  font-weight: 550;
+}
+button.primary:enabled:hover {
+  background: #096254;
+  color: #fff;
+}
+a {
+  color: var(--accent);
+}
+.splitpanes .splitpanes__splitter {
+  position: relative;
+  width: 1px;
+  background: var(--line);
+  z-index: 1;
+}
+.splitpanes__splitter:before {
+  content: "";
+  inset: 0 -3px;
+  position: absolute;
+  cursor: col-resize;
+}
+.splitpanes__splitter:hover:before {
+  background: var(--accent);
+  opacity: 0.3;
+}
+.rail,
+.center,
+.details {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.center,
+.details {
+  background: var(--bg);
+}
+.rail {
+  background: var(--panel);
+}
+.rail .brand,
+.center > header,
+.rail > footer,
+.rail > footer div,
+.people,
+.search,
+.project > a {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-width: 0;
+}
+.rail .brand,
+.center > header {
+  height: 62px;
+  flex: none;
+  padding: 0 16px;
+}
+.rail .brand {
+  font-weight: 670;
+  font-size: 16px;
+  letter-spacing: -0.4px;
+  padding-left: 20px;
+}
+.brand button {
+  margin-left: auto;
+}
+.center > header {
+  border-bottom: 1px solid var(--line);
+}
+.center > header div {
+  flex: 1;
+  min-width: 0;
+}
+.center > header small,
+.center > header b,
+.rail strong,
+.project a span:nth-child(2),
+.rail > footer span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.people,
+.center > header small,
+.rail p {
+  color: var(--muted);
+  font-size: 12px;
+}
+.people {
+  gap: 5px;
+}
+.rail .new,
+.search {
+  margin: 8px 16px;
+}
+.search {
+  color: var(--muted);
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  border-radius: 9px;
+}
+.search input {
+  min-width: 0;
+  flex: 1;
+  color: var(--fg);
+}
+.rail > nav {
+  flex: 1;
+  overflow: auto;
+  padding: 8px 10px;
+}
+.project {
+  margin-bottom: 16px;
+}
+.project > button {
+  width: 100%;
+  justify-content: start;
+  font-size: 13px;
+}
+.project > button svg:last-child {
+  margin-left: auto;
+}
+.project .fold {
+  transform: rotate(-90deg);
+}
+.project > a {
+  padding: 9px 12px 9px 16px;
+  text-decoration: none;
+  color: var(--fg);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.project > a:hover {
+  background: var(--bg);
+}
+.project > a.chosen {
+  color: var(--accent);
+  background: var(--soft);
+  font-weight: 550;
+}
+.dot,
+i.live,
+.rail > footer i {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--line);
+}
+.dot.working,
+i.live,
+.rail > footer i.live {
+  background: #14b68e;
+  box-shadow: 0 0 0 3px #14b68e19;
+}
+.dot.unread {
+  background: #408bea;
+}
+.rail > footer {
+  padding: 14px 15px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  gap: 4px;
+}
+.rail > footer div {
+  margin-right: auto;
+}
+.empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  padding: 24px;
+  text-align: center;
+}
+.empty h2 {
+  font-size: 20px;
+  letter-spacing: -0.6px;
+  color: var(--fg);
+  margin: 16px 0 0;
+}
+.empty p {
+  margin: 6px 0 20px;
+}
+.view {
+  color: var(--muted);
+  text-align: center;
+  padding: 12px;
+}
+.desk > dialog {
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  width: min(420px, 94%);
+  border-radius: 18px;
+  padding: 24px;
+}
+.desk > dialog form,
+.desk > dialog label {
+  display: grid;
+  gap: 16px;
+}
+.desk > dialog label {
+  font-size: 13px;
+  gap: 6px;
+}
+.desk > dialog input,
+.desk > dialog select {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px;
+  background: var(--panel);
+  width: 100%;
+  font-size: 16px;
+}
+.desk > dialog input:focus {
+  border-color: var(--accent);
+}
+.desk > dialog small {
+  color: var(--muted);
+}
+.desk > dialog form > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 17px;
+}
+.desk > dialog form > div button {
+  margin-left: auto;
+}
+.scrim,
+dialog::backdrop {
+  background: #0c192658;
+  backdrop-filter: blur(2px);
+}
+.scrim {
+  z-index: 5;
+  position: fixed;
+  inset: 0;
+}
+@media (max-width: 900px) {
+  .rail,
+  .details {
+    position: fixed;
+    z-index: 6;
+    top: 0;
+    bottom: 0;
+    width: min(86vw, 380px) !important;
+    box-shadow: 0 0 40px #0002;
+  }
+  .rail {
+    left: 0;
+  }
+  .details {
+    right: 0;
+  }
+  .splitpanes__splitter {
+    display: none;
+  }
+  .center {
+    width: 100% !important;
+  }
+  .center > header {
+    padding: 0 10px;
+    height: 56px;
+    gap: 6px;
+  }
+  .details > .close {
+    padding: 12px;
+    align-self: end;
+  }
+  .rail > footer {
+    padding-bottom: max(14px, env(safe-area-inset-bottom));
+  }
+}
