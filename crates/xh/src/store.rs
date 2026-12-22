@@ -90,6 +90,9 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(path).context("cannot open session database")?;
             conn.execute_batch(SCHEMA)?;
+            // Legacy session_models rows are pre-provider route bindings and must
+            // not pin old sessions; current route bindings live in session_routes.
+            conn.execute_batch("DROP TABLE IF EXISTS session_models")?;
             for (table, name, definition) in [
                 ("turns", "guidance", "TEXT NOT NULL DEFAULT '[]'"),
                 ("turns", "error", "TEXT"),
@@ -1405,6 +1408,47 @@ mod tests {
         let turn = db.turn("s", "new").await?.unwrap();
         assert_eq!(turn.max_requests, Some(3));
         assert_eq!(turn.stats, Some(stats));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_session_models_do_not_block_session_delete() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite3");
+        {
+            let legacy = Connection::open(&path)?;
+            legacy.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
+                    activity INTEGER NOT NULL UNIQUE
+                );
+                CREATE TABLE session_models (
+                    session TEXT NOT NULL REFERENCES sessions(id), endpoint TEXT NOT NULL,
+                    model TEXT NOT NULL, PRIMARY KEY(session,endpoint,model)
+                );
+                INSERT INTO sessions VALUES ('old','old',1,1);
+                INSERT INTO session_models(session,endpoint,model)
+                    VALUES ('old','https://example.org','old-model');",
+            )?;
+        }
+        let db = Store::open(path).await?;
+        db.delete("old".into(), 1).await?;
+        db.run(|db| {
+            let session: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id='old')",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(!session);
+            let legacy: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_models')",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(!legacy);
+            Ok(())
+        })
+        .await?;
         Ok(())
     }
 }
