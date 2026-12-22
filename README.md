@@ -6,10 +6,10 @@ xh 支持 `openai-completion`、`openai-responses`、`anthropic-messages` 和 `g
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/fwait550/xh/releases) 下载 Linux 的 `.tar.gz` 或 Windows 的 `.zip`，并下载同一版本的 `SHA256SUMS`。在下载目录核对文件的 SHA-256 值，解压后运行包内的 `xh --version`。例如，在 Linux x86_64 上检查 `v0.0.2` 的下载包可以运行以下命令。
+从 [GitHub Releases](https://github.com/fwait550/xh/releases) 下载 Linux 的 `.tar.gz` 或 Windows 的 `.zip`，并下载同一版本的 `SHA256SUMS`。在下载目录核对文件的 SHA-256 值，解压后运行包内的 `xh --version`。例如，在 Linux x86_64 上检查 `v0.0.3` 的下载包可以运行以下命令。
 
 ```sh
-name=xh-v0.0.2-x86_64-unknown-linux-gnu
+name=xh-v0.0.3-x86_64-unknown-linux-gnu
 awk -v file="$name.tar.gz" '$2 == file' SHA256SUMS | sha256sum -c - &&
   tar -xzf "$name.tar.gz" &&
   "./$name/xh" --version
@@ -24,7 +24,7 @@ awk -v file="$name.tar.gz" '$2 == file' SHA256SUMS | sha256sum -c - &&
 在 Windows 10 或更高版本的 PowerShell 中可以这样验证和解压。
 
 ```powershell
-$name = 'xh-v0.0.2-x86_64-pc-windows-msvc'
+$name = 'xh-v0.0.3-x86_64-pc-windows-msvc'
 $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
 if ((Get-Content SHA256SUMS) -notcontains "$hash  $name.zip") { throw 'SHA-256 mismatch' }
 Expand-Archive "$name.zip" -DestinationPath .
@@ -90,7 +90,8 @@ cargo build --release --locked
 | `/approve NAME ID`、`/deny NAME ID` | 仅批准或拒绝指定子代理的一次待审批操作 |
 | `/tree` 或空闲时在空输入框连按两次 Esc | 在主对话中打开会话树，选择消息或工具节点 |
 | `/skills` | 浏览可用技能并补全名称 |
-| 方向键 ↑ ↓、Page Up、Page Down 或滚轮 | 在当前终端滚动记录。菜单打开后方向键用于选择，空输入框按 ↓ 打开代理列表 |
+| 方向键 ↑ ↓ | 在多行草稿中按屏幕上的行移动光标，包括自动折行。到达首行或末行后继续按对应方向键可滚动记录。菜单打开后方向键用于选择，空输入框按 ↓ 打开代理列表 |
+| Page Up、Page Down 或滚轮 | 在当前终端滚动记录 |
 | Ctrl+End 或单击 `↓ Jump to latest message` | 回到最新消息并继续跟随输出。保留输入草稿和光标位置 |
 
 模型和思考等级属于会话，变更会同步到其他终端并在重启后保留。切换本身不调用模型。已提交的任务继续使用入队时的选择，新任务按新的选择计费。切换模型时会保留可用的同名等级，否则采用目标模型支持的最高等级。`NO_COLOR=1` 可关闭颜色。
@@ -361,20 +362,20 @@ xh new --mode full --title '修改并测试'
 
 用 `/status` 查看当前模式和项目目录。修改配置文件不会改变已有会话的权限。`/new` 沿用所在会话的模式。在 shell 里直接启动 `xh` 会重新读取默认配置。旧的 `--tools`、`/tools` 和 `settings.json` 顶层的 `tools` 仍可使用。新旧配置项只写一个。旧的 `write` 权限按 `edit` 读取。需要完全关闭工具时，可在启动时指定 `--mode off`。如果会话绑定的目录被移走或替换，请在正确的位置新建会话。
 
-**只在信任的目录启用工具。** 允许的工具可自动运行，文件和工具结果会传给模型。`full` 中的 Shell 默认以当前用户身份运行，能访问网络和项目外的位置。Linux 可单独启用 Shell 沙箱。文件工具仍可使用绝对路径，MCP 服务器也有自己的权限。不要在不可信项目中启用 `full`。
+**文件工具和 Shell 以当前账号的权限运行，没有内置沙箱。** 主代理和子代理可以自动调用各自可用的工具，工具结果会传给模型。即使在 `read` 模式，模型也能读取项目外的文件，包括 `.env`、`.ssh`、`.git` 和 xh 配置目录中的内容。`edit` 和 `full` 模式还允许修改这些文件。`full` 中的 Shell 可以访问网络。MCP 服务器使用各自的权限。
 
-- 主代理和子代理只要能使用 `read`，就可以通过绝对路径读取项目外的普通文件、目录和图片，无需逐次确认。相对路径以会话目录为起点，路径不能包含 `..`。文件工具跳过软链接、硬链接、特殊文件及 `.git`、`.xh`、`.fx`、`.env*` 等受保护路径。绝对路径也不能进入 `/proc`、`/sys`、`/dev` 或当前 xh 配置目录。按文件名过滤无法识别任意文件中的敏感内容。读取文本和写入新内容的上限均为 1 MiB。读取图片的限制见[添加图片](#添加图片)。
+- 文件工具支持绝对路径、相对于会话目录的路径、`..`、`~/` 和本地 `file://` URL。开头的 `@` 表示文件引用，访问名称以 `@` 开头的文件可写成 `./@文件名`。直接读取、查看元数据和写入时跟随符号链接。读取文本和写入新内容的上限均为 1 MiB。读取图片的限制见[添加图片](#添加图片)。
 - `read` 使用 `path` 指定文件或目录，`.` 表示会话根目录。目录只列出下一层，最多扫描 4,000 项。文本和目录支持从 1 开始的 `start_line` 和 `end_line`，每页最多 200 行。读取很长的单行时，按截断提示用 `start_line` 和 `start_column` 续读。列号从 1 开始，按 Unicode 字符计数。空文件、超过文件末尾和 CRLF 换行都有单独提示，混合换行文件会列出本页哪些行以 CRLF 结束。图片支持 PNG、JPEG、GIF 和 WebP，模型需要具备图像输入能力。图片内容会发送给服务商，不保存在工具历史中。
 - `stat` 用 `path` 查看普通文件或目录的类型、字节数、八进制权限和修改时间。1 MiB 以内的 UTF-8 文本还会报告行数、换行格式和文件末尾是否换行。大文件只采样，看到 `truncated` 时请勿把缺失行数当成零。
 - `glob` 按 `pattern` 查找文件。`grep` 在文本文件中按 `pattern` 搜索，默认匹配字面量。可用 `include` 限定文件、`context_lines` 显示前后各 0 到 5 行、`case_insensitive` 忽略大小写、`regex` 启用正则。二者都可用 `path` 指定搜索起点，默认从会话目录开始。没有 `/` 的文件模式按文件名递归匹配，含 `/` 的模式匹配相对搜索起点的路径。
-- `grep` 用 `路径:行号:内容` 标出命中行，用 `路径-行号-内容` 标出上下文。命中长行时优先保留匹配附近约 4 KiB 的片段。搜索从 `path` 开始逐层读取 `.gitignore`，支持嵌套规则和 `!`，默认跳过 `target`、`node_modules`、`build` 等构建和缓存目录。`include_ignored: true` 可纳入这些路径，`exclude` 可以再排除符合 glob 的文件和目录。受保护路径和链接始终跳过。
+- `grep` 用 `路径:行号:内容` 标出命中行，用 `路径-行号-内容` 标出上下文。命中长行时优先保留匹配附近约 4 KiB 的片段。搜索从 `path` 开始逐层读取 `.gitignore`，支持嵌套规则和 `!`，默认跳过 `target`、`node_modules`、`build` 等构建和缓存目录。`include_ignored: true` 可纳入这些路径，`exclude` 可以再排除符合 glob 的文件和目录。隐藏文件和硬链接参与搜索。递归遍历时跳过符号链接，显式传入符号链接作为 `path` 时搜索其目标。
 - `grep` 的 `mode` 可选 `matches`（默认，按命中行）、`files_with_matches`（只列路径）、`count`（逐文件报告命中行数和扫描总计）。`glob` 支持 `matches` 和 `count`。`limit` 为 1 到 200，`offset` 从 0 开始。每页最多显示 200 行、约 48 KiB，上下文不计入匹配数。
 - 每次最多扫描 20,000 个新目录项，`grep` 最多检查 2,000 个文件、32 MiB 内容。若结果带 `next_offset`，把值填入 `offset` 继续。若同时带 `next_cursor`，还要把它复制到 `cursor`，后续翻页保持游标直到收到新值。`glob` 计数只需游标。`partial` 表示扫描尚未完成。续查期间请保持路径、搜索条件及文件树不变。超大目录逐段排序，文件变化后请重新搜索。
 - `edit` 精确替换已有 UTF-8 文件中的文本。`old_string` 不能是空串，默认必须唯一，可以补充上下文消除歧义。`new_string` 为空时删除匹配的内容。`replace_all: true` 替换所有不重叠的匹配。可用 `edits` 数组一次提交同一文件的 1 到 100 项修改，所有匹配基于原文，任一项不匹配或范围冲突时整批取消。文件统一使用 CRLF 换行时，`edit` 会自动适配按 LF 输入的文本。混合换行的文件按原样匹配。
 - 调用 `read` 时传 `for_edit: true` 可取得 `edit_range`。可指定 `start_line`、`end_line` 选择几行。省略结束行时只包含该页完整显示的行。不能与 `start_column` 同用。把返回的 `edit_range` 原样传给同一路径的 `edit`，匹配范围就限定在这些行。文件内容在读取后发生变化时，需重新读取。匹配文本不含行号。
-- `edit` 也可单独传 `files` 数组。每项含 `path`、`edits` 和可选 `edit_range`，一次最多修改 32 个已有文件，合计最多 100 项替换。先锁定、校验和暂存所有文件，再按文件原子交换。普通错误会倒序回滚已交换的文件。其他进程能看到中间状态，进程崩溃或断电可能留下部分修改。遇到外部并发更改，回滚会保留备份并提示路径，请手动核对 `.xh-tmp-*` 文件。
-- `move` 用 `path` 和 `destination` 在同一文件系统中移动或重命名一个普通文件，目标父目录必须存在，目标路径必须空闲。`delete` 用 `path` 删除一个普通文件，不支持递归或回收站。这两项也接受绝对路径，按需收紧角色权限。
-- `write` 用 `path` 和完整 `content` 创建文件或有意整体覆盖，自动创建缺少的父目录。修改已有大文件请用 `edit`，文件和编辑结果上限为 1 MiB。`edit` 和 `write` 对已有文件分别加锁，在提交前检查文件是否变化，保留普通权限位，并用临时文件原子替换。同目录不同文件可以并行修改。新建文件默认仅当前用户可读写。
+- `edit` 也可单独传 `files` 数组。每项含 `path`、`edits` 和可选 `edit_range`，一次最多修改 32 个已有文件，合计最多 100 项替换。先锁定并校验所有文件，再逐个写入。同一批次中指向同一文件的多个路径会导致校验失败。写入失败时会尝试回滚已完成的修改。其他进程能看到中间状态，进程崩溃或断电可能留下部分修改。
+- `move` 用 `path` 和 `destination` 在同一文件系统中移动或重命名一个文件，目标父目录必须存在，目标路径必须空闲。`delete` 用 `path` 删除一个文件，不支持递归或回收站。两项操作都作用于符号链接本身，保留链接指向的文件。
+- `write` 用 `path` 和完整 `content` 创建文件或有意整体覆盖，自动创建缺少的父目录。修改已有大文件请用 `edit`，文件和编辑结果上限为 1 MiB。`edit` 和 `write` 对已有普通文件加锁并原地写入，其他硬链接也会看到修改。写入期间其他进程可能读到部分内容。新建文件的权限由系统和进程的默认设置决定。
 - 一次模型回复中，`write` 的单次 JSON 参数上限为 2 MiB，其余工具为 64 KiB。整批参数合计上限为 4 MiB，原生协议回放上限为 10 MiB。JSON 转义也占空间。超过参数或回放上限时整批调用都不会执行，请分轮处理。多个独立调用通过准入后仍分别执行，相关编辑需要统一校验时请使用一次 `edit` 的 `files` 数组。
 - `shell` 在会话目录启动独立进程。默认超时 120 秒，上限 600 秒，包含启动环境的准备时间。标准输出和标准错误各保留前 30 KiB。取消或超时会终止该进程组，主动脱离进程组的程序可能继续运行。取消不会撤销已经发生的修改。
 - 两个终端会同步显示工具名和状态。`xh history ID --json` 可查看 `turns[].tools`。模型的工具参数、原始结果和推理字段不会作为工具记录保存。模型最终回复里引用的内容仍会随回复保存。
@@ -406,11 +407,11 @@ xh new --mode full --title '修改并测试'
 
 **Shell 完整继承客户端导出的变量，包括密钥和令牌。** 客户端通过当前用户的本地通信通道传递环境，xh 将其保存在服务内存中。服务内部的模型连接信息不额外注入 Shell。命令打印的内容会返回给模型，也可能被其他终端看到。请避免在共享会话中打印敏感值。stdio MCP 仍使用精简环境和服务器配置中的 `env`。
 
-在 Linux 的 `settings.json` 顶层设置 `"shell_sandbox": true` 后重启后台，可让主代理和子代理的 Shell 都经过 `/usr/bin/bwrap`。默认值为 `false`。启用时，Shell 启动和命令执行都使用临时 HOME、系统 PATH、独立的进程和网络命名空间。项目目录可写，已有的顶层 `.git`、`.xh`、`.fx` 只读。宿主的用户启动脚本、环境变量和安装在个人目录中的工具不可用。`profile: clean` 同样受隔离。缺少 bubblewrap、无法创建命名空间或目录不安全时命令失败，不回退到普通 Shell。沙箱只作用于 Shell，不隔离文件工具或 MCP。
+主代理和子代理的 Shell 都直接以当前账号运行。旧版 `settings.json` 中的 `shell_sandbox` 已停用，即使设置为 `true` 也不会隔离命令。`profile: clean` 仅跳过 Shell 启动配置。
 
-Windows 默认优先使用 PowerShell 7（`pwsh.exe`），找不到时使用系统的 Windows PowerShell。`shell_path` 可以指定 `pwsh.exe`、`powershell.exe` 或 `cmd.exe` 的绝对路径。每条命令启动独立进程，`profile: clean` 跳过启动配置。Windows 不支持 `shell_sandbox`，开启时 Shell 命令会报错。文件工具使用本地盘符路径，拒绝重解析点、设备名以及多硬链接文件。建议使用 NTFS，原子创建和批量修改的回滚依赖同卷硬链接。
+Windows 默认优先使用 PowerShell 7（`pwsh.exe`），找不到时使用系统的 Windows PowerShell。`shell_path` 可以指定 `pwsh.exe`、`powershell.exe` 或 `cmd.exe` 的绝对路径。每条命令启动独立进程。
 
-Linux 在沙箱关闭时，默认优先使用系统账户登记的登录 Shell。如果不可用，依次尝试客户端的 `SHELL` 和系统路径中的可用 Shell。也可以在 `settings.json` 顶层设置 `"shell_path": "/bin/zsh"`，重启服务后生效。支持绝对路径指向的 `zsh`、`bash` 和 `sh`。
+Linux 默认优先使用系统账户登记的登录 Shell。如果不可用，依次尝试客户端的 `SHELL` 和系统路径中的可用 Shell。也可以在 `settings.json` 顶层设置 `"shell_path": "/bin/zsh"`，重启服务后生效。支持绝对路径指向的 `zsh`、`bash` 和 `sh`。
 
 - 默认 `profile` 为 `user`。首次运行时，Zsh 以交互式登录模式读取 `.zshenv`、`.zprofile`、`.zshrc` 和 `.zlogin`，支持绝对路径的 `ZDOTDIR`。Bash 以非交互式登录模式读取登录配置，需要 `.bashrc` 时可在 `.bash_profile` 中加载它。`sh` 直接以 `-c` 执行。
 - Bash 和 Zsh 缓存导出变量、别名、函数和部分 Shell 选项。常用启动文件或绝对路径的 `BASH_ENV` 文件发生变化时，下次调用会重新加载。环境和工作目录相同的会话可以复用快照。每条命令独立执行，`cd` 和 `export` 只影响本次命令。采集启动配置最多等待 10 秒，最多读取 8 MiB，失败时会报告错误并跳过本次命令。
@@ -576,11 +577,11 @@ fx --profile xh-lead
 
 仅在发布时将 `dev` 合入 `main` 并推送版本标签。先在 `dev` 更新工作区 `Cargo.toml` 和 `Cargo.lock` 中的 xh 版本，完成[验证](#验证)后合入并推送 `main`。可以在 GitHub Actions 的 [Release 工作流](.github/workflows/release.yml) 里选择 `main` 手动试跑。也可以运行 `gh api --method POST repos/fwait550/xh/dispatches -f event_type=check-main` 检查 `main`。试跑只上传临时构建产物，普通分支推送不会触发发布。
 
-确认本地 `main` 和已推送的版本提交一致后，在该提交上创建并推送版本标签。例如发布 `0.0.2` 时运行以下命令。
+确认本地 `main` 和已推送的版本提交一致后，在该提交上创建并推送版本标签。例如发布 `0.0.3` 时运行以下命令。
 
 ```sh
-git tag -a v0.0.2 main -m 'xh v0.0.2'
-git push origin refs/tags/v0.0.2
+git tag -a v0.0.3 main -m 'xh v0.0.3'
+git push origin refs/tags/v0.0.3
 ```
 
 工作流检查标签是否匹配 `v` 加工作区版本，并确认提交在远端 `main` 的历史中。Linux x86_64、Linux ARM64 和 Windows x64 分别构建并解压验证。Linux x86_64 运行格式、Clippy、Rust 测试和终端集成测试，Windows 运行 CLI、并发服务、PowerShell 和本地模拟网关测试。全部通过后，工作流会再次核对标签和 `main`，再把三个压缩包和 `SHA256SUMS` 发布到同一个 GitHub Release。带预发布后缀的标签会生成预发布版。
@@ -588,7 +589,7 @@ git push origin refs/tags/v0.0.2
 如果版本标签已推送但没有触发构建，先检查 Actions 和 Releases，确认没有运行中的任务或已发布的同名版本。可以通过 GitHub 的 `repository_dispatch` 事件补跑一次。工作流会从原标签指向的提交构建，并再次检查它属于 `main`。下面的命令需要对仓库有内容写入权限。
 
 ```sh
-gh api --method POST repos/fwait550/xh/dispatches -f event_type=release-tag -f 'client_payload[tag]=v0.0.2'
+gh api --method POST repos/fwait550/xh/dispatches -f event_type=release-tag -f 'client_payload[tag]=v0.0.3'
 ```
 
 ## 验证
