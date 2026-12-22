@@ -44,9 +44,11 @@ use crossterm::terminal::{
     EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use text::{
-    layout_draft, next_boundary, paste_boundary, prev_boundary, take_head_chars, truncate_line,
-    wrap_plain,
+    draft_rows, layout_draft, next_boundary, paste_boundary, prev_boundary, take_head_chars,
+    truncate_line, wrap_plain,
 };
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::protocol::{ImageData, MAX_IMAGES, MAX_PROMPT_BYTES, Snapshot, Status, image_label};
 use crate::provider::{DisplaySettings, ThinkingDisplay};
@@ -720,6 +722,43 @@ impl State {
         Action::Redraw
     }
 
+    fn horizontal_padding(&self, width: usize) -> usize {
+        self.padding.min(width.saturating_sub(12) / 2)
+    }
+
+    fn vertical_key(&mut self, down: bool) -> Option<Action> {
+        let width = terminal_size().0;
+        let width = width - 2 * self.horizontal_padding(width);
+        let previous = self.editor.cursor;
+        let moved = if down {
+            self.editor.move_down(width)
+        } else {
+            self.editor.move_up(width)
+        };
+        if !moved {
+            return if down {
+                self.scroll_down(1)
+            } else {
+                self.scroll_up(1)
+            };
+        }
+        for index in 0..self.images.len() {
+            let label = image_label(index);
+            if let Some(start) = self.editor.text.find(&label) {
+                let end = start + label.len();
+                if start < self.editor.cursor && self.editor.cursor < end {
+                    // Jump across an attachment as a unit, just like Left/Right.
+                    self.editor.cursor = if down { end } else { start };
+                    self.editor
+                        .preferred_visual_col
+                        .get_or_insert_with(|| draft_rows(&self.editor.text, previous, width).2);
+                    break;
+                }
+            }
+        }
+        Some(Action::Redraw)
+    }
+
     fn handle_key(&mut self, key: KeyEvent, main: &Snapshot) -> Option<Action> {
         if key.kind == KeyEventKind::Release {
             return None;
@@ -861,8 +900,8 @@ impl State {
             KeyCode::Right => self.editor.move_right().then_some(Action::Redraw),
             KeyCode::Home => self.editor.move_home().then_some(Action::Redraw),
             KeyCode::End => self.editor.move_end().then_some(Action::Redraw),
-            KeyCode::Up => self.scroll_up(1),
-            KeyCode::Down => self.scroll_down(1),
+            KeyCode::Up => self.vertical_key(false),
+            KeyCode::Down => self.vertical_key(true),
             KeyCode::PageUp => {
                 let page = self.page.max(1);
                 self.scroll_up(page)
@@ -933,11 +972,13 @@ impl State {
                 continue;
             }
             if matches!(key, KeyCode::Left | KeyCode::Right) {
+                self.editor.preferred_visual_col = None;
                 self.editor.cursor = if before { start } else { end };
                 return true;
             }
             self.editor.text.replace_range(start..end, "");
             self.editor.cursor = start;
+            self.editor.preferred_visual_col = None;
             self.editor.limit_hit = false;
             self.images.remove(i);
             if i < self.editor.thumbnails.len() {
@@ -1011,12 +1052,46 @@ impl State {
     }
 }
 
+fn cell_width(g: &str, width: usize) -> usize {
+    let cells = g.width();
+    if cells > width { 1 } else { cells }
+}
+
+fn cursor_in_row(
+    text: &str,
+    row: &std::ops::Range<usize>,
+    desired: usize,
+    width: usize,
+) -> (usize, usize) {
+    let logical_end = row.end == text.len() || text.as_bytes().get(row.end) == Some(&b'\n');
+    let limit = if logical_end {
+        row.end
+    } else {
+        text[row.start..row.end]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(row.start, |(index, _)| row.start + index)
+    };
+    let mut col = 0;
+    let mut cursor = row.start;
+    for (index, g) in text[row.start..limit].grapheme_indices(true) {
+        let cells = cell_width(g, width);
+        if col + cells > desired {
+            break;
+        }
+        col += cells;
+        cursor = row.start + index + g.len();
+    }
+    (cursor, col)
+}
+
 #[derive(Debug, Default)]
 struct Editor {
     thumbnails: Vec<Option<crate::raster::Raster>>,
     text: String,
     cursor: usize,
     limit_hit: bool,
+    preferred_visual_col: Option<usize>,
 }
 
 impl Editor {
@@ -1034,6 +1109,7 @@ impl Editor {
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();
         self.limit_hit = false;
+        self.preferred_visual_col = None;
         true
     }
 
@@ -1047,6 +1123,9 @@ impl Editor {
         self.limit_hit = end < clean.len();
         self.text.insert_str(self.cursor, &clean[..end]);
         self.cursor += end;
+        if end > 0 {
+            self.preferred_visual_col = None;
+        }
         end > 0 || self.limit_hit != was_limited
     }
 
@@ -1058,6 +1137,7 @@ impl Editor {
         self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
         self.limit_hit = false;
+        self.preferred_visual_col = None;
         true
     }
 
@@ -1068,6 +1148,7 @@ impl Editor {
         let next = next_boundary(&self.text, self.cursor);
         self.text.replace_range(self.cursor..next, "");
         self.limit_hit = false;
+        self.preferred_visual_col = None;
         true
     }
 
@@ -1076,6 +1157,7 @@ impl Editor {
             return false;
         }
         self.cursor = prev_boundary(&self.text, self.cursor);
+        self.preferred_visual_col = None;
         true
     }
 
@@ -1084,6 +1166,7 @@ impl Editor {
             return false;
         }
         self.cursor = next_boundary(&self.text, self.cursor);
+        self.preferred_visual_col = None;
         true
     }
 
@@ -1092,6 +1175,7 @@ impl Editor {
             return false;
         }
         self.cursor = 0;
+        self.preferred_visual_col = None;
         true
     }
 
@@ -1100,6 +1184,44 @@ impl Editor {
             return false;
         }
         self.cursor = self.text.len();
+        self.preferred_visual_col = None;
+        true
+    }
+
+    fn move_up(&mut self, width: usize) -> bool {
+        self.move_vertical(width, false)
+    }
+
+    fn move_down(&mut self, width: usize) -> bool {
+        self.move_vertical(width, true)
+    }
+
+    fn move_vertical(&mut self, width: usize, down: bool) -> bool {
+        let width = width.max(1);
+        let (rows, current_row, current_col) = draft_rows(&self.text, self.cursor, width);
+        let target_row = if down {
+            if current_row + 1 >= rows.len() {
+                // The renderer adds a cursor-only row when the last row fills the width.
+                if self.cursor != self.text.len()
+                    && self.text[rows[current_row].clone()].width() == width
+                {
+                    self.cursor = self.text.len();
+                    self.preferred_visual_col.get_or_insert(current_col);
+                    return true;
+                }
+                return false;
+            }
+            current_row + 1
+        } else {
+            if current_row == 0 {
+                return false;
+            }
+            current_row - 1
+        };
+        let desired = self.preferred_visual_col.unwrap_or(current_col);
+        let (cursor, landed) = cursor_in_row(&self.text, &rows[target_row], desired, width);
+        self.cursor = cursor;
+        self.preferred_visual_col = (landed < desired).then_some(desired);
         true
     }
 
@@ -1125,6 +1247,7 @@ impl Editor {
         let text = std::mem::take(&mut self.text);
         self.cursor = 0;
         self.limit_hit = false;
+        self.preferred_visual_col = None;
         text
     }
 
@@ -1133,6 +1256,7 @@ impl Editor {
         self.text.clear();
         self.cursor = 0;
         self.limit_hit = false;
+        self.preferred_visual_col = None;
     }
 
     fn restore(&mut self, text: String) {
@@ -1140,6 +1264,7 @@ impl Editor {
         self.text = sanitize_input(&text);
         self.cursor = self.text.len();
         self.limit_hit = false;
+        self.preferred_visual_col = None;
     }
 }
 
@@ -1625,6 +1750,160 @@ mod tests {
     }
 
     #[test]
+    fn editor_vertical_movement_keeps_column_across_hard_lines() {
+        let mut editor = Editor::default();
+        editor.restore("abcdef\nxy\nabcdef".into());
+        assert_eq!(editor.cursor, 16);
+        assert!(editor.move_up(80));
+        assert_eq!(editor.cursor, 9);
+        assert_eq!(editor.preferred_visual_col, Some(6));
+        assert!(editor.move_up(80));
+        assert_eq!(editor.cursor, 6);
+        assert_eq!(editor.preferred_visual_col, None);
+        assert!(!editor.move_up(80));
+        assert_eq!(editor.cursor, 6);
+
+        assert!(editor.move_down(80));
+        assert_eq!(editor.cursor, 9);
+        assert_eq!(editor.preferred_visual_col, Some(6));
+        assert!(editor.move_down(80));
+        assert_eq!(editor.cursor, 16);
+        assert_eq!(editor.preferred_visual_col, None);
+        assert!(!editor.move_down(80));
+    }
+
+    #[test]
+    fn editor_vertical_movement_handles_unicode_and_snapping() {
+        let mut editor = Editor::default();
+        editor.restore("你a\nbcd".into());
+        editor.cursor = "你".len();
+        assert!(editor.move_down(80));
+        assert_eq!(editor.cursor, "你a\nbc".len());
+        assert!(editor.move_up(80));
+        assert_eq!(editor.cursor, "你".len());
+
+        editor.restore("ab\n你好\nabcd".into());
+        editor.cursor = 1;
+        assert!(editor.move_down(80));
+        assert_eq!(editor.cursor, "ab\n".len());
+        assert_eq!(editor.preferred_visual_col, Some(1));
+        assert!(editor.move_down(80));
+        assert_eq!(editor.cursor, "ab\n你好\na".len());
+        assert_eq!(editor.preferred_visual_col, None);
+        assert!(editor.move_up(80));
+        assert_eq!(editor.cursor, "ab\n".len());
+        assert!(editor.move_up(80));
+        assert_eq!(editor.cursor, 1);
+
+        editor.restore("你好\nabcd".into());
+        editor.cursor = "你".len();
+        assert!(editor.move_down(80));
+        assert_eq!(editor.cursor, "你好\nab".len());
+    }
+
+    #[test]
+    fn editor_vertical_movement_follows_soft_wrap() {
+        let mut editor = Editor::default();
+        editor.restore("abcdefghij".into());
+        assert!(editor.move_up(4));
+        assert_eq!(editor.cursor, 6);
+        assert!(editor.move_up(4));
+        assert_eq!(editor.cursor, 2);
+        assert!(editor.move_down(4));
+        assert_eq!(editor.cursor, 6);
+        assert!(editor.move_down(4));
+        assert_eq!(editor.cursor, 10);
+        assert!(!editor.move_down(4));
+
+        editor.restore("one two three".into());
+        editor.cursor = 12;
+        assert!(editor.move_up(5));
+        assert_eq!(editor.cursor, 7);
+        assert_eq!(editor.preferred_visual_col, Some(4));
+        assert!(editor.move_up(5));
+        assert_eq!(editor.cursor, 3);
+        assert_eq!(editor.preferred_visual_col, Some(4));
+        assert!(editor.move_down(5));
+        assert_eq!(editor.cursor, 7);
+        assert_eq!(editor.preferred_visual_col, Some(4));
+        assert!(editor.move_down(5));
+        assert_eq!(editor.cursor, 12);
+        assert_eq!(editor.preferred_visual_col, None);
+        assert!(editor.move_down(5));
+        assert_eq!(editor.cursor, 13);
+        assert!(!editor.move_down(5));
+        assert!(editor.move_up(5));
+        assert_eq!(editor.cursor, 12);
+    }
+
+    #[test]
+    fn vertical_keys_return_to_full_width_end_and_skip_attachments() {
+        let mut editor = Editor::default();
+        editor.restore("abcd".into());
+        assert!(editor.move_up(4));
+        assert_eq!(editor.cursor, 0);
+        assert!(editor.move_down(4));
+        assert_eq!(editor.cursor, 4);
+        let mut state = State::new(0, ThinkingDisplay::default());
+        state
+            .add_image(
+                ImageData::from_bytes(&crate::raster::test_png()).unwrap(),
+                None,
+            )
+            .unwrap();
+        state.editor.insert_text("\nabc");
+        state.handle_event(key(KeyCode::Up));
+        assert_eq!(state.editor.cursor, 0);
+        state.handle_event(key(KeyCode::Down));
+        assert_eq!(state.editor.cursor, state.editor.text.len());
+    }
+
+    #[test]
+    fn editor_vertical_movement_preserves_single_line_behavior() {
+        let mut editor = Editor::default();
+        editor.restore("abc".into());
+        assert!(!editor.move_up(80));
+        assert!(!editor.move_down(80));
+        assert_eq!(editor.cursor, 3);
+        editor.cursor = 1;
+        assert!(!editor.move_up(80));
+        assert!(!editor.move_down(80));
+        assert_eq!(editor.cursor, 1);
+    }
+
+    #[test]
+    fn draft_rows_reuse_layout_and_track_trailing_exact_wrap() {
+        for text in [
+            "",
+            "abc",
+            "a\nb",
+            "a\n\n",
+            "one two three",
+            "中文测试。",
+            "abcdefghij",
+        ] {
+            for width in 2..=8 {
+                let (rows, _, _) = draft_rows(text, 0, width);
+                let actual: Vec<&str> = rows.iter().map(|row| &text[row.clone()]).collect();
+                assert_eq!(
+                    actual,
+                    layout_draft(text, 0, width).lines,
+                    "{text:?} {width}"
+                );
+            }
+        }
+
+        let (rows, line, col) = draft_rows("abcd", 4, 4);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((line, col), (1, 0));
+        assert_eq!(rows[1], 4..4);
+
+        let (rows, line, col) = draft_rows("abcdef", 4, 4);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((line, col), (1, 0));
+    }
+
+    #[test]
     fn paste_sanitizes_controls_and_normalizes_newlines() {
         let mut editor = Editor::default();
         assert!(editor.insert_text("hi\r\nthere\x1b[31m!\x07\tend"));
@@ -1869,6 +2148,42 @@ mod tests {
         state.frame(&small, 2, "", 40, 10);
         assert_eq!(state.scroll_back, 2);
         state.frame(&small, 2, "", 40, 12);
+        assert_eq!(state.scroll_back, 0);
+    }
+
+    #[test]
+    fn up_down_moves_multiline_cursor_before_scrolling_transcript() {
+        let snap = snapshot(vec![turn(
+            "t1",
+            "question",
+            &"line\n".repeat(40),
+            Status::Completed,
+        )]);
+        let mut state = State::default();
+        state.editor.restore("abc\ndef".into());
+        state.frame(&snap, 2, "", 40, 10);
+        assert!(state.max_scroll > 0);
+
+        assert_eq!(state.handle_event(key(KeyCode::Up)), Some(Action::Redraw));
+        assert_eq!(state.editor.cursor, 3);
+        assert_eq!(state.scroll_back, 0);
+        assert_eq!(state.handle_event(key(KeyCode::Up)), Some(Action::Redraw));
+        assert_eq!(state.editor.cursor, 3);
+        assert_eq!(state.scroll_back, 1);
+        assert_eq!(state.handle_event(key(KeyCode::Down)), Some(Action::Redraw));
+        assert_eq!(state.editor.cursor, 7);
+        assert_eq!(state.scroll_back, 1);
+        assert_eq!(state.handle_event(key(KeyCode::Down)), Some(Action::Redraw));
+        assert_eq!(state.editor.cursor, 7);
+        assert_eq!(state.scroll_back, 0);
+        assert_eq!(state.handle_event(key(KeyCode::Down)), None);
+
+        state.editor.restore("abc".into());
+        assert_eq!(state.handle_event(key(KeyCode::Up)), Some(Action::Redraw));
+        assert_eq!(state.editor.cursor, 3);
+        assert_eq!(state.scroll_back, 1);
+        assert_eq!(state.handle_event(key(KeyCode::Down)), Some(Action::Redraw));
+        assert_eq!(state.editor.cursor, 3);
         assert_eq!(state.scroll_back, 0);
     }
 

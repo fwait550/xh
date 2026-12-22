@@ -20,7 +20,7 @@ impl State {
         height: usize,
     ) -> Frame {
         let (width, height) = (width.max(1), height.max(1));
-        let padding = self.padding.min(width.saturating_sub(12) / 2);
+        let padding = self.horizontal_padding(width);
         let width = width - 2 * padding;
         let empty = Snapshot {
             id: String::new(),

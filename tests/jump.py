@@ -42,6 +42,26 @@ def check(h):
     try:
         view.wait(MODEL, '────')
         view.wait_status(None, 'answer-line-54')
+        # A wheel round trip must restore every row, including the cleared hint.
+        initial = view.screen.text()
+        offset = len(view.seen)
+        view.send('\x1b[<64;22;10M')
+        view.wait(HINT)
+        view.send('\x1b[<65;22;10M')
+        view.wait('answer-line-54', absent=(HINT,))
+        assert view.screen.text() == initial, view.screen.text()
+        frames = view.seen[offset:]
+        assert frames.count(b'\x1b[?2026h') == frames.count(b'\x1b[?2026l') >= 2
+
+        # Arrows should move between draft rows before scrolling the chat.
+        view.send('\x1b[200~abcd\n中\nwxyz\x1b[201~')
+        view.wait('abcd', 'wxyz')
+        view.send('\x1b[A\x1b[A!')
+        view.wait('abcd!', absent=(HINT,))
+        view.send('\x1b[B*')
+        view.wait('中*', absent=(HINT,))
+        view.send('\x15')
+        view.wait('answer-line-54', absent=('abcd!', '中*', 'wxyz'))
         h.script = scripted
         h.run('ask', '--session', sid, '--detach', 'holding')
         assert started.wait(5)

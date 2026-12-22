@@ -137,6 +137,18 @@ pub(super) fn layout_draft(text: &str, cursor: usize, width: usize) -> DraftLayo
     }
 }
 
+pub(super) fn draft_rows(
+    text: &str,
+    cursor: usize,
+    width: usize,
+) -> (Vec<std::ops::Range<usize>>, usize, usize) {
+    let mut rows = Vec::new();
+    let (cursor_line, cursor_col) = layout(text, Some(cursor), width, |range, _| {
+        rows.push(range);
+    });
+    (rows, cursor_line, cursor_col)
+}
+
 // Measure graphemes once. The same source ranges drive plain text, styled
 // spans and the local editor. Only the editor preserves trailing spaces.
 fn layout(
