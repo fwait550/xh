@@ -128,18 +128,19 @@ def main():
         first_pid = status['pid']
         second = 'nested/other.txt'
         model.script = [
-            [('write', {'path': second, 'content': 'first'})],
+            [('write', {'files': [{'path': second, 'content': 'first'},
+                                  {'path': 'nested/附注.txt', 'content': '笔记'}]})],
             [('edit', {'files': [
                 {'path': file_name, 'edits': [{'old_string': 'keep line', 'new_string': 'last line'}]},
                 {'path': second, 'edits': [{'old_string': 'first', 'new_string': 'second'}]}]})],
-            [('move', {'path': second, 'destination': 'moved.txt'}),
-             ('stat', {'path': 'moved.txt'}), ('delete', {'path': 'moved.txt'})],
+            [('stat', {'path': second})],
             'batch-complete']
-        batch = ask('--session', sid, 'apply a batch, move and delete')
-        assert [s['status'] for s in batch['tools']] == ['done'] * 5, [
+        batch = ask('--session', sid, 'batch write, edit and inspect')
+        assert [s['status'] for s in batch['tools']] == ['done'] * 3, [
             m['content'] for m in model.requests[-1]['messages'] if m.get('role') == 'tool']
         assert 'last line' in (root / file_name).read_text(encoding='utf-8')
-        assert not (root / second).exists() and not (root / 'moved.txt').exists()
+        assert (root / second).read_text(encoding='utf-8') == 'second'
+        assert (root / 'nested/附注.txt').read_text(encoding='utf-8') == '笔记'
         assert not list(root.rglob('.xh-tmp-*'))
         (root / '.env').write_text('fixture-env', encoding='utf-8')
         (root.parent / 'outside').write_text('fixture-parent', encoding='utf-8')

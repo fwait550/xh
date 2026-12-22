@@ -92,15 +92,11 @@ impl Source {
             Self::Clipboard => Self::Terminal(read().await?),
             other => other,
         };
-        tokio::task::spawn_blocking(move || {
-            let image = match source {
-                Self::File(path) => ImageData::from_bytes(&read_path(&path)?)?,
-                Self::Terminal(bytes) => ImageData::from_bytes(&bytes)?,
-                Self::DataUrl(url) => ImageData::from_data_url(&url)?,
-                Self::Clipboard => bail!("clipboard not read"),
-            };
-            let (_, raw) = image.decode()?;
-            Ok((image, Raster::decode(&raw)))
+        tokio::task::spawn_blocking(move || match source {
+            Self::File(path) => ImageData::with_preview(&read_path(&path)?),
+            Self::Terminal(bytes) => ImageData::with_preview(&bytes),
+            Self::DataUrl(url) => ImageData::url_with_preview(&url),
+            Self::Clipboard => bail!("clipboard not read"),
         })
         .await
         .map_err(|_| anyhow!("Could not prepare image"))?

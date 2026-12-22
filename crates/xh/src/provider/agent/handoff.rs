@@ -23,8 +23,6 @@ enum Fact {
     Glob(String),
     Edit(String),
     Write(String),
-    Move(String, String),
-    Delete(String),
     Check(CheckKind, bool),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,15 +86,19 @@ impl Handoff {
             if let Some(kind) = field(args, "command").and_then(detect_check) {
                 facts.push(Fact::Check(kind, false));
             }
-        } else if name == "edit"
+        } else if matches!(name, "edit" | "write")
             && let Some(files) = args["files"].as_array()
         {
+            let fact = match name {
+                "edit" => Fact::Edit,
+                _ => Fact::Write,
+            };
             facts.extend(
                 files
                     .iter()
                     .skip(files.len().saturating_sub(MAX_FACTS))
                     .filter_map(|arg| path(arg, "path"))
-                    .map(Fact::Edit),
+                    .map(fact),
             );
         } else if let Some(p) = path(args, "path") {
             let fact = match name {
@@ -106,8 +108,6 @@ impl Handoff {
                 "glob" => Some(Fact::Glob(p)),
                 "write" => Some(Fact::Write(p)),
                 "edit" => Some(Fact::Edit(p)),
-                "delete" => Some(Fact::Delete(p)),
-                "move" => path(args, "destination").map(|dest| Fact::Move(p, dest)),
                 _ => None,
             };
             facts.extend(fact);
@@ -166,15 +166,6 @@ fn fact_line(fact: &Fact, tools: &Toolbox, task: Option<&str>) -> Option<String>
             };
             Some(format!("- {path}: requested read lines {range}"))
         }
-        Fact::Move(path, destination) if tools.enabled("move") => match task {
-            None => Some(format!("- {path}: move -> {destination}")),
-            Some(task) => match (task_mentions(task, path), task_mentions(task, destination)) {
-                (true, true) => Some(format!("- {path}: move -> {destination}")),
-                (true, false) => Some(format!("- {path}: move")),
-                (false, true) => Some(format!("- {destination}: move target")),
-                (false, false) => None,
-            },
-        },
         _ => {
             let (path, action) = match fact {
                 Fact::Stat(path) if tools.enabled("stat") => (path, "stat"),
@@ -182,7 +173,6 @@ fn fact_line(fact: &Fact, tools: &Toolbox, task: Option<&str>) -> Option<String>
                 Fact::Glob(path) if tools.enabled("glob") => (path, "glob"),
                 Fact::Edit(path) if tools.enabled("edit") => (path, "edit"),
                 Fact::Write(path) if tools.enabled("write") => (path, "write"),
-                Fact::Delete(path) if tools.enabled("delete") => (path, "delete"),
                 _ => return None,
             };
             mentioned(path, task)?;
@@ -279,8 +269,6 @@ fn clean_fact(fact: Fact) -> Option<Fact> {
         Fact::Glob(path) => Fact::Glob(clean_path(&path)?),
         Fact::Edit(path) => Fact::Edit(clean_path(&path)?),
         Fact::Write(path) => Fact::Write(clean_path(&path)?),
-        Fact::Delete(path) => Fact::Delete(clean_path(&path)?),
-        Fact::Move(path, destination) => Fact::Move(clean_path(&path)?, clean_path(&destination)?),
         Fact::Check(kind, ok) => Fact::Check(kind, ok),
         _ => return None,
     })
@@ -410,12 +398,24 @@ mod tests {
         );
         handoff.record(
             &call(
-                "move",
-                json!({"path": "src/old.rs", "destination": "src/moved.rs"}),
+                "write",
+                json!({"files": [
+                    {"path": "src/batch.rs", "content": "batch-secret"},
+                    {"path": "src/batch2.rs", "content": "batch-secret"}
+                ]}),
             ),
             true,
         );
-        handoff.record(&call("delete", json!({"path": "src/gone.rs"})), true);
+        handoff.record(
+            &call(
+                "edit",
+                json!({"files": [
+                    {"path": "src/e1.rs", "edits": []},
+                    {"path": "src/e2.rs", "edits": []}
+                ], "old_string": "edit-secret"}),
+            ),
+            true,
+        );
         handoff.record(&call("read", json!({"path": "src/failed.rs"})), false);
         handoff.record(
             &call(
@@ -428,8 +428,18 @@ mod tests {
         for secret in ["secret", "failed"] {
             assert!(!saved.contains(secret), "leaked {secret}: {saved}");
         }
-        assert!(saved.contains("src/lib.rs") && saved.contains("src/moved.rs"));
-        assert!(saved.contains("src/a.rs"));
+        assert!(
+            saved.contains("src/lib.rs")
+                && saved.contains("src/batch.rs")
+                && saved.contains("src/batch2.rs")
+        );
+        assert!(
+            saved.contains("src/a.rs")
+                && saved.contains("src/e1.rs")
+                && saved.contains("src/e2.rs")
+                && !saved.contains("src/gone.rs")
+                && !saved.contains("src/moved.rs")
+        );
         assert_eq!(
             Handoff::from_saved(Some(&saved)).save().as_deref(),
             Some(saved.as_str())
@@ -520,8 +530,21 @@ mod tests {
         );
         handoff.record(
             &call(
-                "move",
-                json!({"path": "src/ok.rs", "destination": "/tmp/x"}),
+                "write",
+                json!({"files": [
+                    {"path": "/tmp/x", "content": "x"},
+                    {"path": "../out", "content": "x"}
+                ]}),
+            ),
+            true,
+        );
+        handoff.record(
+            &call(
+                "edit",
+                json!({"files": [
+                    {"path": "/tmp/y", "edits": []},
+                    {"path": ".hidden", "edits": []}
+                ]}),
             ),
             true,
         );
@@ -540,12 +563,21 @@ mod tests {
             ("read", json!({"path": "src/b.rs"})),
             ("stat", json!({"path": "src/a.rs"})),
             ("edit", json!({"path": "src/a.rs"})),
+            (
+                "edit",
+                json!({"files": [
+                    {"path": "src/e1.rs", "edits": []},
+                    {"path": "src/e2.rs", "edits": []}
+                ]}),
+            ),
             ("write", json!({"path": "src/w.rs", "content": "SECRET"})),
             (
-                "move",
-                json!({"path": "src/m1.rs", "destination": "src/m2.rs"}),
+                "write",
+                json!({"files": [
+                    {"path": "src/w1.rs", "content": "SECRET"},
+                    {"path": "src/w2.rs", "content": "SECRET"}
+                ]}),
             ),
-            ("delete", json!({"path": "src/d.rs"})),
             ("grep", json!({"path": "src", "pattern": "SECRET"})),
         ] {
             handoff.record(&call(tool, args), true);
@@ -565,22 +597,28 @@ mod tests {
         assert!(summary.contains("src/a.rs: requested read lines 10-20"));
         assert!(summary.contains("requested read lines 1-"));
         assert!(summary.contains("src/a.rs: stat") && summary.contains("src/a.rs: edit"));
-        assert!(summary.contains("move -> src/m2.rs"));
+        assert!(
+            summary.contains("src/e1.rs: edit")
+                && summary.contains("src/e2.rs: edit")
+                && summary.contains("src/w1.rs: write")
+                && summary.contains("src/w2.rs: write")
+        );
+        assert!(!summary.contains("move") && !summary.contains("delete"));
         assert!(summary.contains("cargo test passed"));
         assert!(summary.contains("cargo clippy failed"));
         assert!(!summary.contains("SECRET"));
 
         // Task-scoped notes only show explicitly named paths and no checks.
         let scoped = handoff
-            .summary(&full, Some("fix src/a.rs and ./src/m2.rs"))
+            .summary(&full, Some("fix src/a.rs and ./src/w2.rs"))
             .unwrap();
-        assert!(scoped.contains("src/a.rs") && scoped.contains("src/m2.rs"));
-        assert!(!scoped.contains("src/m1.rs"));
+        assert!(scoped.contains("src/a.rs") && scoped.contains("src/w2.rs"));
+        assert!(!scoped.contains("src/w1.rs") && !scoped.contains("src/e1.rs"));
         assert!(!scoped.contains("src/b.rs") && !scoped.contains("src/w.rs"));
         assert!(!scoped.contains("cargo test") && !scoped.contains("verification"));
-        let source_only = handoff.summary(&full, Some("fix src/m1.rs")).unwrap();
-        assert!(source_only.contains("src/m1.rs:"));
-        assert!(!source_only.contains("src/m2.rs"));
+        let source_only = handoff.summary(&full, Some("fix src/w1.rs")).unwrap();
+        assert!(source_only.contains("src/w1.rs:"));
+        assert!(!source_only.contains("src/w2.rs") && !source_only.contains("src/e1.rs"));
         assert!(handoff.summary(&full, Some("fix nowhere.rs")).is_none());
 
         let (writer, _writer_dir) = toolbox(Some(("writer", "write, shell"))).await;
@@ -592,8 +630,9 @@ mod tests {
         let (reader, _reader_dir) = toolbox(Some(("reader", "read, stat"))).await;
         let summary = handoff.summary(&reader, None).unwrap();
         assert!(summary.contains("src/a.rs") && summary.contains("src/b.rs"));
-        assert!(!summary.contains("src/w.rs") && !summary.contains("src/m1.rs"));
-        assert!(!summary.contains("edit") && !summary.contains("cargo test"));
+        assert!(!summary.contains("src/w.rs") && !summary.contains("src/w1.rs"));
+        assert!(!summary.contains("src/e1.rs") && !summary.contains("edit"));
+        assert!(!summary.contains("cargo test"));
     }
 
     #[tokio::test]
@@ -637,12 +676,17 @@ mod tests {
         let handoff = Handoff::from_saved(Some(
             r#"[{"read":["/etc/passwd",1,2]},{"stat":"src/ok.rs"},
                 {"read":["src/ok.rs",0,null]},
-                {"move":["src/m.rs","../out"]},
                 {"check":["test",false]}]"#,
         ));
         let saved = handoff.save().unwrap();
         assert!(!saved.contains("/etc/passwd") && !saved.contains("src/m.rs"));
         assert!(saved.contains("src/ok.rs") && saved.contains("\"test\""));
+        for legacy in [
+            r#"[{"move":["src/m.rs","src/n.rs"]}]"#,
+            r#"[{"delete":"src/d.rs"}]"#,
+        ] {
+            assert!(Handoff::from_saved(Some(legacy)).save().is_none());
+        }
         assert!(Handoff::from_saved(Some("not json")).save().is_none());
         assert_eq!(Handoff::from_saved(Some("[]")).save(), None);
         let huge = "x".repeat(MAX_SAVED + 1);

@@ -17,7 +17,7 @@ OTHER = 'demo/other'
 LAB = 'lab'
 PRIVATE = 'private-fixture-reasoning'
 READ_TOOLS = {'read', 'grep', 'glob', 'stat', 'subagent'}
-EDIT_TOOLS = READ_TOOLS | {'edit', 'write', 'move', 'delete'}
+EDIT_TOOLS = READ_TOOLS | {'edit', 'write'}
 FULL_TOOLS = EDIT_TOOLS | {'shell'}
 
 
@@ -243,13 +243,12 @@ def check(h):
     h.script = [[('shell', {'command': 'touch forbidden'}),
                  ('write', {'path': 'bad', 'content': 'bad'}),
                  ('edit', {'path': 'bad', 'old_string': 'bad', 'new_string': 'worse'}),
-                 ('move', {'path': file.name, 'destination': 'moved.txt'}),
-                 ('delete', {'path': file.name})], 'denied']
+                 ('write', {'files': [{'path': file.name, 'content': 'changed'}]})], 'denied']
     read = h.run('ask', '--tools', 'read', 'read only')
     assert all(s['status'] == 'failed' for s in read['turn']['tools'])
     assert names(h.requests[-1]) == READ_TOOLS
     assert not (h.root / 'forbidden').exists() and not (h.root / 'bad').exists()
-    assert not (h.root / 'moved.txt').exists() and file.exists()
+    assert file.read_text() == 'second 内容\nkeep line\n'
 
     h.hold = 'shell'
     h.script = [[('shell', {'command': 'touch never'})]]

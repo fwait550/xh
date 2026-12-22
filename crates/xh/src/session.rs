@@ -435,17 +435,23 @@ impl Actor {
                 requested.is_none() || existing.max_requests == max_requests,
                 "request ID already used with another request budget"
             );
-            if existing.status == Status::Queued {
-                let pending = self.store.pending_images(&self.state.id, &id).await?;
-                let same = pending.len() == decoded.len()
-                    && pending.iter().zip(&decoded).all(|(image, (mime, bytes))| {
-                        image.mime == *mime
-                            && image
-                                .decode()
-                                .is_ok_and(|(detected, data)| detected == *mime && data == *bytes)
-                    });
-                ensure!(same, "request ID already used with another prompt");
-            }
+            let same = match self.store.turn_image_digest(&self.state.id, &id).await? {
+                Some(stored) => stored == crate::store::image_digest(&decoded),
+                // Legacy records may still hold queued payloads but no digest.
+                None => {
+                    let pending = self.store.pending_images(&self.state.id, &id).await?;
+                    let count = self.store.turn_image_count(&self.state.id, &id).await?;
+                    count == pending.len()
+                        && pending.len() == decoded.len()
+                        && pending.iter().zip(&decoded).all(|(image, (mime, bytes))| {
+                            image.mime == *mime
+                                && image.decode().is_ok_and(|(detected, data)| {
+                                    detected == *mime && data == *bytes
+                                })
+                        })
+                }
+            };
+            ensure!(same, "request ID already used with another prompt");
             return Ok(existing);
         }
         if let Some(workspace) = &self.workspace {
@@ -609,7 +615,7 @@ impl Actor {
         Ok(images)
     }
 
-    async fn cancel(&mut self, id: String, active: Option<&Stream>) -> Result<Turn> {
+    async fn cancel(&mut self, id: String, active: &mut Option<Stream>) -> Result<Turn> {
         let mut turn = self
             .store
             .turn(&self.state.id, &id)
@@ -617,7 +623,10 @@ impl Actor {
             .context("unknown turn")?;
         if !turn.status.is_finished() {
             if turn.status == Status::Running {
-                turn.stats = active.map(Stream::stats);
+                turn.stats = active.as_ref().map(Stream::stats);
+                // Drop the tool future and notify its workers before viewers
+                // can observe a cancelled turn.
+                Stream::stop(active).await;
             }
             self.publish(Change::Finished {
                 id,
@@ -1040,10 +1049,12 @@ impl Actor {
                         let _=reply.send(result);
                     }
                     Some(Command::Cancel(id, reply)) => {
-                        let result = self.cancel(id.clone(), active.as_ref()).await;
+                        let result = self.cancel(id.clone(), &mut active).await;
                         if result.is_ok() && let Some(stream)=active.as_mut(){stream.forget(&id);}
-                        if self.state.running().is_none() { Stream::stop(&mut active).await; }
                         let _ = reply.send(result);
+                        // On a failed cancellation commit the stopped request
+                        // must be recovered from storage before running another.
+                        ensure!(active.is_some() || self.state.running().is_none(), "could not persist cancellation");
                     }
                     Some(Command::Compact(reply)) => {
                         let result = self
@@ -1542,6 +1553,228 @@ mod tests {
         assert_eq!(
             view.seq,
             session.subscribe(Some(view.seq), false).await.unwrap().seq
+        );
+        session.shutdown().await;
+    }
+
+    fn test_image(pixel: [u8; 4]) -> ImageData {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 1, image::Rgba(pixel)))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        ImageData::from_bytes(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn duplicate_image_requests_are_checked_across_statuses() {
+        let (_dir, store, session, _model) = setup("dup", []).await;
+        let a = test_image([3, 14, 107, 128]);
+        let b = test_image([4, 15, 108, 129]);
+        let mut sub = session.subscribe(None, false).await.unwrap();
+        let run = session
+            .submit_images("run".into(), "look".into(), vec![a.clone()], None)
+            .await
+            .unwrap();
+        assert_eq!(run.status, Status::Queued);
+        let started = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = sub.events.recv().await.unwrap();
+                if matches!(&event.change, Change::Started { id } if id == "run") {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(started.is_ok());
+        assert!(store.pending_images("dup", "run").await.unwrap().is_empty());
+        assert_eq!(
+            session
+                .submit_images("run".into(), "look".into(), vec![a.clone()], None)
+                .await
+                .unwrap()
+                .status,
+            Status::Running
+        );
+        assert!(
+            session
+                .submit_images("run".into(), "look".into(), vec![b.clone()], None)
+                .await
+                .is_err()
+        );
+        assert!(
+            session
+                .submit_images("run".into(), "[Image #1] look".into(), Vec::new(), None)
+                .await
+                .is_err()
+        );
+
+        let queued = session
+            .submit_images("q".into(), "q".into(), vec![a.clone(), b.clone()], None)
+            .await
+            .unwrap();
+        assert_eq!(queued.status, Status::Queued);
+        assert_eq!(
+            session
+                .submit_images("q".into(), "q".into(), vec![a.clone(), b.clone()], None)
+                .await
+                .unwrap()
+                .status,
+            Status::Queued
+        );
+        assert!(
+            session
+                .submit_images("q".into(), "q".into(), vec![b.clone(), a.clone()], None)
+                .await
+                .is_err()
+        );
+        assert!(
+            session
+                .submit_images("q".into(), "q".into(), vec![a.clone()], None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            session.cancel("q".into()).await.unwrap().status,
+            Status::Cancelled
+        );
+        assert_eq!(
+            session
+                .submit_images("q".into(), "q".into(), vec![a.clone(), b.clone()], None)
+                .await
+                .unwrap()
+                .status,
+            Status::Cancelled
+        );
+        assert!(
+            session
+                .submit_images("q".into(), "q".into(), vec![b.clone(), a.clone()], None)
+                .await
+                .is_err()
+        );
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_image_requests_survive_restart_and_reject_old_records() {
+        let (dir, store, session, _model) = setup("restart", [Reply::Complete("done")]).await;
+        let a = test_image([3, 14, 107, 128]);
+        let b = test_image([4, 15, 108, 129]);
+        let mut sub = session.subscribe(None, false).await.unwrap();
+        let queued = session
+            .submit_images("done".into(), "look".into(), vec![a.clone()], None)
+            .await
+            .unwrap();
+        assert_eq!(queued.status, Status::Queued);
+        let finished = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = sub.events.recv().await.unwrap();
+                if matches!(
+                    &event.change,
+                    Change::Finished {
+                        id,
+                        status: Status::Completed,
+                        ..
+                    } if id == "done"
+                ) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(finished.is_ok());
+        assert!(
+            store
+                .pending_images("restart", "done")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.turn_image_count("restart", "done").await.unwrap(), 0);
+        assert_eq!(
+            session
+                .submit_images("done".into(), "look".into(), vec![a.clone()], None)
+                .await
+                .unwrap()
+                .status,
+            Status::Completed
+        );
+        assert!(
+            session
+                .submit_images("done".into(), "look".into(), vec![b.clone()], None)
+                .await
+                .is_err()
+        );
+        assert!(
+            session
+                .submit_images("done".into(), "[Image #1] look".into(), Vec::new(), None)
+                .await
+                .is_err()
+        );
+        session.shutdown().await;
+        drop(session);
+        drop(store);
+
+        let path = dir.path().join("sessions.sqlite3");
+        let store = Store::open(path.clone()).await.unwrap();
+        let provider = Provider::load(dir.path(), false).unwrap();
+        let session = Session::start(
+            store.clone(),
+            "restart".into(),
+            provider,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            session
+                .submit_images("done".into(), "look".into(), vec![a.clone()], None)
+                .await
+                .unwrap()
+                .status,
+            Status::Completed
+        );
+        assert!(
+            session
+                .submit_images("done".into(), "look".into(), vec![b.clone()], None)
+                .await
+                .is_err()
+        );
+        session.shutdown().await;
+        drop(session);
+        drop(store);
+
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "DELETE FROM turn_image_digests WHERE session='restart' AND turn='done'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turn_images(session,turn,count) VALUES ('restart','done',1)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(path.clone()).await.unwrap();
+        let provider = Provider::load(dir.path(), false).unwrap();
+        let session = Session::start(store, "restart".into(), provider, Default::default())
+            .await
+            .unwrap();
+        assert!(
+            session
+                .submit_images("done".into(), "look".into(), vec![a.clone()], None)
+                .await
+                .is_err()
+        );
+        assert!(
+            session
+                .submit_images("done".into(), "[Image #1] look".into(), Vec::new(), None)
+                .await
+                .is_err()
         );
         session.shutdown().await;
     }

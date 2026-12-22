@@ -9,20 +9,27 @@ use std::os::unix::fs::MetadataExt;
 use std::{
     fmt::Write as _,
     fs::{self, File},
-    io::{Read, Seek, Write},
+    io::{Read, Write},
     path::Path,
 };
 
 mod batch;
-mod paths;
-use paths::resolve;
 mod edit;
 mod edit_diff;
 mod guard;
 mod ops;
+mod paths;
+mod read_batch;
 mod search;
+mod worker;
+mod write;
+mod write_batch;
 
 use edit::Replacement;
+use paths::resolve;
+pub(super) use worker::run;
+use worker::{check_cancelled, open_file, open_read};
+use write::{overwrite, overwrite_checked, overwrite_unchecked, overwrite_unreadable};
 
 const MAX_FILE: u64 = 1024 * 1024;
 const MAX_TEXT: usize = 48 * 1024;
@@ -36,6 +43,31 @@ struct FileEdit {
     path: String,
     edits: Vec<Replacement>,
     edit_range: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteFile {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum WriteRequest {
+    Single(WriteFile),
+    Batch { files: Vec<WriteFile> },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadFile {
+    path: String,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    start_column: Option<usize>,
+    #[serde(default)]
+    for_edit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,14 +91,18 @@ pub(super) fn definitions(can_edit: bool) -> Vec<Tool> {
     let mut tools = vec![
         function(
             "read",
-            "Inspect files, images or one directory. Use path=. to list the working directory. For large files, read up to 200 lines at a time using 1-based start_line and end_line.",
+            "Inspect files, images or one directory. Use path=. to list the working directory; supply files alone to batch-read up to 32 text files or ranges. For large files, read up to 200 lines using 1-based start_line and end_line.",
             json!({
                 "path":path, "start_line":{"type":"integer","minimum":1},
                 "end_line":{"type":"integer","minimum":1},
                 "start_column":{"type":"integer","minimum":1,"description":"Continue a truncated text line from this 1-based Unicode character. Provide start_line only. Cannot be combined with for_edit."},
-                "for_edit":{"type":"boolean","description":"Return an edit_range for the complete lines shown. Set start_line and end_line to select a specific range."}
+                "for_edit":{"type":"boolean","description":"Return an edit_range for the complete lines shown. Set start_line and end_line to select a specific range."},
+                "files":{"type":"array","minItems":1,"maxItems":MAX_FILES,"description":"Read multiple text files or ranges in one call. Use files alone instead of path; each result is labeled by path.","items":{
+                    "type":"object","additionalProperties":false,"required":["path"],
+                    "properties":{"path":path,"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"start_column":{"type":"integer","minimum":1},"for_edit":{"type":"boolean"}}
+                }}
             }),
-            &["path"],
+            &[],
         ),
         function(
             "stat",
@@ -120,12 +156,16 @@ pub(super) fn definitions(can_edit: bool) -> Vec<Tool> {
         ));
         tools.push(function(
             "write",
-            "Create or intentionally replace an entire UTF-8 file up to 1 MiB, creating missing parent directories. Prefer edit for targeted changes.",
-            json!({"path":path,"content":{"type":"string"}}),
-            &["path", "content"],
+            "Create or completely replace UTF-8 files, creating missing parent directories. Use path and content for one file, or files alone for a batch. Limit 1 MiB per file and 2 MiB total JSON. Batch writes check all targets first and attempt rollback on failure. Prefer edit for targeted changes.",
+            json!({
+                "path":path, "content":{"type":"string"},
+                "files":{"type":"array","minItems":1,"maxItems":MAX_FILES,"items":{
+                    "type":"object","additionalProperties":false,"required":["path","content"],
+                    "properties":{"path":path,"content":{"type":"string"}}
+                }}
+            }),
+            &[],
         ));
-        tools.push(function("move", "Move or rename one file or symlink to a new path on the same filesystem. The destination directory must exist. Never overwrites.",json!({"path":path,"destination":path}), &["path","destination"]));
-        tools.push(function("delete", "Delete one file or symlink when the user requests its removal. A symlink's target is unchanged.", json!({"path":path}), &["path"]));
     }
     tools
 }
@@ -139,21 +179,14 @@ pub(super) fn definitions(can_edit: bool) -> Vec<Tool> {
 )]
 enum Request {
     Read {
-        path: String,
+        files: Option<Vec<ReadFile>>,
+        path: Option<String>,
         start_line: Option<usize>,
         end_line: Option<usize>,
         start_column: Option<usize>,
-        #[serde(default)]
-        for_edit: bool,
+        for_edit: Option<bool>,
     },
     Stat {
-        path: String,
-    },
-    Move {
-        path: String,
-        destination: String,
-    },
-    Delete {
         path: String,
     },
     Grep {
@@ -196,10 +229,7 @@ enum Request {
         edits: Option<Vec<Replacement>>,
         edit_range: Option<String>,
     },
-    Write {
-        path: String,
-        content: String,
-    },
+    Write(WriteRequest),
 }
 
 fn root_path() -> String {
@@ -258,11 +288,38 @@ fn range(start: Option<usize>, end: Option<usize>) -> Result<(usize, usize)> {
     Ok((start, end))
 }
 
+fn validate_read(
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    start_column: Option<usize>,
+    for_edit: bool,
+) -> Result<(usize, usize)> {
+    let (start, end) = range(start_line, end_line)?;
+    if let Some(col) = start_column {
+        ensure!(
+            col > 0 && !for_edit && start_line.is_some() && end_line.is_none_or(|end| end == start),
+            "start_column requires one start_line, a positive column and no for_edit"
+        );
+    }
+    Ok((start, end))
+}
+
 fn page<'a>(
     lines: impl Iterator<Item = &'a str>,
     start: usize,
     end: usize,
     column: Option<usize>,
+) -> Result<String> {
+    page_with(lines, start, end, column, MAX_TEXT, false)
+}
+
+fn page_with<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    start: usize,
+    end: usize,
+    column: Option<usize>,
+    max_text: usize,
+    continuation: bool,
 ) -> Result<String> {
     let mut out = String::new();
     for (offset, line) in lines.skip(start - 1).take(end - start + 1).enumerate() {
@@ -277,11 +334,18 @@ fn page<'a>(
             line
         };
         // Start a fresh page when the next line no longer fits.
-        if offset >= MAX_LINES || (offset > 0 && out.len() + line.len() + 24 > MAX_TEXT) {
-            out.push_str("[more lines available]\n");
+        if offset >= MAX_LINES || (offset > 0 && out.len() + line.len() + 24 > max_text) {
+            if continuation {
+                writeln!(
+                    out,
+                    "[more lines available, continue with start_line={number}]"
+                )?;
+            } else {
+                out.push_str("[more lines available]\n");
+            }
             break;
         }
-        let limit = line.floor_char_boundary(MAX_TEXT - 24);
+        let limit = line.floor_char_boundary(max_text - 24);
         writeln!(out, "{number}\t{}", &line[..limit])?;
         if limit < line.len() {
             let next = column.unwrap_or(1) + line[..limit].chars().count();
@@ -311,6 +375,7 @@ fn directory_entries(
 ) -> Result<DirectoryEntries> {
     let mut entries = DirectoryEntries::default();
     for entry in fs::read_dir(dir)?.skip(skip) {
+        check_cancelled()?;
         if entries.scanned == limit {
             entries.truncated = true;
             break;
@@ -342,30 +407,44 @@ fn read(path: &Path, start: usize, end: usize, column: Option<usize>) -> Result<
         }
         return Ok(Output::Annotated(out, Preview::Directory));
     }
-    let data = bytes(&File::open(path)?)?;
+    let data = bytes(&open_read(path)?)?;
     if let Some(mime) = image_mime(&data) {
         ensure!(column.is_none(), "start_column requires a text file");
-        let data = match crate::raster::prepare(&data)? {
+        let (prepared, raster) = crate::raster::prepare_preview(&data)?;
+        let data = match prepared {
             std::borrow::Cow::Borrowed(_) => data,
             std::borrow::Cow::Owned(prepared) => prepared,
         };
         return Ok(Output::Image {
             mime,
-            raster: crate::raster::Raster::decode(&data),
+            raster,
             bytes: data,
         });
     }
     ensure!(!data.contains(&0), "binary file");
     let text = String::from_utf8(data).context("file must be UTF-8")?;
-    let mut out = page(text.lines(), start, end, column)?;
+    Ok(Output::Text(text_page(
+        &text, start, end, column, MAX_TEXT, false,
+    )?))
+}
+
+fn text_page(
+    text: &str,
+    start: usize,
+    end: usize,
+    column: Option<usize>,
+    max_text: usize,
+    continuation: bool,
+) -> Result<String> {
+    let mut out = page_with(text.lines(), start, end, column, max_text, continuation)?;
     if text.is_empty() {
         out.push_str("[empty file]\n");
     } else if out.is_empty() {
         writeln!(out, "[past end of file, {} lines]", text.lines().count())?;
     } else {
-        note_endings(&text, start, &mut out);
+        note_endings(text, start, &mut out);
     }
-    Ok(Output::Text(out))
+    Ok(out)
 }
 
 // Numbered reads omit CRs from CRLF. In mixed files, report the exact
@@ -411,14 +490,6 @@ fn preview_text(file: &File) -> Option<String> {
     String::from_utf8(data).ok()
 }
 
-// An in-place write preserves all aliases of the opened file.
-fn overwrite(mut file: &File, content: &str) -> Result<()> {
-    file.rewind()?;
-    file.write_all(content.as_bytes())?;
-    file.set_len(content.len() as u64)?;
-    Ok(())
-}
-
 // Closing the descriptor need not release flock immediately: a concurrent
 // fork may hold a duplicate until exec. Unlock the open file description.
 struct EditLock<'a>(&'a File);
@@ -442,28 +513,42 @@ fn write_file(ws: &Workspace, path: &str, content: &str) -> Result<Output> {
         "file changes are disabled"
     );
     let target = resolve(ws, path)?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let created = !target.try_exists()?;
-    let before = if !created && target.is_file() {
-        File::open(&target)
-            .ok()
-            .and_then(|file| preview_text(&file))
+    if created {
+        write::ensure_size_limit(content.len() as u64)?;
+        check_cancelled()?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    // A FIFO opened read+write would act as its own reader. Only request
+    // read access for regular files, to back up bytes under the same lock.
+    let regular = created || target.is_file();
+    let mut options = File::options();
+    options.read(regular).write(true).create(created);
+    let (mut file, readable) = match open_file(&mut options, &target) {
+        Ok(file) => (file, regular),
+        Err(err) if regular && !created && err.kind() == std::io::ErrorKind::PermissionDenied => {
+            (open_file(options.read(false), &target)?, false)
+        }
+        Err(err) => return Err(err.into()),
+    };
+    check_cancelled()?;
+    let before = if file.metadata()?.is_file() {
+        let _lock = EditLock::acquire(&file)?;
+        if readable {
+            let before = if created { None } else { preview_text(&file) };
+            overwrite(&file, content)?;
+            before
+        } else {
+            overwrite_unreadable(&file, content)?;
+            None
+        }
     } else {
+        check_cancelled()?;
+        file.write_all(content.as_bytes())?;
         None
     };
-    let mut file = File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(target)?;
-    if file.metadata()?.is_file() {
-        let _lock = EditLock::acquire(&file)?;
-        overwrite(&file, content)?;
-    } else {
-        file.write_all(content.as_bytes())?;
-    }
     let diff = edit_diff::build(created, before.as_deref(), content);
     Ok(Output::Annotated(
         format!("Wrote {} bytes", content.len()),
@@ -478,22 +563,21 @@ fn write_file(ws: &Workspace, path: &str, content: &str) -> Result<Output> {
 }
 
 pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output> {
+    check_cancelled()?;
     // Report how to correct the call without echoing argument values into the error.
     let request: Request = serde_json::from_value(json!({"name":name,"args":args}))
         .context(match name {
-            "stat" | "delete" => "expected one path",
-            "move" => "expected path and destination",
+            "stat" => "expected one path",
             "edit" => "invalid edit arguments. Supply path and either old_string + new_string or edits, or files for a batch. Use write for a complete file",
-            "write" => "invalid write arguments. Supply path and the complete content as strings",
-            "read" => "invalid read arguments. Supply path and optional positive start_line, end_line, start_column or boolean for_edit",
+            "write" => "invalid write arguments. Supply path and the complete content as strings, or files alone for a batch",
+            "read" => "invalid read arguments. Supply path or files, with optional positive start_line, end_line, start_column or boolean for_edit",
             "grep" | "glob" => "invalid search arguments. Supply a string pattern and only the options in the tool definition",
             _ => "unknown file tool",
         })?;
     match request {
         Request::Stat { path } => ops::stat(ws, &path),
-        Request::Move { path, destination } => ops::move_file(ws, &path, &destination),
-        Request::Delete { path } => ops::delete(ws, &path),
-        Request::Write { path, content } => {
+        Request::Write(WriteRequest::Batch { files }) => write_batch::batch(ws, files),
+        Request::Write(WriteRequest::Single(WriteFile { path, content })) => {
             ensure!(
                 content.len() <= MAX_FILE as usize && !content.contains('\0'),
                 "oversized or binary file"
@@ -539,25 +623,28 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output>
             )
         }
         Request::Read {
+            files: Some(files),
+            path: None,
+            start_line: None,
+            end_line: None,
+            start_column: None,
+            for_edit: None,
+        } => read_batch::run(ws, files),
+        Request::Read { files: Some(_), .. } => bail!("files must be supplied alone"),
+        Request::Read {
+            files: None,
             path,
             start_line,
             end_line,
             start_column,
             for_edit,
         } => {
-            let (start, end) = range(start_line, end_line)?;
-            if let Some(col) = start_column {
-                ensure!(
-                    col > 0
-                        && !for_edit
-                        && start_line.is_some()
-                        && end_line.is_none_or(|end| end == start),
-                    "start_column requires one start_line, a positive column and no for_edit"
-                );
-            }
+            let path = path.context("read requires path or files")?;
+            let for_edit = for_edit.unwrap_or(false);
+            let (start, end) = validate_read(start_line, end_line, start_column, for_edit)?;
             let resolved = resolve(ws, &path)?;
             if for_edit {
-                return guard::read(&File::open(resolved)?, &path, start, end_line);
+                return guard::read(&open_read(&resolved)?, &path, start, end_line);
             }
             read(
                 &resolved,
@@ -922,10 +1009,31 @@ mod tests {
         assert_eq!(names(false), ["read", "stat", "grep", "glob"]);
         assert_eq!(
             names(true),
-            [
-                "read", "stat", "grep", "glob", "edit", "write", "move", "delete"
-            ]
+            ["read", "stat", "grep", "glob", "edit", "write"]
         );
+        let write = definitions(true)
+            .into_iter()
+            .find(|tool| tool.name == "write")
+            .unwrap();
+        let batch = &write.parameters["properties"]["files"];
+        assert_eq!(batch["minItems"], 1);
+        assert_eq!(batch["maxItems"], MAX_FILES);
+        assert_eq!(batch["items"]["required"], json!(["path", "content"]));
+        Ok(())
+    }
+
+    #[test]
+    fn write_requires_one_unambiguous_form() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Edit)?;
+        for args in [
+            json!({"path":"a", "content":"a", "files":[{"path":"b", "content":"b"}]}),
+            json!({"path":"a", "files":[{"path":"b", "content":"b"}]}),
+            json!({"files":[{"path":"a"}]}),
+            json!({"files":[{"path":"a", "content":"a", "extra":true}]}),
+        ] {
+            assert!(run(&ws, "write", args).is_err());
+        }
+        assert_eq!(fs::read_dir(ws.root)?.count(), 0);
         Ok(())
     }
 

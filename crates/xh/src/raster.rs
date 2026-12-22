@@ -1,16 +1,17 @@
 //! Bounded image thumbnails for terminal previews.
 mod prepare;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use image::{DynamicImage, ImageFormat, ImageReader, Limits, imageops::FilterType};
-pub(crate) use prepare::{MAX_ENCODED_BYTES, check_prepared, prepare};
+use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+pub(crate) use prepare::{MAX_ENCODED_BYTES, check_prepared, prepare_preview};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, Visitor},
 };
-use std::{fmt, io::Cursor};
+use std::{fmt, io::Cursor, sync::Arc};
 
-const MAX_THUMB_WIDTH: usize = 192;
-const MAX_THUMB_HEIGHT: usize = 160;
+// Keep a full RGB preview below the 512 KiB detail buffer even at 16:10.
+const MAX_THUMB_WIDTH: usize = 512;
+const MAX_THUMB_HEIGHT: usize = 320;
 const MAX_RGB_BYTES: usize = MAX_THUMB_WIDTH * MAX_THUMB_HEIGHT * 3;
 const MAX_B64_LEN: usize = MAX_RGB_BYTES.div_ceil(3) * 4;
 const MAX_SOURCE_WIDTH: usize = 8192;
@@ -28,7 +29,7 @@ pub(crate) struct Raster {
     height: u32,
     thumb_width: u16,
     thumb_height: u16,
-    rgb: Vec<u8>,
+    rgb: Arc<[u8]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,7 +39,7 @@ struct RasterWire {
     thumb_width: u16,
     thumb_height: u16,
     #[serde(with = "b64_rgb")]
-    rgb: Vec<u8>,
+    rgb: Arc<[u8]>,
 }
 
 mod b64_rgb {
@@ -53,7 +54,7 @@ mod b64_rgb {
         serializer.serialize_str(&BASE64_STANDARD.encode(bytes))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
         struct Bounded;
         impl Visitor<'_> for Bounded {
             type Value = Vec<u8>;
@@ -73,7 +74,7 @@ mod b64_rgb {
                 Ok(bytes)
             }
         }
-        deserializer.deserialize_str(Bounded)
+        deserializer.deserialize_str(Bounded).map(Into::into)
     }
 }
 
@@ -171,13 +172,13 @@ fn composite_rgba(raw: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
 
 fn thumbnail(image: DynamicImage, tw: usize, th: usize) -> Option<Vec<u8>> {
     let (w, h) = (image.width() as usize, image.height() as usize);
-    let filter = FilterType::Lanczos3;
+    // Area sampling keeps the thumbnail pass linear in the source pixel count.
     match image {
         DynamicImage::ImageRgb8(img) => {
             let raw = if (w, h) == (tw, th) {
                 img.into_raw()
             } else {
-                image::imageops::resize(&img, tw as u32, th as u32, filter).into_raw()
+                image::imageops::thumbnail(&img, tw as u32, th as u32).into_raw()
             };
             (raw.len() == tw.checked_mul(th)?.checked_mul(3)?).then_some(raw)
         }
@@ -185,7 +186,7 @@ fn thumbnail(image: DynamicImage, tw: usize, th: usize) -> Option<Vec<u8>> {
             let img = if (w, h) == (tw, th) {
                 img
             } else {
-                image::imageops::resize(&img, tw as u32, th as u32, filter)
+                image::imageops::thumbnail(&img, tw as u32, th as u32)
             };
             composite_rgba(img.as_raw(), tw, th)
         }
@@ -194,7 +195,7 @@ fn thumbnail(image: DynamicImage, tw: usize, th: usize) -> Option<Vec<u8>> {
             let img = if (w, h) == (tw, th) {
                 img
             } else {
-                image::imageops::resize(&img, tw as u32, th as u32, filter)
+                image::imageops::thumbnail(&img, tw as u32, th as u32)
             };
             composite_rgba(img.as_raw(), tw, th)
         }
@@ -231,6 +232,11 @@ impl Raster {
             return None;
         }
         let image = DynamicImage::from_decoder(decoder).ok()?;
+        Self::from_image(image)
+    }
+
+    fn from_image(image: DynamicImage) -> Option<Self> {
+        let (width, height) = (image.width(), image.height());
         let (tw, th) = fit_pixels(
             width as usize,
             height as usize,
@@ -246,8 +252,16 @@ impl Raster {
             height,
             thumb_width: tw as u16,
             thumb_height: th as u16,
-            rgb,
+            rgb: rgb.into(),
         })
+    }
+
+    pub fn pixels(&self) -> (usize, usize, &[u8]) {
+        (
+            self.thumb_width as usize,
+            self.thumb_height as usize,
+            &self.rgb,
+        )
     }
 
     pub fn bytes(&self) -> usize {
@@ -387,9 +401,9 @@ mod tests {
         let large =
             Raster::decode(&png_rgb(&RgbImage::from_pixel(400, 200, Rgb([10, 20, 30])))).unwrap();
         assert_eq!(large.size(), (400, 200));
-        assert_eq!((large.thumb_width, large.thumb_height), (192, 96));
+        assert_eq!((large.thumb_width, large.thumb_height), (400, 200));
         assert_eq!(large.fit(80, 24), (80, 20));
-        assert_eq!(large.fit(1000, 1000), (192, 48));
+        assert_eq!(large.fit(1000, 1000), (400, 100));
         let (cols, rows) = large.fit(80, 24);
         assert!((cols as f64 / (rows as f64 * 2.0) - 2.0).abs() < 0.02);
         let (top, bottom) = large.cell(0, 0, cols, rows);
@@ -500,7 +514,9 @@ mod tests {
         let img = RgbImage::from_pixel(3840, 2160, Rgb([12, 34, 56]));
         let raster = Raster::decode(&png_rgb(&img)).unwrap();
         assert_eq!(raster.size(), (3840, 2160));
-        assert_eq!((raster.thumb_width, raster.thumb_height), (192, 108));
+        assert_eq!((raster.thumb_width, raster.thumb_height), (512, 288));
+        assert!(raster.bytes() < 512 * 1024);
+        assert!(Arc::ptr_eq(&raster.rgb, &raster.clone().rgb));
         let (cols, rows) = raster.fit(80, 24);
         assert_eq!(cols, 80);
         assert!((22..=24).contains(&rows));

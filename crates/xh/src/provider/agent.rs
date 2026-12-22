@@ -583,10 +583,8 @@ impl ChildRuntime {
     async fn authorize(&self, call: &Call) -> anyhow::Result<()> {
         use crate::protocol::{AgentPhase, ApprovalPolicy};
         if self.settings.approval == ApprovalPolicy::Auto
-            || !(matches!(
-                call.name.as_str(),
-                "edit" | "write" | "move" | "delete" | "shell"
-            ) || call.name.starts_with("mcp__"))
+            || !(matches!(call.name.as_str(), "edit" | "write" | "shell")
+                || call.name.starts_with("mcp__"))
         {
             return Ok(());
         }

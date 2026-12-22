@@ -6,7 +6,7 @@ use super::{Line, Tone, sanitize_inline, truncate_line, wrap_plain};
 use super::{ThinkingDisplay, tool_card::ToolDetails};
 use crate::detail::{Detail, Details, Kind};
 use crate::protocol::{Anchor, Snapshot, Status, ToolStatus, ToolStep, Turn, safe_text};
-use activity::{Clock, Item, Target};
+use activity::{Clock, Footer, Item, Target};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Default)]
@@ -165,10 +165,9 @@ impl Transcript {
     }
 
     pub(super) fn ticking(&self) -> bool {
-        self.width >= 48
-            && self.turns.iter().any(|b| {
-                b.status == Status::Running && b.clocks.values().any(|clock| clock.running())
-            })
+        self.turns.iter().any(|b| {
+            b.status == Status::Running && b.footers.values().any(|footer| footer.running())
+        })
     }
 
     pub(super) fn layout(&mut self, session: &Snapshot, width: usize) -> usize {
@@ -354,7 +353,8 @@ struct Block {
     text: String,
     rows: Vec<(u32, Row)>,
     runs: Vec<(u32, Tone)>,
-    clocks: BTreeMap<usize, Clock>,
+    footers: BTreeMap<usize, Footer>,
+    pictures: BTreeMap<usize, Vec<super::pictures::Picture>>,
 }
 
 enum Part<'a> {
@@ -376,7 +376,8 @@ impl Block {
             text: String::new(),
             rows: Vec::new(),
             runs: Vec::new(),
-            clocks: BTreeMap::new(),
+            footers: BTreeMap::new(),
+            pictures: BTreeMap::new(),
         };
         block.push("", Row::Prompt(None));
         block.prompt(&turn.prompt, inner);
@@ -546,6 +547,13 @@ impl Block {
                 continuation: line.continuation,
             },
         );
+        self.remember_pictures(line);
+    }
+    fn remember_pictures(&mut self, line: &Line) {
+        if !line.pictures.is_empty() {
+            self.pictures
+                .insert(self.rows.len() - 1, line.pictures.clone());
+        }
     }
     fn len(&self) -> usize {
         self.rows.len()
@@ -581,16 +589,16 @@ impl Block {
                 if let Some(tone) = fill {
                     line.fill(tone, width);
                 }
-                if width >= 48
-                    && let Some(clock) = self.clocks.get(&i)
+                if let Some(footer) = self.footers.get(&i).copied()
+                    && let Some((tone, label)) = footer.label()
                 {
-                    let duration = clock.display();
-                    if line.width() + duration.len() + 2 <= width {
-                        line.right(Tone::Muted, &duration, width);
-                    }
+                    line.right_priority(tone, &label, width);
                 }
             }
             Row::Space => (),
+        }
+        if let Some(pictures) = self.pictures.get(&i) {
+            line.pictures.clone_from(pictures);
         }
         line
     }
@@ -823,5 +831,118 @@ mod tests {
             }
         }
         assert!(screen(&mut view, &snap, 48).join("\n").contains("中文"));
+    }
+
+    #[test]
+    fn long_chinese_tool_title_keeps_clock_on_narrow_screens() {
+        let mut view = Transcript::new(ThinkingDisplay::Collapsed);
+        view.update(
+            false,
+            vec![
+                Detail {
+                    at: Anchor::default(),
+                    turn: "t".into(),
+                    kind: Kind::Call(0),
+                    preview: None,
+                    text: r#"{"path":"这是一个非常非常长的中文文件名用来测试耗时不会被挤掉.txt"}"#
+                        .into(),
+                    started_ms: Some(100),
+                    elapsed_ms: Some(1234),
+                },
+                Detail {
+                    at: Anchor::default(),
+                    turn: "t".into(),
+                    kind: Kind::Result(0),
+                    preview: None,
+                    text: "第二行：中文内容很长很长".into(),
+                    started_ms: Some(100),
+                    elapsed_ms: Some(1234),
+                },
+            ],
+        );
+        let snap = snapshot("", vec![step(0, "read", 0, 1, ToolStatus::Done)], vec![]);
+        for width in [24, 30, 40] {
+            let lines = screen(&mut view, &snap, width);
+            for line in &lines {
+                assert!(line.width() <= width, "{width}: {line:?}");
+            }
+            let title = lines.iter().find(|line| line.contains("read")).unwrap();
+            assert!(title.contains('…'), "{width}: {title:?}");
+            assert!(title.trim_end().ends_with("1.2s"), "{width}: {title:?}");
+        }
+    }
+
+    #[test]
+    fn failed_tool_defaults_to_one_line_right_clock_and_click_toggles() {
+        let mut view = Transcript::new(ThinkingDisplay::Collapsed);
+        view.update(
+            false,
+            vec![
+                Detail {
+                    at: Anchor::default(),
+                    turn: "t".into(),
+                    kind: Kind::Call(0),
+                    preview: None,
+                    text: r#"{"command":"printf 失败内容 >&2; exit 7"}"#.into(),
+                    started_ms: Some(100),
+                    elapsed_ms: Some(0),
+                },
+                Detail {
+                    at: Anchor::default(),
+                    turn: "t".into(),
+                    kind: Kind::Result(0),
+                    preview: None,
+                    text: "exit code: 7\nstdout:\n\nstderr:\n失败详情".into(),
+                    started_ms: Some(100),
+                    elapsed_ms: Some(0),
+                },
+            ],
+        );
+        let snap = snapshot("", vec![step(0, "shell", 0, 1, ToolStatus::Failed)], vec![]);
+        let width = 60;
+        let height = view.layout(&snap, width);
+        let lines = view.page(0, height, 0);
+        let text: Vec<_> = lines.iter().map(|line| line.text.clone()).collect();
+        let row = text
+            .iter()
+            .position(|line| line.contains("shell printf"))
+            .unwrap();
+        assert!(text[row].contains("failed"), "{text:?}");
+        assert!(text[row].trim_end().ends_with("failed 0ms"), "{text:?}");
+        assert!(!text[row].contains('<'), "{text:?}");
+        assert_eq!(
+            text.iter()
+                .filter(|line| line.contains("shell printf"))
+                .count(),
+            1,
+            "{text:?}"
+        );
+        assert!(!text.join("\n").contains("失败详情"), "{text:?}");
+        assert!(!text.join("\n").contains("exit code: 7"), "{text:?}");
+
+        assert!(view.click(4, row));
+        let height = view.layout(&snap, width);
+        let expanded: Vec<_> = view
+            .page(0, height, 0)
+            .into_iter()
+            .map(|line| line.text)
+            .collect();
+        assert!(expanded.join("\n").contains("失败详情"), "{expanded:?}");
+        assert!(expanded.join("\n").contains("exit code: 7"), "{expanded:?}");
+        let row = expanded
+            .iter()
+            .position(|line| line.contains("shell printf"))
+            .unwrap();
+        assert!(view.click(4, row));
+        let collapsed = screen(&mut view, &snap, width);
+        assert!(!collapsed.join("\n").contains("失败详情"), "{collapsed:?}");
+        assert_eq!(
+            collapsed
+                .iter()
+                .filter(|line| line.contains("shell printf"))
+                .count(),
+            1,
+            "{collapsed:?}"
+        );
     }
 }

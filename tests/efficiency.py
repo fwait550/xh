@@ -272,6 +272,24 @@ def check_delegation_hints(h):
     print('PASS: main delegation passes only the path hints named by the subtask, not contents or commands')
 
 
+def check_batch_and_brief(h):
+    for i in range(4):
+        (h.root / f'chunk{i}').write_text(f'skip\nmarker{i}\n')
+    files = [dict(path=f'chunk{i}', start_line=2, end_line=2) for i in range(4)]
+    cmd = 'printf start; seq 1 10000; printf last-line'
+    h.script = [[('read', dict(files=files))], [('shell', dict(command=cmd, brief=True))],
+                [('shell', dict(command=cmd + '; exit 3', brief=True))], 'complete']
+    reply = h.run('ask', '--mode', 'full', 'inspect and verify')
+    assert reply['turn']['stats']['tool_calls'] == 3
+    read, success, failure = [body['messages'][-1]['content'] for body in h.requests[1:]]
+    for i in range(4):
+        assert f'chunk{i}' in read and f'marker{i}' in read
+    assert 'skip' not in read
+    assert len(success) < 2200 and 'xh brief' in success and 'last-line' in success and 'start' in success
+    assert 'xh brief' not in failure and 'truncated:' in failure and 'last-line' in failure
+    print('PASS: four ranges in one call, concise successful output and retained failure diagnostics')
+
+
 def benchmark():
     with tempfile.TemporaryDirectory(prefix='xh-efficiency-bench-') as tmp, Harness(tmp) as h:
         setup_reads(h)
@@ -302,3 +320,5 @@ if __name__ == '__main__':
             check_worker(h)
         with tempfile.TemporaryDirectory(prefix='xh-efficiency-scope-') as tmp, Harness(tmp) as h:
             check_delegation_hints(h)
+        with tempfile.TemporaryDirectory(prefix='xh-efficiency-batch-') as tmp, Harness(tmp) as h:
+            check_batch_and_brief(h)

@@ -1,6 +1,9 @@
 //! Shared picker for `xh resume` and `/resume`. A refresh can reorder rows,
 //! so both selection and deletion follow the session identity, never a row number.
-use super::{Editor, Frame, Line, Terminal, Tone, sanitize_inline, terminal_size, truncate_line};
+use super::{
+    Editor, Frame, Line, Terminal, Tone, ctrl_char, plain_key, sanitize_inline, terminal_size,
+    text_key, truncate_line,
+};
 use crate::protocol::Summary;
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
@@ -150,14 +153,15 @@ impl Picker {
         if let Some(target) = &self.confirm {
             return match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                    KeyCode::Esc | KeyCode::Char('c' | 'C')
-                        if key.code == KeyCode::Esc
-                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
-                    {
+                    KeyCode::Esc if plain_key(key) => {
                         self.confirm = None;
                         Pick::Redraw
                     }
-                    KeyCode::Enter if key.modifiers.is_empty() => {
+                    KeyCode::Char(_) if ctrl_char(key, 'c') => {
+                        self.confirm = None;
+                        Pick::Redraw
+                    }
+                    KeyCode::Enter if plain_key(key) => {
                         let action = Pick::Delete(target.id.clone(), target.seq);
                         self.confirm = None;
                         action
@@ -170,34 +174,45 @@ impl Picker {
         }
         let changed = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                let plain = !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                let plain = plain_key(key);
                 match key.code {
-                    KeyCode::Esc => return Pick::Cancel,
-                    KeyCode::Char('c' | 'C' | 'd' | 'D') if ctrl => return Pick::Cancel,
-                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                    KeyCode::Esc if plain => return Pick::Cancel,
+                    KeyCode::Char(_) if ctrl_char(key, 'c') || ctrl_char(key, 'd') => {
+                        return Pick::Cancel;
+                    }
+                    KeyCode::Enter if plain && key.kind == KeyEventKind::Press => {
                         return self
                             .focused()
                             .map_or(Pick::Ignore, |s| Pick::Open(s.id.clone()));
                     }
-                    KeyCode::Tab | KeyCode::BackTab if self.folder.is_some() => {
+                    KeyCode::Tab if plain && self.folder.is_some() => {
+                        self.global = !self.global;
+                        true
+                    }
+                    KeyCode::BackTab
+                        if key.modifiers == KeyModifiers::SHIFT && self.folder.is_some() =>
+                    {
                         self.global = !self.global;
                         true
                     }
                     KeyCode::Up | KeyCode::Down if plain => {
                         return self.step(key.code == KeyCode::Down);
                     }
-                    KeyCode::Char('u' | 'U') if ctrl => {
+                    KeyCode::Char(_) if ctrl_char(key, 'u') => {
                         self.query.clear();
                         true
                     }
-                    KeyCode::Backspace if !self.query.text.is_empty() => self.query.backspace(),
-                    KeyCode::Backspace | KeyCode::Delete if key.kind == KeyEventKind::Press => {
+                    KeyCode::Backspace if plain && !self.query.text.is_empty() => {
+                        self.query.backspace()
+                    }
+                    KeyCode::Backspace | KeyCode::Delete
+                        if plain && key.kind == KeyEventKind::Press =>
+                    {
                         return self.ask_delete();
                     }
-                    KeyCode::Char(ch) if plain => self.query.insert_char(ch),
+                    KeyCode::Char(ch) if text_key(key) && !ch.is_control() => {
+                        self.query.insert_char(ch)
+                    }
                     _ => false,
                 }
             }
@@ -509,6 +524,38 @@ mod tests {
         assert_eq!(picker.handle(key(KeyCode::Down)), Pick::Ignore);
         picker.handle(key(KeyCode::Backspace));
         assert_eq!(picker.matches.len(), 2);
+    }
+
+    #[test]
+    fn modifier_chords_do_not_cancel_clear_or_open() {
+        let sessions = fixture();
+        let mut picker = Picker::new(sessions.to_vec(), None, None);
+        let chord = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        let both = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        picker.handle(key(KeyCode::Char('d')));
+        for event in [
+            chord(KeyCode::Char('c'), both),
+            chord(KeyCode::Char('C'), KeyModifiers::CONTROL),
+            chord(KeyCode::Char('d'), both),
+            chord(KeyCode::Char('D'), KeyModifiers::CONTROL),
+            chord(KeyCode::Char('u'), both),
+            chord(KeyCode::Char('U'), KeyModifiers::CONTROL),
+            chord(KeyCode::Enter, both),
+            chord(KeyCode::Down, both),
+        ] {
+            assert_eq!(picker.handle(event), Pick::Ignore);
+        }
+        assert_eq!(picker.query.text, "d");
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.handle(ctrl('c')), Pick::Cancel);
+        let mut picker = Picker::new(sessions.to_vec(), None, None);
+        picker.handle(key(KeyCode::Char('d')));
+        assert_eq!(picker.handle(ctrl('u')), Pick::Redraw);
+        assert!(picker.query.text.is_empty());
+        assert_eq!(
+            picker.handle(key(KeyCode::Enter)),
+            Pick::Open(sessions[0].id.clone())
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 """Live previews use executor metadata. Only explicit expansion shows file contents."""
 import json
+import re
 import tempfile
 
 from images import png_bytes
@@ -96,10 +97,15 @@ def other_tools(h):
     try:
         view.wait('all-finished', 'skill demo', 'demo description', 'read looks-like-list',
                   'read icon.png', 'image/png', 'write log', 'edit log', '+2', '+1 -2',
-                  'shell seq 101 112', 'exit code: 7', 'failed',
-                  absent=('file-looking.txt', 'hide-this', 'replacement', 'private-skill-body', '· done'))
+                  'shell seq 101 112', 'shell printf oops', 'failed',
+                  absent=('file-looking.txt', 'hide-this', 'replacement', 'private-skill-body', '· done', 'exit code: 7'))
         lines = [s.strip().removeprefix('│  ') for s in view.screen.text().splitlines()]
-        assert any('seq 101 112  112' in line for line in lines) and '101' not in lines and 'oops' in lines, lines
+        assert any('seq 101 112  112' in line for line in lines) and '101' not in lines and 'oops' not in lines, lines
+        assert any('shell printf oops' in line and 'failed' in line for line in lines), lines
+        click(view, 'shell printf oops')
+        view.wait('exit code: 7', 'stderr:')
+        click(view, 'shell printf oops')
+        view.wait('shell printf oops', absent=('exit code: 7',))
         click(view, 'seq 101')
         view.wait('stdout:', '101', absent=('hide-this', 'replacement', 'private-skill-body'))
         view.detach()
@@ -160,11 +166,11 @@ def search_tools(h):
 def file_ops(h):
     for name, old in [('alpha.txt', 'old-alpha-secret'), ('beta.txt', 'old-beta-secret')]:
         (h.root / name).write_text(f'keep\n{old}\n')
-    (h.root / 'gone.txt').write_text('remove-me\n')
     sid = h.run('new', '--tools', 'full')['session']
     h.script = [[('stat', {'path': 'alpha.txt'}),
-                 ('move', {'path': 'gone.txt', 'destination': 'renamed.txt'}),
-                 ('delete', {'path': 'renamed.txt'}),
+                 ('write', {'files': [
+                     {'path': 'gamma.txt', 'content': 'gamma-secret\n'},
+                     {'path': 'delta.txt', 'content': 'delta-secret\n'}]}),
                  ('edit', {'files': [
                      {'path': 'alpha.txt', 'edits': [
                          {'old_string': 'old-alpha-secret', 'new_string': 'new-alpha-secret'}]},
@@ -172,16 +178,21 @@ def file_ops(h):
                          {'old_string': 'old-beta-secret', 'new_string': 'new-beta-secret'}]}]})],
                 'ops-finished']
     reply = h.run('ask', '--session', sid, 'operate')
-    assert [s['status'] for s in reply['turn']['tools']] == ['done'] * 4
-    assert not (h.root / 'gone.txt').exists() and not (h.root / 'renamed.txt').exists()
+    assert [s['status'] for s in reply['turn']['tools']] == ['done'] * 3
+    assert (h.root / 'gamma.txt').read_text() == 'gamma-secret\n'
+    assert (h.root / 'delta.txt').read_text() == 'delta-secret\n'
     assert 'new-alpha-secret' in (h.root / 'alpha.txt').read_text()
     assert 'new-beta-secret' in (h.root / 'beta.txt').read_text()
     view = Terminal(h.env, 'attach', sid, size=(110, 100))
     try:
         hidden = ('old-alpha-secret', 'old-beta-secret', 'new-alpha-secret', 'new-beta-secret',
-                  'Input', 'Result', '· done')
-        view.wait('ops-finished', 'stat alpha.txt', 'move gone.txt → renamed.txt',
-                  'delete renamed.txt', 'edit 2 files', '2 files · +2 -2', absent=hidden)
+                  'gamma-secret', 'delta-secret', 'Input', 'Result', '· done')
+        view.wait('ops-finished', 'stat alpha.txt', 'write 2 files', 'Write 2 files', 'Edit 2 files',
+                  'edit 2 files', '2 files · +2 -2', absent=hidden)
+        click(view, 'write 2 files')
+        view.wait('gamma.txt', 'delta.txt', 'gamma-secret', 'delta-secret', absent=('Input',))
+        click(view, 'write 2 files')
+        view.wait('write 2 files', absent=hidden)
         stat_line = next(s for s in view.screen.text().splitlines() if 'stat alpha.txt' in s)
         assert 'file ·' in stat_line and 'mode 0644' in stat_line, stat_line
         click(view, 'stat alpha.txt')
@@ -196,7 +207,7 @@ def file_ops(h):
         view.detach()
     finally:
         view.close()
-    print('PASS: stat metadata, move source to destination, delete path and batch edit diffs')
+    print('PASS: stat metadata and batch write and edit diffs')
 
 
 def search_modes(h):
@@ -231,6 +242,32 @@ def search_modes(h):
     finally:
         view.close()
     print('PASS: grep and glob count/files modes keep real totals and raw expanded results')
+
+
+def long_tool_rows(h):
+    sid = h.run('new', '--tools', 'full')['session']
+    h.script = [[('shell', {'command': 'printf ok # ' + 'x' * 200}),
+                 ('read', {'path': 'missing-' + 'y' * 180})], 'rows-finished']
+    reply = h.run('ask', '--session', sid, 'long tool rows')
+    assert [s['status'] for s in reply['turn']['tools']] == ['done', 'failed']
+    for width in (38, 96):
+        view = Terminal(h.env, 'attach', sid, size=(36, width))
+        try:
+            view.wait('rows-finished', 'shell printf', 'read missing', 'failed', absent=('Tool error', 'Result'))
+            lines = view.screen.text().splitlines()
+            ok = next(row for row in lines if 'shell printf' in row)
+            error = next(row for row in lines if 'read missing' in row)
+            duration = r'(?:<1ms|\d+ms|\d+\.\ds)$'
+            assert re.search(duration, ok) and re.search('failed +' + duration, error), (ok, error)
+            assert len(ok) == len(error) and len(ok) >= width - 4, (ok, error)
+            click(view, 'read missing')
+            view.wait('Input', 'Result', 'Tool error')
+            click(view, 'read missing')
+            view.wait('read missing', absent=('Tool error', 'Result'))
+            view.detach()
+        finally:
+            view.close()
+    print('PASS: clipped command and failed path retain aligned times, click toggles diagnostics')
 
 
 def large_write(h):
@@ -279,6 +316,7 @@ if __name__ == '__main__':
         other_tools(harness)
         search_tools(harness)
         file_ops(harness)
+        long_tool_rows(harness)
         large_write(harness)
         long_preview(harness)
     with tempfile.TemporaryDirectory(prefix='xh-modes-') as tmp, Harness(tmp) as harness:

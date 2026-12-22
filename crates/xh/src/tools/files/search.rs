@@ -8,7 +8,6 @@ mod walk;
 use std::{
     collections::VecDeque,
     ffi::OsStr,
-    fs::File,
     io::Read,
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -272,7 +271,7 @@ fn load_gitignore(dir: &Path, relative: &str) -> Option<Gitignore> {
     if !meta.file_type().is_file() || meta.len() > MAX_IGNORE_FILE {
         return None;
     }
-    let mut file = File::open(path).ok()?;
+    let mut file = super::open_read(&path).ok()?;
     let mut data = Vec::new();
     file.by_ref()
         .take(MAX_IGNORE_FILE + 1)
@@ -306,6 +305,7 @@ struct Search {
     offset: usize,
     limit: usize,
     display_root: String,
+    display_url: Option<reqwest::Url>,
     include_ignored: bool,
     skipped_build_dirs: bool,
     skipped_ignored: bool,
@@ -325,6 +325,28 @@ struct Search {
 }
 
 impl Search {
+    fn display_path(&self, relative: &str) -> String {
+        if let Some(base) = &self.display_url {
+            let mut url = base.clone();
+            // File URLs are hierarchical. Append each raw name as one URL
+            // segment so characters such as #, ? and % stay in the filename.
+            url.path_segments_mut()
+                .expect("file URL")
+                .pop_if_empty()
+                .extend(relative.split('/'));
+            let prefix = if self.display_root.starts_with('@') {
+                "@"
+            } else {
+                ""
+            };
+            return format!("{prefix}{url}");
+        }
+        if self.display_root.is_empty() && needs_escape(relative) {
+            return format!("./{relative}");
+        }
+        join_path(&self.display_root, relative)
+    }
+
     fn matches(&self, relative: &str, name: &str) -> bool {
         self.filter
             .as_ref()
@@ -359,7 +381,7 @@ impl Search {
         } else {
             format!("{relative}/{name}")
         };
-        let display = join_path(&self.display_root, &next_relative);
+        let display = self.display_path(&next_relative);
         if is_dir && ignored_dir(name) && !self.include_ignored {
             self.skipped_build_dirs = true;
             return Ok(None);
@@ -392,7 +414,7 @@ impl Search {
             self.emit_file(display, 0);
             return Ok(());
         }
-        let file = match File::open(path) {
+        let file = match super::open_read(path) {
             Ok(file) => file,
             Err(_) => {
                 self.skips.unreadable += 1;
@@ -634,6 +656,11 @@ pub(super) fn run(
     options: Options<'_>,
 ) -> Result<super::Output> {
     let display_root = display_root(path);
+    let raw = path.strip_prefix('@').unwrap_or(path);
+    let display_url = raw
+        .starts_with("file://")
+        .then(|| reqwest::Url::parse(raw))
+        .transpose()?;
     let meta = std::fs::metadata(root)?;
     ensure!(meta.is_dir() || meta.is_file(), "not a file or directory");
     let is_glob = matches!(query, Query::Glob { .. });
@@ -684,7 +711,6 @@ pub(super) fn run(
     ensure!(meta.is_dir() || resume.is_none(), "invalid cursor");
     let offset = options.offset.max(resume.as_ref().map_or(0, |c| c.seen));
     let results = Results::from_cursor(resume.as_ref(), mode);
-    let display_for_file = display_root.clone();
     let mut search = Search {
         filter,
         exclude,
@@ -700,6 +726,7 @@ pub(super) fn run(
         offset,
         limit: options.limit,
         display_root,
+        display_url,
         include_ignored: options.include_ignored,
         results,
         resume,
@@ -714,7 +741,8 @@ pub(super) fn run(
             .as_ref()
             .is_some_and(|f| f.excludes(name, name, false))
     {
-        search.visit_file(root, &display_for_file)?;
+        let display = std::mem::take(&mut search.display_root);
+        search.visit_file(root, &display)?;
     }
     Ok(search.finish())
 }
@@ -742,11 +770,9 @@ fn ignored_dir(name: &str) -> bool {
 }
 
 fn display_root(path: &str) -> String {
-    if path
-        .strip_prefix('@')
-        .unwrap_or(path)
-        .starts_with("file://")
-    {
+    // Normalizing the marker together with the path can change its meaning,
+    // for example @./~ is a literal directory while @~ expands to home.
+    if path.starts_with('@') || path.starts_with("file://") {
         return path.to_owned();
     }
     fn os_str(value: &OsStr) -> String {
@@ -781,7 +807,18 @@ fn display_root(path: &str) -> String {
             Component::Prefix(prefix) => root.push_str(&os_str(prefix.as_os_str())),
         }
     }
-    root
+    if needs_escape(&root) && !Path::new(path).starts_with("~") {
+        format!("./{root}")
+    } else {
+        root
+    }
+}
+
+fn needs_escape(display: &str) -> bool {
+    display.starts_with('@')
+        || display == "~"
+        || display.starts_with("~/")
+        || display.starts_with("file://")
 }
 
 fn join_path(root: &str, relative: &str) -> String {

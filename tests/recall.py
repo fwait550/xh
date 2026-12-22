@@ -77,6 +77,35 @@ def check(h):
     print('PASS: Alt+Enter, Alt+Up preserves draft, /queue, stale selection and atomic recall across terminals and restart')
 
 
+def check_prompt_history(h):
+    from images import composer, pump
+    h.script = ['response one', 'response two']
+    sid = h.run('new')['session']
+    for prompt in ('first prompt', 'last prompt'):
+        h.run('ask', '--session', sid, prompt)
+    t = Terminal(h.env, 'attach', sid)
+    try:
+        t.wait('response two', '────')
+        up, down = '\x1b[A', '\x1b[B'
+        t.send('draft' + up + up)
+        pump(t, lambda: composer(t) == 'last prompt', 'last prompt')
+        t.send(up)
+        pump(t, lambda: composer(t) == 'first prompt', 'first prompt')
+        t.send(down + down)
+        t.wait('Agents 1')
+        t.send('\x1b')
+        t.wait(absent=('Agents 1',))
+        assert composer(t) == 'draft'
+        t.send('\x15')
+        t.detach()
+        assert len(h.requests) == 2
+    finally:
+        t.close()
+    print('PASS: prompt history, draft restoration and agents panel')
+
+
 if __name__=='__main__':
+    with tempfile.TemporaryDirectory(prefix='prompts-') as tmp, Harness(tmp) as h:
+        check_prompt_history(h)
     with tempfile.TemporaryDirectory(prefix='queue-') as tmp, Harness(tmp) as h:
         check(h)

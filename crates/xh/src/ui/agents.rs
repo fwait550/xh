@@ -3,9 +3,9 @@
 //! (`None` is main) and `page()` is the open list. Up/Down preview, Up on
 //! the first row closes, Enter keeps, Ctrl+X/Ctrl+C/Esc return to origin,
 //! Esc clears a search first, and `close()` keeps the selection.
-use super::{Line, Tone, sanitize_inline, truncate_line};
+use super::{Line, Tone, ctrl_char, plain_key, sanitize_inline, text_key, truncate_line};
 use crate::protocol::{AgentApproval, AgentInfo, AgentPhase, Snapshot, ToolStatus};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 use unicode_width::UnicodeWidthStr;
 
@@ -105,22 +105,19 @@ impl Agents {
             return false;
         }
         self.refresh(all);
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let plain = plain_key(key);
         match key.code {
-            KeyCode::Up | KeyCode::Down if !ctrl && !alt => {
-                self.step(key.code == KeyCode::Down, all)
-            }
-            KeyCode::PageUp | KeyCode::PageDown if !ctrl && !alt => {
+            KeyCode::Up | KeyCode::Down if plain => self.step(key.code == KeyCode::Down, all),
+            KeyCode::PageUp | KeyCode::PageDown if plain => {
                 self.page_step(key.code == KeyCode::PageDown, all)
             }
-            KeyCode::Enter if !ctrl && !alt => self.close(),
-            KeyCode::Esc if self.query.is_empty() => self.back(all),
-            KeyCode::Esc => self.edit(all, String::clear),
-            KeyCode::Char('x' | 'X' | 'c' | 'C') if ctrl && !alt => self.back(all),
-            KeyCode::Char('u' | 'U') if ctrl && !alt => self.edit(all, String::clear),
-            KeyCode::Backspace | KeyCode::Delete if !ctrl && !alt => self.edit(all, String::pop),
-            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() && self.query.len() < 256 => {
+            KeyCode::Enter if plain => self.close(),
+            KeyCode::Esc if plain && self.query.is_empty() => self.back(all),
+            KeyCode::Esc if plain => self.edit(all, String::clear),
+            KeyCode::Char(_) if ctrl_char(key, 'x') || ctrl_char(key, 'c') => self.back(all),
+            KeyCode::Char(_) if ctrl_char(key, 'u') => self.edit(all, String::clear),
+            KeyCode::Backspace | KeyCode::Delete if plain => self.edit(all, String::pop),
+            KeyCode::Char(c) if text_key(key) && !c.is_control() && self.query.len() < 256 => {
                 self.edit(all, |q| q.push(c))
             }
             _ => {}
@@ -710,7 +707,9 @@ pub(super) fn state_text(agent: &AgentInfo, now_ms: u64) -> String {
             if !name.is_empty() {
                 label.push_str(" · ");
                 label.push_str(&name);
-                if let Some(elapsed) = tool_elapsed(progress, now_ms) {
+                if !name.eq_ignore_ascii_case("shell")
+                    && let Some(elapsed) = tool_elapsed(progress, now_ms)
+                {
                     label.push(' ');
                     label.push_str(&elapsed);
                 }
@@ -1177,7 +1176,31 @@ mod tests {
             tool_elapsed_ms: Some(0),
             ..Default::default()
         });
-        assert_eq!(state_text(&worker, NOW), "working 10s · shell 2s");
+        assert_eq!(state_text(&worker, NOW), "working 10s · shell");
+        let mut command = worker.clone();
+        command
+            .progress
+            .as_mut()
+            .unwrap()
+            .current_tool
+            .as_mut()
+            .unwrap()
+            .name = "bash".into();
+        assert_eq!(state_text(&command, NOW), "working 10s · bash 2s");
+        worker.progress = None;
+        assert_eq!(state_text(&worker, NOW), "working 10s");
+        worker.running = false;
+        worker.progress = Some(AgentProgress {
+            phase: AgentPhase::WaitingForApproval,
+            ..Default::default()
+        });
+        worker.approval = Some(AgentApproval {
+            id: "req-1".into(),
+            tool: "shell".into(),
+            summary: "Run checks".into(),
+            user_only: false,
+        });
+        assert_eq!(state_text(&worker, NOW), "needs approval");
         let (model, effort) = model_effort(Some(&worker));
         assert_eq!(model_label(model, effort), "example-2 high");
 

@@ -1,5 +1,11 @@
 use super::*;
+use crate::protocol::{ToolMode, Workspace};
 use std::os::unix::fs::symlink;
+
+fn resolve_path(root: &Path, path: &str) -> Result<PathBuf> {
+    let ws = Workspace::at(root.canonicalize()?, ToolMode::Read)?;
+    super::super::paths::resolve(&ws, path)
+}
 
 fn text(output: super::super::Output) -> String {
     match output {
@@ -1230,5 +1236,99 @@ fn count_pagination_with_budget_cursor_does_not_skip_or_duplicate() -> Result<()
         text(resumed),
         "b.txt:1\n[total: 3 matches in 3 files]\n[next_offset: 2]\n"
     );
+    Ok(())
+}
+
+#[test]
+fn displayed_paths_round_trip_for_special_relative_names() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    for name in ["@at", "~", "plain"] {
+        std::fs::write(root.join(name), "hit\n")?;
+    }
+    assert_eq!(
+        grep(&root, ".", query("hit"))?,
+        "./@at:1:hit\nplain:1:hit\n./~:1:hit\n"
+    );
+    for (display, name) in [("./@at", "@at"), ("plain", "plain"), ("./~", "~")] {
+        assert_eq!(resolve_path(&root, display)?, root.join(name));
+    }
+    Ok(())
+}
+
+#[test]
+fn displayed_paths_round_trip_for_special_roots_and_single_files() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    std::fs::create_dir(root.join("@dir"))?;
+    std::fs::create_dir(root.join("~"))?;
+    std::fs::write(root.join("@dir/file"), "hit\n")?;
+    std::fs::write(root.join("~/file"), "hit\n")?;
+    std::fs::write(root.join("@literal"), "hit\n")?;
+    std::fs::write(root.join("file"), "hit\n")?;
+
+    assert_eq!(
+        grep(&root.join("@dir"), "./@dir", query("hit"))?,
+        "./@dir/file:1:hit\n"
+    );
+    assert_eq!(resolve_path(&root, "./@dir/file")?, root.join("@dir/file"));
+    assert_eq!(
+        grep(&root.join("~"), "./~", query("hit"))?,
+        "./~/file:1:hit\n"
+    );
+    assert_eq!(resolve_path(&root, "./~/file")?, root.join("~/file"));
+
+    assert_eq!(
+        grep(&root.join("@literal"), "./@literal", query("hit"))?,
+        "./@literal:1:hit\n"
+    );
+    assert_eq!(resolve_path(&root, "./@literal")?, root.join("@literal"));
+    assert_eq!(
+        grep(&root.join("file"), "@file", query("hit"))?,
+        "@file:1:hit\n"
+    );
+    assert_eq!(resolve_path(&root, "@file")?, root.join("file"));
+    assert_eq!(
+        grep(&root.join("@literal"), "@@literal", query("hit"))?,
+        "@@literal:1:hit\n"
+    );
+    assert_eq!(resolve_path(&root, "@@literal")?, root.join("@literal"));
+    Ok(())
+}
+
+#[test]
+fn displayed_file_urls_round_trip_for_special_characters() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let dir = root.join("dir #% space");
+    std::fs::create_dir(&dir)?;
+    let file = dir.join(if cfg!(windows) {
+        "a #% space.txt"
+    } else {
+        "a #?% space.txt"
+    });
+    std::fs::write(&file, "hit\n")?;
+    let dir_url = reqwest::Url::from_directory_path(&dir).unwrap();
+    let file_url = reqwest::Url::from_file_path(&file).unwrap();
+
+    let base = dir_url.as_str();
+    for path in [
+        base.to_owned(),
+        format!("@{base}"),
+        base.trim_end_matches('/').to_owned(),
+    ] {
+        let prefix = if path.starts_with('@') { "@" } else { "" };
+        let output = grep(&dir, &path, query("hit"))?;
+        assert_eq!(output, format!("{prefix}{file_url}:1:hit\n"), "{path}");
+        let displayed = output.strip_suffix(":1:hit\n").context("grep line")?;
+        assert_eq!(resolve_path(&root, displayed)?, file);
+    }
+
+    for path in [file_url.to_string(), format!("@{file_url}")] {
+        let output = grep(&file, &path, query("hit"))?;
+        assert_eq!(output, format!("{path}:1:hit\n"), "{path}");
+        let displayed = output.strip_suffix(":1:hit\n").context("grep line")?;
+        assert_eq!(resolve_path(&root, displayed)?, file);
+    }
     Ok(())
 }

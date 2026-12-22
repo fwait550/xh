@@ -647,11 +647,17 @@ fn parse_csi_u(text: &str) -> Option<Event> {
         57426 => KeyCode::Delete,
         _ => KeyCode::Char(char::from_u32(code)?),
     };
-    if modifiers.contains(KeyModifiers::SHIFT)
+    if matches!(keycode, KeyCode::Char(_))
+        && modifiers.contains(KeyModifiers::SHIFT)
         && let Some(ch) = shifted
     {
         keycode = KeyCode::Char(ch);
-        modifiers.remove(KeyModifiers::SHIFT);
+        // Only a bare Shift resolves into the shifted character. Keep every
+        // extra modifier (Ctrl, Alt, Super, Hyper, Meta) so shortcuts cannot
+        // mistake modified chords for their unmodified or plain-Chord forms.
+        if modifiers == KeyModifiers::SHIFT {
+            modifiers.remove(KeyModifiers::SHIFT);
+        }
     }
     Some(key_with(keycode, modifiers, kind))
 }
@@ -1120,6 +1126,52 @@ mod tests {
             vec![
                 press(KeyCode::Char('c'), mods),
                 press(KeyCode::Char('v'), mods)
+            ]
+        );
+    }
+
+    #[test]
+    fn csi_u_shifted_aliases_preserve_control_shortcut_modifiers() {
+        let both = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(
+            decode(b"\x1b[111:79;6u\x1b[111;6u\x1b[13:13;6u\x1b[99:67;6u"),
+            vec![
+                press(KeyCode::Char('O'), both),
+                press(KeyCode::Char('o'), both),
+                press(KeyCode::Enter, both),
+                press(KeyCode::Char('C'), both),
+            ]
+        );
+    }
+
+    #[test]
+    fn csi_u_preserves_extra_modifiers_with_shifted_characters() {
+        assert_eq!(
+            decode(b"\x1b[111;13u\x1b[111;37u\x1b[97:65;4u"),
+            vec![
+                press(
+                    KeyCode::Char('o'),
+                    KeyModifiers::CONTROL | KeyModifiers::SUPER
+                ),
+                press(
+                    KeyCode::Char('o'),
+                    KeyModifiers::CONTROL | KeyModifiers::META
+                ),
+                press(KeyCode::Char('A'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            ]
+        );
+    }
+
+    #[test]
+    fn traditional_control_characters_keep_their_shortcuts() {
+        assert_eq!(
+            decode(b"\x0f\x15\x04\r\n"),
+            vec![
+                press(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                press(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                press(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                press(KeyCode::Enter, KeyModifiers::NONE),
+                press(KeyCode::Char('j'), KeyModifiers::CONTROL),
             ]
         );
     }

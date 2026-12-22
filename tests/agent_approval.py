@@ -564,20 +564,40 @@ def check_file_approvals(h):
     sid = h.run('new', '--tools', 'full')['session']
     approved = h.root / 'approval-large.txt'
     denied_write = h.root / 'approval-denied-write.txt'
-    moved = h.root / 'approval-moved.txt'
-    denied_move = h.root / 'approval-denied-move.txt'
-    kept = h.root / 'approval-kept.txt'
-    kept.write_text('keep me\n', encoding='utf-8')
+    batch_ok_a = h.root / 'approval-batch-ok-a.txt'
+    batch_ok_b = h.root / 'approval-batch-ok-b.txt'
+    batch_no_a = h.root / 'approval-batch-no-a.txt'
+    batch_no_b = h.root / 'approval-batch-no-b.txt'
+    kept_a = h.root / 'approval-kept-a.txt'
+    kept_b = h.root / 'approval-kept-b.txt'
+    kept_a.write_text('keep a\n', encoding='utf-8')
+    kept_b.write_text('keep b\n', encoding='utf-8')
     content = 'approved-start-' + 'x' * (100 * 1024 - len('approved-start-') - len('-end')) + '-end'
     denied_content = 'denied-start-' + 'y' * (100 * 1024 - len('denied-start-') - len('-end')) + '-end'
+    batch_content = 'batch-start-' + 'z' * (32 * 1024 - len('batch-start-') - len('-end')) + '-end'
     assert len(content.encode()) == 100 * 1024 and len(denied_content.encode()) == 100 * 1024
+    assert len(batch_content.encode()) == 32 * 1024
+    batch_ok = [{'path': batch_ok_a.name, 'content': batch_content},
+                {'path': batch_ok_b.name, 'content': batch_content}]
+    batch_no = [{'path': batch_no_a.name, 'content': denied_content},
+                {'path': batch_no_b.name, 'content': denied_content}]
     steps = [
         ('write', {'path': approved.name, 'content': content}, True),
         ('write', {'path': denied_write.name, 'content': denied_content}, False),
-        ('move', {'path': approved.name, 'destination': moved.name}, True),
-        ('move', {'path': moved.name, 'destination': denied_move.name}, False),
-        ('delete', {'path': moved.name}, True),
-        ('delete', {'path': kept.name}, False),
+        ('write', {'files': batch_ok}, True),
+        ('write', {'files': batch_no}, False),
+        ('edit', {'files': [
+            {'path': kept_a.name, 'edits': [
+                {'old_string': 'keep a', 'new_string': 'changed a'}]},
+            {'path': kept_b.name, 'edits': [
+                {'old_string': 'keep b', 'new_string': 'changed b'}]},
+        ]}, True),
+        ('edit', {'files': [
+            {'path': kept_a.name, 'edits': [
+                {'old_string': 'changed a', 'new_string': 'again a'}]},
+            {'path': kept_b.name, 'edits': [
+                {'old_string': 'changed b', 'new_string': 'again b'}]},
+        ]}, False),
     ]
     parent, child, handled, gates = [], [], set(), [Gate() for _ in steps]
     finished = threading.Event()
@@ -599,21 +619,27 @@ def check_file_approvals(h):
                 return [(steps[2][0], steps[2][1])]
             if n == 4:
                 assert not results(body)[-1].startswith('Tool error'), results(body)[-1]
-                assert not approved.exists() and moved.read_bytes() == content.encode()
+                assert 'Wrote' in results(body)[-1], results(body)[-1]
+                assert batch_ok_a.read_bytes() == batch_content.encode()
+                assert batch_ok_b.read_bytes() == batch_content.encode()
                 return [(steps[3][0], steps[3][1])]
             if n == 5:
                 items = results(body)
                 assert any('Tool error' in item and 'denied' in item for item in items), items
-                assert moved.read_bytes() == content.encode() and not denied_move.exists()
+                assert batch_ok_a.read_bytes() == batch_content.encode()
+                assert batch_ok_b.read_bytes() == batch_content.encode()
+                assert not batch_no_a.exists() and not batch_no_b.exists()
                 return [(steps[4][0], steps[4][1])]
             if n == 6:
                 assert not results(body)[-1].startswith('Tool error'), results(body)[-1]
-                assert not moved.exists() and kept.read_text() == 'keep me\n'
+                assert kept_a.read_text() == 'changed a\n'
+                assert kept_b.read_text() == 'changed b\n'
                 return [(steps[5][0], steps[5][1])]
             if n == 7:
                 items = results(body)
                 assert any('Tool error' in item and 'denied' in item for item in items), items
-                assert kept.read_text() == 'keep me\n'
+                assert kept_a.read_text() == 'changed a\n'
+                assert kept_b.read_text() == 'changed b\n'
                 return 'file-approvals-done'
             raise AssertionError('unexpected child request')
         parent.append(body)
@@ -656,8 +682,11 @@ def check_file_approvals(h):
             assert value['summary'] == (
                 f'{len(payload.encode())} bytes of arguments. '
                 "Inspect the worker's tool call before approving."), value
-            for secret in (approved.name, denied_write.name, moved.name,
-                           denied_move.name, kept.name, 'approved-start', 'denied-start'):
+            for secret in (approved.name, denied_write.name,
+                           batch_ok_a.name, batch_ok_b.name,
+                           batch_no_a.name, batch_no_b.name,
+                           kept_a.name, kept_b.name,
+                           'approved-start', 'denied-start', 'batch-start'):
                 assert secret not in value['summary'], value
             if index == 0:
                 assert not approved.exists() and not denied_write.exists() and len(child) == 1
@@ -666,14 +695,20 @@ def check_file_approvals(h):
                 assert not denied_write.exists() and len(child) == 2
             elif index == 2:
                 assert approved.read_bytes() == content.encode()
-                assert not moved.exists() and len(child) == 3
+                assert not batch_ok_a.exists() and not batch_ok_b.exists() and len(child) == 3
             elif index == 3:
-                assert not approved.exists() and moved.read_bytes() == content.encode()
-                assert not denied_move.exists() and len(child) == 4
+                assert batch_ok_a.read_bytes() == batch_content.encode()
+                assert batch_ok_b.read_bytes() == batch_content.encode()
+                assert not batch_no_a.exists() and not batch_no_b.exists() and len(child) == 4
             elif index == 4:
-                assert moved.read_bytes() == content.encode() and len(child) == 5
+                assert batch_ok_a.read_bytes() == batch_content.encode()
+                assert batch_ok_b.read_bytes() == batch_content.encode()
+                assert not batch_no_a.exists() and not batch_no_b.exists()
+                assert kept_a.read_text() == 'keep a\n' and kept_b.read_text() == 'keep b\n'
+                assert len(child) == 5
             else:
-                assert not moved.exists() and kept.read_text() == 'keep me\n' and len(child) == 6
+                assert kept_a.read_text() == 'changed a\n'
+                assert kept_b.read_text() == 'changed b\n' and len(child) == 6
             gate.reply = allow
             gate.release()
         assert finished.wait(8), 'parent did not finish'
@@ -682,9 +717,12 @@ def check_file_approvals(h):
             gate.release()
     done = wait_turn(h, sid, turn['id'])
     assert done['status'] == 'completed' and done['output'] == 'files-parent-done', done
-    assert not approved.exists() and not denied_write.exists()
-    assert not moved.exists() and not denied_move.exists()
-    assert kept.read_text() == 'keep me\n'
+    assert approved.read_bytes() == content.encode()
+    assert not denied_write.exists()
+    assert batch_ok_a.read_bytes() == batch_content.encode()
+    assert batch_ok_b.read_bytes() == batch_content.encode()
+    assert not batch_no_a.exists() and not batch_no_b.exists()
+    assert kept_a.read_text() == 'changed a\n' and kept_b.read_text() == 'changed b\n'
 
 
 def check_read_no_approval(h):
@@ -706,10 +744,16 @@ def check_read_no_approval(h):
                 return [
                     ('stat', {'path': target.name}),
                     ('write', {'path': 'approval-read-write.txt', 'content': 'bad'}),
+                    ('write', {'files': [
+                        {'path': 'approval-read-batch-a.txt', 'content': 'bad'},
+                        {'path': 'approval-read-batch-b.txt', 'content': 'bad'}]}),
                     ('edit', {'path': target.name, 'old_string': 'read-only-data',
                               'new_string': 'bad'}),
-                    ('move', {'path': target.name, 'destination': 'approval-read-move.txt'}),
-                    ('delete', {'path': target.name}),
+                    ('edit', {'files': [
+                        {'path': target.name, 'edits': [
+                            {'old_string': 'read-only-data', 'new_string': 'bad'}]},
+                        {'path': 'approval-read-edit-batch.txt', 'edits': [
+                            {'old_string': 'x', 'new_string': 'bad'}]}]}),
                     ('shell', {'command': 'touch approval-read-shell'}),
                 ]
             assert n == 2, n
@@ -733,7 +777,9 @@ def check_read_no_approval(h):
     assert len(child) == 2 and len(parent) >= 2
     assert all('Approval requested for' not in json.dumps(body) for body in h.requests[start:])
     assert target.read_text() == 'read-only-data\n'
-    for absent in ('approval-read-write.txt', 'approval-read-move.txt', 'approval-read-shell'):
+    for absent in ('approval-read-write.txt', 'approval-read-batch-a.txt',
+                   'approval-read-batch-b.txt', 'approval-read-edit-batch.txt',
+                   'approval-read-shell'):
         assert not (h.root / absent).exists()
     assert all(agent.get('approval') is None for agent in agent_list(h, reply['session']))
 

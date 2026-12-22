@@ -10,8 +10,9 @@
 //! files that were already overwritten when a later step fails, and refuses to
 //! overwrite a target that another process changed after it was committed.
 use super::{
-    EditLock, FileEdit, MAX_FILES, Output, Replacement, edit, edit_diff, guard, identity,
-    overwrite, preview_text, resolve,
+    EditLock, FileEdit, MAX_FILES, Output, Replacement, check_cancelled, edit, edit_diff, guard,
+    identity, open_file, overwrite_checked, overwrite_unchecked, preview_text, resolve,
+    worker::open_unchecked,
 };
 use crate::{
     detail::Preview,
@@ -81,7 +82,9 @@ fn run(
     } in files
     {
         let resolved = resolve(ws, &path).map_err(|err| path_error(&path, err))?;
-        let file = match OpenOptions::new().read(true).write(true).open(&resolved) {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let file = match open_file(&mut options, &resolved) {
             Ok(file) => file,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 bail!("{path}: edit requires an existing file")
@@ -114,6 +117,7 @@ fn run(
 
     // Lock in a stable identity order so two batches cannot wait on each other
     // in different orders if locking ever changes to blocking.
+    check_cancelled()?;
     let mut lock_order: Vec<usize> = (0..opened.len()).collect();
     lock_order.sort_unstable_by_key(|&index| opened[index].id);
     let _locks = lock_order
@@ -149,7 +153,6 @@ fn run(
             original,
             updated,
             committed: false,
-            write_failed: false,
         });
     }
 
@@ -161,6 +164,7 @@ fn run(
 
     let outcome = (0..targets.len()).try_for_each(|index| {
         let target = &mut targets[index];
+        check_cancelled()?;
         before_commit(&opened[index].display)?;
         commit_one(&opened[index], target, &mut after_commit)
     });
@@ -210,7 +214,6 @@ struct Target {
     updated: String,
     preview: Preview,
     committed: bool,
-    write_failed: bool,
 }
 
 fn path_error(path: &str, err: anyhow::Error) -> anyhow::Error {
@@ -227,7 +230,12 @@ fn read_locked(file: &File) -> Option<String> {
 }
 
 fn path_identity(path: &Path, id: (u64, u64)) -> bool {
-    File::open(path).ok().and_then(|file| identity(&file).ok()) == Some(id)
+    let mut options = OpenOptions::new();
+    options.read(true);
+    open_unchecked(&mut options, path)
+        .ok()
+        .and_then(|file| identity(&file).ok())
+        == Some(id)
 }
 
 // Require the path to still name the validated file, matching symlinks and
@@ -254,18 +262,16 @@ fn commit_one(
     after_commit: &mut impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     verify_target(opened, target)?;
-    // An in-place write that fails can leave a partial file behind, so include
-    // it in rollback even when overwrite returns an error.
-    target.committed = true;
-    if let Err(err) = overwrite(&opened.file, &target.updated) {
-        target.write_failed = true;
+    if let Err(err) = overwrite_checked(&opened.file, &target.updated, &target.original) {
         return Err(path_error(&opened.display, err));
     }
+    target.committed = true;
     ensure!(
         current_text(opened).as_deref() == Some(target.updated.as_str()),
         "{}: file changed during edit",
         opened.display
     );
+    check_cancelled()?;
     after_commit(&opened.display)
 }
 
@@ -276,23 +282,17 @@ fn rollback(opened: &[Opened], targets: &mut [Target]) -> Vec<String> {
             continue;
         }
         let opened = &opened[index];
-        // A failed in-place write may have left partial content, so restoring
-        // only needs the path to still name our file. After a successful write,
-        // require the expected content so an external change is never
-        // overwritten by rollback.
-        let ours = if target.write_failed {
-            path_identity(&opened.path, opened.id)
-        } else {
-            current_text(opened).as_deref() == Some(target.updated.as_str())
-        };
-        if !ours {
+        // Failed overwrites restore their own prefix; only successfully
+        // overwritten targets enter rollback, and only while they still hold
+        // the updated text so an external change is never overwritten.
+        if current_text(opened).as_deref() != Some(target.updated.as_str()) {
             problems.push(format!(
                 "{}: rollback skipped because the target changed",
                 opened.display
             ));
             continue;
         }
-        match overwrite(&opened.file, &target.original) {
+        match overwrite_unchecked(&opened.file, &target.original, &target.updated) {
             Ok(()) => target.committed = false,
             Err(err) => problems.push(format!("{}: rollback failed: {err:#}", opened.display)),
         }

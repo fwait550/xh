@@ -1,8 +1,25 @@
 //! Linear exchanges stay aligned. Only a fork adds a connector and a gutter.
-use super::{Frame, Line, Tone, sanitize_inline, truncate_line};
+use super::{Line, Tone, ctrl_char, plain_key, sanitize_inline, text_key, truncate_line};
 use crate::protocol::Node;
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use std::collections::HashMap;
+use unicode_width::UnicodeWidthStr;
+
+const PAGE_STEP: usize = 10;
+const HINTS: [&str; 5] = [
+    "↑↓ select   ←→ fold   Enter jump   Esc back",
+    "↑↓ select  ←→ fold  Enter  Esc back",
+    "↑↓ select  ←→ fold  Enter  Esc",
+    "Enter jump  Esc back",
+    "Esc back",
+];
+const SEARCH_HINTS: [&str; 5] = [
+    "↑↓ select   ←→ fold   Enter jump   Esc clear",
+    "↑↓ select  ←→ fold  Enter  Esc clear",
+    "↑↓ select  ←→ fold  Enter  Esc clear",
+    "Enter jump  Esc clear",
+    "Esc clear",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
@@ -34,6 +51,9 @@ pub(super) struct Tree {
     query: String,
     selected: usize,
     page: usize,
+    view: usize,
+    panel_height: usize,
+    origin: Option<(usize, usize)>,
 }
 
 impl Tree {
@@ -78,6 +98,9 @@ impl Tree {
             query: String::new(),
             selected: 0,
             page: 1,
+            view: 0,
+            panel_height: 0,
+            origin: None,
         };
         tree.rebuild(selected);
         tree
@@ -181,6 +204,29 @@ impl Tree {
             self.selected = pos;
         }
     }
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+    /// Panel position in terminal cells, set by chat after layout so mouse
+    /// clicks can hit visible rows.
+    pub(super) fn set_origin(&mut self, top: usize, left: usize) {
+        self.origin = Some((top, left));
+    }
+    fn hit(&self, mouse: &crossterm::event::MouseEvent) -> Option<usize> {
+        let (top, left) = self.origin?;
+        let row = usize::from(mouse.row).checked_sub(top)?;
+        if usize::from(mouse.column) < left || row >= self.panel_height {
+            return None;
+        }
+        let heading = self.panel_height >= 3;
+        let blank = heading && self.panel_height >= 4;
+        let offset = row.checked_sub(usize::from(heading) + usize::from(blank))?;
+        if offset >= self.page {
+            return None;
+        }
+        let at = self.view + offset;
+        (at < self.rows.len()).then_some(at)
+    }
     pub(super) fn handle(&mut self, event: Event) -> Option<Outcome> {
         let last = self.rows.len().saturating_sub(1);
         let key = match event {
@@ -192,41 +238,64 @@ impl Tree {
             }
             Event::Mouse(mouse) => {
                 match mouse.kind {
-                    MouseEventKind::ScrollUp => self.selected = self.selected.saturating_sub(1),
-                    MouseEventKind::ScrollDown => self.selected = (self.selected + 1).min(last),
+                    MouseEventKind::ScrollUp => {
+                        self.selected = self.selected.saturating_sub(1);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.selected = (self.selected + 1).min(last);
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let at = self.hit(&mouse)?;
+                        self.selected = at;
+                        let node = &self.entries[self.rows[at].index].node;
+                        return Some(Outcome::Select(self.seq, node.id.clone()));
+                    }
                     _ => return None,
                 }
                 return Some(Outcome::Redraw);
             }
             _ => return None,
         };
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let plain = plain_key(key);
         match key.code {
-            KeyCode::Char('c' | 'd') if ctrl => return Some(Outcome::Close),
-            KeyCode::Esc if self.query.is_empty() => return Some(Outcome::Close),
-            KeyCode::Esc | KeyCode::Char('u') if ctrl || key.code == KeyCode::Esc => {
+            KeyCode::Char(_)
+                if ctrl_char(key, 'c') || ctrl_char(key, 'd') || ctrl_char(key, 'x') =>
+            {
+                return Some(Outcome::Close);
+            }
+            KeyCode::Esc if plain && self.query.is_empty() => return Some(Outcome::Close),
+            KeyCode::Esc if plain => {
                 self.query.clear();
                 self.search("");
             }
-            KeyCode::Char(c) if !ctrl && !c.is_control() => self.search(c.encode_utf8(&mut [0; 4])),
-            KeyCode::Backspace => {
+            KeyCode::Char(_) if ctrl_char(key, 'u') => {
+                self.query.clear();
+                self.search("");
+            }
+            KeyCode::Char(c) if text_key(key) && !c.is_control() && self.query.len() < 256 => {
+                self.search(c.encode_utf8(&mut [0; 4]))
+            }
+            KeyCode::Backspace | KeyCode::Delete if plain => {
                 self.query.pop()?;
                 self.search("");
             }
-            KeyCode::Up => self.selected = self.selected.checked_sub(1).unwrap_or(last),
-            KeyCode::Down => {
-                self.selected = if self.selected == last {
-                    0
-                } else {
-                    self.selected + 1
+            KeyCode::Up if plain => {
+                if self.selected == 0 {
+                    return Some(Outcome::Close);
                 }
+                self.selected -= 1;
             }
-            KeyCode::PageUp => self.selected = self.selected.saturating_sub(self.page),
-            KeyCode::PageDown => self.selected = (self.selected + self.page).min(last),
-            KeyCode::Home => self.selected = 0,
-            KeyCode::End => self.selected = last,
-            KeyCode::Left | KeyCode::Right => self.branch(key.code == KeyCode::Right),
-            KeyCode::Enter => {
+            KeyCode::Down if plain => self.selected = (self.selected + 1).min(last),
+            KeyCode::PageUp if plain => {
+                self.selected = self.selected.saturating_sub(PAGE_STEP);
+            }
+            KeyCode::PageDown if plain => {
+                self.selected = (self.selected + PAGE_STEP).min(last);
+            }
+            KeyCode::Home if plain => self.selected = 0,
+            KeyCode::End if plain => self.selected = last,
+            KeyCode::Left | KeyCode::Right if plain => self.branch(key.code == KeyCode::Right),
+            KeyCode::Enter if plain => {
                 let node = &self.entries[self.rows.get(self.selected)?.index].node;
                 return Some(Outcome::Select(self.seq, node.id.clone()));
             }
@@ -234,102 +303,104 @@ impl Tree {
         }
         Some(Outcome::Redraw)
     }
-    pub(super) fn frame(&mut self, width: usize, height: usize) -> Frame {
-        let (width, height) = (width.max(1), height.max(1));
+    pub(super) fn page(&mut self, width: usize, height: usize) -> Vec<Line> {
+        if width == 0 || height == 0 {
+            self.page = 0;
+            self.view = 0;
+            self.panel_height = 0;
+            return Vec::new();
+        }
+        let heading = height >= 3;
+        let blank = height >= 4;
+        let hint = height >= 2;
+        self.panel_height = height;
         let mut lines = Vec::with_capacity(height);
-        if height >= 2 {
-            let mut head = Line::new(Tone::Bold, truncate_line("  Session tree", width));
-            head.right(
-                Tone::Muted,
-                &format!(
-                    "  {} / {}",
-                    (self.selected + 1).min(self.rows.len()),
-                    self.rows.len()
-                ),
-                width.saturating_sub(1),
+        if heading {
+            let mut head = Line::new(
+                Tone::Bold,
+                truncate_line(&format!("Session tree {}", self.rows.len()), width),
             );
-            lines.push(head);
-        }
-        if height >= 4 {
-            let mut search = Line::new(Tone::Accent, truncate_line("  / ", width));
-            if self.query.is_empty() {
-                push(
-                    &mut search,
-                    width,
-                    Tone::Muted,
-                    "Search messages and tools…",
-                );
-            } else {
-                push(&mut search, width, Tone::Text, &self.query);
+            if !self.query.is_empty() && head.width() < width {
+                let query = sanitize_inline(&self.query);
+                let remaining = width - head.width();
+                let suffix = truncate_line(&format!("  / {query}"), remaining);
+                head.push(Tone::Muted, &suffix);
             }
-            lines.push(search);
+            lines.push(head);
+            if blank {
+                lines.push(Line::default());
+            }
         }
-        let footer = height >= 3;
-        self.page = height - lines.len() - usize::from(footer);
+        let body =
+            height.saturating_sub(usize::from(heading) + usize::from(blank) + usize::from(hint));
+        self.page = body;
         let start = self
             .selected
-            .saturating_sub(self.page / 2)
-            .min(self.rows.len().saturating_sub(self.page));
-        if self.rows.is_empty() {
-            let msg = if self.entries.is_empty() {
-                "  No messages yet"
-            } else {
-                "  No matches"
-            };
-            lines.push(Line::new(Tone::Muted, truncate_line(msg, width)));
-        }
-        for (pos, row) in self.rows.iter().enumerate().skip(start).take(self.page) {
-            let entry = &self.entries[row.index];
-            let selected = pos == self.selected;
-            let tone = |t| if selected { Tone::SelectedText } else { t };
-            let marker = if selected { "› " } else { "  " };
-            let mut line = Line::new(tone(Tone::Text), truncate_line(marker, width));
-            let prefix_chars = row
-                .prefix
-                .chars()
-                .count()
-                .saturating_sub(width.saturating_sub(24));
-            push(
-                &mut line,
-                width,
-                tone(Tone::Rule),
-                &row.prefix.chars().skip(prefix_chars).collect::<String>(),
-            );
-            if entry.active {
-                push(&mut line, width, tone(Tone::Accent), "• ");
+            .saturating_sub(body / 2)
+            .min(self.rows.len().saturating_sub(body));
+        self.view = start;
+        if body > 0 {
+            if self.rows.is_empty() {
+                let msg = if self.entries.is_empty() {
+                    "No messages yet"
+                } else {
+                    "No matching messages"
+                };
+                lines.push(Line::new(Tone::Muted, truncate_line(msg, width)));
             }
-            let (label, color) = match entry.node.kind.as_str() {
-                "user" => ("user: ", Tone::Accent),
-                "tool" => ("[tool] ", Tone::Accent),
-                _ => ("assistant: ", Tone::Success),
-            };
-            push(&mut line, width, tone(color), label);
-            push(
-                &mut line,
-                width,
-                tone(Tone::Text),
-                &sanitize_inline(&entry.node.label),
-            );
-            if selected {
-                line.fill(Tone::Selected, width);
-            }
-            lines.push(line);
-        }
-        lines.resize_with(height - usize::from(footer), Line::default);
-        if footer {
-            lines.push(Line::new(
-                Tone::Muted,
-                truncate_line(
-                    "  ↑↓ select   ←→ fold or expand   Enter continue   Esc back",
+            for (pos, row) in self.rows.iter().enumerate().skip(start).take(body) {
+                let entry = &self.entries[row.index];
+                let selected = pos == self.selected;
+                let tone = |t| if selected { Tone::SelectedText } else { t };
+                let marker = if selected { "› " } else { "  " };
+                let mut line = Line::new(tone(Tone::Text), truncate_line(marker, width));
+                let prefix_chars = row
+                    .prefix
+                    .chars()
+                    .count()
+                    .saturating_sub(width.saturating_sub(24));
+                push(
+                    &mut line,
                     width,
-                ),
-            ));
+                    tone(Tone::Rule),
+                    &row.prefix.chars().skip(prefix_chars).collect::<String>(),
+                );
+                if entry.active {
+                    push(&mut line, width, tone(Tone::Accent), "• ");
+                }
+                let (label, color) = match entry.node.kind.as_str() {
+                    "user" => ("user: ", Tone::Accent),
+                    "tool" => ("[tool] ", Tone::Accent),
+                    _ => ("assistant: ", Tone::Success),
+                };
+                push(&mut line, width, tone(color), label);
+                push(
+                    &mut line,
+                    width,
+                    tone(Tone::Text),
+                    &sanitize_inline(&entry.node.label),
+                );
+                if selected {
+                    line.fill(Tone::Selected, width);
+                }
+                lines.push(line);
+            }
         }
-        Frame {
-            lines,
-            dot: None,
-            cursor: None,
+        lines.resize_with(height.saturating_sub(usize::from(hint)), Line::default);
+        if hint {
+            let variants = if self.query.is_empty() {
+                &HINTS
+            } else {
+                &SEARCH_HINTS
+            };
+            let hint = variants
+                .iter()
+                .copied()
+                .find(|hint| hint.width() <= width)
+                .unwrap_or(variants[variants.len() - 1]);
+            lines.push(Line::new(Tone::Muted, truncate_line(hint, width)));
         }
+        lines
     }
 }
 fn push(line: &mut Line, width: usize, tone: Tone, text: &str) {
@@ -342,10 +413,18 @@ fn push(line: &mut Line, width: usize, tone: Tone, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyEvent;
+    use crossterm::event::{KeyEvent, KeyModifiers, MouseEvent};
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
     }
     fn graph() -> Tree {
         let nodes = [
@@ -368,6 +447,13 @@ mod tests {
                 .collect(),
             Some("reply"),
         )
+    }
+    fn text(lines: &[Line]) -> String {
+        lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
     #[test]
     fn active_branch_first_and_only_forks_increase_indent() {
@@ -400,15 +486,95 @@ mod tests {
         assert_eq!(tree.handle(key(KeyCode::Esc)), Some(Outcome::Close));
     }
     #[test]
+    fn panel_matches_agents_size_and_small_terminal_layout() {
+        let mut tree = graph();
+        let lines = tree.page(80, 13);
+        assert_eq!(lines.len(), 13);
+        assert_eq!(lines[0].text, "Session tree 5");
+        assert_eq!(lines[1].text, "");
+        let rows = text(&lines[2..]);
+        assert!(rows.contains("user: start") && rows.contains("[tool] read"));
+        assert_eq!(lines[12].text, HINTS[0]);
+        tree.handle(Event::Paste("read".into()));
+        let searched = tree.page(80, 13);
+        assert!(
+            searched[0].text.ends_with("  / read"),
+            "{}",
+            searched[0].text
+        );
+        assert_eq!(searched[12].text, SEARCH_HINTS[0]);
+        assert_eq!(tree.page(80, 1).len(), 1);
+        let short = tree.page(80, 2);
+        assert_eq!(short.len(), 2);
+        assert!(short[1].text.starts_with("Esc clear") || short[1].text.starts_with('↑'));
+        let narrow = tree.page(18, 5);
+        assert_eq!(narrow.len(), 5);
+        assert!(narrow.iter().all(|line| line.width() <= 18));
+        assert!(narrow[4].text.width() <= 18);
+        assert!(tree.page(0, 5).is_empty());
+        assert!(tree.page(80, 0).is_empty());
+    }
+    #[test]
+    fn panel_scrolls_and_mouse_clicks_select_visible_rows() {
+        let mut tree = graph();
+        assert_eq!(tree.handle(key(KeyCode::Up)), Some(Outcome::Redraw));
+        assert_eq!(tree.handle(key(KeyCode::Up)), Some(Outcome::Redraw));
+        assert_eq!(tree.handle(key(KeyCode::Up)), Some(Outcome::Redraw));
+        assert_eq!(tree.handle(key(KeyCode::Up)), Some(Outcome::Close));
+        assert_eq!(tree.handle(key(KeyCode::Down)), Some(Outcome::Redraw));
+        assert_eq!(tree.handle(key(KeyCode::PageDown)), Some(Outcome::Redraw));
+        assert_eq!(tree.handle(key(KeyCode::Down)), Some(Outcome::Redraw));
+        assert_eq!(tree.handle(key(KeyCode::End)), Some(Outcome::Redraw));
+        assert_eq!(tree.handle(key(KeyCode::PageUp)), Some(Outcome::Redraw));
+        assert_eq!(tree.handle(key(KeyCode::Home)), Some(Outcome::Redraw));
+        assert_eq!(tree.handle(key(KeyCode::Down)), Some(Outcome::Redraw));
+        tree.page(80, 13);
+        tree.set_origin(10, 2);
+        assert_eq!(tree.selected, 1);
+        assert_eq!(
+            tree.handle(mouse(MouseEventKind::Down(MouseButton::Left), 5, 12)),
+            Some(Outcome::Select(12, "start".into()))
+        );
+        assert_eq!(tree.selected, 0);
+        assert_eq!(
+            tree.handle(mouse(MouseEventKind::ScrollDown, 5, 12)),
+            Some(Outcome::Redraw)
+        );
+        assert_eq!(tree.selected, 1);
+        assert_eq!(
+            tree.handle(mouse(MouseEventKind::ScrollUp, 5, 12)),
+            Some(Outcome::Redraw)
+        );
+        assert_eq!(tree.selected, 0);
+        assert_eq!(
+            tree.handle(mouse(MouseEventKind::Down(MouseButton::Left), 1, 12)),
+            None
+        );
+        assert_eq!(
+            tree.handle(mouse(MouseEventKind::Down(MouseButton::Left), 5, 9)),
+            None
+        );
+        assert_eq!(
+            tree.handle(mouse(MouseEventKind::Down(MouseButton::Left), 5, 12)),
+            Some(Outcome::Select(12, "start".into()))
+        );
+        tree.page(80, 2);
+        tree.set_origin(30, 0);
+        assert_eq!(
+            tree.handle(mouse(MouseEventKind::Down(MouseButton::Left), 0, 30)),
+            Some(Outcome::Select(12, "start".into()))
+        );
+    }
+    #[test]
     fn tree_handles_narrow_screens_and_empty_search() {
         let mut tree = graph();
         for _ in 0..2 {
             for width in 1..48 {
                 for height in 1..=8 {
-                    let frame = tree.frame(width, height);
-                    assert_eq!(frame.lines.len(), height);
+                    let lines = tree.page(width, height);
+                    assert_eq!(lines.len(), height);
                     assert!(
-                        frame.lines.iter().all(|line| line.width() <= width
+                        lines.iter().all(|line| line.width() <= width
                             && !line.text.chars().any(char::is_control))
                     );
                 }

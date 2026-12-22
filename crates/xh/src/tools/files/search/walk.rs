@@ -1,12 +1,11 @@
 //! A continuation holds offsets into sorted directory chunks, never paths to open.
 //! Rebuild each ancestor using the same chunk boundaries and all ordinary filters.
 use super::{MAX_ENTRIES, Search, load_gitignore};
-use crate::tools::files::{DirectoryEntries, directory_entries};
+use crate::tools::files::{DirectoryEntries, check_cancelled, directory_entries, open_read};
 use anyhow::{Context, Result, ensure};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
 };
@@ -58,7 +57,7 @@ impl Search {
     fn query_key(&self, root: &Path) -> Result<u64> {
         // Detect accidental reuse after changing projects, filters or the search root.
         let meta = std::fs::metadata(root)?;
-        let identity = File::open(root)
+        let identity = open_read(root)
             .ok()
             .and_then(|file| super::super::identity(&file).ok());
         let mut key = DefaultHasher::new();
@@ -113,6 +112,7 @@ impl Search {
         let mut frames =
             vec![self.enter_frame(dir.to_path_buf(), relative.to_owned(), depth, false)];
         while let Some(mut frame) = frames.pop() {
+            check_cancelled()?;
             if self.stop {
                 break;
             }

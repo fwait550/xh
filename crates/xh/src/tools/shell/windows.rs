@@ -260,7 +260,7 @@ impl Shell {
         // PowerShell and cmd load their profiles for each fresh invocation, so
         // reload is accepted without a cached snapshot to invalidate.
         cmd.stdin(Stdio::null());
-        run_command(cmd, &[], view).await
+        run_command(cmd, &[], view, args.brief).await
     }
 }
 

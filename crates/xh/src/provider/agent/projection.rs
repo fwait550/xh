@@ -3,9 +3,9 @@
 use crate::provider::message::Message;
 use std::collections::{HashSet, VecDeque};
 
-const OLD_RESULT_BUDGET: usize = 48 * 1024;
+const OLD_RESULT_BUDGET: usize = 24 * 1024;
 const MIN_BYTES: usize = 256;
-const EXCERPTS: usize = 8;
+const EXCERPTS: usize = 6;
 
 struct ResultRef {
     index: usize,
@@ -77,6 +77,7 @@ impl Projection {
             }
             if !duplicate {
                 used += content.len();
+                // Consecutive pages must be usable together even for a single very long line.
                 if used <= OLD_RESULT_BUDGET || seen.len() <= 2 {
                     continue;
                 }
@@ -306,8 +307,6 @@ mod tests {
         for tool in [
             "write",
             "edit",
-            "move",
-            "delete",
             "subagent",
             "skill",
             "mcp__pipe__tool",

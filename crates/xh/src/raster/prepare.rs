@@ -88,7 +88,7 @@ fn encode(image: &DynamicImage, format: ImageFormat) -> Result<Encoded> {
     match format {
         ImageFormat::Png => image::codecs::png::PngEncoder::new_with_quality(
             &mut out,
-            CompressionType::Default,
+            CompressionType::Fast,
             FilterType::Adaptive,
         )
         .write_image(pixels, w, h, color)?,
@@ -102,11 +102,19 @@ fn encode(image: &DynamicImage, format: ImageFormat) -> Result<Encoded> {
     Ok(out)
 }
 
-pub(crate) fn prepare(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
+#[cfg(test)]
+fn prepare(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
+    prepare_preview(bytes).map(|(data, _)| data)
+}
+
+pub(crate) fn prepare_preview(bytes: &[u8]) -> Result<(Cow<'_, [u8]>, Option<super::Raster>)> {
     let (format, mut decoder) = decoder(bytes)?;
     let (w, h) = decoder.dimensions();
     if bytes.len() <= MAX_RAW_BYTES && w.max(h) <= MAX_SIDE {
-        return Ok(Cow::Borrowed(bytes));
+        let preview = DynamicImage::from_decoder(decoder)
+            .ok()
+            .and_then(super::Raster::from_image);
+        return Ok((Cow::Borrowed(bytes), preview));
     }
     // Never silently replace an animation with its first frame.
     let still = match format {
@@ -123,16 +131,12 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
     // Re-encode at source resolution first, unless dimensions already require
     // scaling. Fit subsequent attempts from the original to avoid compounding blur.
     for _ in 0..8 {
-        let scaled;
-        let current = if side < image.width().max(image.height()) {
-            scaled = image.thumbnail(side, side);
-            &scaled
-        } else {
-            &image
-        };
-        let encoded = encode(current, format)?;
+        let scaled =
+            (side < image.width().max(image.height())).then(|| image.thumbnail(side, side));
+        let encoded = encode(scaled.as_ref().unwrap_or(&image), format)?;
         if encoded.size <= MAX_RAW_BYTES {
-            return Ok(Cow::Owned(encoded.bytes));
+            let preview = super::Raster::from_image(scaled.unwrap_or(image));
+            return Ok((Cow::Owned(encoded.bytes), preview));
         }
         let ratio = (MAX_RAW_BYTES as f64 / encoded.size as f64).sqrt() * 0.97;
         side = ((f64::from(side) * ratio) as u32).max(1);
@@ -172,9 +176,13 @@ mod tests {
             .write_image(&pixels, 1024, 1024, image::ExtendedColorType::Rgba8)
             .unwrap();
         assert!(source.len() > MAX_RAW_BYTES);
-        let result = prepare(&source).unwrap();
+        let (result, preview) = prepare_preview(&source).unwrap();
         check_prepared(&result).unwrap();
         let out = image::load_from_memory(&result).unwrap();
+        assert_eq!(
+            preview.unwrap().size(),
+            (out.width() as usize, out.height() as usize)
+        );
         assert_eq!(out.width(), out.height());
         assert!(out.width() < 1024 && out.width() > 640 && out.color().has_alpha());
     }

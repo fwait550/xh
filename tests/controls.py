@@ -45,6 +45,7 @@ def check(h):
         assert len({rule for rule, _ in colors}) == len({label for _, label in colors}) == 3
         a.send('\x15/model\r')
         a.wait(MODEL, other, 'current')
+        a.send('\x1b[100;6u\x1b[99;6u\x1b[117;6u\x1b[13;6u\x1b[13:13;6u')
         a.send('\x1b[B\r')
         for view in a, b:
             view.wait(other, absent=(MODEL, 'Tab complete'))
@@ -142,6 +143,37 @@ def check_ctrl_c(h, raw):
     print('PASS: Ctrl+C clears or detaches one viewer without cancelling work', 'raw' if raw else 'local')
 
 
+def check_modified_shortcuts(h, raw):
+    configure(h)
+    env = dict(h.env)
+    if raw:
+        env['SSH_TTY'] = '/dev/pts/test'
+    sid = h.run('new')['session']
+    v = Terminal(env, 'attach', sid)
+    try:
+        v.wait(MODEL, '────')
+        h.script = ['accepted']
+        v.send('keep')
+        v.wait('  keep')
+        v.send('\x1b[111;6u\x1b[111:79;6u\x1b[79;5u'
+              '\x1b[117;6u\x1b[117:85;6u'
+              '\x1b[100;6u\x1b[100:68;6u'
+              '\x1b[13;6u\x1b[13:13;6u'
+              '\x1b[106;6u\x1b[106:74;6u')
+        v.wait('  keep', absent=('Detached.',))
+        assert v.process.poll() is None
+        assert not h.requests and not h.run('history', sid)['turns']
+        v.send('\x15')
+        v.wait(absent=('  keep',))
+        v.send('answer\r')
+        v.wait_status(None, 'accepted')
+        assert h.requests[-1]['messages'][-1]['content'] == 'answer'
+        v.detach()
+    finally:
+        v.close()
+    print('PASS: Ctrl+Shift shortcuts do not clear, detach or submit', 'raw' if raw else 'local')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-keys-') as tmp, Harness(tmp) as harness:
         check(harness)
@@ -150,3 +182,5 @@ if __name__ == '__main__':
             check_newlines(harness, raw)
         with tempfile.TemporaryDirectory(prefix='xh-interrupt-') as tmp, Harness(tmp) as harness:
             check_ctrl_c(harness, raw)
+        with tempfile.TemporaryDirectory(prefix='xh-shift-') as tmp, Harness(tmp) as harness:
+            check_modified_shortcuts(harness, raw)

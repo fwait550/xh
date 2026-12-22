@@ -128,7 +128,7 @@ impl Access {
         use crate::protocol::ToolMode;
         let mut names = vec!["read", "stat", "grep", "glob", "skill", "subagent"];
         if matches!(mode, ToolMode::Edit | ToolMode::Full) {
-            names.extend(["edit", "write", "move", "delete"]);
+            names.extend(["edit", "write"]);
         }
         if mode == ToolMode::Full {
             names.push("shell");
@@ -286,15 +286,13 @@ fn parse_list(value: &str, tools: bool) -> Result<Vec<String>, &'static str> {
                         | "glob"
                         | "edit"
                         | "write"
-                        | "move"
-                        | "delete"
                         | "shell"
                         | "skill"
                         | "subagent"
                 )
             {
                 return Err(
-                    "tools must list read, stat, grep, glob, edit, write, move, delete, shell, skill or subagent",
+                    "tools must list read, stat, grep, glob, edit, write, shell, skill or subagent",
                 );
             }
             let mut entry = String::new();
@@ -734,11 +732,18 @@ mod tests {
         let full = profile.ceiling(ToolMode::Full, &Default::default());
         assert!(full.tool("grep") && full.tool("glob") && full.tool("edit"));
         assert!(!full.tool("read") && !full.tool("write") && !full.tool("shell"));
+        let wildcard = Access::parse("tools: [*]", "user")
+            .unwrap()
+            .ceiling(ToolMode::Full, &Default::default());
+        assert!(wildcard.tool("write") && wildcard.tool("shell"));
+        assert!(!wildcard.tool("move") && !wildcard.tool("delete"));
+        for legacy in ["move", "delete"] {
+            let source = format!("tools: [{legacy}]");
+            assert!(Access::parse(&source, "user").is_err(), "{legacy}");
+        }
         let read = Access::default().ceiling(ToolMode::Read, &Default::default());
         assert!(read.tool("read") && read.tool("grep") && read.tool("glob") && read.tool("stat"));
-        assert!(
-            !read.tool("edit") && !read.tool("write") && !read.tool("move") && !read.tool("delete")
-        );
+        assert!(!read.tool("edit") && !read.tool("write"));
         let editor = Access::default().ceiling(ToolMode::Edit, &Default::default());
         assert!(editor.tool("edit") && editor.tool("write") && !editor.tool("shell"));
         let write_only = Access::parse("tools: [write]", "user").unwrap();

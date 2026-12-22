@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS turn_images (
     session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, turn TEXT NOT NULL,
     count INTEGER NOT NULL, PRIMARY KEY(session,turn)
 );
+CREATE TABLE IF NOT EXISTS turn_image_digests (
+    session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, turn TEXT NOT NULL,
+    digest BLOB NOT NULL, PRIMARY KEY(session,turn)
+);
 CREATE TABLE IF NOT EXISTS events (
     session TEXT NOT NULL REFERENCES sessions(id), seq INTEGER NOT NULL,
     payload TEXT NOT NULL, PRIMARY KEY(session,seq)
@@ -278,6 +282,7 @@ impl Store {
             for table in [
                 "pending_images",
                 "turn_images",
+                "turn_image_digests",
                 "parents",
                 "heads",
                 "events",
@@ -352,6 +357,27 @@ impl Store {
             persist(&tx, &session, &event, &images)?;
             tx.commit()?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn turn_image_digest(&self, session: &str, turn: &str) -> Result<Option<[u8; 32]>> {
+        let (session, turn) = (session.to_owned(), turn.to_owned());
+        self.run(move |db| {
+            let digest: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT digest FROM turn_image_digests WHERE session=? AND turn=?",
+                    [&session, &turn],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            digest
+                .map(|bytes| {
+                    bytes
+                        .try_into()
+                        .map_err(|_| anyhow!("invalid image digest"))
+                })
+                .transpose()
         })
         .await
     }
@@ -620,6 +646,47 @@ fn save_draft(db: &rusqlite::Transaction<'_>, session: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn image_digest(images: &[(String, Vec<u8>)]) -> [u8; 32] {
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    ctx.update(&(images.len() as u64).to_le_bytes());
+    for (mime, bytes) in images {
+        ctx.update(&(mime.len() as u64).to_le_bytes());
+        ctx.update(mime.as_bytes());
+        ctx.update(&(bytes.len() as u64).to_le_bytes());
+        ctx.update(bytes);
+    }
+    let digest = ctx.finish();
+    let mut out = [0; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+// Old queued turns only kept raw pending bytes. Hash them before lifecycle
+// cleanup removes the payload so retries can still verify the images.
+fn backfill_image_digest(db: &Connection, session: &str, id: &str) -> Result<()> {
+    let pending = {
+        let mut stmt = db.prepare(
+            "SELECT mime,bytes FROM pending_images
+             WHERE session=?1 AND turn=?2 AND NOT EXISTS (
+                 SELECT 1 FROM turn_image_digests WHERE session=?1 AND turn=?2
+             ) ORDER BY ordinal",
+        )?;
+        stmt.query_map([session, id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let digest = image_digest(&pending);
+    db.execute(
+        "INSERT OR IGNORE INTO turn_image_digests(session,turn,digest) VALUES (?,?,?)",
+        params![session, id, digest.as_slice()],
+    )?;
+    Ok(())
+}
+
 // A pending turn has no side effects. It can, however, be in the middle of
 // a materialized branch. Reconnect the next turn (or the head) atomically.
 fn remove_queued(db: &Connection, session: &str, id: &str, operation: &str) -> Result<()> {
@@ -644,6 +711,10 @@ fn remove_queued(db: &Connection, session: &str, id: &str, operation: &str) -> R
     }
     db.execute(
         "DELETE FROM pending_images WHERE session=? AND turn=?",
+        [session, id],
+    )?;
+    db.execute(
+        "DELETE FROM turn_image_digests WHERE session=? AND turn=?",
         [session, id],
     )?;
     // Keep the expected count with the withdrawal receipt. A retry after a
@@ -736,6 +807,11 @@ fn persist(
                     "INSERT INTO turn_images(session,turn,count) VALUES (?,?,?)",
                     params![session, id, images.len() as i64],
                 )?;
+                let digest = image_digest(images);
+                db.execute(
+                    "INSERT INTO turn_image_digests(session,turn,digest) VALUES (?,?,?)",
+                    params![session, id, digest.as_slice()],
+                )?;
             }
             inserted
         }
@@ -750,6 +826,7 @@ fn persist(
             1
         }
         Change::Started { id } => {
+            backfill_image_digest(db, session, id)?;
             db.execute(
                 "DELETE FROM pending_images WHERE session=? AND turn=?",
                 [session, id],
@@ -793,6 +870,7 @@ fn persist(
         } => {
             ensure!(status.is_finished(), "invalid final status");
             work::finish_parent(db, session, id, *status)?;
+            backfill_image_digest(db, session, id)?;
             db.execute(
                 "DELETE FROM pending_images WHERE session=? AND turn=?",
                 [session, id],
@@ -1449,6 +1527,126 @@ mod tests {
             Ok(())
         })
         .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn image_digest_survives_cleanup_and_clears_with_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("s.db");
+        let db = Store::open(path.clone()).await?;
+        db.create("s", "test", None, None, None).await?;
+        let image = ImageData::from_bytes(&crate::raster::test_png())?;
+        let (mime, bytes) = image.decode()?;
+        let images = vec![(mime.clone(), bytes.clone())];
+        let digest = image_digest(&images);
+        assert_ne!(digest, image_digest(&[]));
+        assert_ne!(
+            digest,
+            image_digest(&[(mime.clone(), bytes[..bytes.len() - 1].to_vec())])
+        );
+        assert_ne!(
+            image_digest(&[(mime.clone(), bytes.clone()), (mime.clone(), bytes.clone())]),
+            image_digest(&[])
+        );
+        db.append_images(
+            "s",
+            &Event {
+                seq: 1,
+                change: Change::Queued {
+                    id: "a".into(),
+                    prompt: "[Image #1] hi".into(),
+                    max_requests: None,
+                },
+            },
+            images.clone(),
+        )
+        .await?;
+        assert_eq!(db.turn_image_digest("s", "a").await?, Some(digest));
+        // Simulate a legacy queued row with raw images but no digest.
+        db.run(|conn| {
+            conn.execute(
+                "DELETE FROM turn_image_digests WHERE session='s' AND turn='a'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(db.turn_image_digest("s", "a").await?, None);
+        db.append(
+            "s",
+            &Event {
+                seq: 2,
+                change: Change::Started { id: "a".into() },
+            },
+        )
+        .await?;
+        assert!(db.pending_images("s", "a").await?.is_empty());
+        assert_eq!(db.turn_image_count("s", "a").await?, 0);
+        assert_eq!(db.turn_image_digest("s", "a").await?, Some(digest));
+        db.append(
+            "s",
+            &Event {
+                seq: 3,
+                change: Change::Finished {
+                    id: "a".into(),
+                    status: Status::Completed,
+                    error: None,
+                    stats: None,
+                },
+            },
+        )
+        .await?;
+        assert_eq!(db.turn_image_digest("s", "a").await?, Some(digest));
+        let seq = db.load("s").await?.seq;
+        db.delete("s".into(), seq).await?;
+        let left: i64 = db
+            .run(|conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM turn_image_digests WHERE session='s'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await?;
+        assert_eq!(left, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn withdraw_clears_image_digest_but_keeps_expected_count() -> Result<()> {
+        let db = Store::open(":memory:".into()).await?;
+        db.create("s", "test", None, None, None).await?;
+        let image = ImageData::from_bytes(&crate::raster::test_png())?;
+        let (mime, bytes) = image.decode()?;
+        db.append_images(
+            "s",
+            &Event {
+                seq: 1,
+                change: Change::Queued {
+                    id: "w".into(),
+                    prompt: "[Image #1] hi".into(),
+                    max_requests: None,
+                },
+            },
+            vec![(mime, bytes)],
+        )
+        .await?;
+        assert!(db.turn_image_digest("s", "w").await?.is_some());
+        db.append(
+            "s",
+            &Event {
+                seq: 2,
+                change: Change::Withdrawn {
+                    id: "w".into(),
+                    operation: "withdraw:w".into(),
+                },
+            },
+        )
+        .await?;
+        assert_eq!(db.turn_image_digest("s", "w").await?, None);
+        assert_eq!(db.turn_image_count("s", "w").await?, 1);
+        assert!(db.pending_images("s", "w").await?.is_empty());
         Ok(())
     }
 }

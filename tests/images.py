@@ -4,14 +4,16 @@ import json
 import os
 import select
 import shlex
+import sqlite3
 import struct
 import tempfile
 import threading
 import time
 import zlib
 
+from models import request
 from terminal import Terminal
-from tools import Harness
+from tools import Harness, LAB, MODEL
 
 
 def png_bytes(rgb):
@@ -235,6 +237,79 @@ def check(h):
     print('PASS: Ctrl+V images, text/multi/only, data-URI paste, clears, recall resend and privacy')
 
 
+def check_duplicates():
+    with tempfile.TemporaryDirectory(prefix='xh-images-dup-') as tmp, Harness(tmp) as h:
+        hold, release = threading.Event(), threading.Event()
+
+        def respond(body):
+            text, _ = parts(body['messages'][-1])
+            if 'hold-turn' in text:
+                hold.set()
+                assert release.wait(12)
+                return 'held'
+            return 'ok'
+
+        h.script = respond
+        sid = h.run('new')['session']
+        pngs = [png_bytes(rgb) for rgb in ((10, 20, 30), (40, 50, 60))]
+
+        def image(png):
+            return {'mime': 'image/png', 'data': base64.b64encode(png).decode()}
+
+        route = {'provider': LAB, 'model': MODEL, 'endpoint': h.url + '/chat/completions'}
+
+        def submit(turn, prompt, images):
+            return request(
+                h, op='submit', route=route, session=sid, id=turn, prompt=prompt, images=images
+            )
+
+        def wait_turn(turn, status):
+            end = time.monotonic() + 6
+            while time.monotonic() < end:
+                turns = h.run('history', sid)['turns']
+                found = next((t for t in turns if t['id'] == turn), None)
+                if found and found['status'] == status:
+                    return found
+                time.sleep(0.05)
+            raise AssertionError(f'turn {turn} did not reach {status}')
+
+        # Running and queued duplicate request IDs compare ordered image content.
+        assert submit('run', 'hold-turn', [image(pngs[0])])['type'] == 'turn'
+        assert hold.wait(5)
+        assert submit('run', 'hold-turn', [image(pngs[0])])['turn']['status'] == 'running'
+        assert submit('run', 'hold-turn', [image(pngs[1])])['type'] == 'error'
+        assert submit('run', '[Image #1] hold-turn', [])['type'] == 'error'
+        assert submit('q', 'queued', [image(pngs[0]), image(pngs[1])])['turn']['status'] == 'queued'
+        assert submit('q', 'queued', [image(pngs[0]), image(pngs[1])])['turn']['status'] == 'queued'
+        assert submit('q', 'queued', [image(pngs[1]), image(pngs[0])])['type'] == 'error'
+        assert submit('q', 'queued', [image(pngs[0])])['type'] == 'error'
+        cancelled = request(h, op='cancel', session=sid, id='q')['turn']
+        assert cancelled['status'] == 'cancelled'
+        assert submit('q', 'queued', [image(pngs[0]), image(pngs[1])])['turn']['status'] == 'cancelled'
+        assert submit('q', 'queued', [image(pngs[1]), image(pngs[0])])['type'] == 'error'
+        release.set()
+
+        # Completed turns retain evidence across a server restart.
+        assert submit('done', 'look', [image(pngs[0])])['type'] == 'turn'
+        wait_turn('done', 'completed')
+        assert submit('done', 'look', [image(pngs[0])])['turn']['status'] == 'completed'
+        assert submit('done', 'look', [image(pngs[1])])['type'] == 'error'
+        assert submit('done', '[Image #1] look', [])['type'] == 'error'
+        h.run('server', 'stop')
+        h.run('server', 'start')
+        assert submit('done', 'look', [image(pngs[0])])['turn']['status'] == 'completed'
+        assert submit('done', 'look', [image(pngs[1])])['type'] == 'error'
+
+        # A legacy turn without digest evidence never matches new image content.
+        h.run('server', 'stop')
+        with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
+            db.execute("DELETE FROM turn_image_digests WHERE session=? AND turn='done'", (sid,))
+        h.run('server', 'start')
+        assert submit('done', 'look', [image(pngs[0])])['type'] == 'error'
+    print('PASS: duplicate image request IDs across queued/running/completed/cancelled, restart and old rows')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-images-') as tmp, Harness(tmp) as harness:
         check(harness)
+    check_duplicates()

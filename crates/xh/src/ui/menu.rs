@@ -100,9 +100,7 @@ impl State {
                     let current = self.workspace.as_ref().is_some_and(|ws| ws.mode == mode);
                     let desc = match (mode, current) {
                         (ToolMode::Read, false) => "Read, search and list files",
-                        (ToolMode::Edit, false) => {
-                            "Read, search, edit, write, move and delete files"
-                        }
+                        (ToolMode::Edit, false) => "Read, search, edit and write files",
                         (ToolMode::Full, false) => {
                             "All file tools, shell and configured MCP servers"
                         }

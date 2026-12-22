@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 const KNOWN_TOOLS: &[&str] = &[
-    "read", "stat", "grep", "glob", "edit", "write", "move", "delete", "shell", "skill", "subagent",
+    "read", "stat", "grep", "glob", "edit", "write", "shell", "skill", "subagent",
 ];
 const NANOS_PER_MS: u128 = 1_000_000;
 
@@ -256,7 +256,7 @@ impl Meter {
         }
         let offset_ms = ns_to_ms(offset_ns);
         stats.first_tool_ms.get_or_insert(offset_ms);
-        if matches!(name, "edit" | "write" | "move" | "delete") {
+        if matches!(name, "edit" | "write") {
             stats.first_edit_ms.get_or_insert(offset_ms);
         }
         let count = stats.tools.entry(tool_key(name).to_owned()).or_default();
@@ -548,17 +548,22 @@ mod tests {
         meter.tool(false, "forged_name").unwrap().finish(true);
         meter.tool(true, "read").unwrap().finish(true);
         drop(meter.tool(true, "edit").unwrap());
+        meter.tool(true, "write").unwrap().finish(true);
+        meter.tool(true, "move").unwrap().finish(true);
+        meter.tool(true, "delete").unwrap().finish(true);
         let stats = meter.snapshot();
-        assert_eq!(stats.tool_calls, 7);
-        assert_eq!(stats.worker_tools, 4);
+        assert_eq!(stats.tool_calls, 10);
+        assert_eq!(stats.worker_tools, 7);
         assert_eq!(stats.failed_tools, 2);
         assert_eq!(stats.tools.get("read"), Some(&2));
         assert_eq!(stats.tools.get("shell"), Some(&1));
         assert_eq!(stats.tools.get("mcp"), Some(&2));
-        assert_eq!(stats.tools.get("other"), Some(&1));
+        assert_eq!(stats.tools.get("other"), Some(&3));
         assert_eq!(stats.tools.get("edit"), Some(&1));
-        assert_eq!(stats.tools.len(), 5);
+        assert_eq!(stats.tools.get("write"), Some(&1));
+        assert_eq!(stats.tools.len(), 6);
         assert!(!stats.tools.contains_key("forged_name"));
+        assert!(!stats.tools.contains_key("move") && !stats.tools.contains_key("delete"));
     }
 
     #[test]
@@ -677,7 +682,7 @@ mod tests {
         assert!(first_edit >= first_tool);
         assert!(first_delegation >= first_edit);
 
-        for tool in ["edit", "move", "delete", "subagent"] {
+        for tool in ["edit", "write", "subagent"] {
             meter.tool(true, tool).unwrap().finish(true);
         }
         meter.delegated();

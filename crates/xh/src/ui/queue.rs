@@ -1,6 +1,8 @@
 //! Keep selection by turn ID. An arriving or disappearing turn must never
 //! make Enter operate on a different message from the one the user chose.
-use super::{Action, KeyCode, KeyEvent, Line, State, Tone, sanitize_inline, truncate_line};
+use super::{
+    Action, KeyCode, KeyEvent, Line, State, Tone, plain_key, sanitize_inline, truncate_line,
+};
 use crate::protocol::{Snapshot, Status};
 
 #[derive(Default, Debug)]
@@ -35,6 +37,9 @@ impl Queue {
         self.rows.iter().position(|(key, _)| key == id)
     }
     pub fn key(&mut self, key: KeyEvent) -> Action {
+        if !plain_key(key) {
+            return Action::Redraw;
+        }
         let index = self.index();
         match key.code {
             KeyCode::Esc => self.selected = None,

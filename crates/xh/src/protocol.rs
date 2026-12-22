@@ -171,10 +171,15 @@ impl fmt::Debug for ImageData {
 }
 
 impl ImageData {
+    #[cfg(test)]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let bytes = crate::raster::prepare(bytes)?;
+        Self::with_preview(bytes).map(|(image, _)| image)
+    }
+
+    pub fn with_preview(bytes: &[u8]) -> Result<(Self, Option<crate::raster::Raster>)> {
+        let (bytes, preview) = crate::raster::prepare_preview(bytes)?;
         let mime = image_mime(&bytes).context("unsupported image format")?;
-        Ok(Self::from_parts(mime.into(), &bytes))
+        Ok((Self::from_parts(mime.into(), &bytes), preview))
     }
 
     pub fn from_parts(mime: String, bytes: &[u8]) -> Self {
@@ -184,7 +189,12 @@ impl ImageData {
         }
     }
 
+    #[cfg(test)]
     pub fn from_data_url(text: &str) -> Result<Self> {
+        Self::url_with_preview(text).map(|(image, _)| image)
+    }
+
+    pub fn url_with_preview(text: &str) -> Result<(Self, Option<crate::raster::Raster>)> {
         let (_, rest) = text
             .trim()
             .split_at_checked(5)
@@ -217,7 +227,7 @@ impl ImageData {
             mime_matches(mime.trim(), detected),
             "invalid image data URL"
         );
-        Self::from_bytes(&bytes)
+        Self::with_preview(&bytes)
     }
 
     pub fn decode(&self) -> Result<(String, Vec<u8>)> {

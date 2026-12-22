@@ -150,19 +150,11 @@ impl Toolbox {
                 ),
                 (
                     "write",
-                    "Use write for new files or intentional full replacements only.",
-                ),
-                (
-                    "move",
-                    "Use move to rename or move one regular file without overwriting another file.",
-                ),
-                (
-                    "delete",
-                    "Use delete for an explicitly requested single file removal. Confirm the intended path before deletion.",
+                    "Use write for new files or intentional full replacements only. Batch related writes in one call with files: [{path, content}].",
                 ),
                 (
                     "shell",
-                    "Use shell for builds, tests, Git and system commands. Use the dedicated file tools instead of shell commands whenever they support the operation. Avoid ls, cat, find, rg and shell grep for file inspection. Do not use scripts, sed, heredocs or redirection for edits those tools support. Reuse successful checks of the environment, Git state and checksums until relevant inputs change. Use the project formatter on authorized files and verify the result.",
+                    "Use shell for builds, tests, Git and system commands. Batch independent checks and use brief=true for verbose builds and tests. Use the dedicated file tools instead of shell commands whenever they support the operation. Avoid ls, cat, find, rg and shell grep for file inspection. Do not use scripts, sed, heredocs or redirection for edits those tools support. Reuse successful checks of the environment, Git state and checksums until relevant inputs change. Use the project formatter on authorized files and verify the result.",
                 ),
             ] {
                 if self.enabled(name) {
@@ -171,7 +163,7 @@ impl Toolbox {
                 }
             }
             if self.enabled("grep") && self.enabled("read") {
-                prompt.push_str("\nRead a known short file directly. For larger files, use grep to locate relevant lines, then read with start_line and end_line. Reuse known paths and line ranges and avoid re-reading unchanged text.");
+                prompt.push_str("\nRead a known short file directly. For larger files, use grep to locate relevant lines, then batch independent ranges in one read(files=[{path,start_line,end_line},…]). Reuse unchanged results.");
             }
             if self.enabled("read") && self.enabled("edit") {
                 prompt.push_str("\nFor repeated text, use read with for_edit=true, then copy its edit_range into edit. Verify the affected lines with read. Once the scope is clear, apply and verify the change promptly.");
@@ -277,10 +269,6 @@ impl Toolbox {
         if name.starts_with("mcp__") {
             return self.mcp.call(name, args).await.map(ToolOutput::Text);
         }
-        let ws = ws.clone();
-        let name = name.to_string();
-        tokio::task::spawn_blocking(move || files::execute(&ws, &name, args))
-            .await
-            .context("file worker failed")?
+        files::run(ws.clone(), name.to_owned(), args).await
     }
 }

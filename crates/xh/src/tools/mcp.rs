@@ -182,7 +182,7 @@ impl Transport {
                     .headers()
                     .get("content-type")
                     .and_then(|s| s.to_str().ok())
-                    .is_some_and(|s| s.starts_with("text/event-stream"));
+                    .is_some_and(is_event_stream);
                 let mut decoder = crate::provider::sse::Decoder::default();
                 let mut bytes = Vec::new();
                 while let Some(chunk) = response
@@ -225,6 +225,91 @@ async fn send(input: &mut ChildStdin, frame: &Value) -> Result<()> {
     bytes.push(b'\n');
     input.write_all(&bytes).await?;
     Ok(())
+}
+
+fn is_event_stream(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+fn non_text_summary(kind: &str, part: &Value) -> String {
+    let resource = &part["resource"];
+    let source = if resource.is_object() { resource } else { part };
+    let mut details = vec![kind.to_owned()];
+    if let Some(mime) = source["mimeType"].as_str().filter(|s| !s.is_empty()) {
+        details.push(mime.to_owned());
+    }
+    if let Some(uri) = source["uri"].as_str().filter(|s| !s.is_empty()) {
+        details.push(uri.to_owned());
+    }
+    if let Some(len) = source["data"]
+        .as_str()
+        .or_else(|| source["blob"].as_str())
+        .map(str::len)
+    {
+        details.push(format!("{len} encoded chars"));
+    }
+    format!("[non-text MCP content: {}]", details.join(", "))
+}
+
+fn format_content(part: &Value) -> String {
+    match part["type"].as_str() {
+        Some("text") => part["text"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| non_text_summary("text", part)),
+        Some("resource") => part["resource"]["text"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| non_text_summary("resource", part)),
+        Some("resource_link") => {
+            let mut fields = Vec::new();
+            if let Some(name) = part["name"].as_str().filter(|s| !s.is_empty()) {
+                fields.push(name.to_owned());
+            }
+            if let Some(uri) = part["uri"].as_str().filter(|s| !s.is_empty()) {
+                fields.push(format!("<{uri}>"));
+            }
+            if let Some(mime) = part["mimeType"].as_str().filter(|s| !s.is_empty()) {
+                fields.push(format!("({mime})"));
+            }
+            if let Some(description) = part["description"].as_str().filter(|s| !s.is_empty()) {
+                fields.push(description.to_owned());
+            }
+            if fields.is_empty() {
+                "[MCP resource_link]".to_owned()
+            } else {
+                format!("[MCP resource_link: {}]", fields.join(" "))
+            }
+        }
+        Some(kind) => non_text_summary(kind, part),
+        None => part["text"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| non_text_summary("content", part)),
+    }
+}
+
+fn tool_result(result: &Value) -> Result<String> {
+    let mut parts = Vec::new();
+    if let Some(content) = result["content"].as_array() {
+        parts.extend(content.iter().map(format_content));
+    }
+    if let Some(structured) = result
+        .get("structuredContent")
+        .filter(|value| !value.is_null())
+    {
+        parts.push(serde_json::to_string(structured)?);
+    }
+    let text = if parts.is_empty() {
+        serde_json::to_string(result.get("structuredContent").unwrap_or(result))?
+    } else {
+        parts.join("\n")
+    };
+    ensure!(result["isError"] != true, "MCP tool error: {text}");
+    Ok(text)
 }
 
 struct Client {
@@ -364,16 +449,95 @@ impl Pool {
         let result = self.clients[*index]
             .request("tools/call", json!({"name":original,"arguments":args}))
             .await?;
-        let text = if let Some(parts) = result["content"].as_array().filter(|p| !p.is_empty()) {
-            parts
-                .iter()
-                .map(|p| p["text"].as_str().unwrap_or("[non-text MCP content]"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            serde_json::to_string(result.get("structuredContent").unwrap_or(&result))?
-        };
-        ensure!(result["isError"] != true, "MCP tool error: {text}");
-        Ok(text)
+        tool_result(&result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn formats_text_and_embedded_resource_text() {
+        let result = json!({"content": [
+            {"type": "text", "text": "first"},
+            {"type": "resource", "resource": {
+                "uri": "file:///notes.txt", "mimeType": "text/plain", "text": "embedded note"
+            }},
+            {"type": "text", "text": "last"}
+        ]});
+        assert_eq!(tool_result(&result).unwrap(), "first\nembedded note\nlast");
+    }
+
+    #[test]
+    fn formats_resource_link() {
+        let result = json!({"content": [{
+            "type": "resource_link", "uri": "file:///doc.md", "name": "design-doc",
+            "mimeType": "text/markdown", "description": "Design notes"
+        }]});
+        let text = tool_result(&result).unwrap();
+        assert_eq!(
+            text,
+            "[MCP resource_link: design-doc <file:///doc.md> (text/markdown) Design notes]"
+        );
+    }
+
+    #[test]
+    fn formats_structured_content_with_and_without_text() {
+        let both = json!({
+            "content": [{"type": "text", "text": "summary"}],
+            "structuredContent": {"answer": 42}
+        });
+        assert_eq!(tool_result(&both).unwrap(), "summary\n{\"answer\":42}");
+        let alone = json!({"content": [], "structuredContent": {"only": ["x", 1]}});
+        assert_eq!(tool_result(&alone).unwrap(), "{\"only\":[\"x\",1]}");
+        let absent_content = json!({"structuredContent": {"flag": true}});
+        assert_eq!(tool_result(&absent_content).unwrap(), "{\"flag\":true}");
+        let fallback = json!({"content": []});
+        assert_eq!(tool_result(&fallback).unwrap(), "{\"content\":[]}");
+    }
+
+    #[test]
+    fn summarizes_non_text_without_raw_base64() {
+        let encoded = "c2VjcmV0LWJhc2U2NA==";
+        let result = json!({"content": [
+            {"type": "image", "data": encoded, "mimeType": "image/png"},
+            {"type": "audio", "data": encoded, "mimeType": "audio/wav"},
+            {"type": "resource", "resource": {
+                "uri": "file:///blob.bin", "mimeType": "application/octet-stream", "blob": encoded
+            }},
+            {"type": "custom", "data": encoded}
+        ]});
+        let text = tool_result(&result).unwrap();
+        assert!(!text.contains(encoded));
+        assert!(text.contains("non-text MCP content: image, image/png"));
+        assert!(text.contains("non-text MCP content: audio, audio/wav"));
+        assert!(text.contains(
+            "non-text MCP content: resource, application/octet-stream, file:///blob.bin"
+        ));
+        assert!(text.contains("non-text MCP content: custom"));
+    }
+
+    #[test]
+    fn preserves_tool_error_semantics() {
+        let result = json!({
+            "content": [{"type": "text", "text": "bad input"}],
+            "isError": true
+        });
+        let error = tool_result(&result).unwrap_err().to_string();
+        assert!(error.contains("MCP tool error: bad input"));
+    }
+
+    #[test]
+    fn detects_event_stream_media_type() {
+        assert!(is_event_stream("text/event-stream"));
+        assert!(is_event_stream("TEXT/EVENT-STREAM"));
+        assert!(is_event_stream("Text/Event-Stream;charset=utf-8"));
+        assert!(is_event_stream("text/event-stream ; charset=UTF-8"));
+        assert!(is_event_stream("  text/event-stream\t;\tcharset=utf-8  "));
+        assert!(!is_event_stream("application/json"));
+        assert!(!is_event_stream("text/event-streaming"));
+        assert!(!is_event_stream("text/event-streamx; charset=utf-8"));
     }
 }

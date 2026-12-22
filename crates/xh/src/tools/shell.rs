@@ -48,6 +48,7 @@ pub(super) fn definition() -> Tool {
         ),
         json!({
             "command":{"type":"string"},
+            "brief":{"type":"boolean","description":"Keep head and tail of successful output (~2 KiB per stream). Failures retain normal output."},
             "timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_MS},
             "profile":{"type":"string","enum":["user","clean"],"default":"user","description":"clean skips shell startup files."},
             "reload":{"type":"boolean","description":"Refresh the user profile after changing shell configuration or installing tools"}
@@ -72,13 +73,30 @@ async fn capture(
             view.tool_output();
         }
         total += count;
-        bytes.extend_from_slice(&buf[..count.min(LIMIT - bytes.len())]);
+        bytes.extend_from_slice(&buf[..count]);
+        if bytes.len() > LIMIT {
+            // Preserve the final test summary or error even on very long runs.
+            bytes.drain(LIMIT / 2..bytes.len() - LIMIT / 2);
+        }
     }
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if total > LIMIT {
-        text.push_str(&format!("\n[truncated: {} bytes omitted]", total - LIMIT));
+    if total <= LIMIT {
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
-    Ok(text)
+    let (head, tail) = bytes.split_at(LIMIT / 2);
+    Ok(format!(
+        "{}\n[truncated: {} bytes omitted]\n{}",
+        String::from_utf8_lossy(head),
+        total - LIMIT,
+        String::from_utf8_lossy(tail)
+    ))
+}
+
+fn shorten_success(text: &mut String) {
+    if text.len() > 2048 {
+        let head = text.floor_char_boundary(512);
+        let tail = text.ceil_char_boundary(text.len() - 1472);
+        text.replace_range(head..tail, "\n[xh brief: middle omitted]\n");
+    }
 }
 
 #[cfg(unix)]
@@ -101,6 +119,8 @@ enum Profile {
 #[serde(deny_unknown_fields)]
 struct Args {
     command: String,
+    #[serde(default)]
+    brief: bool,
     timeout_ms: Option<u64>,
     #[serde(default)]
     profile: Profile,
@@ -161,7 +181,7 @@ impl Shell {
     ) -> Result<String> {
         ensure!(self.root == ws.root, "shell workspace changed");
         let args: Args = serde_json::from_value(args)
-            .context("expected command and optional timeout_ms, profile or reload")?;
+            .context("expected command and optional brief, timeout_ms, profile or reload")?;
         let ms = args.timeout_ms.unwrap_or(120_000);
         ensure!(
             (1..=MAX_MS).contains(&ms)
@@ -234,14 +254,19 @@ impl Shell {
             cmd.arg(format!(r#"\builtin eval -- "$(< /dev/fd/0)" 2>/dev/null || {{ \builtin printf 'Cannot restore shell startup. Try profile clean.\n' >&2; \builtin exit 125; }}
 \builtin eval -- '{quoted}' </dev/null"#));
             cmd.stdin(Stdio::piped());
-            return run_command(cmd, &s.replay, view).await;
+            return run_command(cmd, &s.replay, view, args.brief).await;
         }
         cmd.arg(&args.command).stdin(Stdio::null());
-        run_command(cmd, &[], view).await
+        run_command(cmd, &[], view, args.brief).await
     }
 }
 
-async fn run_command(mut cmd: Command, replay: &[u8], view: Option<Arc<Run>>) -> Result<String> {
+async fn run_command(
+    mut cmd: Command,
+    replay: &[u8],
+    view: Option<Arc<Run>>,
+    brief: bool,
+) -> Result<String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut process = Group::spawn(cmd)?;
     let input = process.child.stdin.take();
@@ -254,7 +279,7 @@ async fn run_command(mut cmd: Command, replay: &[u8], view: Option<Arc<Run>>) ->
         Ok::<_, std::io::Error>(())
     };
     let stdout_view = view.clone();
-    let (status, stdout, stderr, ()) = tokio::try_join!(
+    let (status, mut stdout, mut stderr, ()) = tokio::try_join!(
         process.wait(),
         capture(stdout, stdout_view),
         capture(stderr, view),
@@ -263,6 +288,10 @@ async fn run_command(mut cmd: Command, replay: &[u8], view: Option<Arc<Run>>) ->
     let code = status
         .code()
         .map_or_else(|| status.to_string(), |code| format!("exit code: {code}"));
+    if brief && status.success() {
+        shorten_success(&mut stdout);
+        shorten_success(&mut stderr);
+    }
     let response = format!("{code}\nstdout:\n{stdout}\nstderr:\n{stderr}");
     ensure!(status.success(), "{response}");
     Ok(response)

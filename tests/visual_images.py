@@ -1,7 +1,14 @@
 """Inline tool pictures and draft thumbnails use the original bytes and stay terminal-local."""
 import base64
 import json
+import os
+import re
+import select
+import struct
 import tempfile
+import time
+import zlib
+from large_images import PNG_SIG, chunk
 from images import png_bytes, parts, wait_composer
 from presentation import click
 from tools import Harness
@@ -21,7 +28,8 @@ def check(h, grouped):
     h.run('ask', '--session', sid, 'inspect')
     # Expansion must display the actual read result, even after the file changes.
     path.write_bytes(blue)
-    a, b = (Terminal(dict(h.env, COLORTERM='truecolor'), 'attach', sid, size=(36, 108)) for _ in range(2))
+    fallback = dict(h.env, COLORTERM='truecolor', TERM_PROGRAM='', KITTY_WINDOW_ID='')
+    a, b = (Terminal(fallback, 'attach', sid, size=(36, 108)) for _ in range(2))
     try:
         for view in a, b:
             view.wait('read sample.png', 'image/png', absent=('▀', 'private notes'))
@@ -69,7 +77,61 @@ def check(h, grouped):
     print('PASS: tool image, independent click, inline labels, actual pixels and attachment removal', grouped)
 
 
+def check_kitty(h):
+    # Inspect raw APC commands. The text-only screen emulator cannot render graphics.
+    width, height = 256, 128
+    row = bytes(range(256)) * 3
+    image = (PNG_SIG + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+             + chunk(b'IDAT', zlib.compress((b'\0' + row) * height)) + chunk(b'IEND', b''))
+    (h.root / 'sample.png').write_bytes(image)
+    sid = h.run('new', '--tools', 'read')['session']
+    h.script = [[('read', {'path': 'sample.png'})], 'view this picture']
+    h.run('ask', '--session', sid, 'inspect')
+    env = dict(h.env, TERM_PROGRAM='xt', TMUX='', STY='')
+    view = Terminal(env, 'attach', sid, size=(42, 110))
+
+    def frame(marker):
+        data = bytearray()
+        deadline = time.monotonic() + 6
+        while marker not in data or b'\x1b[?2026l' not in data[data.index(marker):]:
+            assert select.select([view.fd], [], [], max(0, deadline - time.monotonic()))[0], (marker, len(data), data[-250:])
+            data.extend(os.read(view.fd, 65536))
+        return bytes(data)
+
+    def check_upload(data):
+        packets = re.findall(rb'\x1b_G([^;\x1b]*);([^\x1b]+)\x1b\\', data)
+        assert packets and b'f=24' in packets[0][0] and b's=256,v=128' in packets[0][0], (len(data), data[:256], data[-190:])
+        assert all(len(p) <= 4096 and b'm=1' in c for c, p in packets[:-1])
+        assert b'm=0' in packets[-1][0] and b'a=p,' in data
+        assert base64.b64decode(b''.join(p for _, p in packets), validate=True) == row * height
+        assert '▀'.encode() not in data
+
+    try:
+        view.wait('view this picture', 'read sample.png')
+        view.send('\x0f')
+        check_upload(frame(b'a=p,'))
+        view.send('\x0f')
+        frame(b'a=d,')
+        view.send('\x1b[200~data:image/png;base64,' + base64.b64encode(image).decode() + '\x1b[201~')
+        check_upload(frame(b'a=p,'))
+        view.send('a')
+        assert b'a=t,' not in frame(b']a')
+        view.send('\x15')
+        frame(b'a=d,')
+        # The raw reads skipped the emulator's cursor state. Check shutdown directly.
+        view.send('\x04')
+        assert view.process.wait(timeout=5) == 0
+        while select.select([view.fd], [], [], 0)[0]:
+            view.seen += os.read(view.fd, 65536)
+        view.check_restored()
+    finally:
+        view.close()
+    print('PASS: xt native RGB tool and draft previews, chunking, exact pixels, reuse and removal')
+
+
 if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(prefix='xh-graphics-') as base, Harness(base) as h:
+        check_kitty(h)
     for grouped in (False, True):
         with tempfile.TemporaryDirectory(prefix='xh-pictures-') as base, Harness(base) as h:
             check(h, grouped)

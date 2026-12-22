@@ -1,5 +1,6 @@
 """Activity trees preserve chronological rows and per-terminal folds."""
 import json
+import re
 import tempfile
 
 from terminal import Terminal
@@ -41,16 +42,19 @@ def grouped_card(h):
         view.wait('finished-reply', '▾ Read 1 file', 'List 1 directory', 'Write 1 file',
                   'Run 2 commands', '1 failed', 'read notes.txt:2-4',
                   'read docs/', '22 files', 'write log', '+2',
-                  'shell seq 101 112', 'failed', 'oops',
-                  absent=('entry-00', 'line-one', 'secret-body-marker', 'first', 'second', '· done'))
+                  'shell seq 101 112', 'failed',
+                  absent=('entry-00', 'line-one', 'secret-body-marker', 'first', 'second',
+                          '· done', 'exit code: 7'))
         raw = [line.rstrip() for line in view.screen.text().splitlines()]
         header = next(i for i, line in enumerate(raw) if '▾ Read 1 file' in line)
         expected = ['├─ Thinking…', '├─ read notes.txt:2-4  3 lines',
                     '├─ read docs/  22 files', '├─ write log  +2',
-                    '├─ shell seq 101 112  112', '└─ shell printf oops', '   exit code: 7', '   oops']
+                    '├─ shell seq 101 112  112', '└─ shell printf oops']
         for i, marker in enumerate(expected, 1):
             assert marker in raw[header + i], raw
-        assert 'failed' in raw[header + 6], raw
+        failed_row = raw[header + 6]
+        assert re.search(r'failed \d+(?:\.\d+)?(?:ms|s)$', failed_row), raw
+        assert '<' not in failed_row, raw
         assert not raw[header - 1].strip() and not raw[header + len(expected) + 1].strip(), raw
 
         click(view, 'read notes.txt')
@@ -155,8 +159,11 @@ def narrow_group(h):
     try:
         view.wait('────')
         h.run('ask', '--session', sid, 'inspect')
-        view.wait_status(None, 'narrow-done', '中文.txt', 'shell printf', '▾ 2 tools')
-        click(view, 'shell printf')
+        view.wait_status(None, 'narrow-done', 'read 中文', 'shell pr', '▾ 2 tools')
+        for prefix in ('read 中文', 'shell pr'):
+            row = next(line for line in view.screen.text().splitlines() if prefix in line)
+            assert re.search(r'\d+(?:\.\d+)?(?:ms|s)$', row), row
+        click(view, 'shell pr')
         view.wait('Input', 'Result', '你好')
         rows = view.screen.text().splitlines()
         assert any('Input' in line for line in rows), rows
@@ -166,6 +173,56 @@ def narrow_group(h):
     finally:
         view.close()
     print('PASS: narrow terminal and wide characters keep tree indentation safe')
+
+
+def narrow_chinese_long_and_failed_click(h):
+    name = '这是一个非常非常长的中文文件名用来测试耗时不会被挤掉.txt'
+    (h.root / name).write_text('中文内容\n')
+    h.script = [[('read', {'path': name})], 'long-cn-done']
+    sid = h.run('new', '--tools', 'read')['session']
+    view = Terminal(h.env, 'attach', sid, size=(40, 26))
+    try:
+        view.wait('────')
+        h.run('ask', '--session', sid, 'inspect')
+        view.wait_status(None, 'long-cn-done', 'read')
+        rows = view.screen.text().splitlines()
+        assert all(len(line) <= 26 for line in rows), rows
+        title = next(line for line in rows if 'read' in line and '…' in line)
+        assert re.search(r'\d+(?:\.\d+)?(?:ms|s)$', title.rstrip()), rows
+        click(view, 'read ')
+        view.wait('中文内容', 'Input', 'Result')
+        click(view, 'read ')
+        view.wait('long-cn-done', absent=('中文内容', 'Input'))
+        view.detach()
+    finally:
+        view.close()
+
+    h.script = [[('shell', {'command': "printf '错误输出' >&2; exit 9"})], 'fail-done']
+    sid = h.run('new', '--tools', 'full')['session']
+    view = Terminal(h.env, 'attach', sid, size=(40, 26))
+    try:
+        view.wait('────')
+        h.run('ask', '--session', sid, 'inspect')
+        view.wait_status(None, 'fail-done', 'shell')
+        rows = view.screen.text().splitlines()
+        row = next(line for line in rows if 'shell' in line)
+        assert 'failed' in row, rows
+        assert re.search(r'failed \d+(?:\.\d+)?(?:ms|s)$', row.rstrip()), rows
+        assert '<' not in row, rows
+        assert '错误输出' not in '\n'.join(rows), rows
+        click(view, 'shell')
+        view.wait('错误输出', 'stderr:', 'exit code:')
+        assert 'exit code: 9' in ' '.join(view.screen.text().split())
+        click(view, 'shell')
+        view.wait('fail-done', absent=('错误输出', 'stderr:'))
+        view.send('\x0f')
+        view.wait('错误输出', 'stderr:')
+        view.send('\x0f')
+        view.wait('fail-done', absent=('错误输出', 'stderr:'))
+        view.detach()
+    finally:
+        view.close()
+    print('PASS: Chinese long lines, narrow terminal and failed click toggle')
 
 
 def stream_boundaries(self):
@@ -234,6 +291,7 @@ def check(h):
     grouped_card(h)
     single_card_and_long(h)
     narrow_group(h)
+    narrow_chinese_long_and_failed_click(h)
     Handler.do_POST = stream_boundaries
     try:
         boundaries(h)

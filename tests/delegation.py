@@ -151,8 +151,14 @@ def mode_changes(h):
         # A worker first created under read must keep that ceiling in full.
         h.script = [[('write', {'path': 'never', 'content': 'denied'}),
                      ('edit', {'path': 'never', 'old_string': 'a', 'new_string': 'b'}),
-                     ('move', {'path': 'never', 'destination': 'never-moved'}),
-                     ('delete', {'path': 'never'}),
+                     ('write', {'files': [
+                         {'path': 'never-a', 'content': 'denied'},
+                         {'path': 'never-b', 'content': 'denied'}]}),
+                     ('edit', {'files': [
+                         {'path': 'never', 'edits': [
+                             {'old_string': 'a', 'new_string': 'b'}]},
+                         {'path': 'never-b', 'edits': [
+                             {'old_string': 'a', 'new_string': 'b'}]}]}),
                      ('shell', {'command': 'touch never'})], 'still read-only']
         h.run('ask', '--session', sid, '/agent restricted check access')
         assert names(h.requests[-1]) == READ_TOOLS
@@ -194,8 +200,10 @@ def inheritance(h):
         assert len(kids) == 2
         for request in (parent[0], kids[0]):
             system = request['messages'][0]['content']
-            for tool in ('read', 'grep', 'glob', 'stat', 'edit', 'write', 'move', 'delete', 'shell'):
+            for tool in ('read', 'grep', 'glob', 'stat', 'edit', 'write', 'shell'):
                 assert (f'Use {tool} ' in system) == (tool in names(request)), (tool, names(request))
+            assert ('files: [{path, edits}]' in system) == ('edit' in names(request))
+            assert ('files: [{path, content}]' in system) == ('write' in names(request))
             assert ('for_edit=true' in system) == ({'read', 'edit'} <= names(request))
             assert ('grep to locate relevant lines' in system) == ({'read', 'grep'} <= names(request))
             assert ('apply and verify the change promptly' in system) == ({'read', 'edit'} <= names(request))
@@ -210,27 +218,44 @@ def inheritance(h):
                 assert 'instead of shell commands' in system
         return kids
 
-    kids = run('read', 'reader', [('read', {'path': 'notes.txt'}),
-                                  ('stat', {'path': 'notes.txt'}),
-                                  ('write', {'path': 'read-write.txt', 'content': 'bad'}),
-                                  ('edit', {'path': 'notes.txt', 'old_string': 'note-visible', 'new_string': 'bad'}),
-                                  ('move', {'path': 'notes.txt', 'destination': 'moved.txt'}),
-                                  ('delete', {'path': 'notes.txt'})])
+    kids = run('read', 'reader', [
+        ('read', {'path': 'notes.txt'}),
+        ('stat', {'path': 'notes.txt'}),
+        ('write', {'path': 'read-write.txt', 'content': 'bad'}),
+        ('write', {'files': [{'path': 'read-batch-a.txt', 'content': 'bad'},
+                             {'path': 'read-batch-b.txt', 'content': 'bad'}]}),
+        ('edit', {'path': 'notes.txt', 'old_string': 'note-visible', 'new_string': 'bad'}),
+        ('edit', {'files': [
+            {'path': 'notes.txt', 'edits': [
+                {'old_string': 'note-visible', 'new_string': 'bad'}]},
+            {'path': 'read-edit-b.txt', 'edits': [
+                {'old_string': 'x', 'new_string': 'bad'}]}]}),
+    ])
     res = results(kids[1])
     assert names(kids[0]) == READ_TOOLS and not can_delegate(kids[0])
     assert 'note-visible' in res[0] and '"kind":' in res[1] and all(
         r.startswith('Tool error') for r in res[2:])
-    assert not (h.root / 'read-write.txt').exists() and not (h.root / 'moved.txt').exists()
+    assert len(res) == 6, res
+    for absent in ('read-write.txt', 'read-batch-a.txt', 'read-batch-b.txt', 'read-edit-b.txt'):
+        assert not (h.root / absent).exists()
     assert (h.root / 'notes.txt').read_text() == 'note-visible'
 
-    kids = run('edit', 'editor', [('write', {'path': 'edit-child.txt', 'content': 'edit-value'}),
-                                  ('edit', {'path': 'edit-child.txt', 'old_string': 'edit-value',
-                                            'new_string': 'edit-edited'}),
-                                  ('shell', {'command': 'touch edit-shell'})])
+    kids = run('edit', 'editor', [
+        ('write', {'files': [{'path': 'edit-child.txt', 'content': 'edit-value'},
+                             {'path': 'edit-batch.txt', 'content': 'batch-value'}]}),
+        ('edit', {'files': [
+            {'path': 'edit-child.txt', 'edits': [
+                {'old_string': 'edit-value', 'new_string': 'edit-edited'}]},
+            {'path': 'edit-batch.txt', 'edits': [
+                {'old_string': 'batch-value', 'new_string': 'batch-edited'}]}]}),
+        ('shell', {'command': 'touch edit-shell'}),
+    ])
     res = results(kids[1])
     assert names(kids[0]) == EDIT_TOOLS and not can_delegate(kids[0])
-    assert res[0].startswith('Wrote') and all(r.startswith('Tool error') for r in res[2:])
+    assert res[0].startswith('Wrote') and res[1].startswith('Wrote'), res
+    assert res[2].startswith('Tool error'), res
     assert (h.root / 'edit-child.txt').read_text() == 'edit-edited'
+    assert (h.root / 'edit-batch.txt').read_text() == 'batch-edited'
     assert not (h.root / 'edit-shell').exists()
 
     kids = run('full', 'fuller', [

@@ -19,8 +19,16 @@ def check(h):
             v.wait_status(None, 'final-answer', 'read notes.txt', absent=hidden)
         a.send('draft-a\x14')
         a.wait('draft-a', PRIVATE, 'final-answer', absent=('tool-output-marker',))
+        for index, sequence in enumerate(('\x1b[116;6u', '\x1b[116:84;6u')):
+            token = f'-t{index}'
+            a.send(sequence + token)
+            a.wait(token, PRIVATE, 'final-answer', absent=('tool-output-marker',))
         a.send('\x0f')
         a.wait('notes.txt', 'tool-output-marker', 'still visible', PRIVATE, 'final-answer')
+        for index, sequence in enumerate(('\x1b[111;6u', '\x1b[111:79;6u', '\x1b[79;5u')):
+            token = f'-o{index}'
+            a.send(sequence + token)
+            a.wait(token, 'tool-output-marker', 'still visible', PRIVATE, 'final-answer')
         b.send('draft-b')
         b.wait('draft-b', 'final-answer', absent=hidden)
         a.send('\x14')

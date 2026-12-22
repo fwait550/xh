@@ -40,11 +40,30 @@ impl Clock {
     pub(super) fn display(self) -> String {
         let end = self.end.unwrap_or_else(crate::ui::agents::now_ms);
         match end.saturating_sub(self.start) {
-            0 => "<1ms".into(),
+            0 => "0ms".into(),
             n @ 1..=999 => format!("{n}ms"),
             n @ 1000..=59_999 => format!("{}.{}s", n / 1000, (n / 100) % 10),
             _ => crate::ui::agents::elapsed_label(self.start, end),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Footer {
+    pub(super) clock: Option<Clock>,
+    pub(super) failed: bool,
+}
+impl Footer {
+    pub(super) fn label(self) -> Option<(Tone, String)> {
+        match (self.failed, self.clock.map(Clock::display)) {
+            (true, Some(duration)) => Some((Tone::ToolError, format!("failed {duration}"))),
+            (true, None) => Some((Tone::ToolError, "failed".into())),
+            (false, Some(duration)) => Some((Tone::Muted, duration)),
+            (false, None) => None,
+        }
+    }
+    pub(super) fn running(self) -> bool {
+        self.clock.is_some_and(Clock::running)
     }
 }
 
@@ -70,7 +89,7 @@ impl Item<'_> {
 
 fn summary(items: &[Item<'_>], width: usize) -> (Tone, String) {
     let mut counts = Vec::<(&str, usize)>::new();
-    let (mut failed, mut running, mut stopped) = (0, 0, 0);
+    let (mut total, mut failed, mut running, mut stopped) = (0, 0, 0, 0);
     for item in items {
         let Item::Tool { step, details, .. } = item else {
             continue;
@@ -81,27 +100,30 @@ fn summary(items: &[Item<'_>], width: usize) -> (Tone, String) {
             ToolStatus::Stopped => stopped += 1,
             ToolStatus::Done => (),
         }
-        let category = match &details.result.and_then(|d| d.preview.as_ref()) {
+        total += 1;
+        let preview = details.result.and_then(|d| d.preview.as_ref());
+        let units = match preview {
+            Some(Preview::Batch { files }) => files.len(),
+            _ => 1,
+        };
+        let category = match preview {
             Some(Preview::Directory) => "directory",
             Some(Preview::Image { .. }) => "image",
             _ => ToolDetails::category(&step.name),
         };
         if let Some((_, n)) = counts.iter_mut().find(|(s, _)| *s == category) {
-            *n += 1;
+            *n += units;
         } else {
-            counts.push((category, 1));
+            counts.push((category, units));
         }
     }
-    let total: usize = counts.iter().map(|(_, n)| *n).sum();
     let mut labels = Vec::new();
     for (category, n) in counts {
         let (verb, one, many) = match category {
             "directory" => ("List", "directory", "directories"),
             "image" => ("Read", "image", "images"),
             "read" => ("Read", "file", "files"),
-            "delete" => ("Delete", "file", "files"),
             "stat" => ("Stat", "path", "paths"),
-            "move" => ("Move", "file", "files"),
             "edit" => ("Edit", "file", "files"),
             "write" => ("Write", "file", "files"),
             "search" => ("Search", "query", "queries"),
@@ -161,13 +183,14 @@ impl Block {
         line: &Line,
         target: Target,
         fill: Option<Tone>,
-        clock: Option<Clock>,
+        footer: Option<Footer>,
     ) {
-        if let Some(clock) = clock {
-            self.clocks.insert(self.rows.len(), clock);
+        if let Some(footer) = footer {
+            self.footers.insert(self.rows.len(), footer);
         }
         let runs = self.add_runs(line);
         self.push(&line.text, Row::Activity { target, runs, fill });
+        self.remember_pictures(line);
     }
 
     pub(super) fn flush_activity(
@@ -195,9 +218,16 @@ impl Block {
             let marker = if folded { "▸ " } else { "▾ " };
             let mut title = Line::new(Tone::Tool, truncate_line(marker, width));
             let space = width.saturating_sub(title.width());
-            let (tone, label) = summary(items, space);
+            let footer = clock.map(|clock| Footer {
+                clock: Some(clock),
+                failed: false,
+            });
+            let reserved = footer
+                .and_then(Footer::label)
+                .map_or(0, |(_, text)| text.width() + 2);
+            let (tone, label) = summary(items, space.saturating_sub(reserved));
             title.push(tone, &label);
-            self.activity_row(&title, Target::Group(step.index), None, clock);
+            self.activity_row(&title, Target::Group(step.index), None, footer);
             if folded {
                 items.clear();
                 return;
@@ -224,7 +254,15 @@ impl Block {
                     }
                     if !open {
                         title.push(Tone::Thinking, &truncate_line("Thinking…", available));
-                        self.activity_row(&title, target, None, clock);
+                        self.activity_row(
+                            &title,
+                            target,
+                            None,
+                            clock.map(|clock| Footer {
+                                clock: Some(clock),
+                                failed: false,
+                            }),
+                        );
                     } else if available > 0 {
                         for (index, row) in wrap_plain(&safe_text(text.trim()), available)
                             .into_iter()
@@ -237,7 +275,10 @@ impl Block {
                                 &line,
                                 target,
                                 None,
-                                if index == 0 { clock } else { None },
+                                (if index == 0 { clock } else { None }).map(|clock| Footer {
+                                    clock: Some(clock),
+                                    failed: false,
+                                }),
                             );
                         }
                     }
@@ -259,23 +300,35 @@ impl Block {
                         ToolStatus::Running => Tone::ToolPending,
                         ToolStatus::Failed | ToolStatus::Stopped => Tone::ToolError,
                     };
-                    let (heading, split) = details.heading(name, step.status, available);
+                    let footer = Footer {
+                        clock,
+                        failed: step.status == ToolStatus::Failed,
+                    };
+                    let footer = (footer.failed || clock.is_some()).then_some(footer);
+                    let reserved = footer
+                        .and_then(Footer::label)
+                        .map_or(0, |(_, text)| text.width() + 2);
+                    let heading_status = if step.status == ToolStatus::Failed {
+                        ToolStatus::Done
+                    } else {
+                        step.status
+                    };
+                    let (heading, split) =
+                        details.heading(name, heading_status, available.saturating_sub(reserved));
                     title.push(tone, &heading[..split]);
                     title.push(
-                        if step.status == ToolStatus::Done {
+                        if matches!(heading_status, ToolStatus::Done) {
                             Tone::ToolDetail
                         } else {
                             tone
                         },
                         &heading[split..],
                     );
-                    let remaining = width.saturating_sub(
-                        title.width() + 2 + usize::from(width >= 48 && clock.is_some()) * 8,
-                    );
+                    let remaining = width.saturating_sub(title.width() + 2 + reserved);
                     if remaining >= 3 {
                         details.append_summary(&mut title, name, step.status, remaining);
                     }
-                    self.activity_row(&title, target, None, clock);
+                    self.activity_row(&title, target, None, footer);
                     if available == 0 {
                         continue;
                     }
@@ -290,13 +343,6 @@ impl Block {
                     };
                     if open {
                         details.expanded(name, step.status, available, &mut push);
-                    } else if step.status == ToolStatus::Failed {
-                        for reason in details.failure(name) {
-                            push(Line::new(
-                                Tone::ToolError,
-                                truncate_line(&reason, available),
-                            ));
-                        }
                     }
                 }
             }
@@ -312,7 +358,7 @@ mod tests {
 
     #[test]
     fn file_tool_categories_keep_distinct_folded_labels() {
-        let steps = ["stat", "move", "delete", "edit"].map(|name| ToolStep {
+        let steps = ["stat", "edit", "write"].map(|name| ToolStep {
             agent: None,
             at: Anchor::default(),
             index: 0,
@@ -329,7 +375,7 @@ mod tests {
             .collect();
         assert_eq!(
             summary(&items, 200).1,
-            "Stat 1 path · Move 1 file · Delete 1 file · Edit 1 file"
+            "Stat 1 path · Edit 1 file · Write 1 file"
         );
     }
 }

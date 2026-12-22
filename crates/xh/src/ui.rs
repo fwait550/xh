@@ -3,6 +3,7 @@ mod chat;
 mod compaction;
 mod highlight;
 mod input;
+mod kitty;
 mod line;
 mod markdown;
 mod menu;
@@ -91,7 +92,6 @@ pub(crate) enum Action {
 pub(crate) struct Terminal {
     screen: Screen,
     state: State,
-    tree: Option<tree::Tree>,
     expecting_paste: bool,
     saved: std::collections::HashMap<String, Drafts>,
 }
@@ -102,7 +102,6 @@ impl Terminal {
         Ok(Self {
             screen,
             state: State::new(display.padding, display.thinking_display),
-            tree: None,
             expecting_paste: false,
             saved: Default::default(),
         })
@@ -115,11 +114,7 @@ impl Terminal {
         notice: &str,
     ) -> Result<()> {
         let (width, height) = terminal_size();
-        let frame = if let Some(tree) = &mut self.tree {
-            tree.frame(width, height)
-        } else {
-            self.state.frame(snapshot, connected, notice, width, height)
-        };
+        let frame = self.state.frame(snapshot, connected, notice, width, height);
         self.screen.draw(frame)
     }
 
@@ -171,7 +166,9 @@ impl Terminal {
                     match result {
                         Ok(Some(text)) => Event::Paste(text),
                         Ok(None)
-                            if self.state.focus.is_none() && self.tree.is_none() && allow_paste =>
+                            if self.state.focus.is_none()
+                                && self.state.tree.is_none()
+                                && allow_paste =>
                         {
                             return Ok(Action::PasteImage(crate::clipboard::Source::Clipboard));
                         }
@@ -181,7 +178,7 @@ impl Terminal {
                 }
                 input::InputEvent::Image(bytes) => {
                     if !std::mem::take(&mut self.expecting_paste)
-                        || self.tree.is_some()
+                        || self.state.tree.is_some()
                         || !allow_paste
                     {
                         continue;
@@ -214,21 +211,11 @@ impl Terminal {
             {
                 notice.clear();
             }
-            if let Some(tree) = &mut self.tree {
-                let action = match tree.handle(event) {
-                    None => continue,
-                    Some(tree::Outcome::Redraw) => return Ok(Action::Redraw),
-                    Some(tree::Outcome::Close) => Action::Redraw,
-                    Some(tree::Outcome::Select(seq, target)) => Action::Navigate(seq, target),
-                };
-                self.tree = None;
-                return Ok(action);
-            }
             if allow_paste
+                && self.state.tree.is_none()
                 && let Event::Key(key) = &event
                 && key.kind == KeyEventKind::Press
-                && (shifted_ctrl(*key, 'v')
-                    || (key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::CONTROL))
+                && (shifted_ctrl(*key, 'v') || ctrl_char(*key, 'v'))
             {
                 self.state.exit_until = None;
                 self.state.last_escape = None;
@@ -243,7 +230,7 @@ impl Terminal {
                 return Ok(Action::PasteImage(crate::clipboard::Source::Clipboard));
             }
             if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press
-                && (plain_ctrl_c(*key) || (key.code == KeyCode::Char('u') && key.modifiers == KeyModifiers::CONTROL)))
+                && (plain_ctrl_c(*key) || ctrl_char(*key, 'u')))
             {
                 self.expecting_paste = false;
             }
@@ -358,7 +345,7 @@ impl Terminal {
         active: Option<String>,
     ) {
         self.state.transcript.annotate(&mut nodes);
-        self.tree = Some(tree::Tree::new(seq, nodes, active.as_deref()));
+        self.state.tree = Some(tree::Tree::new(seq, nodes, active.as_deref()));
     }
     pub(crate) fn navigated(&mut self, draft: Option<String>) {
         self.state.scroll_back = 0;
@@ -486,6 +473,7 @@ struct State {
     exit_until: Option<std::time::Instant>,
     queue: queue::Queue,
     switcher: agents::Agents,
+    tree: Option<tree::Tree>,
     roster: Vec<crate::protocol::AgentInfo>,
     parent_waiting: bool,
     approval_hint: String,
@@ -529,6 +517,7 @@ impl State {
             exit_until: None,
             queue: Default::default(),
             switcher: agents::Agents::default(),
+            tree: None,
             roster: vec![],
             parent_waiting: false,
             approval_hint: String::new(),
@@ -635,6 +624,29 @@ impl State {
         }
     }
     fn input(&mut self, event: Event, main: &Snapshot) -> Option<Action> {
+        if self.tree.is_some() {
+            if let Event::Key(key) = &event
+                && ctrl_char(*key, 'd')
+            {
+                if key.kind != KeyEventKind::Press {
+                    return None;
+                }
+                self.tree = None;
+                return Some(Action::Detach);
+            }
+            return match self.tree.as_mut().unwrap().handle(event) {
+                None => None,
+                Some(tree::Outcome::Redraw) => Some(Action::Redraw),
+                Some(tree::Outcome::Close) => {
+                    self.tree = None;
+                    Some(Action::Redraw)
+                }
+                Some(tree::Outcome::Select(seq, target)) => {
+                    self.tree = None;
+                    Some(Action::Navigate(seq, target))
+                }
+            };
+        }
         if let Event::Key(key) = &event
             && plain_ctrl_c(*key)
             && !self.queue.is_open()
@@ -726,7 +738,74 @@ impl State {
         self.padding.min(width.saturating_sub(12) / 2)
     }
 
-    fn vertical_key(&mut self, down: bool) -> Option<Action> {
+    fn browse_prompts(&mut self, main: &Snapshot, down: bool) -> Option<Action> {
+        let snapshot = if self.focus.is_some() {
+            self.child.as_ref()
+        } else {
+            Some(main)
+        };
+        let mut prompts = snapshot
+            .into_iter()
+            .flat_map(|s| &s.turns)
+            .flat_map(|turn| {
+                std::iter::once((&turn.id, &turn.prompt))
+                    .chain(turn.guidance.iter().map(|g| (&g.id, &g.prompt)))
+            })
+            .filter(|(_, text)| {
+                // Completed attachments have no recoverable image bytes.
+                !text.trim().is_empty()
+                    && !text.contains("[Image #")
+                    && text.len() <= MAX_PROMPT_BYTES
+            });
+        let current = self.editor.history.as_ref().map(|h| &h.id);
+        let target = if down {
+            current.and_then(|id| {
+                prompts
+                    .find(|(key, _)| *key == id)
+                    .and_then(|_| prompts.next())
+            })
+        } else {
+            prompts.take_while(|(id, _)| Some(*id) != current).last()
+        };
+        if let Some((id, text)) = target {
+            let text = sanitize_input(text);
+            if text.len() > MAX_PROMPT_BYTES {
+                return None;
+            }
+            let mut history = self.editor.history.take().unwrap_or_else(|| {
+                Box::new(PromptHistory {
+                    id: String::new(),
+                    draft: std::mem::take(&mut self.editor),
+                    images: std::mem::take(&mut self.images),
+                })
+            });
+            history.id.clone_from(id);
+            self.editor = Editor {
+                text,
+                history: Some(history),
+                ..Editor::default()
+            };
+            self.menu.reset();
+            return Some(Action::Redraw);
+        }
+        if !down {
+            return None;
+        }
+        self.restore_history_draft();
+        Some(self.open_agents())
+    }
+
+    fn restore_history_draft(&mut self) -> bool {
+        let Some(history) = self.editor.history.take() else {
+            return false;
+        };
+        self.editor = history.draft;
+        self.images = history.images;
+        self.menu.reset();
+        true
+    }
+
+    fn vertical_key(&mut self, main: &Snapshot, down: bool) -> Option<Action> {
         let width = terminal_size().0;
         let width = width - 2 * self.horizontal_padding(width);
         let previous = self.editor.cursor;
@@ -736,11 +815,13 @@ impl State {
             self.editor.move_up(width)
         };
         if !moved {
-            return if down {
-                self.scroll_down(1)
-            } else {
-                self.scroll_up(1)
-            };
+            let (rows, row, _) = draft_rows(&self.editor.text, previous, width);
+            let start = rows[row].start;
+            if previous == start {
+                return self.browse_prompts(main, down);
+            }
+            self.editor.cursor = start;
+            self.editor.preferred_visual_col = None;
         }
         for index in 0..self.images.len() {
             let label = image_label(index);
@@ -748,7 +829,7 @@ impl State {
                 let end = start + label.len();
                 if start < self.editor.cursor && self.editor.cursor < end {
                     // Jump across an attachment as a unit, just like Left/Right.
-                    self.editor.cursor = if down { end } else { start };
+                    self.editor.cursor = if down && moved { end } else { start };
                     self.editor
                         .preferred_visual_col
                         .get_or_insert_with(|| draft_rows(&self.editor.text, previous, width).2);
@@ -765,42 +846,39 @@ impl State {
         }
         let last_escape = self.last_escape.take();
         if self.queue.is_open() {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('d') {
+            if ctrl_char(key, 'd') {
                 return Some(Action::Detach);
             }
             return Some(self.queue.key(key));
         }
         if self.switcher.is_open() {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('d') {
+            if ctrl_char(key, 'd') {
                 return Some(Action::Detach);
             }
             self.switcher.key(key, &self.roster);
             self.change_focus();
             return Some(Action::Redraw);
         }
-        if key.code == KeyCode::Down && self.editor.text.is_empty()
-            || key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(key.code, KeyCode::Char('x' | 'X'))
-        {
+        if ctrl_char(key, 'x') {
             return Some(self.open_agents());
         }
-        if self.show_status && key.code == KeyCode::Esc {
+        if self.show_status && key.code == KeyCode::Esc && plain_key(key) {
             self.show_status = false;
             return Some(Action::Redraw);
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let alt = key.modifiers == KeyModifiers::ALT;
         // Resolve newlines before slash completion, submission and live steering.
         if matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'))
             && key.modifiers == KeyModifiers::SHIFT
-            || matches!(key.code, KeyCode::Char('j' | 'J')) && ctrl && !alt
-            || key.code == KeyCode::Char('\n') && !alt
+            || ctrl_char(key, 'j')
+            || key.code == KeyCode::Char('\n') && plain_key(key)
         {
             self.show_status = false;
             self.menu.reset();
             return self.editor.insert_text("\n").then_some(Action::Redraw);
         }
-        if alt && !ctrl {
+        if alt {
             match key.code {
                 KeyCode::Up if self.focus.is_none() => {
                     return Some(match self.queue.latest() {
@@ -818,13 +896,15 @@ impl State {
             }
         }
         match key.code {
-            KeyCode::BackTab => return Some(self.next_level()),
-            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::BackTab if key.modifiers == KeyModifiers::SHIFT => {
                 return Some(self.next_level());
             }
-            KeyCode::Tab => return self.accept_menu(false),
-            KeyCode::Up if self.move_menu(false) => return Some(Action::Redraw),
-            KeyCode::Down if self.move_menu(true) => return Some(Action::Redraw),
+            KeyCode::Tab if key.modifiers == KeyModifiers::SHIFT => {
+                return Some(self.next_level());
+            }
+            KeyCode::Tab if plain_key(key) => return self.accept_menu(false),
+            KeyCode::Up if plain_key(key) && self.move_menu(false) => return Some(Action::Redraw),
+            KeyCode::Down if plain_key(key) && self.move_menu(true) => return Some(Action::Redraw),
             KeyCode::Esc => {
                 if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
                     return None;
@@ -837,7 +917,7 @@ impl State {
                             .any(|agent| agent.name == *name && agent.running),
                         None => main.running().is_some(),
                     };
-                if self.dismiss_menu(active) {
+                if self.dismiss_menu(active) || self.restore_history_draft() {
                     return Some(Action::Redraw);
                 }
                 if active {
@@ -855,40 +935,47 @@ impl State {
                 self.last_escape = Some(std::time::Instant::now());
                 return None;
             }
-            KeyCode::Enter if !self.editor.limit_hit => {
+            KeyCode::Enter if plain_key(key) && !self.editor.limit_hit => {
                 if let Some(action) = self.accept_menu(true) {
                     return Some(action);
                 }
             }
-            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => self.menu.reset(),
+            KeyCode::Char(_) if text_key(key) => self.menu.reset(),
+            KeyCode::Backspace | KeyCode::Delete if plain_key(key) => self.menu.reset(),
             _ => (),
         }
-        if ctrl && !alt {
+        if ctrl {
             match key.code {
                 KeyCode::End => return self.scroll_down(usize::MAX),
-                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'t') => {
-                    return Some(self.toggle_detail(true));
-                }
-                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'o') => {
-                    return Some(self.toggle_detail(false));
-                }
-                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'p') => return Some(self.next_model()),
-                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') => return Some(Action::Detach),
-                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'u') => {
+                KeyCode::Char('t') => return Some(self.toggle_detail(true)),
+                KeyCode::Char('o') => return Some(self.toggle_detail(false)),
+                KeyCode::Char('p') => return Some(self.next_model()),
+                KeyCode::Char('d') => return Some(Action::Detach),
+                KeyCode::Char('u') => {
                     return Some(self.clear_draft());
                 }
-                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'a') => {
+                KeyCode::Char('a') => {
                     return self.editor.move_home().then_some(Action::Redraw);
                 }
-                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'e') => {
+                KeyCode::Char('e') => {
                     return self.editor.move_end().then_some(Action::Redraw);
                 }
                 _ => {}
             }
         }
+        if let KeyCode::Char(c) = key.code
+            && text_key(key)
+            && !c.is_control()
+        {
+            self.show_status = false;
+            return self.editor.insert_char(c).then_some(Action::Redraw);
+        }
+        if !plain_key(key) {
+            return None;
+        }
         match key.code {
             KeyCode::Enter => self.submit(),
-            KeyCode::Char('\r') if !ctrl && !alt => self.submit(),
+            KeyCode::Char('\r') => self.submit(),
             KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right
                 if self.image_key(key.code) =>
             {
@@ -900,8 +987,8 @@ impl State {
             KeyCode::Right => self.editor.move_right().then_some(Action::Redraw),
             KeyCode::Home => self.editor.move_home().then_some(Action::Redraw),
             KeyCode::End => self.editor.move_end().then_some(Action::Redraw),
-            KeyCode::Up => self.vertical_key(false),
-            KeyCode::Down => self.vertical_key(true),
+            KeyCode::Up => self.vertical_key(main, false),
+            KeyCode::Down => self.vertical_key(main, true),
             KeyCode::PageUp => {
                 let page = self.page.max(1);
                 self.scroll_up(page)
@@ -909,10 +996,6 @@ impl State {
             KeyCode::PageDown => {
                 let page = self.page.max(1);
                 self.scroll_down(page)
-            }
-            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
-                self.show_status = false;
-                self.editor.insert_char(c).then_some(Action::Redraw)
             }
             _ => None,
         }
@@ -1085,8 +1168,16 @@ fn cursor_in_row(
     (cursor, col)
 }
 
+#[derive(Debug)]
+struct PromptHistory {
+    id: String,
+    draft: Editor,
+    images: Vec<ImageData>,
+}
+
 #[derive(Debug, Default)]
 struct Editor {
+    history: Option<Box<PromptHistory>>,
     thumbnails: Vec<Option<crate::raster::Raster>>,
     text: String,
     cursor: usize,
@@ -1106,6 +1197,7 @@ impl Editor {
             self.limit_hit = true;
             return true;
         }
+        self.history = None;
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();
         self.limit_hit = false;
@@ -1124,6 +1216,7 @@ impl Editor {
         self.text.insert_str(self.cursor, &clean[..end]);
         self.cursor += end;
         if end > 0 {
+            self.history = None;
             self.preferred_visual_col = None;
         }
         end > 0 || self.limit_hit != was_limited
@@ -1134,6 +1227,7 @@ impl Editor {
             return false;
         }
         let prev = prev_boundary(&self.text, self.cursor);
+        self.history = None;
         self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
         self.limit_hit = false;
@@ -1146,6 +1240,7 @@ impl Editor {
             return false;
         }
         let next = next_boundary(&self.text, self.cursor);
+        self.history = None;
         self.text.replace_range(self.cursor..next, "");
         self.limit_hit = false;
         self.preferred_visual_col = None;
@@ -1243,6 +1338,7 @@ impl Editor {
     }
 
     fn take(&mut self) -> String {
+        self.history = None;
         self.thumbnails.clear();
         let text = std::mem::take(&mut self.text);
         self.cursor = 0;
@@ -1252,6 +1348,7 @@ impl Editor {
     }
 
     fn clear(&mut self) {
+        self.history = None;
         self.thumbnails.clear();
         self.text.clear();
         self.cursor = 0;
@@ -1260,6 +1357,7 @@ impl Editor {
     }
 
     fn restore(&mut self, text: String) {
+        self.history = None;
         self.thumbnails.clear();
         self.text = sanitize_input(&text);
         self.cursor = self.text.len();
@@ -1325,6 +1423,7 @@ struct Screen {
     animation: tokio::time::Interval,
     dot_visible: bool,
     palette: Palette,
+    kitty: Option<kitty::Kitty>,
     signals: Signals,
 }
 
@@ -1338,6 +1437,7 @@ impl Screen {
         animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let input = input::Input::open().context("open terminal input")?;
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
+        let kitty = kitty::detect().then(kitty::Kitty::new);
         let mut screen = Self {
             stdout: io::stdout(),
             input,
@@ -1349,6 +1449,7 @@ impl Screen {
             animation,
             dot_visible: true,
             palette,
+            kitty,
             signals,
         };
         #[cfg(unix)]
@@ -1472,6 +1573,7 @@ impl Screen {
     fn paint_selection(&mut self, before: Option<selection::Span>) -> Result<()> {
         let mut out = Vec::new();
         crossterm::queue!(out, BeginSynchronizedUpdate)?;
+        let kitty = self.kitty.is_some();
         for (row, line) in self.previous.lines.iter().enumerate() {
             let old = before.and_then(|span| span.range(row, line));
             let new = self.selection.span.and_then(|span| span.range(row, line));
@@ -1482,16 +1584,29 @@ impl Screen {
             if let Some(range) = new {
                 let mut prefix = Line::default();
                 prefix.append_range(line, 0..range.start);
-                prefix.write(&mut out, &self.palette);
+                if kitty {
+                    prefix.write_kitty(&mut out, &self.palette);
+                } else {
+                    prefix.write(&mut out, &self.palette);
+                }
                 out.extend_from_slice(b"\x1b[7m");
-                out.extend_from_slice(line.text[range.clone()].as_bytes());
+                out.extend_from_slice(&line.selection_bytes(range.clone(), kitty));
                 out.extend_from_slice(b"\x1b[0m");
                 let mut suffix = Line::default();
                 suffix.append_range(line, range.end..line.text.len());
-                suffix.write(&mut out, &self.palette);
+                if kitty {
+                    suffix.write_kitty(&mut out, &self.palette);
+                } else {
+                    suffix.write(&mut out, &self.palette);
+                }
+            } else if kitty {
+                line.write_kitty(&mut out, &self.palette);
             } else {
                 line.write(&mut out, &self.palette);
             }
+        }
+        if let Some(kitty) = &mut self.kitty {
+            kitty.render(&mut out, &self.previous.lines);
         }
         if let Some((x, y)) = self.previous.cursor {
             crossterm::queue!(out, MoveTo(x, y))?;
@@ -1562,12 +1677,17 @@ impl Screen {
         }
         let mut out: Vec<u8> = Vec::new();
         crossterm::queue!(out, BeginSynchronizedUpdate)?;
+        let kitty = self.kitty.is_some();
         for (row, line) in frame.lines.iter().enumerate() {
             if self.previous.lines.get(row) == Some(line) {
                 continue;
             }
             crossterm::queue!(out, MoveTo(0, row as u16), Clear(ClearType::UntilNewLine))?;
-            line.write(&mut out, &self.palette);
+            if kitty {
+                line.write_kitty(&mut out, &self.palette);
+            } else {
+                line.write(&mut out, &self.palette);
+            }
             if !self.dot_visible
                 && let Some((x, y)) = frame.dot
                 && row == usize::from(y)
@@ -1575,6 +1695,9 @@ impl Screen {
                 crossterm::queue!(out, MoveTo(x, y))?;
                 out.push(b' ');
             }
+        }
+        if let Some(kitty) = &mut self.kitty {
+            kitty.render(&mut out, &frame.lines);
         }
         match frame.cursor {
             Some((col, row)) => crossterm::queue!(out, MoveTo(col, row), Show)?,
@@ -1590,6 +1713,14 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        if let Some(kitty) = &mut self.kitty {
+            let mut out = Vec::new();
+            kitty.cleanup(&mut out);
+            if !out.is_empty() {
+                let _ = self.stdout.write_all(&out);
+                let _ = self.stdout.flush();
+            }
+        }
         #[cfg(unix)]
         let _ = crossterm::execute!(self.stdout, PopKeyboardEnhancementFlags);
         let _ = crossterm::execute!(
@@ -1605,15 +1736,28 @@ impl Drop for Screen {
     }
 }
 
+fn plain_key(key: KeyEvent) -> bool {
+    key.modifiers.is_empty()
+}
+
+fn text_key(key: KeyEvent) -> bool {
+    key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT
+}
+
+fn ctrl_char(key: KeyEvent, letter: char) -> bool {
+    key.code == KeyCode::Char(letter) && key.modifiers == KeyModifiers::CONTROL
+}
+
 fn plain_ctrl_c(key: KeyEvent) -> bool {
-    key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL
+    ctrl_char(key, 'c')
 }
 
 fn shifted_ctrl(key: KeyEvent, letter: char) -> bool {
-    // CSI u with an alternate key code folds Shift into the uppercase letter.
-    matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&letter)
+    // CSI u with an alternate key code can fold Shift into the uppercase letter.
+    matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&letter))
         && (key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
-            || key.modifiers == KeyModifiers::CONTROL && c.is_ascii_uppercase()))
+            || key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase()))
 }
 
 fn terminal_size() -> (usize, usize) {
@@ -2065,6 +2209,72 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_require_exact_modifiers_and_keep_legacy_controls() {
+        let both = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let chord = |code| Event::Key(KeyEvent::new(code, both));
+        let alias = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        let mut state = State::default();
+        state.editor.restore("draft".into());
+        for event in [
+            chord(KeyCode::Char('o')),
+            chord(KeyCode::Char('O')),
+            alias('O'),
+            Event::Key(KeyEvent::new(
+                KeyCode::Char('o'),
+                KeyModifiers::CONTROL | KeyModifiers::SUPER,
+            )),
+            Event::Key(KeyEvent::new(
+                KeyCode::Char('o'),
+                KeyModifiers::CONTROL | KeyModifiers::META,
+            )),
+            chord(KeyCode::Char('u')),
+            alias('U'),
+            chord(KeyCode::Char('d')),
+            alias('D'),
+            chord(KeyCode::Enter),
+            alias('\r'),
+            chord(KeyCode::Char('j')),
+        ] {
+            assert_eq!(state.handle_event(event), None);
+            assert_eq!(state.editor.text, "draft");
+        }
+        assert!(!state.switcher.is_open());
+        assert!(shifted_ctrl(KeyEvent::new(KeyCode::Char('c'), both), 'c'));
+        assert!(shifted_ctrl(
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL),
+            'c'
+        ));
+        assert!(!shifted_ctrl(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            'c'
+        ));
+        assert!(!shifted_ctrl(
+            KeyEvent::new(KeyCode::Char('C'), both | KeyModifiers::ALT),
+            'c'
+        ));
+        assert!(state.handle_event(ctrl('o')).is_some());
+        assert_eq!(state.handle_event(ctrl('d')), Some(Action::Detach));
+        assert_eq!(state.handle_event(ctrl('u')), Some(Action::Redraw));
+        assert!(state.editor.text.is_empty());
+        state.editor.restore("draft".into());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Submit("draft".into()))
+        );
+        state.editor.restore("a".into());
+        assert_eq!(
+            state.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::SHIFT
+            ))),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "a\n");
+        assert_eq!(state.handle_event(ctrl('j')), Some(Action::Redraw));
+        assert_eq!(state.editor.text, "a\n\n");
+    }
+
+    #[test]
     fn input_limit_counts_bytes_and_clears_after_backspace() {
         let mut editor = Editor::default();
         let long = "a".repeat(MAX_PROMPT_BYTES + 5);
@@ -2152,7 +2362,7 @@ mod tests {
     }
 
     #[test]
-    fn up_down_moves_multiline_cursor_before_scrolling_transcript() {
+    fn up_down_moves_to_edge_then_browses_prompts_without_scrolling() {
         let snap = snapshot(vec![turn(
             "t1",
             "question",
@@ -2168,23 +2378,77 @@ mod tests {
         assert_eq!(state.editor.cursor, 3);
         assert_eq!(state.scroll_back, 0);
         assert_eq!(state.handle_event(key(KeyCode::Up)), Some(Action::Redraw));
-        assert_eq!(state.editor.cursor, 3);
-        assert_eq!(state.scroll_back, 1);
-        assert_eq!(state.handle_event(key(KeyCode::Down)), Some(Action::Redraw));
-        assert_eq!(state.editor.cursor, 7);
-        assert_eq!(state.scroll_back, 1);
-        assert_eq!(state.handle_event(key(KeyCode::Down)), Some(Action::Redraw));
-        assert_eq!(state.editor.cursor, 7);
+        assert_eq!(state.editor.cursor, 0);
+        state.input(key(KeyCode::Up), &snap);
+        assert_eq!(state.editor.text, "question");
+        assert_eq!(state.editor.cursor, 0);
+        assert_eq!(state.input(key(KeyCode::Up), &snap), None);
+        state.input(key(KeyCode::Down), &snap);
+        assert!(state.switcher.is_open());
+        assert_eq!(state.editor.text, "abc\ndef");
         assert_eq!(state.scroll_back, 0);
-        assert_eq!(state.handle_event(key(KeyCode::Down)), None);
+        state.input(key(KeyCode::Esc), &snap);
+        state.editor.move_end();
+        state.input(key(KeyCode::Down), &snap);
+        assert_eq!(state.editor.cursor, 4);
+        assert!(!state.switcher.is_open());
+        state.input(key(KeyCode::Down), &snap);
+        assert!(state.switcher.is_open());
+    }
 
-        state.editor.restore("abc".into());
-        assert_eq!(state.handle_event(key(KeyCode::Up)), Some(Action::Redraw));
-        assert_eq!(state.editor.cursor, 3);
-        assert_eq!(state.scroll_back, 1);
-        assert_eq!(state.handle_event(key(KeyCode::Down)), Some(Action::Redraw));
-        assert_eq!(state.editor.cursor, 3);
-        assert_eq!(state.scroll_back, 0);
+    #[test]
+    fn escape_restores_draft_and_edits_become_the_new_draft() {
+        let snap = snapshot(vec![turn("1", "old", "", Status::Completed)]);
+        let mut state = State::default();
+        state.editor.insert_text("draft");
+        for code in [KeyCode::Up, KeyCode::Up, KeyCode::Esc] {
+            state.input(key(code), &snap);
+        }
+        assert_eq!(state.editor.text, "draft");
+        for code in [
+            KeyCode::Up,
+            KeyCode::Char('x'),
+            KeyCode::Up,
+            KeyCode::Up,
+            KeyCode::Down,
+        ] {
+            state.input(key(code), &snap);
+        }
+        assert_eq!(state.editor.text, "xold");
+        assert!(state.switcher.is_open());
+    }
+
+    #[test]
+    fn prompt_history_tracks_ids_and_restores_attachments() {
+        let mut snap = snapshot(vec![
+            turn("1", "first", "", Status::Completed),
+            turn("2", "second", "", Status::Completed),
+        ]);
+        let mut state = State::default();
+        state
+            .add_image(
+                ImageData::from_bytes(&crate::raster::test_png()).unwrap(),
+                None,
+            )
+            .unwrap();
+        state.input(key(KeyCode::Up), &snap);
+        assert_eq!(state.editor.cursor, 0);
+        state.input(key(KeyCode::Up), &snap);
+        assert_eq!(state.editor.text, "second");
+        assert!(state.images.is_empty());
+        snap.turns.push(turn("3", "third", "", Status::Running));
+        for (code, text) in [
+            (KeyCode::Up, "first"),
+            (KeyCode::Down, "second"),
+            (KeyCode::Down, "third"),
+        ] {
+            state.input(key(code), &snap);
+            assert_eq!(state.editor.text, text);
+        }
+        state.input(key(KeyCode::Down), &snap);
+        assert_eq!(state.images.len(), 1);
+        assert_eq!(state.editor.text, image_label(0));
+        assert!(state.switcher.is_open());
     }
 
     #[test]
@@ -3395,6 +3659,63 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn tree_panel_routes_input_cursor_and_mouse_inside_the_chat_frame() {
+        let nodes = [
+            crate::protocol::Node {
+                id: "first".into(),
+                parent: None,
+                label: "question".into(),
+                kind: "user".into(),
+            },
+            crate::protocol::Node {
+                id: "second".into(),
+                parent: Some("first".into()),
+                label: "read".into(),
+                kind: "tool".into(),
+            },
+        ];
+        let open = |state: &mut State| {
+            state.tree = Some(tree::Tree::new(7, nodes.to_vec(), Some("second")));
+        };
+        let main = snapshot(vec![turn("t", "question", "reply", Status::Completed)]);
+        let mut state = State::new(0, ThinkingDisplay::default());
+        open(&mut state);
+        let frame = state.frame(&main, 0, "", 40, 16);
+        assert!(frame.cursor.is_none());
+        assert!(frame.text().contains("Session tree 2"));
+        assert!(frame.text().contains("reply"));
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Navigate(7, "second".into()))
+        );
+        assert!(state.tree.is_none());
+        open(&mut state);
+        let frame = state.frame(&main, 0, "", 40, 16);
+        let top = frame
+            .lines
+            .iter()
+            .position(|line| line.text.starts_with("Session tree"))
+            .unwrap();
+        let click = Event::Mouse(MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: (top + 2) as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            state.handle_event(click),
+            Some(Action::Navigate(7, "first".into()))
+        );
+        assert!(state.tree.is_none());
+        open(&mut state);
+        assert_eq!(state.handle_event(ctrl('d')), Some(Action::Detach));
+        assert!(state.tree.is_none());
+        open(&mut state);
+        assert_eq!(state.handle_event(ctrl('c')), Some(Action::Redraw));
+        assert!(state.tree.is_none());
     }
 
     #[test]

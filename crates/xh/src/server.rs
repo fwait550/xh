@@ -167,13 +167,19 @@ impl Hub {
                 self.shells.clone(),
             )
             .await?;
-            self.live.insert(
-                id.to_owned(),
-                Live {
-                    session,
-                    connected: watch::channel(0).0,
-                },
-            );
+            // Old viewers may still be draining their subscriptions. Keep the
+            // same counter until the last viewer of either actor drops.
+            if let Some(live) = self.live.get_mut(id) {
+                live.session = session;
+            } else {
+                self.live.insert(
+                    id.to_owned(),
+                    Live {
+                        session,
+                        connected: watch::channel(0).0,
+                    },
+                );
+            }
         }
         Ok(&self.live[id])
     }
@@ -801,4 +807,36 @@ pub(crate) async fn serve(profile: Profile, detached: bool) -> Result<()> {
         send_reply(&mut stream, &Reply::stopped()).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn viewers_share_the_count_across_actor_replacement() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let profile = Profile {
+            dir: tmp.path().to_owned(),
+        };
+        let model = crate::support::Loopback::start([]);
+        model.configure(&profile.dir);
+        let provider = Provider::load(&profile.dir, false)?;
+        let mut hub = Hub::open(&profile, watch::channel(false).0, provider).await?;
+        hub.store
+            .create("s", "test", hub.provider.route(), None, None)
+            .await?;
+        let old = hub.watch("s".into(), None, false).await?;
+        hub.live["s"].session.shutdown().await;
+        assert!(hub.live["s"].session.is_closed());
+        let new = hub.watch("s".into(), None, false).await?;
+        assert_eq!(hub.connected(), 2);
+        drop(new);
+        hub.release("s".into(), true).await;
+        assert_eq!(hub.connected(), 1);
+        drop(old);
+        assert_eq!(hub.connected(), 0);
+        hub.live["s"].session.shutdown().await;
+        Ok(())
+    }
 }

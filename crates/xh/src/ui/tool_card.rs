@@ -64,6 +64,14 @@ impl ToolDetails<'_> {
                     _ => args["path"].as_str().unwrap_or_default().to_owned(),
                 };
                 let mut target = path.clone();
+                if let Some(files) = args["files"].as_array()
+                    && let Some(first) = files.first().and_then(|item| item["path"].as_str())
+                {
+                    target = first.to_owned();
+                    if files.len() > 1 {
+                        target.push_str(&format!(" +{}", files.len() - 1));
+                    }
+                }
                 if matches!(meta, Some(Preview::Directory))
                     && !matches!(path.as_str(), "." | "")
                     && !path.ends_with('/')
@@ -91,14 +99,7 @@ impl ToolDetails<'_> {
                 }
                 (tool, target)
             }
-            "write" => {
-                let path = match meta {
-                    Some(Preview::Write { path, .. }) => path.clone(),
-                    _ => args()["path"].as_str().unwrap_or_default().to_owned(),
-                };
-                (tool, path)
-            }
-            "edit" => {
+            "write" | "edit" => {
                 let target = match meta {
                     Some(Preview::Write { path, .. }) => path.clone(),
                     Some(Preview::Batch { files }) => batch_target(files),
@@ -122,19 +123,7 @@ impl ToolDetails<'_> {
                 };
                 (tool, target)
             }
-            "stat" | "delete" => (tool, args()["path"].as_str().unwrap_or_default().to_owned()),
-            "move" => {
-                let args = args();
-                let from = args["path"].as_str().unwrap_or_default();
-                let to = args["destination"].as_str().unwrap_or_default();
-                let target = match (from.is_empty(), to.is_empty()) {
-                    (false, false) => format!("{from} → {to}"),
-                    (false, true) => from.to_owned(),
-                    (true, false) => to.to_owned(),
-                    (true, true) => String::new(),
-                };
-                (tool, target)
-            }
+            "stat" => (tool, args()["path"].as_str().unwrap_or_default().to_owned()),
             "shell" => (
                 tool,
                 args()["command"].as_str().unwrap_or_default().to_owned(),
@@ -333,16 +322,6 @@ impl ToolDetails<'_> {
         if !summary.is_empty() {
             title.push(tone, &format!("  {}", truncate_line(&summary, width)));
         }
-    }
-
-    pub fn failure(&self, name: &str) -> Vec<String> {
-        let Some(result) = self.result else {
-            return vec![];
-        };
-        if name == "shell" {
-            return shell_preview(&result.text);
-        }
-        result.text.lines().take(2).map(sanitize_inline).collect()
     }
 
     pub fn expanded(
@@ -744,6 +723,11 @@ mod tests {
             ("read", r#"{"skill":"private"}"#, "read"),
             (
                 "read",
+                r#"{"files":[{"path":"main.rs"},{"path":"lib.rs"}]}"#,
+                "read main.rs +1",
+            ),
+            (
+                "read",
                 r#"{"path":"中文.txt","end_line":5}"#,
                 "read 中文.txt:1-5",
             ),
@@ -761,6 +745,11 @@ mod tests {
                 "write",
                 r#"{"path":"log","content":"private"}"#,
                 "write log",
+            ),
+            (
+                "write",
+                r#"{"files":[{"path":"a.txt","content":"private"},{"path":"b.txt","content":"hidden"}]}"#,
+                "write 2 files",
             ),
             (
                 "grep",
@@ -803,8 +792,6 @@ mod tests {
             ("edit", "edit"),
             ("write", "write"),
             ("stat", "stat"),
-            ("move", "move"),
-            ("delete", "delete"),
             ("grep", "search"),
             ("glob", "search"),
             ("shell", "shell"),
@@ -989,15 +976,9 @@ mod tests {
     }
 
     #[test]
-    fn stat_move_delete_and_batch_edit_headings_hide_private_arguments() {
+    fn file_tool_headings_hide_private_arguments() {
         for (tool, input, expected) in [
             ("stat", r#"{"path":"notes.txt"}"#, "stat notes.txt"),
-            (
-                "move",
-                r#"{"path":"a.txt","destination":"docs/b.txt"}"#,
-                "move a.txt → docs/b.txt",
-            ),
-            ("delete", r#"{"path":"old.txt"}"#, "delete old.txt"),
             (
                 "edit",
                 r#"{"files":[{"path":"a.txt","edits":[{"old_string":"old-private","new_string":"new-private"}]},{"path":"b.txt","edits":[{"old_string":"x","new_string":"y"}]}]}"#,
@@ -1007,6 +988,16 @@ mod tests {
                 "edit",
                 r#"{"files":[{"path":"a.txt","edits":[{"old_string":"old-private","new_string":"new-private"}]}]}"#,
                 "edit a.txt",
+            ),
+            (
+                "write",
+                r#"{"files":[{"path":"a.txt","content":"old-private"},{"path":"b.txt","content":"new-private"}]}"#,
+                "write 2 files",
+            ),
+            (
+                "write",
+                r#"{"files":[{"path":"a.txt","content":"old-private"}]}"#,
+                "write a.txt",
             ),
         ] {
             let card = ToolDetails {
@@ -1075,6 +1066,30 @@ mod tests {
             result: Some(&result),
         };
         assert_eq!(card.heading("edit", ToolStatus::Done, 80).0, "edit 2 files");
+        let writes = "w".repeat(70 * 1024);
+        let batch = format!(r#"{{"files":[{{"content":"{writes}","path":"large.txt"}}]}}"#);
+        let truncated = format!(
+            "{}\n[truncated]",
+            &batch[..batch.floor_char_boundary(64 * 1024)]
+        );
+        let card = ToolDetails {
+            input: Some(&truncated),
+            ..Default::default()
+        };
+        let (title, _) = card.heading("write", ToolStatus::Running, 80);
+        assert_eq!(title, "write · running");
+        let preview = Preview::Batch {
+            files: vec![write_preview("a.txt", None), write_preview("b.txt", None)],
+        };
+        let result = detail(preview, "Wrote 24 bytes to 2 files");
+        let card = ToolDetails {
+            input: Some(&truncated),
+            result: Some(&result),
+        };
+        assert_eq!(
+            card.heading("write", ToolStatus::Done, 80).0,
+            "write 2 files"
+        );
     }
 
     #[test]

@@ -98,7 +98,12 @@ impl State {
             .clamp(1, MAX_COMPOSER_LINES)
             .min(space.saturating_sub(1).max(1));
         let max_menu = (space - composer_h).saturating_sub(1);
-        let menu = if self.queue.is_open() {
+        let menu = if let Some(tree) = &mut self.tree {
+            let height = max_menu
+                .min(agents::MAX_MENU_HEIGHT)
+                .min(tree.row_count() + 4);
+            tree.page(width, height)
+        } else if self.queue.is_open() {
             self.queue.lines(width, max_menu)
         } else if self.switcher.is_open() {
             let main = agents::Main {
@@ -191,7 +196,7 @@ impl State {
             }
         }
         lines.resize_with(body, Line::default);
-        if page < body && self.scroll_back > 0 && !self.switcher.is_open() {
+        if page < body && self.scroll_back > 0 && !self.switcher.is_open() && self.tree.is_none() {
             let label = [
                 JUMP_HINT,
                 " ↓ Jump to latest · Ctrl+End ",
@@ -313,8 +318,15 @@ impl State {
         if has_rules {
             lines.push(Line::new(border, "─".repeat(width)));
         }
-        let has_menu = !menu.is_empty() && !self.switcher.is_open() && !self.queue.is_open();
+        let has_menu = !menu.is_empty()
+            && !self.switcher.is_open()
+            && !self.queue.is_open()
+            && self.tree.is_none();
+        let menu_top = lines.len();
         lines.extend(menu);
+        if let Some(tree) = &mut self.tree {
+            tree.set_origin(menu_top, padding);
+        }
         if let Some(directory) = directory {
             lines.push(Line::new(
                 Tone::Footer,
@@ -332,7 +344,8 @@ impl State {
         Frame {
             lines,
             dot,
-            cursor: (!self.switcher.is_open() && !self.queue.is_open()).then_some(cursor),
+            cursor: (!self.switcher.is_open() && !self.queue.is_open() && self.tree.is_none())
+                .then_some(cursor),
         }
     }
 }

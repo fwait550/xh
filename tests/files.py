@@ -1,4 +1,4 @@
-"""Exercise read/stat/write/edit/move/delete/grep/glob/shell tools against a scripted loopback model.
+"""Exercise read/stat/write/edit/grep/glob/shell tools against a scripted loopback model.
 
 Run: python3 -B tests/files.py target/debug/xh
 """
@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import struct
+import sys
 import tempfile
 import zlib
 
@@ -121,6 +122,7 @@ def check(h):
     advertised = names(reqs[0])
     assert advertised == FULL_TOOLS
     assert not advertised & OLD_TOOLS
+    assert 'move' not in advertised and 'delete' not in advertised
 
     tool_names = [step['name'] for step in reply['turn']['tools']]
     assert tool_names == [
@@ -162,8 +164,6 @@ def check(h):
     h.script = [
         [('edit', {'path': 'denied.txt', 'content': 'no'}),
          ('write', {'path': 'denied-write.txt', 'content': 'no'}),
-         ('move', {'path': 'notes.txt', 'destination': 'denied-move.txt'}),
-         ('delete', {'path': 'notes.txt'}),
          ('shell', {'command': 'touch denied-shell'})],
         [('stat', {'path': 'notes.txt'}),
          ('grep', {'pattern': 'alpha', 'path': 'notes.txt'}),
@@ -176,15 +176,16 @@ def check(h):
     assert len(reqs) == 4
     advertised = names(reqs[0])
     assert advertised == READ_TOOLS
+    assert 'move' not in advertised and 'delete' not in advertised
     assert [step['status'] for step in reply['turn']['tools']] == [
-        'failed', 'failed', 'failed', 'failed', 'failed', 'done', 'done', 'done', 'done']
+        'failed', 'failed', 'failed', 'done', 'done', 'done', 'done']
     search = results(reqs[2])[-2:]
     assert 'alpha' in search[0]
     assert 'notes.txt' in search[1] and '.env' in search[1]
     stat_result = json.loads(results(reqs[2])[-3])
     assert stat_result['kind'] == 'file' and stat_result['bytes'] == notes.stat().st_size
     assert 'alpha' in results(reqs[3])[-1]
-    assert not (h.root / 'denied.txt').exists() and not (h.root / 'denied-move.txt').exists()
+    assert not (h.root / 'denied.txt').exists()
     assert notes.read_text(encoding='utf-8') == 'alpha\nbeta\n'
     assert not (h.root / 'denied-write.txt').exists() and not (h.root / 'denied-shell').exists()
 
@@ -705,6 +706,51 @@ def search_regressions(h):
     print('PASS: long-line grep, UTF-8 bounds, include_ignored build/target, dotfiles and explicit link search')
 
 
+def write_limit(h):
+    # Limit only the temporary server. Its database still fits below the limit.
+    import resource
+    original = b'a' * (700 * 1024)
+    path = h.root / 'original.bin'
+    path.write_bytes(original)
+    h.run('server', 'start')
+    pid = h.run('server', 'status')['pid']
+    limits = resource.prlimit(pid, resource.RLIMIT_FSIZE)
+    try:
+        resource.prlimit(pid, resource.RLIMIT_FSIZE, (640 * 1024, limits[1]))
+        h.script = [[('write', {'path': path.name, 'content': 'b' * (750 * 1024)})], 'done']
+        reply = h.run('ask', '--mode', 'edit', 'write beyond file size limit')
+        assert reply['turn']['tools'][0]['status'] == 'failed'
+        assert 'file size limit' in results(h.requests[-1])[0].lower()
+        assert path.read_bytes() == original
+    finally:
+        resource.prlimit(pid, resource.RLIMIT_FSIZE, limits)
+    print('PASS: failed 750 KiB overwrite preserves the full 700 KiB original')
+
+
+def path_roundtrip(h):
+    special = h.root / '@roundtrip.txt'
+    ordinary = h.root / 'roundtrip.txt'
+    url_dir = h.root / 'roundtrip url'
+    url_dir.mkdir()
+    encoded = url_dir / 'a#b%20.txt'
+    sibling = url_dir / 'a'
+    for path in (special, encoded):
+        path.write_text('only-this-target')
+    for path in (ordinary, sibling):
+        path.write_text('untouched')
+    h.script = [[('glob', {'pattern': '@roundtrip.txt'}),
+                 ('grep', {'path': url_dir.as_uri(), 'pattern': 'only-this-target',
+                           'mode': 'files_with_matches'})], 'paths']
+    h.run('ask', '--mode', 'read', 'locate files')
+    paths = [result.strip() for result in results(h.requests[-1])]
+    assert paths == ['./@roundtrip.txt', encoded.as_uri()], paths
+    h.script = [[('write', {'path': path, 'content': 'updated'}) for path in paths], 'written']
+    h.run('ask', '--mode', 'edit', 'use returned paths')
+    assert special.read_text() == encoded.read_text() == 'updated'
+    assert ordinary.read_text() == sibling.read_text() == 'untouched'
+    print('PASS: search paths round-trip through write without modifying siblings')
+
+
 def read_markers(h):
     root = h.root / 'read-cases'
     root.mkdir()
@@ -824,57 +870,6 @@ def stat_tool(h):
     print('PASS: stat follows links and covers dotfiles, profile mock files, .., permissions and line endings')
 
 
-def move_delete(h):
-    root = h.root / 'move-cases'
-    root.mkdir()
-    source = root / 'source.txt'
-    source.write_text('moving\n', encoding='utf-8')
-    destination = root / 'destination.txt'
-    destination.write_text('existing\n', encoding='utf-8')
-    remove = root / 'remove.txt'
-    remove.write_text('remove me\n', encoding='utf-8')
-    folder = root / 'dir'
-    folder.mkdir()
-    (folder / 'inside.txt').write_text('inside\n', encoding='utf-8')
-    secret = root / '.env'
-    secret.write_text('SECRET_TOKEN=hidden\n', encoding='utf-8')
-    link = root / 'link.txt'
-    os.symlink('source.txt', link)
-
-    start = len(h.requests)
-    h.script = [[
-        ('move', {'path': 'move-cases/source.txt', 'destination': 'move-cases/moved.txt'}),
-        ('move', {'path': 'move-cases/moved.txt', 'destination': 'move-cases/destination.txt'}),
-        ('move', {'path': 'move-cases/.env', 'destination': 'move-cases/secret.txt'}),
-        ('move', {'path': 'move-cases/destination.txt', 'destination': 'move-cases/.env'}),
-        ('move', {'path': 'move-cases/moved.txt', 'destination': 'move-cases/dir'}),
-        ('delete', {'path': 'move-cases/remove.txt'}),
-        ('delete', {'path': 'move-cases/dir'}),
-        ('delete', {'path': 'move-cases/.env'}),
-        ('delete', {'path': 'move-cases/link.txt'}),
-        ('delete', {'path': 'move-cases/missing.txt'}),
-    ], 'move-ok']
-    reply = h.run('ask', '--mode', 'edit', 'move and delete')
-    reqs = h.requests[start:]
-    res = results(reqs[-1])
-    assert len(reqs) == 2 and reply['turn']['output'] == 'move-ok'
-    assert names(reqs[0]) == EDIT_TOOLS
-    assert [s['status'] for s in reply['turn']['tools']] == [
-        'done', 'failed', 'done', 'done', 'failed', 'done',
-        'failed', 'done', 'done', 'failed']
-    for index in (1, 4, 6, 9):
-        assert res[index].startswith('Tool error'), (index, res[index])
-    for index in (0, 2, 3, 5, 7, 8):
-        assert not res[index].startswith('Tool error'), (index, res[index])
-    assert not source.exists() and (root / 'moved.txt').read_text() == 'moving\n'
-    assert not destination.exists() and not (root / '.env').exists()
-    assert not remove.exists() and (folder / 'inside.txt').read_text() == 'inside\n'
-    assert (root / 'secret.txt').read_text() == 'SECRET_TOKEN=hidden\n'
-    assert not os.path.lexists(link) and not os.path.exists(source)
-    assert not any(p.name.startswith('.xh-tmp-') for p in h.root.rglob('*'))
-    print('PASS: move without overwrite, regular-file delete and Pi-style dotfiles')
-
-
 def link_operations(h):
     root = h.root / 'link-cases'
     root.mkdir()
@@ -922,34 +917,17 @@ def link_operations(h):
         ('write', {'path': 'link-cases/sym-write.txt', 'content': 'sym-written\n'}),
         ('write', {'path': 'link-cases/hard.txt', 'content': 'hard-written\n'}),
         ('read', {'path': 'link-cases/sym-read.txt'}),
-        ('move', {'path': 'link-cases/sym-read.txt',
-                  'destination': 'link-cases/sym-moved.txt'}),
-        ('delete', {'path': 'link-cases/sym-moved.txt'}),
-        ('move', {'path': 'link-cases/hard.txt',
-                  'destination': 'link-cases/hard-moved.txt'}),
-        ('delete', {'path': 'link-cases/hard-moved.txt'}),
-        ('move', {'path': 'link-cases/dir-link',
-                  'destination': 'link-cases/dir-link-moved'}),
-        ('delete', {'path': 'link-cases/dir-link-moved'}),
-        ('move', {'path': 'link-cases/dangling',
-                  'destination': 'link-cases/dangling-moved'}),
-        ('delete', {'path': 'link-cases/dangling-moved'}),
-        ('move', {'path': '../profile/link-profile.txt',
-                  'destination': 'link-cases/profile-moved.txt'}),
-        ('delete', {'path': 'link-cases/profile-moved.txt'}),
-        ('move', {'path': 'link-cases/sym-to-dest.txt',
-                  'destination': 'link-cases/dest.txt'}),
-        ('delete', {'path': 'link-cases/missing.txt'}),
     ], 'link-ok']
     reply = h.run('ask', '--mode', 'edit', 'links')
     reqs = h.requests[start:]
     res = results(reqs[-1])
     assert len(reqs) == 2 and reply['turn']['output'] == 'link-ok'
     assert names(reqs[0]) == EDIT_TOOLS
+    assert 'move' not in names(reqs[0]) and 'delete' not in names(reqs[0])
     assert [s['status'] for s in reply['turn']['tools']] == (
-        ['done', 'done', 'failed'] + ['done'] * 21 + ['failed', 'failed'])
-    assert res[2].startswith('Tool error') and res[24].startswith('Tool error')
-    assert res[25].startswith('Tool error')
+        ['done', 'done', 'failed'] + ['done'] * 11)
+    assert res[2].startswith('Tool error'), res[2]
+    assert all(not r.startswith('Tool error') for i, r in enumerate(res) if i != 2)
     assert 'alpha' in res[0] and 'beta' in res[1]
     assert 'inside-link' in res[3] and 'outside-link' in res[4]
     assert 'profile-link' in res[5]
@@ -972,24 +950,21 @@ def link_operations(h):
     for name in ('sym-write.txt', 'sym-edit.txt'):
         link_path = root / name
         assert os.path.islink(link_path) and os.readlink(link_path) == 'target.txt'
-    assert not os.path.lexists(root / 'sym-read.txt')
-    assert not os.path.lexists(root / 'sym-moved.txt')
-    assert not os.path.lexists(root / 'hard.txt')
-    assert not os.path.lexists(root / 'hard-moved.txt')
-    assert not os.path.lexists(root / 'dir-link')
-    assert not os.path.lexists(root / 'dir-link-moved')
+    assert os.path.islink(root / 'sym-read.txt') and os.readlink(root / 'sym-read.txt') == 'target.txt'
+    assert (root / 'hard.txt').exists() and not os.path.islink(root / 'hard.txt')
+    assert os.path.samefile(root / 'hard.txt', target)
+    assert os.path.islink(root / 'dir-link') and os.readlink(root / 'dir-link') == 'sub'
     assert (sub / 'inside.txt').read_text() == 'inside-link\n'
-    assert not os.path.lexists(root / 'dangling')
-    assert not os.path.lexists(root / 'dangling-moved')
+    assert os.path.islink(root / 'dangling') and os.readlink(root / 'dangling') == 'nowhere.txt'
     assert not (root / 'nowhere.txt').exists()
-    assert not profile_mock.exists() and not (root / 'profile-moved.txt').exists()
+    assert profile_mock.read_text() == 'profile-link\n'
     assert dest.read_text() == 'existing-dest\n'
     sym_to_dest = root / 'sym-to-dest.txt'
     assert os.path.islink(sym_to_dest) and os.readlink(sym_to_dest) == 'target.txt'
     assert os.path.islink(abs_link) and os.readlink(abs_link) == str(outside)
     assert outside.read_text() == 'outside-link\n'
     assert not any(p.name.startswith('.xh-tmp-') for p in root.iterdir())
-    print('PASS: read/write/edit/stat follow links; move/delete act on the link; no overwrite')
+    print('PASS: read/write/edit/stat follow links; links and targets preserved without overwrite')
 
 
 def batch_paths(h):
@@ -1110,6 +1085,93 @@ def multi_file_edits(h):
         assert (h.root / f'multi-limit-{index}.txt').read_text() == f'value-{index}\n'
     assert not any(p.name.startswith('.xh-tmp-') for p in h.root.rglob('*'))
     print('PASS: multi-file edit success, bounds and all-or-nothing failure')
+
+
+def multi_file_writes(h):
+    existing = h.root / 'multi-write-existing.txt'
+    existing.write_text('old\n', encoding='utf-8')
+    batch_root = h.root / 'multi-writes'
+    limit = [
+        {'path': f'multi-writes/too-many-{index}.txt', 'content': f'too-many-{index}\n'}
+        for index in range(33)
+    ]
+    too_big = 'x' * (1024 * 1024 + 1)
+    start = len(h.requests)
+    h.script = [
+        [('write', {'path': 'multi-writes/single.txt', 'content': 'single\n'})],
+        [('write', {'files': [
+            {'path': 'multi-writes/batch-one.txt', 'content': 'batch-one\n'}]})],
+        [('write', {'files': [
+            {'path': 'multi-writes/one.txt', 'content': 'one\n'},
+            {'path': 'multi-writes/nested/two.txt', 'content': 'two 内容\n'},
+            {'path': 'multi-write-existing.txt', 'content': 'new\n'},
+        ]})],
+        [('write', {'files': []})],
+        [('write', {'files': limit})],
+        [('write', {'path': 'multi-writes/mixed.txt', 'content': 'mixed\n',
+                   'files': [{'path': 'multi-writes/mixed-batch.txt', 'content': 'batch\n'}]})],
+        [('write', {'files': [
+            {'path': 'multi-writes/dup.txt', 'content': 'first\n'},
+            {'path': 'multi-writes/dup.txt', 'content': 'second\n'},
+            {'path': './multi-writes/alias.txt', 'content': 'alias-first\n'},
+            {'path': str((h.root / 'multi-writes/alias.txt').resolve()), 'content': 'alias-second\n'},
+            {'path': 'multi-writes/untouched.txt', 'content': 'nope\n'},
+        ]})],
+        [('write', {'files': [
+            {'path': 'multi-writes/precheck-ok.txt', 'content': 'ok\n'},
+            {'path': 'multi-writes/precheck-bad.bin', 'content': 'bad\x00binary'},
+            {'path': 'multi-writes/precheck-ok2.txt', 'content': 'ok2\n'},
+        ]})],
+        [('write', {'files': [
+            {'path': 'multi-writes/precheck-ok3.txt', 'content': 'ok3\n'},
+            {'path': 'multi-writes/precheck-too-big.txt', 'content': too_big},
+        ]})],
+        [('write', {'files': [
+            {'path': 'multi-writes/precheck-ok4.txt', 'content': 'ok4\n'},
+            {'path': 'multi-writes', 'content': 'cannot replace directory\n'},
+        ]})],
+        [('write', {'files': [
+            {'path': f'multi-writes/limit-{index}.txt', 'content': f'value-{index}\n'}
+            for index in range(32)
+        ]})],
+        'multi-write-ok',
+    ]
+    reply = h.run('ask', '--mode', 'edit', 'multi file write')
+    reqs = h.requests[start:]
+    res = results(reqs[-1])
+    assert len(reqs) == 12 and reply['turn']['output'] == 'multi-write-ok'
+    advertised = names(reqs[0])
+    assert advertised == EDIT_TOOLS
+    assert 'move' not in advertised and 'delete' not in advertised
+    assert properties(reqs[0], 'move') is None and properties(reqs[0], 'delete') is None
+    write_schema = properties(reqs[0], 'write')
+    assert {'path', 'content', 'files'} <= set(write_schema), write_schema
+    files_schema = write_schema['files']
+    assert files_schema['minItems'] == 1 and files_schema['maxItems'] == 32, files_schema
+    assert set(files_schema['items']['properties']) == {'path', 'content'}, files_schema
+    assert [step['status'] for step in reply['turn']['tools']] == [
+        'done', 'done', 'done', 'failed', 'failed', 'failed', 'failed', 'failed',
+        'failed', 'failed', 'done']
+    assert [res[index].startswith('Tool error') for index in range(11)] == [
+        False, False, False, True, True, True, True, True, True, True, False]
+    assert 'created multi-writes/limit-31.txt (9 B)' in res[-1] and 'value-31' not in res[-1]
+    assert (batch_root / 'single.txt').read_text() == 'single\n'
+    assert (batch_root / 'batch-one.txt').read_text() == 'batch-one\n'
+    assert (batch_root / 'one.txt').read_text() == 'one\n'
+    assert (batch_root / 'nested' / 'two.txt').read_text() == 'two 内容\n'
+    assert existing.read_text() == 'new\n'
+    assert all(not (batch_root / f'too-many-{index}.txt').exists() for index in range(33))
+    assert not (batch_root / 'limit-32.txt').exists()
+    assert not (batch_root / 'mixed.txt').exists() and not (batch_root / 'mixed-batch.txt').exists()
+    for name in ('dup.txt', 'alias.txt', 'untouched.txt', 'precheck-ok.txt',
+                 'precheck-bad.bin', 'precheck-ok2.txt', 'precheck-ok3.txt',
+                 'precheck-ok4.txt', 'precheck-too-big.txt'):
+        assert not (batch_root / name).exists(), name
+    assert batch_root.is_dir() and not batch_root.is_symlink()
+    for index in range(32):
+        assert (batch_root / f'limit-{index}.txt').read_text() == f'value-{index}\n'
+    assert not any(p.name.startswith('.xh-tmp-') for p in h.root.rglob('*'))
+    print('PASS: batch write path/content and files 1..32, precheck, duplicates and no partial writes')
 
 
 def large_write(h):
@@ -1315,11 +1377,15 @@ if __name__ == '__main__':
         search_regressions(harness)
         read_markers(harness)
         stat_tool(harness)
-        move_delete(harness)
         link_operations(harness)
         batch_paths(harness)
         multi_file_edits(harness)
+        multi_file_writes(harness)
         large_write(harness)
         search_controls(harness)
         search_ignores_excludes(harness)
         resume_search(harness)
+        path_roundtrip(harness)
+    if sys.platform == 'linux':
+        with tempfile.TemporaryDirectory(prefix='xh-fsize-') as tmp, Harness(tmp) as harness:
+            write_limit(harness)

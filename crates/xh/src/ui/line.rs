@@ -11,6 +11,8 @@ pub(super) struct Line {
     pub continuation: Option<u32>,
     // Each run ends on a UTF-8 boundary in text. Colors are part of the diff.
     runs: Vec<(usize, Tone)>,
+    // Display-only picture rows overlaid on these pixel cells in Kitty mode.
+    pub(super) pictures: Vec<super::pictures::Picture>,
 }
 
 impl Line {
@@ -44,6 +46,22 @@ impl Line {
     /// Range boundaries are UTF-8 offsets from the layout pass. No ANSI bytes
     /// are stored in the wrapped text or counted as display columns.
     pub fn append_range(&mut self, other: &Self, range: std::ops::Range<usize>) {
+        if !other.pictures.is_empty() && range.start < range.end {
+            let dest_col = self.width();
+            let src_start = other.text[..range.start].width();
+            let src_end = other.text[..range.end].width();
+            for pic in &other.pictures {
+                let left = pic.x.max(src_start);
+                let right = (pic.x + pic.cols).min(src_end);
+                if left < right {
+                    let mut clipped = pic.clone();
+                    clipped.source_x += left - pic.x;
+                    clipped.x = dest_col + left - src_start;
+                    clipped.cols = right - left;
+                    self.pictures.push(clipped);
+                }
+            }
+        }
         let mut start = range.start;
         let first = other.runs.partition_point(|&(end, _)| end <= start);
         for &(end, tone) in &other.runs[first..] {
@@ -69,6 +87,9 @@ impl Line {
         for (end, _) in &mut self.runs {
             *end += columns;
         }
+        for picture in &mut self.pictures {
+            picture.x += columns;
+        }
         self.runs.insert(0, (columns, Tone::Text));
     }
     pub fn fill(&mut self, tone: Tone, width: usize) {
@@ -82,12 +103,46 @@ impl Line {
         }
     }
 
+    // A live timer can gain digits between layout and painting. Keep the
+    // duration visible without changing the overflow behaviour of other rows.
+    pub fn right_priority(&mut self, tone: Tone, text: &str, width: usize) {
+        let text = if text.width() > width {
+            text.rsplit_once(' ').map_or(text, |(_, duration)| duration)
+        } else {
+            text
+        };
+        let limit = width.saturating_sub(text.width() + 1);
+        if self.width() > limit {
+            let clipped = super::text::truncate_line(&self.text, limit);
+            let mut line = Line::default();
+            let prefix = clipped.strip_suffix('…').unwrap_or(&clipped);
+            line.append_range(self, 0..prefix.len());
+            line.push(Tone::Muted, &clipped[prefix.len()..]);
+            *self = line;
+        }
+        self.right(tone, text, width);
+    }
+
     pub fn write(&self, out: &mut Vec<u8>, palette: &Palette) {
+        self.write_impl(out, palette, false);
+    }
+
+    /// In Kitty mode the pixel runs are empty cells covered by native graphics.
+    pub fn write_kitty(&self, out: &mut Vec<u8>, palette: &Palette) {
+        self.write_impl(out, palette, true);
+    }
+
+    fn write_impl(&self, out: &mut Vec<u8>, palette: &Palette, kitty: bool) {
         debug_assert!(!self.text.chars().any(char::is_control));
         let mut start = 0;
         for &(end, tone) in &self.runs {
             if let Tone::Pixels(top, bottom) = tone {
-                palette.pixels(out, top, bottom, (end - start) / '▀'.len_utf8());
+                let count = (end - start) / '▀'.len_utf8();
+                if kitty {
+                    out.resize(out.len() + count, b' ');
+                } else {
+                    palette.pixels(out, top, bottom, count);
+                }
                 start = end;
                 continue;
             }
@@ -103,6 +158,34 @@ impl Line {
             }
             start = end;
         }
+    }
+
+    /// Selection keeps raw text styling, but image cells stay blank in Kitty mode.
+    pub fn selection_bytes(&self, range: std::ops::Range<usize>, kitty: bool) -> Vec<u8> {
+        if !kitty || self.pictures.is_empty() {
+            return self.text[range].as_bytes().to_vec();
+        }
+        let mut out = Vec::with_capacity(range.len());
+        let mut start = 0;
+        for &(end, tone) in &self.runs {
+            if end <= range.start {
+                start = end;
+                continue;
+            }
+            if start >= range.end {
+                break;
+            }
+            let a = start.max(range.start);
+            let b = end.min(range.end);
+            if matches!(tone, Tone::Pixels(..)) {
+                let cells = (b - a) / '▀'.len_utf8();
+                out.resize(out.len() + cells, b' ');
+            } else {
+                out.extend_from_slice(&self.text.as_bytes()[a..b]);
+            }
+            start = end;
+        }
+        out
     }
 }
 
@@ -126,5 +209,16 @@ mod tests {
         );
         assert!(out.ends_with(b"\x1b[0m"));
         assert_ne!(line, Line::new(Tone::Muted, line.text.clone()));
+    }
+
+    #[test]
+    fn right_keeps_suffix_when_chinese_text_is_too_long() {
+        let mut line = Line::new(Tone::Text, "很长的中文标题内容");
+        line.right_priority(Tone::Error, "failed 0ms", 16);
+        assert_eq!(line.width(), 16);
+        assert!(line.text.ends_with("failed 0ms"));
+        line.right_priority(Tone::Error, "failed 1.2s", 8);
+        assert_eq!(line.width(), 8);
+        assert!(line.text.ends_with("1.2s"));
     }
 }

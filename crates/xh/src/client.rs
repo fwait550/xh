@@ -4,7 +4,7 @@ use crate::{
     protocol::{
         Change, Choice, ImageData, NewSession, Reply, Request, Snapshot, Status, Turn, safe_text,
     },
-    transport::{self, Connection, Profile, rpc},
+    transport::{self, Profile, rpc},
     ui::{Action, Terminal},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -75,20 +75,18 @@ async fn submit_images(
     Ok(turn)
 }
 
-async fn connect(
-    profile: &Profile,
-    session: &str,
-    after: Option<u64>,
-    interactive: bool,
-) -> Result<Connection> {
-    let request = Request::Watch {
-        interactive,
-        session: session.into(),
-        after,
-    };
-    transport::open(profile, &request, true)
-        .await?
-        .context("server unavailable")
+#[cfg(not(test))]
+const FOLLOW_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const FOLLOW_TIMEOUT: Duration = Duration::from_millis(200);
+
+async fn retry(attempts: &mut u32, error: anyhow::Error) -> Result<()> {
+    if *attempts >= 3 {
+        return Err(error);
+    }
+    *attempts += 1;
+    sleep(Duration::from_millis(100 * u64::from(*attempts))).await;
+    Ok(())
 }
 
 /// Reconnect only the subscription. Never resubmit an operation merely
@@ -104,30 +102,42 @@ async fn follow(
     let mut attempts = 0;
     loop {
         // A retry can only reattach. It must never create a replacement chat.
-        let mut conn = if let Some(init) = start.take() {
-            transport::open(&profile, &Request::Start(init), true)
-                .await?
-                .context("server unavailable")?
+        let request = if let Some(init) = start.take() {
+            Request::Start(init)
         } else {
-            connect(&profile, &session, cursor, interactive).await?
+            Request::Watch {
+                interactive,
+                session: session.clone(),
+                after: cursor,
+            }
+        };
+        // Unit tests bind and drop a local listener instead of spawning a service.
+        let creating = matches!(request, Request::Start(_));
+        let connection = transport::open(&profile, &request, cfg!(not(test)))
+            .await
+            .and_then(|conn| conn.context("server unavailable"));
+        let mut conn = match connection {
+            Ok(conn) => conn,
+            Err(error) if creating => return Err(error),
+            Err(error) => {
+                retry(&mut attempts, error).await?;
+                continue;
+            }
         };
         let mut ready = false;
         loop {
             let result = if ready {
                 transport::read_reply(&mut conn).await
             } else {
-                timeout(Duration::from_secs(10), transport::read_reply(&mut conn))
-                    .await
-                    .context("session did not respond")?
+                match timeout(FOLLOW_TIMEOUT, transport::read_reply(&mut conn)).await {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!("session did not respond")),
+                }
             };
             let frame = match result {
                 Ok(reply) => reply,
                 Err(error) => {
-                    if cursor.is_none() || attempts >= 3 {
-                        return Err(error);
-                    }
-                    attempts += 1;
-                    sleep(Duration::from_millis(100 * attempts)).await;
+                    retry(&mut attempts, error).await?;
                     break;
                 }
             };
@@ -858,7 +868,10 @@ fn apply_frame(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use tokio::{io::BufReader, net::UnixListener};
+    use tokio::{
+        io::BufReader,
+        net::{UnixListener, UnixStream},
+    };
 
     #[tokio::test]
     async fn worker_preview_reconnects_and_keeps_explicit_errors() -> Result<()> {
@@ -911,6 +924,209 @@ mod tests {
                 matches!(rx.recv().await, Some(Ok(Reply::Error { message })) if message == "agent is not open")
             );
             assert!(rx.recv().await.is_none());
+            Ok::<(), anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), check).await??;
+        Ok(())
+    }
+
+    const SESSION: &str = "s";
+
+    fn reply(value: serde_json::Value) -> Reply {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn snapshot(seq: u64) -> Reply {
+        reply(serde_json::json!({
+            "type": "snapshot",
+            "session": {"id": SESSION, "title": "", "seq": seq, "turns": []}
+        }))
+    }
+
+    fn ready(seq: u64) -> Reply {
+        reply(serde_json::json!({
+            "type": "ready",
+            "protocol": crate::protocol::SERVICE_PROTOCOL,
+            "providers": [],
+            "session": SESSION,
+            "seq": seq,
+            "connected": 0
+        }))
+    }
+
+    fn delta(seq: u64) -> Reply {
+        reply(serde_json::json!({
+            "type": "event",
+            "session": SESSION,
+            "event": {"seq": seq, "kind": "delta", "id": "t", "text": ""}
+        }))
+    }
+
+    fn start() -> NewSession {
+        serde_json::from_value(serde_json::json!({"session": SESSION, "title": "t"})).unwrap()
+    }
+
+    fn fixture() -> Result<(tempfile::TempDir, Profile, UnixListener)> {
+        let tmp = tempfile::tempdir()?;
+        let profile = Profile {
+            dir: tmp.path().join("private"),
+        };
+        profile.prepare(true)?;
+        let listener = UnixListener::bind(profile.socket())?;
+        Ok((tmp, profile, listener))
+    }
+
+    async fn accept(listener: &UnixListener) -> Result<(BufReader<UnixStream>, Request)> {
+        let mut io = BufReader::new(listener.accept().await?.0);
+        let request = transport::read_request(&mut io).await?;
+        Ok((io, request))
+    }
+
+    async fn frames(mut rx: mpsc::Receiver<Result<Reply>>) -> Result<Vec<Reply>> {
+        let mut out = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            out.push(frame?);
+        }
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn follow_retries_timeout_and_reconnect_from_cursor() -> Result<()> {
+        let (_tmp, profile, listener) = fixture()?;
+        let rx = watch(&profile, SESSION, Some(5), false, None);
+        let check = async {
+            let (slow, request) = accept(&listener).await?;
+            assert!(matches!(request, Request::Watch { after: Some(5), .. }));
+            let (mut io, request) = accept(&listener).await?;
+            assert!(matches!(request, Request::Watch { after: Some(5), .. }));
+            for reply in [snapshot(5), ready(5), delta(6)] {
+                transport::send_reply(io.get_mut(), &reply).await?;
+            }
+            drop((io, slow));
+            let (mut io, request) = accept(&listener).await?;
+            assert!(matches!(request, Request::Watch { after: Some(6), .. }));
+            for reply in [snapshot(6), ready(6), delta(7), Reply::Closing] {
+                transport::send_reply(io.get_mut(), &reply).await?;
+            }
+            let seqs = frames(rx)
+                .await?
+                .iter()
+                .filter_map(|frame| match frame {
+                    Reply::Event { event, .. } => Some(event.seq),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(seqs, vec![6, 7]);
+            Ok::<(), anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), check).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn follow_stops_after_bounded_retries() -> Result<()> {
+        let (_tmp, profile, listener) = fixture()?;
+        let rx = watch(&profile, SESSION, None, false, None);
+        let check = async {
+            for _ in 0..4 {
+                let (io, request) = accept(&listener).await?;
+                assert!(matches!(request, Request::Watch { after: None, .. }));
+                drop(io);
+            }
+            let error = frames(rx).await.unwrap_err();
+            assert_eq!(error.to_string(), "xh connection closed");
+            Ok::<(), anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), check).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn follow_sends_start_once_then_reattaches_with_watch() -> Result<()> {
+        let (_tmp, profile, listener) = fixture()?;
+        let rx = watch(&profile, SESSION, None, false, Some(start()));
+        let check = async {
+            let (io, request) = accept(&listener).await?;
+            assert!(matches!(request, Request::Start(init) if init.session == SESSION));
+            drop(io);
+            let (mut io, request) = accept(&listener).await?;
+            assert!(matches!(request, Request::Watch { after: None, .. }));
+            for reply in [snapshot(0), ready(0), Reply::Closing] {
+                transport::send_reply(io.get_mut(), &reply).await?;
+            }
+            assert!(matches!(
+                frames(rx).await?.as_slice(),
+                [Reply::Snapshot { .. }, Reply::Ready { .. }]
+            ));
+            Ok::<(), anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), check).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn follow_retries_refused_socket_then_recovers() -> Result<()> {
+        let (_tmp, profile, listener) = fixture()?;
+        let rx = watch(&profile, SESSION, None, false, None);
+        let check = async {
+            let (mut io, _) = accept(&listener).await?;
+            for reply in [snapshot(0), ready(0)] {
+                transport::send_reply(io.get_mut(), &reply).await?;
+            }
+            drop((io, listener));
+            sleep(Duration::from_millis(450)).await;
+            std::fs::remove_file(profile.socket())?;
+            let listener = UnixListener::bind(profile.socket())?;
+            let (mut io, request) = accept(&listener).await?;
+            assert!(matches!(request, Request::Watch { after: Some(0), .. }));
+            for reply in [snapshot(0), ready(0), Reply::Closing] {
+                transport::send_reply(io.get_mut(), &reply).await?;
+            }
+            assert_eq!(frames(rx).await?.len(), 4);
+            Ok::<(), anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), check).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn follow_returns_start_failure_without_switching_to_watch() -> Result<()> {
+        let (_tmp, profile, listener) = fixture()?;
+        let invalid = serde_json::from_value(serde_json::json!({"session": SESSION, "title": ""}))?;
+        let rx = watch(&profile, SESSION, None, false, Some(invalid));
+        let error = frames(rx).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "title must be one line of 1 to 256 bytes"
+        );
+        assert!(
+            timeout(Duration::from_millis(250), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn follow_protocol_errors_are_not_retried() -> Result<()> {
+        let (_tmp, profile, listener) = fixture()?;
+        let rx = watch(&profile, SESSION, None, false, None);
+        let check = async {
+            let (mut io, _) = accept(&listener).await?;
+            transport::send_reply(
+                io.get_mut(),
+                &Reply::Error {
+                    message: "denied".into(),
+                },
+            )
+            .await?;
+            let error = frames(rx).await.unwrap_err();
+            assert_eq!(error.to_string(), "denied");
+            assert!(
+                timeout(Duration::from_millis(250), listener.accept())
+                    .await
+                    .is_err()
+            );
             Ok::<(), anyhow::Error>(())
         };
         timeout(Duration::from_secs(5), check).await??;
