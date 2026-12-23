@@ -1,7 +1,9 @@
 import { createApp, watchEffect } from "vue";
 import { locale } from "./i18n";
+import { applyTheme, theme } from "./theme";
 watchEffect(() => {
   document.documentElement.lang = locale.value;
+  applyTheme(theme.value);
 });
 import { createRouter, createWebHashHistory } from "vue-router";
 import "vue-sonner/style.css";

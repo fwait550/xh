@@ -366,6 +366,7 @@ function onListKeydown(event: KeyboardEvent) {
         :id="rowDomId(row)"
         :key="rowKey(row)"
         class="tree-row"
+        :data-kind="nodeKind(row.node)"
         :class="{
           active: row.active,
           current: row.current,
@@ -434,7 +435,7 @@ function onListKeydown(event: KeyboardEvent) {
 .session-tree {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   container-type: inline-size;
   color: var(--fg);
@@ -466,7 +467,7 @@ function onListKeydown(event: KeyboardEvent) {
 
 .tree-search-icon {
   position: absolute;
-  left: 8px;
+  left: 9px;
   top: 50%;
   transform: translateY(-50%);
   color: var(--muted);
@@ -475,35 +476,34 @@ function onListKeydown(event: KeyboardEvent) {
 
 .tree-search :deep(input) {
   width: 100%;
-  height: 28px;
+  height: 31px;
   min-width: 0;
-  padding: 0 28px 0 26px;
+  padding: 0 28px 0 28px;
   border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--panel);
+  border-radius: 8px;
+  background: var(--surface);
   color: var(--fg);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.4;
   outline: none;
   transition:
-    border-color 0.15s ease,
-    background 0.15s ease;
+    border-color 0.14s ease,
+    box-shadow 0.14s ease;
 }
 
 .tree-search :deep(input::placeholder) {
   color: var(--muted);
-  opacity: 0.85;
 }
 
 .tree-search :deep(input:focus) {
   border-color: var(--accent);
-  background: var(--bg);
+  box-shadow: 0 0 0 3px var(--soft);
 }
 
 .tree-clear {
   position: absolute;
-  right: 3px;
+  right: 4px;
   top: 50%;
   transform: translateY(-50%);
   display: inline-flex;
@@ -513,14 +513,14 @@ function onListKeydown(event: KeyboardEvent) {
   height: 22px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
 }
 
 .tree-clear:hover {
-  background: var(--soft);
+  background: var(--surface-hover);
   color: var(--fg);
 }
 
@@ -534,13 +534,13 @@ function onListKeydown(event: KeyboardEvent) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
   border-radius: 999px;
   background: var(--soft);
-  color: var(--muted);
-  font-size: 10px;
+  color: var(--accent);
+  font-size: 10.5px;
   font-weight: 650;
   font-variant-numeric: tabular-nums;
 }
@@ -550,58 +550,65 @@ function onListKeydown(event: KeyboardEvent) {
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  padding: 16px 8px;
+  padding: 20px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  background: var(--surface);
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12px;
   text-align: center;
 }
 
 .tree-rows {
   display: flex;
   flex-direction: column;
-  gap: 0;
+  gap: 1px;
   min-width: 0;
-  padding: 0;
-  border-radius: 6px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
   outline: none;
 }
 
 .tree-rows:focus-visible {
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
 }
 
 .tree-row {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
-  min-height: 32px;
-  padding: 0 6px 0 4px;
-  border-radius: 5px;
-  color: var(--fg);
+  min-height: 31px;
+  padding: 0 7px 0 4px;
+  border-radius: 7px;
+  color: var(--fg-secondary);
   cursor: pointer;
   transition:
-    background 0.12s ease,
+    background-color 0.12s ease,
     color 0.12s ease;
 }
 
 .tree-row:hover {
-  background: color-mix(in srgb, var(--fg) 5%, transparent);
+  background: var(--surface-hover);
+  color: var(--fg);
 }
 
 .tree-row.selected {
-  background: var(--soft);
-  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--surface-hover);
+  color: var(--fg);
 }
 
 .tree-row.current {
-  background: color-mix(in srgb, var(--accent) 11%, transparent);
-  box-shadow: inset 2px 0 0 var(--accent);
+  background: var(--soft);
+  color: var(--fg);
 }
 
 .tree-row.selected.current {
-  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  background: var(--soft-strong);
 }
 
 .tree-row.readonly,
@@ -636,7 +643,7 @@ function onListKeydown(event: KeyboardEvent) {
   bottom: 0;
   left: 5px;
   width: 1px;
-  background: var(--line);
+  background: var(--line-strong);
 }
 
 .tree-elbow::before {
@@ -646,7 +653,7 @@ function onListKeydown(event: KeyboardEvent) {
   left: 5px;
   right: 0;
   height: 1px;
-  background: var(--line);
+  background: var(--line-strong);
 }
 
 .tree-elbow::after {
@@ -656,7 +663,7 @@ function onListKeydown(event: KeyboardEvent) {
   left: 5px;
   width: 1px;
   height: 50%;
-  background: var(--line);
+  background: var(--line-strong);
 }
 
 .tree-elbow:not(.last)::after {
@@ -680,13 +687,10 @@ function onListKeydown(event: KeyboardEvent) {
   background: transparent;
   color: var(--muted);
   cursor: pointer;
-  transition:
-    background 0.12s ease,
-    color 0.12s ease;
 }
 
 .tree-toggle:hover {
-  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  background: var(--surface-hover);
   color: var(--fg);
 }
 
@@ -700,13 +704,23 @@ function onListKeydown(event: KeyboardEvent) {
   width: 4px;
   height: 4px;
   border-radius: 50%;
-  background: var(--line);
+  background: var(--line-strong);
 }
 
 .tree-kind {
   flex: none;
   color: var(--muted);
   transition: color 0.12s ease;
+}
+
+.tree-row[data-kind="tool"] .tree-label {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.tree-row[data-kind="thinking"] .tree-label {
+  color: var(--muted);
+  font-style: italic;
 }
 
 .tree-row:hover .tree-kind {
@@ -725,7 +739,7 @@ function onListKeydown(event: KeyboardEvent) {
 .tree-row.current .tree-dot span {
   width: 5px;
   height: 5px;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+  box-shadow: 0 0 0 2px var(--soft-strong);
 }
 
 .tree-label {
@@ -738,25 +752,27 @@ function onListKeydown(event: KeyboardEvent) {
 }
 
 .tree-row.active .tree-label {
-  font-weight: 550;
+  color: var(--fg);
+  font-weight: 540;
 }
 
 .tree-row.current .tree-label {
-  font-weight: 650;
+  color: var(--fg);
+  font-weight: 640;
 }
 
 .tree-current {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  height: 15px;
-  padding: 0 5px;
+  height: 16px;
+  padding: 0 6px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  background: var(--soft-strong);
   color: var(--accent);
   font-size: 9px;
   font-weight: 700;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.03em;
   line-height: 1;
   text-transform: uppercase;
   white-space: nowrap;

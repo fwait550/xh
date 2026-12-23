@@ -550,25 +550,32 @@ onBeforeUnmount(() => {
   min-width: 0;
   max-width: 100%;
   min-height: 30px;
-  padding: 4px 7px;
+  padding: 4px 8px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--bg);
+  background: var(--surface);
   color: var(--fg);
   font: inherit;
   font-size: 12px;
+  font-weight: 500;
   line-height: 1.4;
   text-align: left;
   white-space: nowrap;
   transition:
-    background-color 0.12s,
-    border-color 0.12s;
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease,
+    box-shadow 0.14s ease;
 }
 .xselect-trigger:hover:not(:disabled),
 .xselect.is-open .xselect-trigger {
-  background: var(--panel);
-  border-color: var(--line);
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
   color: var(--fg);
+}
+.xselect.is-open .xselect-trigger {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--soft);
 }
 .xselect-trigger:focus-visible {
   outline: 2px solid var(--accent);
@@ -588,12 +595,12 @@ onBeforeUnmount(() => {
 .xselect-trigger .xselect-chevron,
 .xselect-option .xselect-check {
   flex: none;
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
 }
 .xselect-chevron {
-  opacity: 0.75;
-  transition: transform 0.12s;
+  opacity: 0.65;
+  transition: transform 0.14s ease;
 }
 .xselect.is-open .xselect-chevron {
   transform: rotate(180deg);
@@ -608,16 +615,16 @@ onBeforeUnmount(() => {
   height: auto;
   max-width: calc(100vw - 16px);
   margin: 0;
-  padding: 4px;
+  padding: 5px;
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--bg);
+  border-radius: 11px;
+  background: var(--surface);
   color: var(--fg);
-  box-shadow: 0 8px 28px #0c19261f;
-  font-size: 13px;
+  box-shadow: var(--shadow-lg);
+  font-size: 12.5px;
   line-height: 1.45;
   text-align: left;
   -webkit-user-select: none;

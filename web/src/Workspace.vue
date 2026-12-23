@@ -17,18 +17,24 @@ import {
   Terminal,
   ChevronDown,
   Check,
+  HardDrive,
+  Download,
 } from "lucide-vue-next";
 import { toast } from "vue-sonner";
 import { useSync, rpc, type Summary, type Snapshot } from "./sync";
 import { clearSnapshots, loadSnapshots, saveSnapshot } from "./offline";
 import { push } from "./push";
-import { HardDrive, Download } from "lucide-vue-next";
 import { t, label } from "./i18n";
 import Language from "./Language.vue";
+import ThemeToggle from "./ThemeToggle.vue";
 import DirectoryField from "./DirectoryField.vue";
 import XInput from "./components/XInput.vue";
 import XSelect from "./components/XSelect.vue";
 import AgentConversation from "./AgentConversation.vue";
+import Timeline from "./Timeline.vue";
+import Inspector from "./Inspector.vue";
+import Composer from "./Composer.vue";
+
 const sync = useSync();
 async function exportSession() {
   try {
@@ -72,9 +78,6 @@ watch(
     cacheTimer = window.setTimeout(cacheCurrent, 500);
   },
 );
-import Timeline from "./Timeline.vue";
-import Inspector from "./Inspector.vue";
-import Composer from "./Composer.vue";
 const router = useRouter(),
   route = useRoute();
 const mobile = matchMedia("(max-width: 900px)"),
@@ -336,30 +339,36 @@ onUnmounted(() => {
       <Pane
         v-if="left"
         class="rail"
-        :size="small ? 0 : 20"
-        :min-size="small ? 0 : 17"
+        :size="small ? 0 : 19"
+        :min-size="small ? 0 : 16"
         :max-size="small ? 0 : 28"
       >
         <div class="brand">
-          <img src="/icon.svg" alt="xh" width="29" /><span>{{
+          <img src="/icon.svg" alt="xh" width="24" height="24" /><span>{{
             t("Workspace")
-          }}</span
-          ><Language /><button
-            v-if="small"
-            @click="left = false"
-            :aria-label="t('Close sessions')"
-          >
-            <X />
-          </button>
+          }}</span>
+          <div class="brand-actions">
+            <ThemeToggle />
+            <Language />
+            <button
+              v-if="small"
+              @click="left = false"
+              :aria-label="t('Close sessions')"
+            >
+              <X />
+            </button>
+          </div>
         </div>
-        <button v-if="!user.view" class="primary new" @click="showNew">
-          <Plus />{{ t("New session") }}
-        </button>
-        <label class="search"
-          ><Search /><XInput
-            :placeholder="t('Search sessions')"
-            v-model="search"
-        /></label>
+        <div class="rail-controls">
+          <button v-if="!user.view" class="primary new" @click="showNew">
+            <Plus />{{ t("New session") }}
+          </button>
+          <label class="search"
+            ><Search /><XInput
+              :placeholder="t('Search sessions')"
+              v-model="search"
+          /></label>
+        </div>
         <nav>
           <div v-if="user.hosts" class="project">
             <button @click="toggleMachines">
@@ -424,6 +433,9 @@ onUnmounted(() => {
           </p>
         </nav>
         <footer>
+          <div class="device-pill">
+            <i :class="{ live: sync.online }" /><span>{{ user.name }}</span>
+          </div>
           <button
             :aria-label="t('Offline history')"
             :title="
@@ -435,15 +447,15 @@ onUnmounted(() => {
           >
             <HardDrive :style="{ color: caching ? 'var(--accent)' : '' }" />
           </button>
-          <div>
-            <i :class="{ live: sync.online }" /><span>{{ user.name }}</span>
-          </div>
           <button
             :title="t('Notifications')"
             :aria-label="t('Notifications')"
             @click="alerts"
           >
-            <BellRing v-if="alerting" /><Bell v-else /></button
+            <BellRing
+              v-if="alerting"
+              :style="{ color: 'var(--accent)' }"
+            /><Bell v-else /></button
           ><button
             :title="t('Disconnect this device')"
             :aria-label="t('Disconnect this device')"
@@ -453,16 +465,17 @@ onUnmounted(() => {
           </button>
         </footer>
       </Pane>
-      <Pane class="center" :min-size="small ? 100 : 38"
+      <Pane class="center" :min-size="small ? 100 : 40"
         ><header>
           <button
+            class="icon-toggle"
             :aria-label="t('Sessions')"
             :title="t('Sessions')"
             @click="left = !left"
           >
             <PanelLeft />
           </button>
-          <div>
+          <div class="title-group">
             <b>{{ heading }}</b
             ><small>{{
               sync.online
@@ -470,7 +483,11 @@ onUnmounted(() => {
                 : t("Reconnecting…")
             }}</small>
           </div>
+          <span class="people" v-if="session"
+            ><UsersRound />{{ sync.connected }}</span
+          >
           <button
+            class="icon-toggle"
             v-if="session && !user.view"
             :aria-label="t('Export session')"
             :title="t('Download text history')"
@@ -478,9 +495,8 @@ onUnmounted(() => {
           >
             <Download />
           </button>
-          <span class="people" v-if="session"
-            ><UsersRound />{{ sync.connected }}</span
-          ><button
+          <button
+            class="icon-toggle"
             :aria-label="t('Session details')"
             :title="t('Session details')"
             v-if="session"
@@ -519,7 +535,7 @@ onUnmounted(() => {
           </div></template
         >
         <div class="empty" v-else>
-          <MessagesSquare :size="34" />
+          <span class="empty-icon"><MessagesSquare :size="22" /></span>
           <h2>
             {{
               session
@@ -552,13 +568,13 @@ onUnmounted(() => {
       <Pane
         class="details"
         v-if="right && session && sync.snapshot"
-        :size="small ? 0 : 25"
+        :size="small ? 0 : 24"
         :max-size="small ? 0 : 40"
-        :min-size="small ? 0 : 24"
-        ><button class="close" v-if="small" @click="right = false">
-          <X /> {{ t("Close") }}</button
+        :min-size="small ? 0 : 22"
         ><Inspector
           :selected-agent="selectedAgent"
+          :closable="small"
+          @close="right = false"
           @agent="showAgent"
           :sync="sync"
           :view="user.view"
@@ -573,8 +589,9 @@ onUnmounted(() => {
       @keydown.esc.stop
     >
       <form @submit.prevent="newSession">
-        <div>
-          <Terminal /><b id="create-title">{{ t("New session") }}</b>
+        <div class="dialog-head">
+          <span class="dialog-badge"><Terminal :size="15" /></span>
+          <b id="create-title">{{ t("New session") }}</b>
           <button
             type="button"
             @click="create?.close()"

@@ -34,11 +34,13 @@ const props = defineProps<{
   sync: any;
   view: boolean;
   selectedAgent: string;
+  closable?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: "draft", value: string): void;
   (e: "agent", name: string): void;
+  (e: "close"): void;
 }>();
 
 type TabId = "agents" | "tree" | "stats" | "changes";
@@ -807,23 +809,35 @@ onBeforeUnmount(() => {
 
 <template>
   <aside class="inspector" :aria-label="t('Session inspector')">
-    <nav class="tab-bar" role="tablist" :aria-label="t('Inspector sections')">
+    <div class="tab-header">
+      <nav class="tab-bar" role="tablist" :aria-label="t('Inspector sections')">
+        <button
+          v-for="tab in tabs"
+          :key="tab.id"
+          type="button"
+          class="tab"
+          :class="{ active: activeTab === tab.id }"
+          role="tab"
+          :aria-selected="activeTab === tab.id"
+          :aria-controls="`inspector-${tab.id}`"
+          :data-tab="tab.id"
+          @click="activeTab = tab.id"
+        >
+          <component :is="tab.icon" :size="13" :stroke-width="1.8" />
+          <span>{{ translate(tab.label) }}</span>
+        </button>
+      </nav>
       <button
-        v-for="tab in tabs"
-        :key="tab.id"
+        v-if="closable"
         type="button"
-        class="tab"
-        :class="{ active: activeTab === tab.id }"
-        role="tab"
-        :aria-selected="activeTab === tab.id"
-        :aria-controls="`inspector-${tab.id}`"
-        :data-tab="tab.id"
-        @click="activeTab = tab.id"
+        class="drawer-close"
+        :aria-label="t('Close')"
+        :title="t('Close')"
+        @click="emit('close')"
       >
-        <component :is="tab.icon" :size="13" :stroke-width="1.8" />
-        <span>{{ translate(tab.label) }}</span>
+        <X :size="16" />
       </button>
-    </nav>
+    </div>
 
     <div v-if="view" class="readonly-strip">
       <Eye :size="11" />
@@ -1500,9 +1514,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--bg);
+  background: var(--bg-subtle);
   color: var(--fg);
-  border-left: 1px solid var(--line);
   font-size: 12px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
@@ -1528,14 +1541,29 @@ button:disabled {
   cursor: default;
 }
 
-.tab-bar {
+.tab-header {
   flex: 0 0 auto;
+  height: var(--header-h);
+  display: flex;
+  align-items: stretch;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-subtle);
+  min-width: 0;
+}
+
+.tab-bar {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: stretch;
   gap: 2px;
-  padding: 0 6px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tab-bar::-webkit-scrollbar {
+  display: none;
 }
 
 .tab {
@@ -1543,43 +1571,61 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 10px 7px 9px;
+  padding: 0 7px;
+  border-radius: 0;
   color: var(--muted);
-  font-size: 11.5px;
-  font-weight: 550;
-  letter-spacing: 0.01em;
+  font-size: 12px;
+  font-weight: 560;
+  letter-spacing: -0.005em;
   white-space: nowrap;
   transition: color 0.15s ease;
 }
 
-@container (max-width: 306px) {
+.drawer-close {
+  margin-left: 4px;
+  align-self: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  flex: none;
+}
+
+.drawer-close:hover {
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+@container (max-width: 350px) {
   .tab svg {
     display: none;
   }
-  .tab-bar {
-    justify-content: space-evenly;
-    overflow-x: auto;
-  }
   .tab {
-    padding-inline: 4px;
+    padding-inline: 6px;
   }
 }
+
 .tab:hover {
+  background: transparent;
   color: var(--fg);
 }
 
 .tab.active {
   color: var(--fg);
+  font-weight: 620;
 }
 
 .tab.active::after {
   content: "";
   position: absolute;
-  left: 7px;
-  right: 7px;
+  left: 6px;
+  right: 6px;
   bottom: -1px;
   height: 2px;
-  border-radius: 1px 1px 0 0;
+  border-radius: 2px 2px 0 0;
   background: var(--accent);
 }
 
@@ -1588,13 +1634,13 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 4px 8px;
+  gap: 5px;
+  padding: 5px 8px;
   border-bottom: 1px solid var(--line);
   background: var(--soft);
-  color: var(--muted);
-  font-size: 10px;
-  font-weight: 600;
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 620;
   letter-spacing: 0.03em;
   text-transform: uppercase;
 }
@@ -1604,9 +1650,9 @@ button:disabled {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 10px 10px 20px;
+  padding: 12px 12px 22px;
   scrollbar-width: thin;
-  scrollbar-color: var(--line) transparent;
+  scrollbar-color: var(--line-strong) transparent;
 }
 
 .panel-body::-webkit-scrollbar,
@@ -1851,28 +1897,36 @@ button:disabled {
 .agent-card {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 7px 8px;
+  gap: 6px;
+  padding: 10px 11px;
   border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--panel);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
   transition:
     border-color 0.14s ease,
-    background 0.14s ease;
+    background-color 0.14s ease,
+    box-shadow 0.14s ease;
 }
 
 .agent-card.selectable {
   cursor: pointer;
 }
 
+.agent-card.selectable:hover:not(.selected) {
+  border-color: var(--line-strong);
+}
+
 .agent-card.running {
-  border-color: color-mix(in srgb, var(--accent) 26%, var(--line));
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
 }
 
 .agent-card.selected {
   border-color: color-mix(in srgb, var(--accent) 46%, var(--line));
-  background: color-mix(in srgb, var(--accent) 5%, var(--panel));
-  box-shadow: inset 2px 0 0 var(--accent);
+  background: color-mix(in srgb, var(--accent) 4%, var(--surface));
+  box-shadow:
+    inset 3px 0 0 var(--accent),
+    var(--shadow-xs);
 }
 
 .agent-select {
@@ -1889,7 +1943,11 @@ button:disabled {
   font: inherit;
   text-align: left;
   cursor: pointer;
-  border-radius: 3px;
+  border-radius: 4px;
+}
+
+.agent-select:hover {
+  background: transparent;
 }
 
 .agent-select:focus-visible {
@@ -1900,14 +1958,14 @@ button:disabled {
 .agent-id {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
 }
 
 .agent-name {
   color: var(--fg);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 620;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1919,29 +1977,39 @@ button:disabled {
 
 .agent-profile {
   flex: 0 0 auto;
-  padding: 0 4px;
-  border-radius: 3px;
-  background: var(--soft);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--panel);
+  border: 1px solid var(--line);
   color: var(--muted);
-  font-size: 9.5px;
-  line-height: 1.5;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.4;
 }
 
 .agent-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 1px 7px;
+  align-items: center;
+  gap: 2px 6px;
   min-width: 0;
   color: var(--muted);
-  font-size: 10px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
   line-height: 1.4;
+}
+
+.agent-meta > span:not(:last-child)::after {
+  content: "·";
+  margin-left: 6px;
+  opacity: 0.55;
 }
 
 .agent-task {
   margin: 0;
-  color: var(--fg);
-  font-size: 11px;
-  line-height: 1.4;
+  color: var(--fg-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
   overflow-wrap: anywhere;
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -2110,24 +2178,25 @@ button:disabled {
 .metric-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 7px;
+  gap: 8px;
 }
 
 .metric {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
-  padding: 8px 9px;
+  padding: 10px 11px;
   border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--panel);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
 }
 
 .metric-value {
   color: var(--fg);
-  font-size: 15px;
-  font-weight: 650;
+  font-size: 16px;
+  font-weight: 680;
   letter-spacing: -0.02em;
   line-height: 1.25;
   font-variant-numeric: tabular-nums;
@@ -2138,20 +2207,21 @@ button:disabled {
 
 .metric-label {
   color: var(--muted);
-  font-size: 9.5px;
+  font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
 }
 
 .card {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px 10px;
+  gap: 7px;
+  padding: 11px 12px;
   border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--panel);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
 }
 
 .card-head {
@@ -2273,8 +2343,9 @@ button:disabled {
 
 .change-card {
   border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--panel);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
   overflow: hidden;
 }
 
@@ -2456,14 +2527,14 @@ button:disabled {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  background: var(--panel);
+  background: var(--surface);
   color: var(--fg);
   border: 1px solid var(--line);
-  border-radius: 10px;
-  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.28);
+  border-radius: 14px;
+  box-shadow: var(--shadow-lg);
   overflow: hidden;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
 }

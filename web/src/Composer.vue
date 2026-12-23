@@ -294,6 +294,7 @@ function select(kind: "mode" | "model" | "effort", value: string) {
           <Paperclip />
         </button>
         <button
+          :class="{ 'is-active': cloud }"
           :title="t('Sync text drafts')"
           :aria-label="t('Sync text drafts')"
           @click="toggle"
@@ -326,29 +327,31 @@ function select(kind: "mode" | "model" | "effort", value: string) {
         <div class="actions">
           <button
             v-if="running"
+            class="stop-btn"
             :title="t('Cancel task')"
             :aria-label="t('Cancel task')"
             @click="
               rpc({ op: 'cancel', session, id: running.id }).catch(showError)
             "
           >
-            <Square /></button
+            <Square :size="14" /></button
           ><button
             v-if="running"
+            class="queue-btn"
             :title="t('Queue (Alt+Enter)')"
             :aria-label="t('Queue')"
             :disabled="!enabled"
             @click="send(true)"
           >
-            <ListPlus /></button
+            <ListPlus :size="15" /></button
           ><button
-            class="primary"
+            class="primary send-btn"
             :disabled="!enabled"
             :aria-label="t('Send')"
             :title="t('Send (Enter)')"
             @click="send()"
           >
-            <ArrowUp />
+            <ArrowUp :size="16" :stroke-width="2.2" />
           </button>
         </div>
       </div>
@@ -373,20 +376,29 @@ function select(kind: "mode" | "model" | "effort", value: string) {
 .composer {
   width: 100%;
   max-width: 840px;
-  margin: auto;
-  padding: 10px 22px max(20px, env(safe-area-inset-bottom));
+  margin: 0 auto;
+  padding: 6px 24px max(18px, env(safe-area-inset-bottom));
   flex: none;
 }
+
 .box {
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 16px;
-  box-shadow: 0 3px 16px #22312e09;
-  padding: 10px;
-  background: var(--bg);
+  box-shadow: var(--shadow-md);
+  padding: 10px 12px 9px;
+  background: var(--surface);
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
 }
+
 .box:focus-within {
   border-color: var(--accent);
+  box-shadow:
+    0 0 0 3px var(--soft),
+    var(--shadow-md);
 }
+
 textarea {
   width: 100%;
   border: none;
@@ -394,67 +406,173 @@ textarea {
   background: none;
   resize: none;
   field-sizing: content;
-  min-height: 46px;
+  min-height: 44px;
   max-height: 25dvh;
-  padding: 5px 7px;
-  font-size: 15px;
+  padding: 4px 4px 8px;
+  font-size: 14.5px;
   line-height: 1.55;
+  color: var(--fg);
 }
+
 .bar,
 .thumbs,
 .drafts,
 .actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
 }
-.bar {
+
+.thumbs {
   flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 4px 8px;
 }
-.bar button {
-  padding: 8px;
+
+.thumbs button {
+  position: relative;
+  padding: 0;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  overflow: hidden;
 }
+
+.thumbs img {
+  display: block;
+  object-fit: cover;
+  border-radius: 8px;
+}
+
+.thumbs button :deep(svg) {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 16px;
+  height: 16px;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #fff;
+}
+
+.bar {
+  flex-wrap: nowrap;
+  padding-top: 2px;
+  min-width: 0;
+}
+
+.bar > button {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  flex: none;
+}
+
+.bar > button.is-active {
+  color: var(--accent);
+  background: var(--soft);
+}
+
 .actions {
   margin-left: auto;
+  gap: 6px;
+  flex: none;
 }
+
+.actions button {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 9px;
+}
+
+.actions .stop-btn {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.actions .stop-btn:enabled:hover {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+  color: var(--danger);
+}
+
+.actions .queue-btn {
+  border: 1px solid var(--line);
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+}
+
 .bar :deep(.xselect) {
-  max-width: 31%;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 220px;
 }
+
 .bar :deep(.xselect-trigger) {
-  background: var(--panel);
-  color: var(--muted);
-  font-size: 12px;
+  min-height: 28px;
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+  font-size: 11.5px;
+  font-weight: 550;
   cursor: pointer;
-  border: 0;
+  border: 1px solid var(--line);
   max-width: 100%;
-  padding: 6px;
+  padding: 3px 8px;
   border-radius: 7px;
-  gap: 3px;
+  gap: 4px;
 }
+
 .bar :deep(.xselect-trigger:hover:not(:disabled)) {
-  background: var(--panel);
-  color: var(--muted);
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--fg);
 }
-.thumbs img {
-  object-fit: cover;
-  border-radius: 7px;
-}
+
 .drafts {
+  margin-top: 6px;
+  padding: 4px 6px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
   font-size: 12px;
   overflow: auto;
 }
+
+.drafts button:last-child {
+  margin-left: auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}
+
 @media (max-width: 900px) {
   .composer {
-    padding: 8px 10px max(12px, env(safe-area-inset-bottom));
+    padding: 6px 12px max(12px, env(safe-area-inset-bottom));
   }
+
   textarea {
     font-size: 16px;
   }
-  .bar button {
-    padding: 6px;
+
+  .bar {
+    gap: 4px;
   }
+
+  .bar > button {
+    width: 28px;
+    height: 28px;
+  }
+
   .bar :deep(.xselect) {
-    max-width: 26%;
+    max-width: none;
+  }
+
+  .bar :deep(.xselect-trigger) {
+    min-height: 28px;
+    padding: 2px 6px;
+    font-size: 11.5px;
+    gap: 3px;
   }
 }
 </style>

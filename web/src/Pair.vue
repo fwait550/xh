@@ -2,6 +2,7 @@
 import { ref, watchEffect } from "vue";
 import { label, t } from "./i18n";
 import Language from "./Language.vue";
+import ThemeToggle from "./ThemeToggle.vue";
 import XInput from "./components/XInput.vue";
 watchEffect(() => {
   document.title = `${t("Connect this device")} · xh`;
@@ -14,6 +15,7 @@ import {
   Terminal,
   MonitorSmartphone,
   KeyRound,
+  ShieldCheck,
 } from "lucide-vue-next";
 import { toast } from "vue-sonner";
 const router = useRouter(),
@@ -59,8 +61,12 @@ async function pair() {
   <main class="pair">
     <section>
       <header>
-        <img src="/icon.svg" width="38" alt="xh" /> {{ t("Workspace")
-        }}<Language />
+        <img src="/icon.svg" width="30" height="30" alt="xh" />
+        <span class="brand-name">{{ t("Workspace") }}</span>
+        <div class="header-actions">
+          <ThemeToggle />
+          <Language />
+        </div>
       </header>
       <h1>{{ t("Connect this device") }}</h1>
       <p>
@@ -71,16 +77,16 @@ async function pair() {
         }}
       </p>
       <div class="command">
-        <Terminal :size="18" /><code>xh web pair</code
+        <Terminal :size="15" /><code>xh web pair</code
         ><button type="button" :aria-label="t('Copy command')" @click="copy">
-          <Check v-if="copied" /><Copy v-else />
+          <Check v-if="copied" :size="15" /><Copy v-else :size="15" />
         </button>
       </div>
       <form @submit.prevent="pair">
         <label
           >{{ t("Device name") }}
-          <div>
-            <MonitorSmartphone /><XInput
+          <div class="field">
+            <MonitorSmartphone :size="16" /><XInput
               required
               maxlength="64"
               :placeholder="t('My laptop')"
@@ -91,8 +97,8 @@ async function pair() {
         ></label>
         <label
           >{{ t("Pairing code") }}
-          <div>
-            <KeyRound /><XInput
+          <div class="field">
+            <KeyRound :size="16" /><XInput
               type="password"
               required
               autocomplete="off"
@@ -100,20 +106,22 @@ async function pair() {
               v-model="code"
             /></div
         ></label>
-        <span role="alert" v-if="error">{{ label(error) }}</span
+        <span class="alert" role="alert" v-if="error">{{ label(error) }}</span
         ><button
           class="primary"
           :disabled="busy || !name.trim() || !code.trim()"
         >
-          {{ busy ? t("Connecting…") : t("Connect device") }} <ArrowRight />
+          {{ busy ? t("Connecting…") : t("Connect device") }}
+          <ArrowRight :size="16" />
         </button>
       </form>
       <footer>
-        {{
+        <ShieldCheck :size="14" />
+        <span>{{
           t(
             "Only pair devices you trust. Control access lets this device run tasks on your machine.",
           )
-        }}
+        }}</span>
       </footer>
     </section>
   </main>
@@ -121,97 +129,177 @@ async function pair() {
 <style scoped>
 .pair {
   background:
-    radial-gradient(ellipse at 50% 0%, var(--soft), transparent 70%),
+    radial-gradient(
+      ellipse 80% 50% at 50% -10%,
+      var(--soft-strong),
+      transparent
+    ),
     var(--panel);
   display: grid;
   place-items: center;
   min-height: 100%;
-  padding: 24px 18px;
+  padding: 24px 16px;
   overflow: auto;
   height: 100%;
 }
+
 section {
-  width: min(408px, 100%);
-  background: var(--bg);
-  padding: 34px;
-  border-radius: 20px;
+  width: min(416px, 100%);
+  background: var(--surface);
+  padding: 28px;
+  border-radius: 18px;
   border: 1px solid var(--line);
-  box-shadow: 0 18px 60px #12352d0c;
+  box-shadow: var(--shadow-lg);
 }
+
 header,
 .command,
-label div {
+.field {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
 }
-header {
-  font-size: 18px;
+
+header img {
+  border-radius: 8px;
+  box-shadow: var(--shadow-xs);
+}
+
+.brand-name {
+  font-size: 15px;
   font-weight: 650;
-  letter-spacing: -0.5px;
+  letter-spacing: -0.02em;
+  color: var(--fg);
 }
+
+.header-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
 h1 {
-  font-size: 26px;
-  letter-spacing: -1px;
-  margin: 28px 0 8px;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  margin: 22px 0 6px;
+  color: var(--fg);
 }
-p,
-footer {
+
+p {
   color: var(--muted);
-  font-size: 14px;
+  font-size: 13.5px;
   line-height: 1.55;
   margin: 0;
 }
+
 .command {
-  margin: 18px 0 24px;
-  background: var(--panel);
-  padding: 8px 10px 8px 14px;
+  margin: 16px 0 20px;
+  background: var(--bg-subtle);
+  padding: 6px 6px 6px 12px;
   border: 1px solid var(--line);
   border-radius: 10px;
-}
-.command code {
-  flex: 1;
-}
-form {
-  display: grid;
-  gap: 17px;
-}
-label {
-  font-weight: 550;
-  font-size: 13px;
-}
-label div {
-  margin-top: 7px;
-  border: 1px solid var(--line);
-  padding: 0 12px;
-  border-radius: 9px;
   color: var(--muted);
 }
-label div:focus-within {
-  border-color: var(--accent);
-}
-input {
-  padding: 12px 0;
+
+.command code {
   flex: 1;
-  min-width: 0;
-  font-weight: 400;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 550;
   color: var(--fg);
 }
-footer {
-  font-size: 12px;
-  margin-top: 18px;
+
+.command button {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 7px;
 }
-form button {
-  height: 44px;
+
+form {
+  display: grid;
+  gap: 14px;
 }
-span {
+
+label {
+  display: grid;
+  gap: 6px;
+  font-weight: 560;
+  font-size: 12.5px;
+  color: var(--fg-secondary);
+}
+
+.field {
+  height: 40px;
+  border: 1px solid var(--line);
+  padding: 0 11px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  color: var(--muted);
+  transition:
+    border-color 0.14s ease,
+    box-shadow 0.14s ease,
+    background-color 0.14s ease;
+}
+
+.field:focus-within {
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--soft);
+  color: var(--accent);
+}
+
+.field :deep(input) {
+  height: 100%;
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 450;
+  color: var(--fg);
+}
+
+form button.primary {
+  height: 42px;
+  margin-top: 2px;
+  border-radius: 10px;
+  font-size: 13.5px;
+}
+
+.alert {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--danger-soft);
   color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.45;
 }
+
+footer {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+footer svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--accent);
+}
+
 @media (max-width: 480px) {
   section {
-    padding: 23px;
+    padding: 22px 18px;
   }
-  input {
+
+  .field :deep(input) {
     font-size: 16px;
   }
 }

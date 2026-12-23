@@ -13,16 +13,22 @@ function toggle() {
     @click="toggle"
     :title="locale === 'en' ? '切换到简体中文' : 'Switch to English'"
   >
-    <Languages />{{ locale === "en" ? "中文" : "EN" }}
+    <Languages :size="14" /><span>{{ locale === "en" ? "中文" : "EN" }}</span>
   </button>
 </template>
 <style scoped>
 .language {
-  margin-left: auto;
+  height: 30px;
   gap: 4px;
   white-space: nowrap;
   font-size: 12px;
-  font-weight: 500;
-  padding: 7px 4px;
+  font-weight: 550;
+  padding: 0 8px;
+  border-radius: 7px;
+  color: var(--muted);
+}
+.language:hover {
+  background: var(--surface-hover);
+  color: var(--fg);
 }
 </style>

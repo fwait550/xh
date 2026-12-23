@@ -126,6 +126,8 @@ const messages = {
   "directory must be absolute": "请输入绝对路径",
   "invalid directory": "工作目录无效",
   "directory is not a directory": "所选路径不是目录",
+  "Light theme": "切换为浅色主题",
+  "Dark theme": "切换为深色主题",
 } as const;
 
 type Locale = "zh-CN" | "en";

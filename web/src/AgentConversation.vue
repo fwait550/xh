@@ -61,10 +61,14 @@ async function send() {
   <section v-if="agent" class="agent-conversation">
     <div class="agent-heading">
       <button class="back-main" type="button" @click="$emit('back')">
-        <ArrowLeft />{{ t("Main agent") }}
+        <ArrowLeft :size="14" />{{ t("Main agent") }}
       </button>
-      <Bot /><strong>{{ agent.name }}</strong>
-      <span>{{ preview.online ? agent.model : t("Reconnecting…") }}</span>
+      <span class="agent-badge">
+        <Bot :size="14" /><strong>{{ agent.name }}</strong>
+      </span>
+      <span class="agent-model">{{
+        preview.online ? agent.model : t("Reconnecting…")
+      }}</span>
     </div>
     <Timeline
       v-if="preview.snapshot"
@@ -76,36 +80,38 @@ async function send() {
       {{ label(preview.error || "") || t("Connecting…") }}
     </div>
     <div class="view" v-if="view">{{ t("Read-only device") }}</div>
-    <form class="agent-compose" v-else @submit.prevent="send">
-      <textarea
-        class="x-textarea"
-        v-model="draft.text"
-        :disabled="draft.sending"
-        rows="2"
-        :placeholder="t('Message {name}…', { name: agent.name })"
-        :aria-label="t('Message {name}…', { name: agent.name })"
-        @keydown.enter.exact="
-          (e) => {
-            if (!e.isComposing) {
-              e.preventDefault();
-              send();
+    <div class="agent-compose-wrap" v-else>
+      <form class="agent-compose" @submit.prevent="send">
+        <textarea
+          class="x-textarea"
+          v-model="draft.text"
+          :disabled="draft.sending"
+          rows="2"
+          :placeholder="t('Message {name}…', { name: agent.name })"
+          :aria-label="t('Message {name}…', { name: agent.name })"
+          @keydown.enter.exact="
+            (e) => {
+              if (!e.isComposing) {
+                e.preventDefault();
+                send();
+              }
             }
-          }
-        "
-      />
-      <button
-        class="primary"
-        :disabled="
-          !preview.snapshot ||
-          !preview.online ||
-          draft.sending ||
-          !draft.text.trim()
-        "
-        :aria-label="t('Send to {name}', { name: agent.name })"
-      >
-        <ArrowUp />
-      </button>
-    </form>
+          "
+        />
+        <button
+          class="primary send-btn"
+          :disabled="
+            !preview.snapshot ||
+            !preview.online ||
+            draft.sending ||
+            !draft.text.trim()
+          "
+          :aria-label="t('Send to {name}', { name: agent.name })"
+        >
+          <ArrowUp :size="16" :stroke-width="2.2" />
+        </button>
+      </form>
+    </div>
   </section>
 </template>
 <style scoped>
@@ -115,56 +121,128 @@ async function send() {
   min-height: 0;
   flex: 1;
 }
+
 .agent-heading {
   display: flex;
   gap: 8px;
   align-items: center;
+  height: 42px;
+  flex: none;
   border-bottom: 1px solid var(--line);
-  padding: 6px 15px;
-  background: var(--panel);
-  color: var(--accent);
-  font-size: 13px;
+  padding: 0 14px;
+  background: var(--bg-subtle);
+  font-size: 12.5px;
 }
-.agent-heading > svg {
-  width: 16px;
+
+.back-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  font-weight: 550;
   flex: none;
 }
-.agent-heading strong,
-.agent-heading span {
+
+.back-main:hover {
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+.agent-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--accent);
+}
+
+.agent-badge strong {
+  color: var(--fg);
+  font-weight: 620;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.agent-heading span {
-  color: var(--muted);
-  font-size: 12px;
+
+.agent-model {
   margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
-.back-main {
-  display: flex;
-  align-items: center;
-  gap: 5px;
+
+.agent-compose-wrap {
+  width: 100%;
+  max-width: 840px;
+  margin: 0 auto;
+  padding: 6px 24px max(18px, env(safe-area-inset-bottom));
   flex: none;
-  margin-right: 4px;
 }
+
 .agent-compose {
   display: flex;
   align-items: flex-end;
   gap: 10px;
-  margin: 10px 14px max(14px, env(safe-area-inset-bottom));
-  padding: 12px;
-  border-radius: 14px;
-  border: 1px solid var(--line);
-  background: var(--panel);
+  padding: 10px 12px;
+  border-radius: 16px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
 }
+
 .agent-compose:focus-within {
   border-color: var(--accent);
+  box-shadow:
+    0 0 0 3px var(--soft),
+    var(--shadow-md);
 }
+
 .agent-compose textarea {
   flex: 1;
+  border: 0;
+  background: none;
   resize: none;
-  max-height: 25vh;
+  field-sizing: content;
+  max-height: 25dvh;
   outline: none;
-  min-height: 2lh;
+  min-height: 40px;
+  padding: 4px;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--fg);
+}
+
+.send-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 9px;
+  flex: none;
+}
+
+@media (max-width: 900px) {
+  .agent-compose-wrap {
+    padding: 6px 12px max(12px, env(safe-area-inset-bottom));
+  }
+
+  .agent-compose textarea {
+    font-size: 16px;
+  }
 }
 </style>
