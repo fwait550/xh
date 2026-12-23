@@ -19,5 +19,4 @@
 - Rust 代码位于 `crates/xh`。修改后在工作树根目录运行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `cargo test --workspace --all-targets --locked`。
 - 涉及 CLI、终端交互、模型或工具调用时，运行 `cargo build --release --locked`，再按 [验证清单](README.md#验证) 运行对应的 `python3 -B tests/<用例>.py target/release/xh`。发布前对照 `.github/workflows/release.yml` 完成全量检查。
 - 本机开发时，主代理每次完成可供用户测试的构建后都要把新版本安装到本机 `xh`。本机有 `.xh/build-local.sh` 时，用 `bash .xh/build-local.sh` 完成 Release 构建和安装。通过 `app` 保留可回退的上一版，核对安装产物和 `xh --version`。后台有已连接的客户端或运行中的任务时保留服务，告知用户如何切换。子代理、CI 和发布构建不操作本机安装。
-- 本机有相邻的 `xpm/.worktree/dev` 时，将它作为 xh 安装后的项目验收场景。先在 xpm 的开发工作树构建 `cargo build --release --locked`，再回到 xh 的开发工作树运行 `python3 -B scripts/xpm_smoke.py "$(command -v xh)" ../../../xpm/.worktree/dev`。xpm 自身只提供 CLI，验收应覆盖用命令行安装图形应用。只读检查真实项目，包管理操作使用临时 HOME、XDG、软件源和安装根。不要试装到现有应用目录。
 - 仅改文档或配置时，检查差异、路径、命令和实际加载结果。无法执行的检查要说明原因。
