@@ -1,6 +1,7 @@
 """Expansion belongs to a terminal, never to the saved turn or CLI snapshot."""
 import json
 import tempfile
+from models import request
 from terminal import Terminal
 from tools import Harness, PRIVATE
 
@@ -46,9 +47,21 @@ def check(h):
             c.close()
         b.detach()
         private = (*hidden, 'notes.txt')
-        assert all(s not in json.dumps(h.run('history', sid)) for s in private)
-        for db in h.profile.glob('sessions.sqlite3*'):
-            assert all(s.encode() not in db.read_bytes() for s in private)
+        history = h.run('history', sid)
+        assert all(s not in json.dumps(history) for s in private)
+        turns = [t['id'] for t in history['turns']]
+        assert not list(h.profile.glob('previews.sqlite3*'))
+        h.run('server', 'stop')
+        h.run('sessions')
+        rows = request(h, op='details', session=sid, turns=turns)['rows']
+        texts = [row['text'] for row in rows]
+        assert any('tool-output-marker' in text for text in texts), rows
+        assert any(PRIVATE in text for text in texts), rows
+        # Details belong to the session and disappear with it.
+        seq = request(h, op='tree', session=sid)['seq']
+        assert request(h, op='delete', session=sid, seq=seq)['type'] == 'deleted'
+        assert request(h, op='details', session=sid, turns=turns)['rows'] == []
+        assert request(h, op='tree', session=sid)['type'] == 'error'
         print('PASS: independent Ctrl+T / Ctrl+O, sanitized details, reattach, history privacy')
     finally:
         a.close()

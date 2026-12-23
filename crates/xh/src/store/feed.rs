@@ -8,7 +8,10 @@ use crate::{
     },
 };
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
@@ -29,6 +32,7 @@ pub(crate) struct Feed {
     view: watch::Sender<Option<View>>,
     notify: watch::Sender<bool>,
     restored_task: Arc<Option<String>>,
+    generation: Arc<AtomicU64>,
 }
 
 pub(crate) fn now_ms() -> Option<u64> {
@@ -97,6 +101,7 @@ impl Feed {
             view: watch::channel(None).0,
             notify,
             restored_task: Arc::new(restored_task),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
     pub fn subscribe(&self) -> watch::Receiver<Option<View>> {
@@ -121,10 +126,17 @@ impl Feed {
         }
         Some(progress)
     }
+    #[cfg(test)]
     pub fn start(&self, key: &str, previous: &[(String, String)], task: &str) -> Run {
-        let id = crate::new_id();
+        self.start_view(View::history(key, previous), task)
+    }
+    #[cfg(test)]
+    pub fn start_view(&self, view: View, task: &str) -> Run {
+        self.start_view_with_id(view, crate::new_id(), task)
+    }
+    pub fn start_view_with_id(&self, mut view: View, id: String, task: &str) -> Run {
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let now = now_ms();
-        let mut view = View::history(key, previous);
         view.progress = Some(AgentProgress {
             phase: AgentPhase::CallingModel,
             last_activity_ms: now,
@@ -140,6 +152,7 @@ impl Feed {
         Run {
             feed: self.clone(),
             id,
+            generation,
         }
     }
 }
@@ -147,6 +160,7 @@ impl Feed {
 pub(crate) struct Run {
     feed: Feed,
     id: String,
+    generation: u64,
 }
 impl Run {
     fn update(
@@ -154,6 +168,9 @@ impl Run {
         update: impl FnOnce(&mut Turn, Anchor, &mut Details, &mut Option<AgentProgress>),
     ) -> bool {
         self.feed.view.send_if_modified(|state| {
+            if self.feed.generation.load(Ordering::Acquire) != self.generation {
+                return false;
+            }
             let Some(view) = state else { return false };
             let View {
                 snapshot,
@@ -305,6 +322,9 @@ impl Run {
             return;
         };
         self.feed.view.send_if_modified(|state| {
+            if self.feed.generation.load(Ordering::Acquire) != self.generation {
+                return false;
+            }
             let Some(view) = state.as_mut() else {
                 return false;
             };
@@ -467,11 +487,11 @@ mod tests {
     #[test]
     fn progress_resets_and_stale_runs_never_touch_the_next_task() {
         let (feed, mut notify) = feed();
-        let first = feed.start("key", &[], "old task");
+        let first = feed.start_view_with_id(View::history("key", &[]), "key-0".into(), "old task");
         notify.borrow_and_update();
         first.tool(&step(0, "oldtool", ToolStatus::Running));
         notify.borrow_and_update();
-        let second = feed.start("key", &[], "new task");
+        let second = feed.start_view_with_id(View::history("key", &[]), "key-0".into(), "new task");
         notify.borrow_and_update();
         let p = feed.progress().unwrap();
         assert_eq!(feed.task().as_deref(), Some("new task"));

@@ -89,7 +89,7 @@ def crash(h):
     reply = h.run('ask', '--session', sid, 'repeat admission')
     assert reply['turn']['output'] == 'deduplicated'
     assert 'Recovered subagent report' not in str(h.requests[-2]['messages'])
-    duplicate, conflict = results(h.requests[-1])
+    duplicate, conflict = results(h.requests[-1])[-2:]
     assert 'Already accepted' in duplicate and 'different task' in conflict
     with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
         records = db.execute('SELECT message_id,state,report FROM agent_work ORDER BY message_id').fetchall()

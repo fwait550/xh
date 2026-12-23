@@ -139,6 +139,7 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<Box<dyn Clien
         .env_clear()
         .env("XH_HOME", &profile.dir);
     for key in [
+        "XH_PREVIEWS",
         "XH_WEB_PORT",
         "XH_WEB_ORIGIN",
         "XH_WEB_ARCHIVE",

@@ -260,7 +260,9 @@ impl Terminal {
         // catalog, tool, and agent state comes from the destination subscription.
         let providers = std::mem::take(&mut self.state.menu.providers);
         let provider = self.state.provider.take();
-        let next = State::new(self.state.padding, self.state.thinking_display);
+        let generation = self.state.load_generation.wrapping_add(1);
+        let mut next = State::new(self.state.padding, self.state.thinking_display);
+        next.load_generation = generation;
         let mut state = std::mem::replace(&mut self.state, next);
         self.state.menu.providers = providers;
         self.state.provider = provider;
@@ -354,6 +356,7 @@ impl Terminal {
     pub(crate) fn navigated(&mut self, draft: Option<String>) {
         self.state.scroll_back = 0;
         self.state.menu.reset();
+        self.state.invalidate_loads();
         if let Some(text) = draft {
             self.state.editor.restore(text);
             self.state.menu.dismissed = true;
@@ -363,8 +366,38 @@ impl Terminal {
         self.state.focus.clone()
     }
     pub(crate) fn preview(&mut self, snapshot: Snapshot, rows: Vec<crate::detail::Detail>) {
+        if self
+            .state
+            .child
+            .as_ref()
+            .is_some_and(|child| child.id != snapshot.id)
+        {
+            self.state.child_requested.clear();
+            self.state.child_view.drop_focus_requests();
+        }
         self.state.child_view.update(true, rows);
         self.state.child = Some(snapshot);
+    }
+
+    pub(crate) fn snapshot_reset(&mut self, main: &Snapshot) {
+        self.state.snapshot_reset(main);
+    }
+
+    pub(crate) fn take_load(&mut self, main: &Snapshot) -> Option<Load> {
+        self.state.take_load(main)
+    }
+
+    pub(crate) fn finish_load(
+        &mut self,
+        load: &Load,
+        main: &mut Snapshot,
+        reply: crate::protocol::Reply,
+    ) {
+        self.state.finish_load(load, main, reply);
+    }
+
+    pub(crate) fn load_failed(&mut self, load: &Load) {
+        self.state.load_failed(load);
     }
     pub(crate) fn agents(&mut self, agents: Vec<crate::protocol::AgentInfo>, parent_waiting: bool) {
         self.state.agents(agents, parent_waiting);
@@ -382,6 +415,10 @@ impl Terminal {
     }
 
     pub(crate) fn details(&mut self, reset: bool, rows: Vec<crate::detail::Detail>) {
+        if reset {
+            self.state.main_requested.clear();
+            self.state.want_older = false;
+        }
         self.state.transcript.update(reset, rows);
         if (self.state.menu.hint == NO_THINKING && self.state.transcript.available(true))
             || (self.state.menu.hint == NO_CALLS && self.state.transcript.available(false))
@@ -713,6 +750,20 @@ struct State {
     jump_hit: Option<(usize, std::ops::Range<usize>)>,
     page: usize,
     pending_draft: Option<DraftCommand>,
+    has_older: bool,
+    want_older: bool,
+    load_generation: u64,
+    load_id: u64,
+    inflight_load: Option<u64>,
+    main_requested: std::collections::HashSet<String>,
+    child_requested: std::collections::HashSet<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Load {
+    pub(crate) request: crate::protocol::Request,
+    id: u64,
+    generation: u64,
 }
 
 impl Default for State {
@@ -758,11 +809,259 @@ impl State {
             jump_hit: None,
             page: 1,
             pending_draft: None,
+            has_older: false,
+            want_older: false,
+            load_generation: 0,
+            load_id: 0,
+            inflight_load: None,
+            main_requested: Default::default(),
+            child_requested: Default::default(),
         }
     }
 }
 
 impl State {
+    fn snapshot_reset(&mut self, main: &Snapshot) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.inflight_load = None;
+        self.main_requested.clear();
+        self.child_requested.clear();
+        self.want_older = false;
+        self.has_older = !main.turns.is_empty();
+        self.transcript.update(true, Vec::new());
+        self.transcript.drop_focus_requests();
+        self.child_view.update(true, Vec::new());
+        self.child_view.drop_focus_requests();
+    }
+
+    fn invalidate_loads(&mut self) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.inflight_load = None;
+        self.main_requested.clear();
+        self.child_requested.clear();
+        self.want_older = false;
+        self.transcript.drop_focus_requests();
+        self.child_view.drop_focus_requests();
+    }
+
+    fn begin_load(&mut self, request: crate::protocol::Request) -> Option<Load> {
+        if self.inflight_load.is_some() {
+            return None;
+        }
+        self.load_id = self.load_id.wrapping_add(1);
+        let id = self.load_id;
+        self.inflight_load = Some(id);
+        Some(Load {
+            request,
+            id,
+            generation: self.load_generation,
+        })
+    }
+
+    fn take_load(&mut self, main: &Snapshot) -> Option<Load> {
+        if self.inflight_load.is_some() {
+            return None;
+        }
+        let child_active = self.focus.is_some();
+        let agent = if child_active {
+            self.child.as_ref().map(|child| child.id.clone())
+        } else {
+            None
+        };
+        let active: Vec<(String, bool)> = if child_active {
+            self.child
+                .as_ref()
+                .map(|child| {
+                    child
+                        .turns
+                        .iter()
+                        .map(|turn| (turn.id.clone(), turn.status.is_finished()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            main.turns
+                .iter()
+                .map(|turn| (turn.id.clone(), turn.status.is_finished()))
+                .collect()
+        };
+        let focus = if child_active {
+            let active = &active;
+            self.child_view
+                .take_focus_request(|turn| active.iter().any(|(id, _)| id == turn))
+        } else {
+            let active = &active;
+            self.transcript
+                .take_focus_request(|turn| active.iter().any(|(id, _)| id == turn))
+        };
+        if let Some((turn, kind)) = focus {
+            return self.begin_load(crate::protocol::Request::Details {
+                session: main.id.clone(),
+                agent,
+                turns: vec![turn],
+                focus: Some(kind),
+            });
+        }
+        if !child_active && self.want_older {
+            self.want_older = false;
+            if self.has_older
+                && let Some(oldest) = main.turns.first()
+            {
+                return self.begin_load(crate::protocol::Request::History {
+                    session: main.id.clone(),
+                    before: Some(oldest.id.clone()),
+                });
+            }
+        }
+        if child_active && self.child.is_none() {
+            return None;
+        }
+        let missing: Vec<String> = {
+            let view = if child_active {
+                &self.child_view
+            } else {
+                &self.transcript
+            };
+            let requested = if child_active {
+                &self.child_requested
+            } else {
+                &self.main_requested
+            };
+            active
+                .iter()
+                .filter(|(id, finished)| {
+                    *finished && !requested.contains(id) && !view.has_details(id)
+                })
+                .take(crate::protocol::MAX_TURNS)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if missing.is_empty() {
+            return None;
+        }
+        if child_active {
+            self.child_requested.extend(missing.iter().cloned());
+        } else {
+            self.main_requested.extend(missing.iter().cloned());
+        }
+        self.begin_load(crate::protocol::Request::Details {
+            session: main.id.clone(),
+            agent,
+            turns: missing,
+            focus: None,
+        })
+    }
+
+    fn finish_load(&mut self, load: &Load, main: &mut Snapshot, reply: crate::protocol::Reply) {
+        if self.inflight_load != Some(load.id) {
+            return;
+        }
+        self.inflight_load = None;
+        if load.generation != self.load_generation {
+            return;
+        }
+        match (&load.request, reply) {
+            (
+                crate::protocol::Request::History { session, .. },
+                crate::protocol::Reply::History {
+                    session: answered,
+                    turns,
+                },
+            ) if session == &main.id && answered == main.id => {
+                let mut seen: std::collections::HashSet<String> =
+                    main.turns.iter().map(|turn| turn.id.clone()).collect();
+                let mut older = Vec::new();
+                for turn in turns {
+                    if seen.insert(turn.id.clone()) {
+                        older.push(turn);
+                    }
+                }
+                let any = !older.is_empty();
+                if any {
+                    older.append(&mut main.turns);
+                    main.turns = older;
+                    self.transcript.mark_history();
+                }
+                self.has_older = any;
+                self.want_older = false;
+            }
+            (
+                crate::protocol::Request::Details {
+                    session,
+                    agent,
+                    turns,
+                    focus,
+                },
+                crate::protocol::Reply::Details {
+                    session: answered,
+                    reset: false,
+                    rows,
+                },
+            ) if session == &main.id && answered == main.id => {
+                let requested: std::collections::HashSet<&str> =
+                    turns.iter().map(String::as_str).collect();
+                if let Some(agent) = agent {
+                    let Some(child) = self.child.as_ref() else {
+                        return;
+                    };
+                    if self.focus.is_none() || &child.id != agent {
+                        return;
+                    }
+                    let allowed: std::collections::HashSet<&str> =
+                        child.turns.iter().map(|turn| turn.id.as_str()).collect();
+                    let rows = rows
+                        .into_iter()
+                        .filter(|row| {
+                            requested.contains(row.turn.as_str())
+                                && allowed.contains(row.turn.as_str())
+                        })
+                        .collect::<Vec<_>>();
+                    if focus.is_some() {
+                        self.child_view.update_replace(rows);
+                    } else {
+                        self.child_view.update(false, rows);
+                    }
+                    if (self.menu.hint == NO_THINKING && self.child_view.available(true))
+                        || (self.menu.hint == NO_CALLS && self.child_view.available(false))
+                    {
+                        self.menu.hint.clear();
+                    }
+                } else {
+                    let allowed: std::collections::HashSet<&str> =
+                        main.turns.iter().map(|turn| turn.id.as_str()).collect();
+                    let rows = rows
+                        .into_iter()
+                        .filter(|row| {
+                            requested.contains(row.turn.as_str())
+                                && allowed.contains(row.turn.as_str())
+                        })
+                        .collect::<Vec<_>>();
+                    if focus.is_some() {
+                        self.transcript.update_replace(rows);
+                    } else {
+                        self.transcript.update(false, rows);
+                    }
+                    if (self.menu.hint == NO_THINKING && self.transcript.available(true))
+                        || (self.menu.hint == NO_CALLS && self.transcript.available(false))
+                    {
+                        self.menu.hint.clear();
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn load_failed(&mut self, load: &Load) {
+        if self.inflight_load != Some(load.id) {
+            return;
+        }
+        self.inflight_load = None;
+        if matches!(load.request, crate::protocol::Request::History { .. }) {
+            self.want_older = false;
+        }
+    }
+
     fn record_stats(&mut self, session: &Snapshot) {
         self.session_running = session.running().is_some();
         self.last_stats = session
@@ -823,6 +1122,8 @@ impl State {
             self.menu.reset();
             self.child = None;
             self.child_view = transcript::Transcript::new(self.thinking_display);
+            self.child_requested.clear();
+            self.want_older = false;
         }
     }
     fn toggle_detail(&mut self, thinking: bool) -> Action {
@@ -1207,7 +1508,21 @@ impl State {
             KeyCode::Down => self.vertical_key(main, true),
             KeyCode::PageUp => {
                 let page = self.page.max(1);
-                self.scroll_up(page)
+                match self.scroll_up(page) {
+                    Some(action) => Some(action),
+                    None => {
+                        if self.focus.is_none()
+                            && self.has_older
+                            && !self.want_older
+                            && !main.turns.is_empty()
+                        {
+                            self.want_older = true;
+                            Some(Action::Redraw)
+                        } else {
+                            None
+                        }
+                    }
+                }
             }
             KeyCode::PageDown => {
                 let page = self.page.max(1);
@@ -4060,5 +4375,268 @@ mod tests {
         assert_eq!(truncate_line("你好世界", 5), "你好…");
         assert_eq!(truncate_line("\x1b[31mred", 10), "[31mred");
         assert_eq!(truncate_line("abc", 0), "");
+    }
+
+    fn detail(turn: &str, kind: crate::detail::Kind, text: &str) -> crate::detail::Detail {
+        crate::detail::Detail {
+            at: Default::default(),
+            turn: turn.into(),
+            kind,
+            preview: None,
+            text: text.into(),
+            started_ms: None,
+            elapsed_ms: None,
+        }
+    }
+
+    fn details_reply(session: &str, rows: Vec<crate::detail::Detail>) -> crate::protocol::Reply {
+        crate::protocol::Reply::Details {
+            session: session.into(),
+            reset: false,
+            rows,
+        }
+    }
+
+    #[test]
+    fn missing_details_load_in_batches_and_isolate_stale_replies() {
+        use crate::detail::Kind;
+        use crate::protocol::Request;
+
+        let mut main = snapshot(
+            (0..70)
+                .map(|i| turn(&format!("t{i}"), "q", "a", Status::Completed))
+                .collect(),
+        );
+        let mut state = State::default();
+        state.snapshot_reset(&main);
+        let first = state.take_load(&main).unwrap();
+        let Request::Details {
+            session,
+            agent: None,
+            turns,
+            focus: None,
+        } = &first.request
+        else {
+            panic!("expected batch details request");
+        };
+        assert_eq!(session, "sess-1");
+        assert_eq!(turns.len(), 64);
+        assert_eq!(turns[0], "t0");
+        assert!(state.take_load(&main).is_none());
+
+        // An in-flight reply from an old branch/reconnect generation is ignored.
+        let mut branch = snapshot(vec![turn("b0", "q", "a", Status::Completed)]);
+        branch.id = "sess-2".into();
+        state.snapshot_reset(&branch);
+        state.finish_load(
+            &first,
+            &mut branch,
+            details_reply("sess-2", vec![detail("t0", Kind::Thinking, "stale")]),
+        );
+        assert!(!state.transcript.has_details("t0"));
+
+        let second = state.take_load(&branch).unwrap();
+        assert!(matches!(
+            &second.request,
+            Request::Details { session, agent: None, turns, focus: None }
+                if session == "sess-2" && turns == &vec!["b0".to_string()]
+        ));
+        // Rows for turns outside the requested active branch are not rendered.
+        state.finish_load(
+            &second,
+            &mut branch,
+            details_reply(
+                "sess-2",
+                vec![
+                    detail("b0", Kind::Thinking, "public"),
+                    detail("secret", Kind::Thinking, "private replay"),
+                ],
+            ),
+        );
+        assert!(state.transcript.has_details("b0"));
+        assert!(!state.transcript.has_details("secret"));
+        assert!(state.take_load(&branch).is_none());
+
+        // The remaining six turns of the first snapshot form the next batch.
+        state.snapshot_reset(&main);
+        let batch = state.take_load(&main).unwrap();
+        state.finish_load(&batch, &mut main, details_reply("sess-1", vec![]));
+        let Request::Details { turns, .. } = &state.take_load(&main).unwrap().request else {
+            panic!("expected next batch");
+        };
+        assert_eq!(turns.len(), 6);
+        assert_eq!(turns[0], "t64");
+    }
+
+    #[test]
+    fn missing_tool_details_refetch_one_turn_on_expand() {
+        use crate::detail::Kind;
+        use crate::protocol::{Request, ToolStatus, ToolStep};
+
+        let mut first = turn("t1", "question", "", Status::Completed);
+        first.tools.push(ToolStep {
+            agent: None,
+            at: Default::default(),
+            index: 0,
+            name: "read".into(),
+            status: ToolStatus::Done,
+        });
+        let mut main = snapshot(vec![first]);
+        let mut state = State::default();
+        state.snapshot_reset(&main);
+        let batch = state.take_load(&main).unwrap();
+        assert!(matches!(
+            &batch.request,
+            Request::Details { turns, focus: None, .. } if turns == &vec!["t1".to_string()]
+        ));
+        // Long turns may be dropped whole from the batch reply.
+        state.finish_load(
+            &batch,
+            &mut snapshot(vec![]),
+            details_reply("sess-1", vec![]),
+        );
+        assert!(state.take_load(&main).is_none());
+
+        let frame = state.frame(&main, 0, "", 60, 18);
+        let row = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains("read"))
+            .expect("tool row");
+        let click = Event::Mouse(MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 3,
+            row: row as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(state.handle_event(click), Some(Action::Redraw));
+        let focus = state.take_load(&main).unwrap();
+        assert!(matches!(
+            &focus.request,
+            Request::Details { session, agent: None, turns, focus: Some(Kind::Call(0)) }
+                if session == "sess-1" && turns == &vec!["t1".to_string()]
+        ));
+        state.finish_load(
+            &focus,
+            &mut main,
+            details_reply("sess-1", vec![detail("t1", Kind::Call(0), "full")]),
+        );
+        assert!(state.transcript.has_details("t1"));
+    }
+
+    #[test]
+    fn child_details_are_scoped_to_the_active_agent() {
+        use crate::detail::Kind;
+        use crate::protocol::Request;
+
+        let main = snapshot(vec![turn("m1", "q", "a", Status::Completed)]);
+        let child = Snapshot {
+            id: "agent-1".into(),
+            title: "child".into(),
+            seq: 1,
+            choice: None,
+            turns: vec![turn("c1", "q", "a", Status::Completed)],
+        };
+        let mut state = State::default();
+        state.snapshot_reset(&main);
+        state.focus = Some("worker".into());
+        state.child_view.update(true, vec![]);
+        state.child = Some(child.clone());
+        let load = state.take_load(&main).unwrap();
+        assert!(matches!(
+            &load.request,
+            Request::Details { agent: Some(agent), turns, focus: None, .. }
+                if agent == "agent-1" && turns == &vec!["c1".to_string()]
+        ));
+
+        // Switching preview to another agent rejects the old reply.
+        let mut other = child.clone();
+        other.id = "agent-2".into();
+        other.turns = vec![turn("c2", "q", "a", Status::Completed)];
+        state.child_view.update(true, vec![]);
+        state.child = Some(other);
+        state.finish_load(
+            &load,
+            &mut snapshot(vec![]),
+            details_reply("sess-1", vec![detail("c1", Kind::Thinking, "old agent")]),
+        );
+        assert!(!state.child_view.has_details("c1"));
+        assert!(!state.transcript.has_details("c1"));
+
+        let next = state.take_load(&main).unwrap();
+        assert!(matches!(
+            &next.request,
+            Request::Details { agent: Some(agent), turns, .. }
+                if agent == "agent-2" && turns == &vec!["c2".to_string()]
+        ));
+        let mut main_turn = main.clone();
+        state.finish_load(
+            &next,
+            &mut main_turn,
+            details_reply("sess-1", vec![detail("c2", Kind::Thinking, "new agent")]),
+        );
+        assert!(state.child_view.has_details("c2"));
+        assert!(!state.transcript.has_details("c2"));
+    }
+
+    #[test]
+    fn page_up_at_history_top_loads_older_page_without_moving_scroll() {
+        use crate::protocol::{Reply, Request};
+
+        let body = "line\n".repeat(20);
+        let mut main = snapshot(vec![
+            turn("t2", "q2", &body, Status::Completed),
+            turn("t3", "q3", &body, Status::Completed),
+        ]);
+        let mut state = State::default();
+        state.snapshot_reset(&main);
+        let _ = state.frame(&main, 0, "", 40, 12);
+        state.scroll_back = state.max_scroll;
+        let before = state.scroll_back;
+        assert!(before > 0);
+        let event = key(KeyCode::PageUp);
+        assert_eq!(state.input(event, &main), Some(Action::Redraw));
+        let load = state.take_load(&main).unwrap();
+        assert!(matches!(
+            &load.request,
+            Request::History { session, before: Some(cursor) }
+                if session == "sess-1" && cursor == "t2"
+        ));
+        state.finish_load(
+            &load,
+            &mut main,
+            Reply::History {
+                session: "sess-1".into(),
+                turns: vec![turn("t1", "q1", &body, Status::Completed)],
+            },
+        );
+        assert_eq!(
+            main.turns.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t1", "t2", "t3"]
+        );
+        assert_eq!(state.scroll_back, before);
+        let _ = state.frame(&main, 0, "", 40, 12);
+        assert_eq!(state.scroll_back, before);
+
+        // An empty page stops further PageUp history requests.
+        state.scroll_back = state.max_scroll;
+        assert_eq!(
+            state.input(key(KeyCode::PageUp), &main),
+            Some(Action::Redraw)
+        );
+        let load = state.take_load(&main).unwrap();
+        assert!(
+            matches!(&load.request, Request::History { before: Some(cursor), .. } if cursor == "t1")
+        );
+        state.finish_load(
+            &load,
+            &mut main,
+            Reply::History {
+                session: "sess-1".into(),
+                turns: vec![],
+            },
+        );
+        assert!(!state.has_older);
+        assert!(state.input(key(KeyCode::PageUp), &main).is_none());
     }
 }

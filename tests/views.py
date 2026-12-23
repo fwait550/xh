@@ -93,9 +93,11 @@ def check(h):
     try:
         a.wait('main-only', 'received follow-up', absent=('notes.txt', '· done'))
         a.send('/agents\r\x1b[B')
-        a.wait('worker-history', 'received follow-up', absent=('main-only',))
-        a.send('\x18')
-        a.wait('main-only', absent=('worker-history',))
+        a.wait('worker-history', 'received follow-up', 'read notes.txt', absent=('main-only',))
+        a.send('\r\x0f')
+        a.wait('unique-preview-marker', absent=('main-only',))
+        a.send('\x18\x1b[A\r')
+        a.wait('main-only', absent=('worker-history', 'unique-preview-marker'))
         a.detach()
     finally:
         a.close()

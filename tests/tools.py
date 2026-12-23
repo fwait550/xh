@@ -190,6 +190,12 @@ def results(request):
     return [t['content'] for t in tools]
 
 
+def calls(request):
+    return [(call['function']['name'], json.loads(call['function']['arguments']))
+            for m in request['messages'] if m['role'] == 'assistant'
+            for call in m.get('tool_calls', [])]
+
+
 def check_defaults(h):
     for configured, flag, expected in [
         (None, None, READ_TOOLS),
@@ -234,11 +240,33 @@ def check(h):
     assert PRIVATE not in json.dumps(reply)
     same = h.run('ask', '--session', reply['session'], '--request-id', reply['turn']['id'], 'test')
     assert same == reply and len(h.requests) == 5 and (h.root / 'count').read_text() == 'ran\n'
+    before = h.requests[-1]
+    expected_calls = calls(before)
+    expected_results = results(before)
+    assert len(expected_calls) == 7 and len(expected_results) == 7
     h.script = ['second answer']
-    h.run('ask', '--session', reply['session'], 'continue', cwd=h.profile)
-    assert PRIVATE not in json.dumps(h.requests[-1])
-    for db in h.profile.glob('sessions.sqlite3*'):
-        assert PRIVATE.encode() not in db.read_bytes() and b'shell-result' not in db.read_bytes()
+    second = h.run('ask', '--session', reply['session'], 'continue', cwd=h.profile)
+    assert second['turn']['output'] == 'second answer' and len(h.requests) == 6
+    replay = h.requests[-1]
+    assert calls(replay) == expected_calls and results(replay) == expected_results
+    assert all(m['reasoning_content'] == PRIVATE for m in replay['messages']
+               if m['role'] == 'assistant' and m.get('tool_calls'))
+    assert (h.root / 'count').read_text() == 'ran\n'
+    history = h.run('history', reply['session'])
+    assert PRIVATE not in json.dumps(second) and PRIVATE not in json.dumps(history)
+    assert 'shell-result' not in json.dumps(history)
+    h.run('server', 'stop')
+    h.requests.clear()
+    h.script = ['restarted answer']
+    restarted = h.run('ask', '--session', reply['session'], 'after restart')
+    assert restarted['turn']['output'] == 'restarted answer' and len(h.requests) == 1
+    replay = h.requests[-1]
+    assert calls(replay) == expected_calls and results(replay) == expected_results
+    assert all(m['reasoning_content'] == PRIVATE for m in replay['messages']
+               if m['role'] == 'assistant' and m.get('tool_calls'))
+    assert (h.root / 'count').read_text() == 'ran\n'
+    assert PRIVATE not in json.dumps(restarted)
+    assert PRIVATE not in json.dumps(h.run('history', reply['session']))
 
     h.script = [[('shell', {'command': 'touch forbidden'}),
                  ('write', {'path': 'bad', 'content': 'bad'}),

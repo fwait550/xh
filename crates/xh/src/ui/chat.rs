@@ -143,6 +143,7 @@ impl State {
             &mut self.transcript
         };
         let body_height = transcript.layout(session, width);
+        let prepended = std::mem::take(&mut transcript.prepended);
         // A compact window borrows one transcript row for the jump control.
         // PageUp must use this smaller step even on the first jump from the end.
         let gap = usize::from(body >= 6 && !session.turns.is_empty());
@@ -161,6 +162,8 @@ impl State {
             // Keep the top row anchored while other terminals add messages.
             self.scroll_back =
                 max_scroll.saturating_sub(self.max_scroll.saturating_sub(self.scroll_back));
+            // Older pages insert above the current view without moving it.
+            self.scroll_back = self.scroll_back.saturating_sub(prepended);
         }
         // Keep the start of a clicked section visible when following the tail
         // would land the reader in the middle of its newly expanded contents.

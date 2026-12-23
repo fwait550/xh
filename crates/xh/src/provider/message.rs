@@ -1,8 +1,8 @@
 //! In-memory dialogue for one turn. Protocol replay data stays with its producer.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Default, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Call {
     pub id: String,
     pub name: String,
@@ -16,13 +16,13 @@ pub(crate) struct Tool {
     pub parameters: Value,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub(crate) enum Part {
     Text(String),
     Image { mime: String, data: String },
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub(crate) enum Message {
     System(String),
     User(Vec<Part>),

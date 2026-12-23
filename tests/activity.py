@@ -5,6 +5,7 @@ import os
 import tempfile
 from grouped import click, ordered
 from markdown import styled_runs
+from models import request
 from terminal import Terminal
 from tools import Harness, PRIVATE
 
@@ -61,10 +62,18 @@ def check(h):
         a.close()
         b.close()
     assert len(h.requests) == original_calls
-    for data in [json.dumps(h.run('history', sid)).encode(), *(p.read_bytes() for p in h.profile.glob('sessions.sqlite3*'))]:
-        assert all(tag not in data for tag in (b'const OLD', b'const NEW', b'run();', PRIVATE.encode()))
-    for request in h.requests:
-        for message in request['messages']:
+    history = h.run('history', sid)
+    for tag in ('const OLD', 'const NEW', 'run();', PRIVATE):
+        assert tag not in json.dumps(history), tag
+    turns = [t['id'] for t in history['turns']]
+    assert not list(h.profile.glob('previews.sqlite3*'))
+    h.run('server', 'stop')
+    h.run('sessions')
+    rows = request(h, op='details', session=sid, turns=turns)['rows']
+    assert any(PRIVATE in row['text'] for row in rows), rows
+    assert any('run();' in row['text'] for row in rows), rows
+    for req in h.requests:
+        for message in req['messages']:
             if message['role'] == 'tool':
                 result = json.dumps(message, ensure_ascii=False)
                 assert 'const OLD' not in result and 'const NEW' not in result, message

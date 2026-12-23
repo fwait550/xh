@@ -1,9 +1,11 @@
 //! Shorten old results in one agent's append-only model history. The UI and
 //! branch details retain their original data. No result is used as a cache.
-use crate::provider::message::Message;
+use crate::provider::message::{Call, Message};
+use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 
 const OLD_RESULT_BUDGET: usize = 24 * 1024;
+const OLD_CALL_BUDGET: usize = MIN_BYTES;
 const MIN_BYTES: usize = 256;
 const EXCERPTS: usize = 6;
 
@@ -21,6 +23,7 @@ pub(super) struct Projection {
     latest: usize,
     full: Vec<ResultRef>,
     excerpts: VecDeque<usize>,
+    pending_calls: Vec<usize>,
 }
 
 impl Projection {
@@ -30,11 +33,13 @@ impl Projection {
             return (0, 0);
         }
         let mut calls = &[][..];
+        let mut batches = std::mem::take(&mut self.pending_calls);
         for (index, message) in history.iter().enumerate().skip(self.processed) {
             match message {
                 Message::Assistant { calls: batch, .. } if !batch.is_empty() => {
                     self.latest = index;
                     calls = batch;
+                    batches.push(index);
                 }
                 Message::Tool {
                     id,
@@ -84,36 +89,169 @@ impl Projection {
             }
             changes.push((entry.index, duplicate));
         }
-        if changes.is_empty() {
-            return (0, 0);
-        }
         let mut saved = 0;
         let mut duplicates = 0;
-        // Visit oldest first. Bound the number of excerpts too, otherwise a
-        // run with many different files would keep growing by a page per call.
-        self.full.retain(|entry| {
-            let Some(&(index, duplicate)) = changes.last() else {
-                return true;
-            };
-            if entry.index != index {
-                return true;
-            }
-            changes.pop();
-            let excerpt = !duplicate && history[index].text().len() > 2048;
-            saved += shorten(&mut history[index], duplicate, excerpt);
-            duplicates += usize::from(duplicate);
-            if excerpt {
-                self.excerpts.push_back(index);
-                if self.excerpts.len() > EXCERPTS
-                    && let Some(old) = self.excerpts.pop_front()
-                {
-                    saved += shorten(&mut history[old], false, false);
+        if !changes.is_empty() {
+            // Visit oldest first. Bound the number of excerpts too, otherwise a
+            // run with many different files would keep growing by a page per call.
+            self.full.retain(|entry| {
+                let Some(&(index, duplicate)) = changes.last() else {
+                    return true;
+                };
+                if entry.index != index {
+                    return true;
                 }
+                changes.pop();
+                let excerpt = !duplicate && history[index].text().len() > 2048;
+                saved += shorten(&mut history[index], duplicate, excerpt);
+                duplicates += usize::from(duplicate);
+                if excerpt {
+                    self.excerpts.push_back(index);
+                    if self.excerpts.len() > EXCERPTS
+                        && let Some(old) = self.excerpts.pop_front()
+                    {
+                        saved += shorten(&mut history[old], false, false);
+                    }
+                }
+                false
+            });
+        }
+        // The newest batch stays complete. Earlier batches can no longer run,
+        // so oversized arguments only keep their paths, sizes and shape.
+        for index in batches {
+            if index < self.latest {
+                saved += compact_calls(&mut history[index]);
+            } else {
+                self.pending_calls.push(index);
             }
-            false
-        });
+        }
         (saved, duplicates)
     }
+}
+
+fn compact_calls(message: &mut Message) -> usize {
+    let Message::Assistant { calls, replay, .. } = message else {
+        return 0;
+    };
+    calls
+        .iter_mut()
+        .map(|call| compact_call(call, replay))
+        .sum()
+}
+
+pub(crate) fn compact_call(call: &mut Call, replay: &mut Option<Value>) -> usize {
+    if call.arguments.len() < OLD_CALL_BUDGET {
+        return 0;
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(&call.arguments) else {
+        return 0;
+    };
+    if !value.is_object() {
+        return 0;
+    }
+    let mut changed = false;
+    shrink_value(None, &mut value, &mut changed);
+    if !changed {
+        return 0;
+    }
+    let compacted = value.to_string();
+    if compacted.len() >= call.arguments.len() {
+        return 0;
+    }
+    let old = std::mem::replace(&mut call.arguments, compacted.clone());
+    old.len() - compacted.len() + compact_replay(replay, call, &value, &compacted)
+}
+
+fn shrink_value(label: Option<&str>, value: &mut Value, changed: &mut bool) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                let path = matches!(key.as_str(), "path" | "file" | "filename");
+                if !(path && child.is_string()) {
+                    shrink_value(Some(key), child, changed);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                shrink_value(label, item, changed);
+            }
+        }
+        Value::String(text) if text.len() >= MIN_BYTES => {
+            let bytes = text.len();
+            let lines = text.lines().count().max(1);
+            let key: String = label
+                .unwrap_or("argument")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take(32)
+                .collect();
+            let key = if key.is_empty() {
+                "argument".to_string()
+            } else {
+                key
+            };
+            *text = format!("[xh compacted {key}: {bytes} bytes, {lines} lines]");
+            *changed = true;
+        }
+        _ => {}
+    }
+}
+
+fn json_len(value: &Value) -> usize {
+    serde_json::to_string(value).map_or(0, |text| text.len())
+}
+
+fn compact_replay(replay: &mut Option<Value>, call: &Call, args: &Value, encoded: &str) -> usize {
+    let Some(Value::Array(items)) = replay.as_mut() else {
+        return 0;
+    };
+    let mut saved = 0;
+    for item in items {
+        let Some(object) = item.as_object_mut() else {
+            continue;
+        };
+        match object.get("type").and_then(Value::as_str) {
+            Some("function_call") => {
+                if object.get("call_id").and_then(Value::as_str) == Some(&call.id)
+                    && object.get("name").and_then(Value::as_str) == Some(&call.name)
+                    && let Some(arguments) = object.get_mut("arguments")
+                    && let Some(old) = arguments.as_str()
+                {
+                    let old = old.len();
+                    *arguments = Value::String(encoded.to_string());
+                    saved += old.saturating_sub(encoded.len());
+                }
+            }
+            Some("tool_use") => {
+                if object.get("id").and_then(Value::as_str) == Some(&call.id)
+                    && object.get("name").and_then(Value::as_str) == Some(&call.name)
+                    && let Some(input) = object.get_mut("input")
+                {
+                    let old = json_len(input);
+                    *input = args.clone();
+                    saved += old.saturating_sub(json_len(input));
+                }
+            }
+            _ => {
+                if let Some(function) = object
+                    .get_mut("functionCall")
+                    .and_then(Value::as_object_mut)
+                    && function.get("name").and_then(Value::as_str) == Some(&call.name)
+                    && function
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| id == call.id)
+                    && let Some(function_args) = function.get_mut("args")
+                {
+                    let old = json_len(function_args);
+                    *function_args = args.clone();
+                    saved += old.saturating_sub(json_len(function_args));
+                }
+            }
+        }
+    }
+    saved
 }
 
 fn shorten(message: &mut Message, duplicate: bool, excerpt: bool) -> usize {
@@ -323,5 +461,194 @@ mod tests {
         let before = serde_json::to_value(&h).unwrap();
         assert_eq!(Projection::default().compact(&mut h), (0, 0));
         assert_eq!(before, serde_json::to_value(&h).unwrap());
+    }
+
+    #[test]
+    fn compacts_old_oversized_write_and_edit_arguments() {
+        let mut projection = Projection::default();
+        let mut h = vec![];
+        let content = "pub fn line() {}\n".repeat(4000);
+        let old_string = "旧代码🙂\n".repeat(4000);
+        let new_string = "新代码🙂\n".repeat(4000);
+        let write = json!({"path":"src/big.rs", "content":content}).to_string();
+        let edit = json!({
+            "path":"src/big.rs",
+            "old_string":old_string,
+            "new_string":new_string,
+            "replace_all":true,
+        })
+        .to_string();
+        append(&mut h, "write", &write, "written", false);
+        assert_eq!(projection.compact(&mut h), (0, 0));
+        assert_eq!(h[0].text(), "");
+        let Message::Assistant { calls, .. } = &h[0] else {
+            unreachable!();
+        };
+        assert_eq!(calls[0].arguments, write);
+
+        append(&mut h, "edit", &edit, "edited", false);
+        let (saved, duplicates) = projection.compact(&mut h);
+        assert_eq!(duplicates, 0);
+        assert!(saved > content.len() / 2);
+        let Message::Assistant { calls, replay, .. } = &h[0] else {
+            unreachable!();
+        };
+        assert_eq!(calls[0].id, "0");
+        assert_eq!(calls[0].name, "write");
+        let arguments: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(arguments["path"], "src/big.rs");
+        let content_summary = arguments["content"].as_str().unwrap();
+        assert!(content_summary.contains("content:"));
+        assert!(content_summary.contains(&format!("{} bytes", content.len())));
+        assert!(content_summary.contains("4000 lines"));
+        assert_eq!(replay, &Some(json!({"signature":"preserve"})));
+        let Message::Tool { id, content, .. } = &h[1] else {
+            unreachable!();
+        };
+        assert_eq!(id, "0");
+        assert_eq!(content, "written");
+        let Message::Assistant { calls, .. } = &h[2] else {
+            unreachable!();
+        };
+        assert_eq!(calls[0].arguments, edit);
+
+        append(&mut h, "read", r#"{"path":"src/big.rs"}"#, "ok", false);
+        let (saved, _) = projection.compact(&mut h);
+        assert!(saved > old_string.len() / 2);
+        let Message::Assistant { calls, .. } = &h[2] else {
+            unreachable!();
+        };
+        assert_eq!(calls[0].id, "2");
+        assert_eq!(calls[0].name, "edit");
+        let arguments: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(arguments["path"], "src/big.rs");
+        assert_eq!(arguments["replace_all"], true);
+        let old_summary = arguments["old_string"].as_str().unwrap();
+        let new_summary = arguments["new_string"].as_str().unwrap();
+        assert!(old_summary.contains(&format!("{} bytes", old_string.len())));
+        assert!(new_summary.contains(&format!("{} bytes", new_string.len())));
+        assert_eq!(h[3].text(), "edited");
+        assert_eq!(projection.compact(&mut h), (0, 0));
+    }
+
+    #[test]
+    fn replay_items_follow_compacted_arguments_for_each_protocol() {
+        let large = format!("unique-full-content {}", "z".repeat(40_000));
+        let args = json!({"path":"src/secret.rs", "content":large}).to_string();
+        let call = Call {
+            id: "old-call".into(),
+            name: "write".into(),
+            arguments: args.clone(),
+        };
+        let next = Call {
+            id: "next-call".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"next"}"#.into(),
+        };
+        let tool = |call: &Call| Message::Tool {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            content: "ok".into(),
+            is_error: false,
+        };
+        let tail = |h: &mut Vec<Message>| {
+            h.push(Message::User(vec![Part::Text("next".into())]));
+            h.push(Message::Assistant {
+                text: String::new(),
+                calls: vec![next.clone()],
+                replay: None,
+            });
+            h.push(tool(&next));
+        };
+
+        let mut responses = vec![Message::Assistant {
+            text: String::new(),
+            calls: vec![call.clone()],
+            replay: Some(json!([
+                {"type":"reasoning", "encrypted_content":"opaque"},
+                {"type":"function_call", "call_id":"old-call", "name":"write", "arguments":args},
+            ])),
+        }];
+        responses.push(tool(&call));
+        tail(&mut responses);
+        assert!(Projection::default().compact(&mut responses).0 > 0);
+        let Message::Assistant { calls, replay, .. } = &responses[0] else {
+            unreachable!();
+        };
+        let compacted = calls[0].arguments.clone();
+        let replay = replay.as_ref().unwrap().as_array().unwrap();
+        assert_eq!(replay[0]["encrypted_content"], "opaque");
+        assert_eq!(replay[1]["call_id"], "old-call");
+        assert_eq!(replay[1]["name"], "write");
+        assert_eq!(replay[1]["arguments"].as_str(), Some(compacted.as_str()));
+        let body = crate::provider::responses::encode("m", &responses, &[], None, false).unwrap();
+        let encoded = body.to_string();
+        assert!(!encoded.contains("unique-full-content"));
+        assert!(encoded.contains("[xh compacted content:"));
+
+        let mut anthropic = vec![Message::Assistant {
+            text: String::new(),
+            calls: vec![call.clone()],
+            replay: Some(json!([
+                {"type":"thinking", "thinking":"t", "signature":"sig"},
+                {"type":"tool_use", "id":"old-call", "name":"write", "input":json!({"path":"src/secret.rs", "content":format!("unique-full-content {}", "z".repeat(40_000))})},
+            ])),
+        }];
+        anthropic.push(tool(&call));
+        tail(&mut anthropic);
+        assert!(Projection::default().compact(&mut anthropic).0 > 0);
+        let Message::Assistant { calls, replay, .. } = &anthropic[0] else {
+            unreachable!();
+        };
+        let compacted_value: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        let replay = replay.as_ref().unwrap().as_array().unwrap();
+        assert_eq!(replay[0]["signature"], "sig");
+        assert_eq!(replay[1]["id"], "old-call");
+        assert_eq!(replay[1]["name"], "write");
+        assert_eq!(replay[1]["input"], compacted_value);
+        assert_eq!(replay[1]["input"]["path"], "src/secret.rs");
+        let body = crate::provider::anthropic::encode("m", &anthropic, &[], None, false).unwrap();
+        let encoded = body.to_string();
+        assert!(!encoded.contains("unique-full-content"));
+        assert!(encoded.contains("[xh compacted content:"));
+
+        let mut gemini = vec![Message::Assistant {
+            text: String::new(),
+            calls: vec![call.clone()],
+            replay: Some(json!([
+                {"text":"writing"},
+                {"functionCall":{"id":"old-call", "name":"write", "args":json!({"path":"src/secret.rs", "content":format!("unique-full-content {}", "z".repeat(40_000))})}, "thoughtSignature":"sig"},
+            ])),
+        }];
+        gemini.push(tool(&call));
+        tail(&mut gemini);
+        assert!(Projection::default().compact(&mut gemini).0 > 0);
+        let Message::Assistant { calls, replay, .. } = &gemini[0] else {
+            unreachable!();
+        };
+        let compacted_value: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        let replay = replay.as_ref().unwrap().as_array().unwrap();
+        assert_eq!(replay[0]["text"], "writing");
+        assert_eq!(replay[1]["functionCall"]["id"], "old-call");
+        assert_eq!(replay[1]["functionCall"]["name"], "write");
+        assert_eq!(replay[1]["functionCall"]["args"], compacted_value);
+        assert_eq!(replay[1]["thoughtSignature"], "sig");
+        let body = crate::provider::gemini::encode("m", &gemini, &[], None, false).unwrap();
+        let encoded = body.to_string();
+        assert!(!encoded.contains("unique-full-content"));
+        assert!(encoded.contains("[xh compacted content:"));
+
+        let mut completion = vec![Message::Assistant {
+            text: String::new(),
+            calls: vec![call.clone()],
+            replay: None,
+        }];
+        completion.push(tool(&call));
+        tail(&mut completion);
+        assert!(Projection::default().compact(&mut completion).0 > 0);
+        let body = crate::provider::completion::encode("m", &completion, &[], None, true, false);
+        let encoded = body.to_string();
+        assert!(!encoded.contains("unique-full-content"));
+        assert!(encoded.contains("[xh compacted content:"));
     }
 }

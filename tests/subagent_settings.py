@@ -211,7 +211,7 @@ def check_restart_and_validation(tmp):
         rejected = h.run('ask', '--session', sid, 'reject settings')['turn']
         assert rejected['output'] == 'rejected' and not workers, workers
         assert [tool['status'] for tool in rejected['tools']] == ['failed', 'failed', 'failed'], rejected['tools']
-        failed = results(h.requests[-1])
+        failed = results(h.requests[-1])[-3:]
         assert all(item.startswith('Tool error') for item in failed), failed
         assert 'fixed at creation' in failed[0], failed[0]
         assert 'Model unavailable' in failed[1], failed[1]
@@ -297,7 +297,7 @@ def check_role_rewrite_and_source(tmp):
         rejected = h.run('ask', '--session', sid, 'replaced role')['turn']
         assert rejected['output'] == 'source-rejected' and not workers, workers
         assert rejected['tools'][0]['status'] == 'failed', rejected['tools']
-        error, = results(h.requests[-1])
+        error = results(h.requests[-1])[-1]
         assert 'source changed' in error, error
         print('PASS: role tools/mcp_servers rewrite cannot widen; changed role source is rejected')
 

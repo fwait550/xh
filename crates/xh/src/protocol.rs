@@ -10,7 +10,7 @@ use std::{fmt, path::PathBuf};
 
 /// Bump when clients can no longer use the server's message or tool contract.
 /// Binary versions can be identical across local development builds.
-pub(crate) const SERVICE_PROTOCOL: u32 = 3;
+pub(crate) const SERVICE_PROTOCOL: u32 = 4;
 pub(crate) const RESTART_SERVER: &str = "Incompatible xh server. Let tasks finish, save drafts, detach, run xh server stop, then reopen xh";
 
 /// A session is bound to a destination, never to credentials.
@@ -900,7 +900,7 @@ pub(crate) struct NewSession {
     pub choice: Option<Choice>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
     Export {
@@ -951,6 +951,14 @@ pub(crate) enum Request {
     History {
         session: String,
         before: Option<String>,
+    },
+    Details {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        turns: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<crate::detail::Kind>,
     },
     Get {
         session: String,
@@ -1088,6 +1096,25 @@ impl Request {
                     validate_id(cursor)?;
                 }
                 validate_id(session)
+            }
+            Self::Details {
+                session,
+                agent,
+                turns,
+                focus: _,
+            } => {
+                ensure!(
+                    (1..=MAX_TURNS).contains(&turns.len()),
+                    "details require 1 to {MAX_TURNS} turns"
+                );
+                validate_id(session)?;
+                if let Some(agent) = agent {
+                    validate_id(agent)?;
+                }
+                for turn in turns {
+                    validate_id(turn)?;
+                }
+                Ok(())
             }
             Self::Observe { session, name } => {
                 validate_id(name)?;
@@ -1774,5 +1801,98 @@ mod tests {
         );
         let decoded: Reply = serde_json::from_value(serde_json::to_value(&reply).unwrap()).unwrap();
         assert!(matches!(decoded, Reply::Drafts { data } if data["drafts"][0]["text"] == "hello"));
+    }
+
+    #[test]
+    fn details_request_parses_and_enforces_turn_bounds() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "op": "details",
+            "session": "session-1",
+            "agent": "worker-1",
+            "turns": ["turn-1", "turn-2"],
+            "focus": {"Call": 3}
+        }))
+        .unwrap();
+        assert!(matches!(
+            &request,
+            Request::Details { session, agent: Some(agent), turns, focus: Some(crate::detail::Kind::Call(3)) }
+                if session == "session-1" && agent == "worker-1" && turns.len() == 2
+        ));
+        request.validate().unwrap();
+
+        let optional: Request = serde_json::from_value(serde_json::json!({
+            "op": "details",
+            "session": "session-1",
+            "turns": ["turn-1"]
+        }))
+        .unwrap();
+        assert!(matches!(
+            optional,
+            Request::Details {
+                agent: None,
+                focus: None,
+                ..
+            }
+        ));
+        optional.validate().unwrap();
+
+        let thinking: Request = serde_json::from_value(serde_json::json!({
+            "op": "details",
+            "session": "session-1",
+            "turns": ["turn-1"],
+            "focus": "Thinking"
+        }))
+        .unwrap();
+        assert!(matches!(
+            thinking,
+            Request::Details {
+                focus: Some(crate::detail::Kind::Thinking),
+                ..
+            }
+        ));
+        thinking.validate().unwrap();
+
+        for turns in [
+            Vec::<String>::new(),
+            (0..=MAX_TURNS).map(|i| format!("turn-{i}")).collect(),
+        ] {
+            let invalid = Request::Details {
+                session: "session-1".into(),
+                agent: None,
+                turns,
+                focus: None,
+            };
+            assert!(invalid.validate().is_err());
+        }
+        assert!(
+            Request::Details {
+                session: "../bad".into(),
+                agent: None,
+                turns: vec!["turn-1".into()],
+                focus: None,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Request::Details {
+                session: "session-1".into(),
+                agent: Some("../bad".into()),
+                turns: vec!["turn-1".into()],
+                focus: None,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Request::Details {
+                session: "session-1".into(),
+                agent: None,
+                turns: vec!["../bad".into()],
+                focus: None,
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

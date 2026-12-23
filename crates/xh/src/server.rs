@@ -220,7 +220,23 @@ impl Hub {
         self.last_active = Instant::now();
         Ok(Response::Single(match req {
             Request::Tree { session } => {
-                let (seq, nodes, active) = self.store.tree(session).await?;
+                let (seq, nodes, active) = match self.live.get(&session) {
+                    Some(live) if !live.session.is_closed() => {
+                        let mut thoughts = self.store.tree_thoughts(&session).await?;
+                        let live_thoughts = live.session.tree_thoughts().await?;
+                        if !live_thoughts.is_empty() {
+                            let saved: std::collections::HashSet<String> =
+                                thoughts.iter().map(|row| row.turn.clone()).collect();
+                            thoughts.extend(
+                                live_thoughts
+                                    .into_iter()
+                                    .filter(|row| !saved.contains(&row.turn)),
+                            );
+                        }
+                        self.store.tree_with_thoughts(session, thoughts).await?
+                    }
+                    _ => self.store.tree(session).await?,
+                };
                 Reply::Tree { seq, nodes, active }
             }
             Request::Navigate {
@@ -344,6 +360,22 @@ impl Hub {
                 let mut turns = self.store.history(&session, before.as_deref()).await?;
                 self.with_live_stats(&session, &mut turns).await?;
                 Reply::History { session, turns }
+            }
+            Request::Details {
+                session,
+                agent,
+                turns,
+                focus,
+            } => {
+                let rows = self
+                    .store
+                    .history_details(&session, agent.as_deref(), &turns, focus.as_ref())
+                    .await?;
+                Reply::Details {
+                    session,
+                    reset: false,
+                    rows,
+                }
             }
             Request::Get { session, id } => {
                 let mut turn = self

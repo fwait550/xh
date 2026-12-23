@@ -104,7 +104,7 @@ fn empty_summary() -> Value {
 }
 
 #[cfg(unix)]
-fn private_file(path: &Path) -> Result<()> {
+pub(super) fn private_file(path: &Path) -> Result<()> {
     use std::io::ErrorKind;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
@@ -134,7 +134,7 @@ fn private_file(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn private_file(path: &Path) -> Result<()> {
+pub(super) fn private_file(path: &Path) -> Result<()> {
     if let Ok(metadata) = fs::symlink_metadata(path)
         && !metadata.is_file()
     {

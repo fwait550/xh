@@ -1,4 +1,4 @@
-//! Volatile terminal context. This data has no SQLite or conversation projection.
+//! Bounded UI previews, separate from the model context and session event log.
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -9,7 +9,7 @@ pub(crate) enum Kind {
     Result(usize),
 }
 /// One line in a bounded edit preview. Debug redacts file text so accidental
-/// logging cannot expose it; serialization is only used on the live detail wire.
+/// logging cannot expose it.
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct EditLine {
     pub kind: EditLineKind,

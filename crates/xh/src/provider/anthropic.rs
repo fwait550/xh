@@ -1213,4 +1213,94 @@ mod tests {
             "Invalid replay state"
         );
     }
+    #[test]
+    fn restored_history_replays_redacted_thinking_and_rebuilds_tool_pairs() {
+        let replay = json!([
+            {"type": "thinking", "thinking": "plan", "signature": "sig"},
+            {"type": "redacted_thinking", "data": "opaque"},
+            {"type": "text", "text": "answer"},
+            {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "a"}},
+            {"type": "tool_use", "id": "toolu_2", "name": "write", "input": {"path": "b"}},
+        ]);
+        let calls = vec![
+            Call {
+                id: "toolu_1".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"a"}"#.into(),
+            },
+            Call {
+                id: "toolu_2".into(),
+                name: "write".into(),
+                arguments: r#"{"path":"b"}"#.into(),
+            },
+        ];
+        let tools = [
+            Message::Tool {
+                id: "toolu_1".into(),
+                name: "read".into(),
+                content: "one".into(),
+                is_error: false,
+            },
+            Message::Tool {
+                id: "toolu_2".into(),
+                name: "write".into(),
+                content: "two".into(),
+                is_error: false,
+            },
+        ];
+        let mut same = vec![Message::Assistant {
+            text: "answer".into(),
+            calls: calls.clone(),
+            replay: Some(replay.clone()),
+        }];
+        same.extend(tools.clone());
+        let body = encode("m", &same, &[], None, false).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["content"], replay);
+        assert_eq!(
+            messages[1]["content"],
+            json!([
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "one"},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": "two"},
+            ])
+        );
+
+        let mut cross = vec![Message::Assistant {
+            text: "answer".into(),
+            calls,
+            replay: None,
+        }];
+        cross.extend(tools);
+        let body = encode("m", &cross, &[], None, false).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[0]["content"],
+            json!([
+                {"type": "text", "text": "answer"},
+                {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "a"}},
+                {"type": "tool_use", "id": "toolu_2", "name": "write", "input": {"path": "b"}},
+            ])
+        );
+        assert_eq!(
+            messages[1]["content"],
+            json!([
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "one"},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": "two"},
+            ])
+        );
+        let encoded = body.to_string();
+        assert!(!encoded.contains("opaque") && !encoded.contains("thinking"));
+
+        let bad = json!([{"type": "redacted_thinking"}]);
+        let assistant = Message::Assistant {
+            text: String::new(),
+            calls: Vec::new(),
+            replay: Some(bad),
+        };
+        assert_eq!(
+            encode("m", &[assistant], &[], None, false).unwrap_err(),
+            "Invalid replay state"
+        );
+    }
 }

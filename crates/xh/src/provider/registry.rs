@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, env, fs, io::ErrorKind, path::Path};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Protocol {
+pub(crate) enum Protocol {
     #[default]
     #[serde(rename = "openai-completion")]
     Completion,

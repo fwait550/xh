@@ -49,6 +49,7 @@ enum Command {
     Compact(Answer<CompactionState>),
     CancelCompaction(Answer<CompactionState>),
     Watch(Option<u64>, bool, Answer<Subscription>),
+    TreeThoughts(Answer<Vec<Detail>>),
     Stats(String, Answer<Option<Box<crate::metrics::Stats>>>),
     Shutdown(oneshot::Sender<()>),
 }
@@ -76,6 +77,7 @@ impl Session {
         let provider_name = route.as_ref().map(|r| r.provider.clone());
         let model = route.as_ref().map(|r| r.model.clone());
         let state = store.load(&id).await?;
+        let details = store.load_previews(&id).await;
         let (tx, rx) = mpsc::channel(32);
         let busy = Arc::new(AtomicBool::new(has_work(&state)));
         let roster = Roster::load(&store, &id).await?;
@@ -99,7 +101,7 @@ impl Session {
             next_job: 1,
             auto_last_attempt: None,
             auto_last_turn: None,
-            details: Details::default(),
+            details,
             recalled: Vec::new(),
         };
         // The registry grants a single owner. Any running turn predates this
@@ -189,6 +191,10 @@ impl Session {
     pub async fn subscribe(&self, after: Option<u64>, interactive: bool) -> Result<Subscription> {
         self.call(|reply| Command::Watch(after, interactive, reply))
             .await
+    }
+
+    pub async fn tree_thoughts(&self) -> Result<Vec<Detail>> {
+        self.call(Command::TreeThoughts).await
     }
 
     pub async fn live_stats(&self, id: String) -> Result<Option<Box<crate::metrics::Stats>>> {
@@ -286,7 +292,7 @@ impl Actor {
     }
 
     async fn publish(&mut self, change: Change) -> Result<()> {
-        self.publish_images(change, Vec::new()).await
+        self.publish_turn(change, Vec::new(), None).await
     }
 
     async fn publish_images(
@@ -294,12 +300,21 @@ impl Actor {
         change: Change,
         images: Vec<(String, Vec<u8>)>,
     ) -> Result<()> {
+        self.publish_turn(change, images, None).await
+    }
+
+    async fn publish_turn(
+        &mut self,
+        change: Change,
+        images: Vec<(String, Vec<u8>)>,
+        execution: Option<crate::store::execution::TurnExecution>,
+    ) -> Result<()> {
         let event = Event {
             seq: self.state.seq.checked_add(1).context("sequence overflow")?,
             change,
         };
         self.store
-            .append_images(&self.state.id, &event, images)
+            .append_turn(&self.state.id, &event, images, execution)
             .await?;
         self.state.apply(&event)?;
         if matches!(event.change, Change::Finished { .. })
@@ -330,6 +345,11 @@ impl Actor {
                 .close_activity(id, finished, crate::store::feed::now_ms())
             {
                 let _ = self.updates.send(detail);
+            }
+            if finished {
+                self.store
+                    .save_previews(&self.state.id, id, &self.details)
+                    .await;
             }
         }
         self.refresh_busy();
@@ -972,6 +992,10 @@ impl Actor {
                     }
                 };
                 let model_context = self.store.model_context(&self.state.id, &id, false).await?;
+                let executions = self
+                    .store
+                    .turn_executions(&self.state.id, &model_context.turns)
+                    .await?;
                 active = Some(
                     target.start(
                         self.workspace.clone(),
@@ -983,6 +1007,7 @@ impl Actor {
                                 .as_ref()
                                 .map(|record| record.summary.as_str()),
                             details: &self.details,
+                            executions: &executions,
                         },
                         TurnInput {
                             shell: self.shells.get(&self.state.id),
@@ -996,6 +1021,7 @@ impl Actor {
                 (id, output) = Stream::next(&mut active) => {
                     let mut ack = None;
                     let mut auto_after = None;
+                    let mut completed_execution = None;
                     let current=self.state.running().context("output for inactive turn")?;
                     let at=crate::protocol::Anchor{offset:current.output.len(),seq:self.state.seq};
                     let change = match output {
@@ -1030,14 +1056,20 @@ impl Actor {
                         }
                         Output::Finished(result) => {
                             let stats = active.take().map(|stream| stream.stats());
-                            let error = result.err();
+                            let error = match result {
+                                Ok(execution) => {
+                                    completed_execution = Some(execution);
+                                    None
+                                }
+                                Err(error) => Some(error),
+                            };
                             let status = if error.is_some() { Status::Interrupted } else { Status::Completed };
                             // Never start an unmetered summary POST after a capped turn.
                             if status == Status::Completed && stats.as_ref().is_none_or(|s| s.max_requests.is_none()) { auto_after = Some(id.clone()); }
                             Change::Finished { id: id.clone(), status, error, stats }
                         }
                     };
-                    if let Err(error) = self.publish(change).await {
+                    if let Err(error) = self.publish_turn(change, Vec::new(), completed_execution).await {
                         // Never expose an uncommitted chunk or repeat the job.
                         // If even the interruption cannot be saved, stop this
                         // actor. Its next owner will recover from the database.
@@ -1099,6 +1131,10 @@ impl Actor {
                             else { turn.stats.clone() }
                         });
                         let _ = reply.send(Ok(stats));
+                    }
+                    Some(Command::TreeThoughts(reply)) => {
+                        let rows = self.details.rows.iter().filter(|row| row.kind == crate::detail::Kind::Thinking).cloned().collect();
+                        let _ = reply.send(Ok(rows));
                     }
                     Some(Command::Watch(after,interactive,reply)) => { let _ = reply.send(self.watch(after,interactive).await); }
                     Some(Command::Shutdown(reply)) => { stop = Some(reply); break; }

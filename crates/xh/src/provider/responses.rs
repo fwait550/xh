@@ -692,4 +692,60 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn restored_history_rebuilds_calls_without_replay_and_pairs_outputs() {
+        let calls = vec![
+            Call {
+                id: "call-1".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"a"}"#.into(),
+            },
+            Call {
+                id: "call-2".into(),
+                name: "write".into(),
+                arguments: r#"{"path":"b"}"#.into(),
+            },
+        ];
+        let messages = [
+            Message::Assistant {
+                text: "calling".into(),
+                calls,
+                replay: None,
+            },
+            Message::Tool {
+                id: "call-1".into(),
+                name: "read".into(),
+                content: "one".into(),
+                is_error: false,
+            },
+            Message::Tool {
+                id: "call-2".into(),
+                name: "write".into(),
+                content: "two".into(),
+                is_error: true,
+            },
+        ];
+        let body = encode("m", &messages, &[], None, false).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0], json!({"role":"assistant","content":"calling"}));
+        assert_eq!(
+            input[1],
+            json!({"type":"function_call","call_id":"call-1","name":"read","arguments":"{\"path\":\"a\"}"})
+        );
+        assert_eq!(
+            input[2],
+            json!({"type":"function_call","call_id":"call-2","name":"write","arguments":"{\"path\":\"b\"}"})
+        );
+        assert_eq!(
+            input[3],
+            json!({"type":"function_call_output","call_id":"call-1","output":"one"})
+        );
+        assert_eq!(
+            input[4],
+            json!({"type":"function_call_output","call_id":"call-2","output":"two"})
+        );
+        let encoded = serde_json::to_string(input).unwrap();
+        assert!(!encoded.contains("reasoning"));
+        assert!(!encoded.contains("encrypted_content"));
+    }
 }

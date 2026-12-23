@@ -126,6 +126,12 @@ fn valid_replay_part(part: &Value) -> bool {
     if object.contains_key("functionResponse") {
         return false;
     }
+    if !object.contains_key("text")
+        && !object.contains_key("functionCall")
+        && !object.contains_key("thoughtSignature")
+    {
+        return false;
+    }
     if object
         .get("thoughtSignature")
         .is_some_and(|signature| signature.as_str().is_none_or(str::is_empty))
@@ -143,7 +149,12 @@ fn valid_replay_part(part: &Value) -> bool {
     }
     if object.get("functionCall").is_some_and(|call| {
         !call.as_object().is_some_and(|call| {
-            call.get("name").is_some_and(Value::is_string)
+            call.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty())
+                && call
+                    .get("id")
+                    .is_none_or(|id| id.as_str().is_some_and(|id| !id.is_empty()))
                 && call.get("args").is_none_or(Value::is_object)
         })
     }) {
@@ -815,6 +826,10 @@ mod tests {
             json!([{"functionResponse": {"id": "c1", "name": "read", "response": {"result": "x"}}}]),
             json!([{"text": "plan", "thought": true, "thoughtSignature": ""}]),
             json!([{"text": "plan", "thoughtSignature": 7}]),
+            json!([{"opaque": "field"}]),
+            json!([{}]),
+            json!([{"functionCall": {"id": "", "name": "read", "args": {}}}]),
+            json!([{"functionCall": {"name": "", "args": {}}}]),
         ] {
             let assistant = Message::Assistant {
                 text: "answer".into(),

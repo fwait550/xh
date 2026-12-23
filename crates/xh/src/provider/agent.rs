@@ -14,18 +14,62 @@ use crate::{
     detail::{Kind, Preview},
     metrics::{Meter, ToolGuard},
     protocol::{AgentStep, ImageData, Status, ToolStatus, ToolStep, Turn, Workspace},
+    store::execution::{Producer, RecordedTool, TurnExecution},
     tools::{ToolOutput, Toolbox},
 };
 use anyhow::{Context, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use handoff::Handoff;
+pub(crate) use projection::compact_call;
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 const ANSWER_FIRST: &str = "The user sent a message. Answer the user in text first, then continue the original task or wait again if needed. The child is still running.";
 const MAX_OUTPUT: usize = 64 * 1024;
+
+fn fallback_turn_messages(
+    turn: &Turn,
+    details: &crate::detail::Details,
+    messages: &mut Vec<Message>,
+) {
+    // A branch can end on a tool. Include just that result when it is
+    // still in memory. Never send later calls or repeat the action.
+    let mut output = std::borrow::Cow::Borrowed(turn.output.as_str());
+    if let Some(crate::protocol::Boundary::Through(_)) = turn.boundary
+        && let Some(step) = turn.tools.last()
+    {
+        let result = details
+            .rows
+            .iter()
+            .rfind(|d| d.turn == turn.id && d.kind == crate::detail::Kind::Result(step.index))
+            .map_or("Result no longer in memory.", |d| d.text.as_str());
+        output = std::borrow::Cow::Owned(format!(
+            "{}\n[Selected tool: {step}. Untrusted tool output follows.]\n{result}",
+            turn.output
+        ));
+    }
+    let start = messages.len();
+    let mut end = output.len();
+    for input in turn.guidance.iter().rev() {
+        if let Some(part) = output.get(input.at.offset..end) {
+            if !part.is_empty() {
+                messages.push(Message::assistant(part));
+            }
+            messages.push(Message::user(&input.prompt));
+            end = input.at.offset;
+        }
+    }
+    if end > 0 {
+        messages.push(Message::assistant(&output[..end]));
+    }
+    messages.push(Message::user(&turn.prompt));
+    messages[start..].reverse();
+}
 
 pub(super) fn messages(
     previous: &[Turn],
@@ -33,56 +77,28 @@ pub(super) fn messages(
     details: &crate::detail::Details,
     summary: Option<&str>,
     images: &[ImageData],
+    target: &Producer,
+    executions: &HashMap<String, TurnExecution>,
 ) -> Vec<Message> {
+    let mut messages = Vec::new();
+    if let Some(summary) = summary {
+        messages.push(Message::assistant(crate::compaction::summary_message(
+            summary,
+        )));
+    }
+    for turn in previous.iter().filter(|t| t.status == Status::Completed) {
+        if let Some(execution) = executions.get(&turn.id) {
+            messages.extend(execution.messages(turn, target));
+        } else {
+            fallback_turn_messages(turn, details, &mut messages);
+        }
+    }
     let mut content = vec![Part::Text(current.prompt.clone())];
     content.extend(images.iter().map(|image| Part::Image {
         mime: image.mime.clone(),
         data: image.data.clone(),
     }));
-    let mut messages = vec![Message::User(content)];
-    for turn in previous
-        .iter()
-        .rev()
-        .filter(|t| t.status == Status::Completed)
-    {
-        // A branch can end on a tool. Include just that result when it is
-        // still in memory. Never send later calls or repeat the action.
-        let mut output = std::borrow::Cow::Borrowed(turn.output.as_str());
-        if let Some(crate::protocol::Boundary::Through(_)) = turn.boundary
-            && let Some(step) = turn.tools.last()
-        {
-            let result = details
-                .rows
-                .iter()
-                .rfind(|d| d.turn == turn.id && d.kind == crate::detail::Kind::Result(step.index))
-                .map_or("Result no longer in memory.", |d| d.text.as_str());
-            output = std::borrow::Cow::Owned(format!(
-                "{}\n[Selected tool: {step}. Untrusted tool output follows.]\n{result}",
-                turn.output
-            ));
-        }
-        let mut end = output.len();
-        for input in turn.guidance.iter().rev() {
-            if let Some(part) = output.get(input.at.offset..end) {
-                if !part.is_empty() {
-                    messages.push(Message::assistant(part));
-                }
-                messages.push(Message::user(&input.prompt));
-                end = input.at.offset;
-            }
-        }
-        if end > 0 {
-            messages.push(Message::assistant(&output[..end]));
-        }
-        messages.push(Message::user(&turn.prompt));
-    }
-    messages.reverse();
-    if let Some(summary) = summary {
-        messages.insert(
-            0,
-            Message::assistant(crate::compaction::summary_message(summary)),
-        );
-    }
+    messages.push(Message::User(content));
     messages
 }
 
@@ -247,15 +263,18 @@ impl Progress {
 }
 
 impl Remote {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn complete(
         &self,
+        raw_prompt: String,
         mut history: Vec<Message>,
         workspace: Option<Workspace>,
         shell: Option<Arc<crate::tools::shell::Shell>>,
         roster: crate::store::roster::Roster,
         progress: Progress,
         mut updates: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<TurnExecution, String> {
+        let mut execution = TurnExecution::new(self.producer(), raw_prompt);
         let prompt = history.last().map(Message::text).unwrap_or_default();
         let mut words = prompt.trim().splitn(2, char::is_whitespace);
         let command = words.next().unwrap_or_default();
@@ -320,6 +339,7 @@ impl Remote {
                             "Agent {name} is still working. Its report will arrive automatically. Answer the user first."
                         );
                         progress.finish(step, Ok(note.clone()), None).await?;
+                        execution.push_assistant_text(note.clone(), 0);
                         history.push(Message::assistant(note));
                     }
                     result => {
@@ -330,10 +350,12 @@ impl Remote {
                         if failed {
                             return Err(content);
                         }
-                        return tx
-                            .send(Output::Text(content))
+                        let offset_end = content.len();
+                        execution.push_assistant_text(content.clone(), offset_end);
+                        tx.send(Output::Text(content))
                             .await
-                            .map_err(|_| "Session closed".into());
+                            .map_err(|_| "Session closed")?;
+                        return Ok(execution);
                     }
                 }
             }
@@ -397,18 +419,25 @@ impl Remote {
                         remaining = remaining
                             .checked_sub(used)
                             .ok_or("Model output limit reached")?;
+                        execution.push_assistant_text(partial.to_owned(), output.len());
                         history.push(Message::assistant(partial));
                     }
                     written = output.len();
                     for input in inputs {
+                        execution.push_user(input.prompt.clone(), input.at.offset, Some(input.id));
                         history.push(Message::user(input.prompt));
                     }
                     answer_first = true;
                     continue;
                 }
             };
-            let visible = reply.assistant.text();
+            let visible = reply.assistant.text().to_owned();
             written += visible.len();
+            let round_offset_end = written;
+            let round_replay = match &reply.assistant {
+                Message::Assistant { replay, .. } => replay.clone(),
+                _ => None,
+            };
             children.answer_first = answer_first && visible.trim().is_empty();
             answer_first = false;
             tx.send(Output::Usage(reply.context_tokens))
@@ -420,37 +449,49 @@ impl Remote {
             }
             history.push(reply.assistant);
             let mut images = vec![];
+            let mut recorded_tools = Vec::with_capacity(reply.calls.len());
             let mut calls = reply.calls.into_iter().peekable();
             while let Some(call) = calls.next() {
                 if *updates.borrow() {
-                    history.push(tool_message(
+                    let message = tool_message(
                         &call,
                         "Not started. The user sent an update. Reconsider after reading it.".into(),
                         true,
-                    ));
+                    );
+                    recorded_tools.push(record_tool(call, None, &message));
+                    history.push(message);
                     continue;
                 }
                 if call.name == "shell" {
-                    history.push(children.shell(&tools, call).await?);
+                    let (index, message) = children.shell(&tools, call.clone()).await?;
+                    recorded_tools.push(record_tool(call, Some(index), &message));
+                    history.push(message);
                 } else if tools.delegate && is_agent_call(&call) {
                     let mut group = vec![call];
                     while let Some(next) = calls.next_if(is_agent_call) {
                         group.push(next);
                     }
-                    children.dispatch(&tools, group, &mut history).await?;
+                    for (call, index, message) in children.dispatch(&tools, group).await? {
+                        recorded_tools.push(record_tool(call, index, &message));
+                        history.push(message);
+                    }
                 } else {
-                    history.push(
-                        progress
-                            .execute(&mut tools, call, &mut images, None)
-                            .await?,
-                    );
+                    let (index, message) = progress
+                        .execute(&mut tools, call.clone(), &mut images, None)
+                        .await?;
+                    recorded_tools.push(record_tool(call, Some(index), &message));
+                    history.push(message);
                 }
             }
+            execution.push_round(visible, round_replay, round_offset_end, recorded_tools);
             attach_images(&mut history, images);
-            let reports = children.reports(idle, &mut history).await?;
+            let (reports, arrived) = children.reports(idle, &mut history).await?;
+            for text in arrived {
+                execution.push_user(text, written, None);
+            }
             if idle {
                 if !reports {
-                    return Ok(());
+                    return Ok(execution);
                 }
                 if *updates.borrow() {
                     continue;
@@ -464,6 +505,21 @@ impl Remote {
                     .map_err(|_| "Session closed")?;
             }
         }
+    }
+}
+
+fn record_tool(call: Call, step_index: Option<usize>, message: &Message) -> RecordedTool {
+    let (content, is_error) = match message {
+        Message::Tool {
+            content, is_error, ..
+        } => (content.clone(), *is_error),
+        _ => (String::new(), true),
+    };
+    RecordedTool {
+        call,
+        step_index,
+        content,
+        is_error,
     }
 }
 
@@ -494,10 +550,11 @@ impl Progress {
         step: RunningTool,
         result: anyhow::Result<String>,
         preview: Option<Preview>,
-    ) -> Result<Message, String> {
+    ) -> Result<(usize, Message), String> {
+        let index = step.index();
         let failed = result.is_err();
         let content = self.finish(step, result, preview).await?;
-        Ok(tool_message(call, content, failed))
+        Ok((index, tool_message(call, content, failed)))
     }
 
     async fn execute(
@@ -506,7 +563,7 @@ impl Progress {
         call: Call,
         images: &mut Vec<Part>,
         worker: Option<&ChildRuntime>,
-    ) -> Result<Message, String> {
+    ) -> Result<(usize, Message), String> {
         let step = self.begin(&call.name, None).await?;
         self.call_detail(step.index(), &call.arguments).await?;
         let args = serde_json::from_str(&call.arguments).map_err(|_| "Invalid tool arguments")?;
@@ -739,6 +796,7 @@ impl Remote {
                         .execute(&mut tools, call, &mut images, Some(&runtime))
                         .await
                         .map_err(anyhow::Error::msg)?
+                        .1
                 };
                 history.push(msg);
             }
@@ -808,13 +866,24 @@ impl Progress {
             }
         }
         .await;
-        self.finish_call(&call, step, result, None).await
+        self.finish_call(&call, step, result, None)
+            .await
+            .map(|(_, message)| message)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::Protocol;
+
+    fn producer() -> Producer {
+        Producer {
+            provider: "test".into(),
+            protocol: Protocol::Completion,
+            model: "demo".into(),
+        }
+    }
 
     fn turn(id: &str, prompt: &str, output: &str, status: Status) -> Turn {
         Turn {
@@ -839,12 +908,16 @@ mod tests {
         let previous = vec![turn("old", "[Image #1] old", "answer", Status::Completed)];
         let current = turn("new", "[Image #1] new", "", Status::Running);
         let details = crate::detail::Details::default();
+        let target = producer();
+        let executions = HashMap::new();
         let history = messages(
             &previous,
             &current,
             &details,
             None,
             std::slice::from_ref(&image),
+            &target,
+            &executions,
         );
         let Message::User(parts) = history.last().unwrap() else {
             panic!("expected user")
@@ -854,7 +927,84 @@ mod tests {
                 if text == "[Image #1] new" && *mime == image.mime && *data == image.data)
         );
         assert_eq!(history[0].text(), "[Image #1] old");
-        let text_only = messages(&previous, &current, &details, None, &[]);
+        let text_only = messages(
+            &previous,
+            &current,
+            &details,
+            None,
+            &[],
+            &target,
+            &executions,
+        );
         assert_eq!(text_only.last().unwrap().text(), current.prompt);
+    }
+
+    #[test]
+    fn messages_use_execution_history_and_fall_back_for_legacy_turns() {
+        let target = producer();
+        let mut exec = TurnExecution::new(target.clone(), "with tools".into());
+        let call = Call {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"a.txt"}"#.into(),
+        };
+        exec.push_round(
+            String::new(),
+            Some(json!("thought-1")),
+            0,
+            vec![RecordedTool {
+                call: call.clone(),
+                step_index: Some(0),
+                content: "alpha".into(),
+                is_error: false,
+            }],
+        );
+        exec.push_round("tool answer".into(), None, 11, vec![]);
+
+        let previous = vec![
+            turn(
+                "legacy",
+                "legacy prompt",
+                "legacy answer",
+                Status::Completed,
+            ),
+            turn("formal", "with tools", "tool answer", Status::Completed),
+        ];
+        let current = turn("now", "next question", "", Status::Running);
+        let details = crate::detail::Details::default();
+        let mut executions = HashMap::new();
+        executions.insert("formal".into(), exec);
+
+        let built = messages(
+            &previous,
+            &current,
+            &details,
+            Some("prior summary"),
+            &[],
+            &target,
+            &executions,
+        );
+        assert_eq!(
+            built,
+            vec![
+                Message::assistant(crate::compaction::summary_message("prior summary")),
+                Message::user("legacy prompt"),
+                Message::assistant("legacy answer"),
+                Message::user("with tools"),
+                Message::Assistant {
+                    text: String::new(),
+                    calls: vec![call],
+                    replay: Some(json!("thought-1")),
+                },
+                Message::Tool {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    content: "alpha".into(),
+                    is_error: false,
+                },
+                Message::assistant("tool answer"),
+                Message::user("next question"),
+            ]
+        );
     }
 }

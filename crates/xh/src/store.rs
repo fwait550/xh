@@ -3,7 +3,9 @@
 pub(crate) mod approval;
 pub(crate) mod archive;
 pub(crate) mod compaction;
+pub(crate) mod execution;
 pub(crate) mod feed;
+mod previews;
 pub(crate) mod roster;
 mod transfer;
 mod tree;
@@ -23,6 +25,8 @@ use tokio::sync::watch;
 const RETAIN_EVENTS: u64 = 512;
 const SCHEMA: &str = "
 PRAGMA journal_mode=WAL;
+PRAGMA wal_autocheckpoint=64;
+PRAGMA journal_size_limit=262144;
 PRAGMA synchronous=FULL;
 PRAGMA foreign_keys=ON;
 PRAGMA temp_store=MEMORY;
@@ -110,7 +114,7 @@ impl Store {
                     })
                 })
                 .flatten();
-            let conn = Connection::open(&path).context("cannot open session database")?;
+            let mut conn = Connection::open(&path).context("cannot open session database")?;
             conn.execute_batch(SCHEMA)?;
             // Legacy session_models rows are pre-provider route bindings and must
             // not pin old sessions; current route bindings live in session_routes.
@@ -141,6 +145,11 @@ impl Store {
             conn.execute_batch(tree::SCHEMA)?;
             conn.execute_batch(compaction::SCHEMA)?;
             conn.execute_batch(work::SCHEMA)?;
+            conn.execute_batch(execution::SCHEMA)?;
+            previews::initialize(&mut conn, &path)?;
+            if path != Path::new(":memory:") {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
             Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
                 list_changes: watch::channel(()).0,
@@ -306,6 +315,9 @@ impl Store {
                 "parents",
                 "heads",
                 "events",
+                "preview_details",
+                "preview_turns",
+                "turn_executions",
                 "turns",
                 "compactions",
                 "agents",
@@ -370,11 +382,22 @@ impl Store {
         self.append_images(session, event, Vec::new()).await
     }
 
+    #[cfg(test)]
     pub async fn append_images(
         &self,
         session: &str,
         event: &Event,
         images: Vec<(String, Vec<u8>)>,
+    ) -> Result<()> {
+        self.append_turn(session, event, images, None).await
+    }
+
+    pub async fn append_turn(
+        &self,
+        session: &str,
+        event: &Event,
+        images: Vec<(String, Vec<u8>)>,
+        execution: Option<execution::TurnExecution>,
     ) -> Result<()> {
         let archive_session = session.to_owned();
         let (session, event) = (session.to_owned(), event.clone());
@@ -382,6 +405,17 @@ impl Store {
             .run(move |db| {
                 let tx = db.transaction()?;
                 persist(&tx, &session, &event, &images)?;
+                if let (
+                    Some(execution),
+                    Change::Finished {
+                        id,
+                        status: Status::Completed,
+                        ..
+                    },
+                ) = (execution.as_ref(), &event.change)
+                {
+                    execution::save(&tx, &session, id, execution)?;
+                }
                 tx.commit()?;
                 Ok((event.change, images))
             })

@@ -4,7 +4,7 @@ mod activity;
 use super::markdown::Markdown;
 use super::{Line, Tone, sanitize_inline, truncate_line, wrap_plain};
 use super::{ThinkingDisplay, tool_card::ToolDetails};
-use crate::detail::{Detail, Details, Kind};
+use crate::detail::{Detail, Details, Kind, Preview};
 use crate::protocol::{Anchor, Snapshot, Status, ToolStatus, ToolStep, Turn, safe_text};
 use activity::{Clock, Footer, Item, Target};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -27,6 +27,8 @@ pub(super) struct Transcript {
     folded: BTreeMap<String, BTreeSet<usize>>,
     viewport: Viewport,
     pub(super) clicked_start: Option<usize>,
+    pub(super) prepended: usize,
+    focus_requests: Vec<(String, Kind)>,
 }
 
 #[derive(Debug, Default)]
@@ -49,6 +51,7 @@ impl Transcript {
     pub(super) fn update(&mut self, reset: bool, rows: Vec<Detail>) {
         if reset {
             self.details = Details::default();
+            self.focus_requests.clear();
         }
         self.dirty |= reset;
         for row in rows {
@@ -72,6 +75,53 @@ impl Transcript {
             let discarded = self.details.push(row);
             self.dirty |= discarded;
         }
+    }
+
+    // A focus reply replaces the preview rows for the requested kind so a
+    // refetched truncated group does not leave stale copies behind.
+    pub(super) fn update_replace(&mut self, rows: Vec<Detail>) {
+        let previous = std::mem::take(&mut self.details);
+        self.details = Details::default();
+        let keys: Vec<(String, Kind)> = rows
+            .iter()
+            .map(|row| (row.turn.clone(), row.kind.clone()))
+            .collect();
+        let kept = previous.rows.into_iter().filter(|old| {
+            !keys
+                .iter()
+                .any(|(turn, kind)| old.turn == *turn && old.kind == *kind)
+        });
+        for row in kept.chain(rows) {
+            self.changed.insert(row.turn.clone());
+            let discarded = self.details.push(row);
+            self.dirty |= discarded;
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn has_details(&self, turn: &str) -> bool {
+        self.details.rows.iter().any(|row| row.turn == turn)
+    }
+
+    pub(super) fn mark_history(&mut self) {
+        self.dirty = true;
+    }
+
+    pub(super) fn drop_focus_requests(&mut self) {
+        self.focus_requests.clear();
+    }
+
+    pub(super) fn take_focus_request(
+        &mut self,
+        valid: impl Fn(&str) -> bool,
+    ) -> Option<(String, Kind)> {
+        while !self.focus_requests.is_empty() {
+            let (turn, kind) = self.focus_requests.remove(0);
+            if valid(&turn) {
+                return Some((turn, kind));
+            }
+        }
+        None
     }
     // Enrich only the local picker. A raw command, a file body and the
     // provider's tool arguments never belong in the saved tree.
@@ -177,6 +227,7 @@ impl Transcript {
                 self.overrides.clear();
                 self.tool_overrides.clear();
                 self.folded.clear();
+                self.focus_requests.clear();
             }
             self.session.clone_from(&session.id);
             self.turns.clear();
@@ -185,10 +236,21 @@ impl Transcript {
         }
         let dirty = std::mem::take(&mut self.dirty);
         self.seq = session.seq;
+        let old_first = self.turns.first().map(|block| block.id.clone());
+        let prepend = old_first
+            .as_ref()
+            .and_then(|id| session.turns.iter().position(|turn| &turn.id == id))
+            .unwrap_or(0);
         // The actor appends text and advances statuses. Existing prompts and
         // completed turns cannot change. A full session window drops its head.
         if let Some(first) = session.turns.first() {
-            let dropped = self.turns.iter().take_while(|t| t.id != first.id).count();
+            let dropped = self
+                .turns
+                .iter()
+                .take_while(|t| {
+                    t.id != first.id && !session.turns.iter().any(|turn| turn.id == t.id)
+                })
+                .count();
             self.turns.drain(..dropped);
         }
         self.turns.truncate(session.turns.len());
@@ -216,6 +278,12 @@ impl Transcript {
                 self.turns.push(Block::new(turn, inner, self));
             }
             self.height += self.turns[index].len() + usize::from(index > 0);
+        }
+        if prepend > 0 {
+            let added: usize = (0..prepend)
+                .map(|index| self.turns.get(index).map_or(0, |block| block.len() + 1))
+                .sum();
+            self.prepended = self.prepended.saturating_add(added);
         }
         self.changed.clear();
         self.height
@@ -259,10 +327,56 @@ impl Transcript {
                 let Row::Activity { target, .. } = *role else {
                     return false;
                 };
+                let request = match target {
+                    Target::Thought(at) => {
+                        let open = self.thinking
+                            ^ self
+                                .overrides
+                                .get(&block.id)
+                                .is_some_and(|set| set.contains(&at));
+                        let missing = !self
+                            .details
+                            .rows
+                            .iter()
+                            .any(|row| row.turn == block.id && row.kind == Kind::Thinking);
+                        (!open && missing).then_some(Kind::Thinking)
+                    }
+                    Target::Tool(index) | Target::Group(index) => {
+                        let open = match target {
+                            Target::Tool(_) => {
+                                self.expanded
+                                    ^ self
+                                        .tool_overrides
+                                        .get(&block.id)
+                                        .is_some_and(|set| set.contains(&index))
+                            }
+                            Target::Group(_) => !self
+                                .folded
+                                .get(&block.id)
+                                .is_some_and(|set| set.contains(&index)),
+                            Target::Thought(_) => unreachable!(),
+                        };
+                        let status = block
+                            .tools
+                            .iter()
+                            .find(|step| step.index == index)
+                            .map_or(ToolStatus::Done, |step| step.status);
+                        (!open && self.tool_needs_details(&block.id, status, index))
+                            .then_some(Kind::Call(index))
+                    }
+                };
                 match target {
                     Target::Thought(at) => toggle_one(&mut self.overrides, &block.id, at),
                     Target::Tool(index) => toggle_one(&mut self.tool_overrides, &block.id, index),
                     Target::Group(index) => toggle_one(&mut self.folded, &block.id, index),
+                }
+                if let Some(kind) = request
+                    && !self
+                        .focus_requests
+                        .iter()
+                        .any(|(turn, wanted)| turn == &block.id && wanted == &kind)
+                {
+                    self.focus_requests.push((block.id.clone(), kind));
                 }
                 let preceding = block.rows[..offset].iter().rev().take_while(|(_,prior)|matches!(*prior,Row::Activity{target:previous,..} if previous==target)).count();
                 // The clicked block may grow taller than the viewport. Its first
@@ -314,9 +428,47 @@ impl Transcript {
         lines
     }
 
+    fn tool_needs_details(&self, turn: &str, status: ToolStatus, index: usize) -> bool {
+        let mut call = false;
+        let mut result = false;
+        let mut truncated = false;
+        for row in &self.details.rows {
+            if row.turn != turn {
+                continue;
+            }
+            match row.kind {
+                Kind::Call(at) if at == index => {
+                    call = true;
+                    truncated |= row_truncated(row);
+                }
+                Kind::Result(at) if at == index => {
+                    result = true;
+                    truncated |= row_truncated(row);
+                }
+                _ => (),
+            }
+        }
+        !(call && (result || status == ToolStatus::Running)) || truncated
+    }
+
     #[cfg(test)]
     pub(super) fn first_buffer(&self) -> *const u8 {
         self.turns[0].text.as_ptr()
+    }
+}
+
+fn row_truncated(row: &Detail) -> bool {
+    row.preview.as_ref().is_some_and(preview_truncated)
+}
+
+fn preview_truncated(preview: &Preview) -> bool {
+    match preview {
+        Preview::Search { truncated, .. } => *truncated,
+        Preview::Batch { files } => files.iter().any(preview_truncated),
+        Preview::Write {
+            diff: Some(diff), ..
+        } => diff.truncated,
+        _ => false,
     }
 }
 

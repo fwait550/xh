@@ -5,7 +5,7 @@ use crate::{
         Change, Choice, ImageData, NewSession, Reply, Request, Snapshot, Status, Turn, safe_text,
     },
     transport::{self, Profile, rpc},
-    ui::{Action, Terminal},
+    ui::{Action, Load, Terminal},
 };
 use anyhow::{Context, Result, bail, ensure};
 use resume::Selection;
@@ -432,6 +432,10 @@ async fn conversation(
     let mut focus = None;
     let mut preview = None;
     let mut preview_error = String::new();
+    let mut load_meta: Option<Load> = None;
+    let mut load_fut: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + Send>>,
+    > = None;
     loop {
         // Previously disabled sessions may first acquire tools through /mode.
         if let Some(ws) = terminal.workspace()
@@ -446,6 +450,8 @@ async fn conversation(
         if terminal.focus() != focus {
             preview_error.clear();
             focus = terminal.focus();
+            load_meta = None;
+            load_fut = None;
             preview = focus.clone().map(|name| {
                 subscribe(
                     profile,
@@ -466,11 +472,26 @@ async fn conversation(
                 &notice
             },
         )?;
+        if load_fut.is_none()
+            && let Some(next) = terminal.take_load(state)
+        {
+            let request = next.request.clone();
+            let profile = profile.clone();
+            load_meta = Some(next);
+            load_fut = Some(Box::pin(async move { rpc(&profile, request, true).await }));
+        }
         let action = tokio::select! {
             count = rx.recv_many(&mut frames, 32) => {
                 if count == 0 { break; }
+                let reset = frames
+                    .iter()
+                    .any(|frame| matches!(frame, Ok(Reply::Snapshot { .. })));
                 for frame in frames.drain(..) {
                     apply_frame(state, &mut peer, terminal, frame?)?;
+                }
+                if reset {
+                    load_meta = None;
+                    load_fut = None;
                 }
                 continue;
             }
@@ -489,6 +510,16 @@ async fn conversation(
                             Some(Err(error)) => format!("Agent view disconnected · {error}"),
                             _ => "Agent view disconnected".into(),
                         };
+                    }
+                }
+                continue;
+            }
+            result = async { load_fut.as_mut().unwrap().as_mut().await }, if load_fut.is_some() => {
+                load_fut = None;
+                if let Some(load) = load_meta.take() {
+                    match result {
+                        Ok(reply) => terminal.finish_load(&load, state, reply),
+                        Err(_) => terminal.load_failed(&load),
                     }
                 }
                 continue;
@@ -555,6 +586,8 @@ async fn conversation(
                 {
                     Ok(Reply::Navigated { draft }) => {
                         terminal.navigated(draft);
+                        load_meta = None;
+                        load_fut = None;
                         notice.clear();
                     }
                     Ok(_) => notice = "Unexpected navigation response".into(),
@@ -819,7 +852,10 @@ fn apply_frame(
     frame: Reply,
 ) -> Result<()> {
     match frame {
-        Reply::Snapshot { session } => *state = session,
+        Reply::Snapshot { session } => {
+            *state = session;
+            terminal.snapshot_reset(state);
+        }
         Reply::Agents {
             agents,
             parent_waiting,

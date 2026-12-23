@@ -22,8 +22,11 @@ def check(h):
 
     graph = tree()
     assert graph['type'] == 'tree', graph
-    assert [n['kind'] for n in graph['nodes']] == ['user', 'assistant', 'user', 'tool', 'assistant', 'user', 'assistant']
-    tool = graph['nodes'][3]
+    ordinary = [n for n in graph['nodes'] if n['kind'] != 'thinking']
+    assert [n['kind'] for n in ordinary] == ['user', 'assistant', 'user', 'tool', 'assistant', 'user', 'assistant']
+    thought = next(n for n in graph['nodes'] if n['kind'] == 'thinking')
+    assert jump(thought['id'], graph['seq'])['type'] == 'error'
+    tool = ordinary[3]
     assert 'read' in tool['label']
     v = Terminal(h.env, 'attach', sid)
     try:
@@ -54,7 +57,8 @@ def check(h):
     h.run('server', 'stop')
     assert [t['id'] for t in h.run('history', sid)['turns']] == ['alpha', 'beta']
     final = tree()
-    assert len(final['nodes']) == 9 and final['active'] == tool['id']
+    assert len([n for n in final['nodes'] if n['kind'] != 'thinking']) == 9 and final['active'] == tool['id']
+    assert thought in final['nodes']
     assert jump(graph['active'], final['seq'])['type'] == 'navigated'
     assert h.run('history', sid)['turns'][-1]['output'] == 'last reply'
     assert len(h.requests) == 5
@@ -87,9 +91,16 @@ def multiple_tools(h):
         v.detach()
     finally:
         v.close()
-    for path in h.profile.glob('sessions.sqlite3*'):
-        data = path.read_bytes()
-        assert b'result-first' not in data and b'result-second' not in data
+    assert not list(h.profile.glob('previews.sqlite3*'))
+    with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
+        for row in db.execute(
+            "SELECT prompt, output, coalesce(error, ''), tools FROM turns WHERE session=?",
+            (sid,),
+        ):
+            text = json.dumps(row)
+            assert 'result-first' not in text and 'result-second' not in text, text
+        for (payload,) in db.execute('SELECT payload FROM events WHERE session=?', (sid,)):
+            assert 'result-first' not in payload and 'result-second' not in payload, payload
     print('PASS: selecting one of multiple adjacent tools includes only its own temporary result')
 
 

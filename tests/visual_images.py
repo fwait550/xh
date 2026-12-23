@@ -4,6 +4,7 @@ import json
 import os
 import re
 import select
+import sqlite3
 import struct
 import tempfile
 import time
@@ -67,8 +68,26 @@ def check(h, grouped):
         a.close()
         b.close()
     assert 'rgb' not in json.dumps(h.run('history', sid))
+    for db in h.profile.glob('sessions.sqlite3*'):
+        raw = db.read_bytes()
+        assert all(blob not in raw for blob in (b'"rgb"', red)), db
+    with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
+        assert db.execute('SELECT COUNT(*) FROM pending_images').fetchone()[0] == 0
+        for (payload,) in db.execute('SELECT payload FROM preview_details WHERE session=?', (sid,)):
+            assert '"rgb"' not in payload
     h.run('server', 'stop')
     a = Terminal(h.env, 'attach', sid, size=(36, 108))
+    try:
+        a.wait('read sample.png', 'image/png', 'image read', 'request received',
+               absent=('▀', '1×1', 'private notes'))
+        click(a, 'read sample.png')
+        a.wait('Input', 'Result', absent=('▀', '1×1', 'private notes'))
+        a.detach()
+    finally:
+        a.close()
+    h.run('server', 'stop')
+    no_previews = dict(h.env, XH_PREVIEWS='0')
+    a = Terminal(no_previews, 'attach', sid, size=(36, 108))
     try:
         a.wait('image read', 'request received', absent=('▀', 'sample.png'))
         a.detach()

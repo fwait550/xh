@@ -195,11 +195,14 @@ def main_stream(h):
             for (payload,) in db.execute('SELECT payload FROM events WHERE session=?', (sid,)):
                 event = json.loads(payload)
                 check_private_timing(event.get('change', event))
-            for (tools,) in db.execute('SELECT tools FROM turns WHERE session=?', (sid,)):
-                assert 'started_ms' not in tools and 'elapsed_ms' not in tools
-        for db in h.profile.glob('sessions.sqlite3*'):
-            data = db.read_bytes()
-            assert b'started_ms' not in data and b'thought-one' not in data
+            for row in db.execute(
+                "SELECT prompt, output, coalesce(error, ''), tools FROM turns WHERE session=?",
+                (sid,),
+            ):
+                payload = json.dumps(row)
+                assert 'started_ms' not in payload and 'elapsed_ms' not in payload
+                assert 'thought-one' not in payload
+        assert not list(h.profile.glob('previews.sqlite3*'))
     finally:
         view.close()
     print('PASS: main thinking chunks aggregate and tool result shares its call start')

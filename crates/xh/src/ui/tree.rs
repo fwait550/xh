@@ -122,9 +122,10 @@ impl Tree {
             }
         }
         for list in children.iter_mut().filter(|list| list.len() > 1) {
-            if let Some(pos) = list.iter().position(|&i| self.entries[i].active) {
-                list[..=pos].rotate_right(1);
-            }
+            list.sort_by_key(|&i| {
+                let entry = &self.entries[i];
+                (entry.node.kind != "thinking", !entry.active)
+            });
         }
         self.rows.clear();
         let mut stack = vec![(root, String::new(), None)];
@@ -136,13 +137,22 @@ impl Tree {
                 }
             }
             let siblings = &children[parent];
-            let fork = siblings.len() > 1;
+            // Read-only thinking leaves annotate a node; they must not turn a
+            // linear exchange into a fork or accumulate indentation.
+            let fork = siblings
+                .iter()
+                .filter(|&&i| self.entries[i].node.kind != "thinking")
+                .count()
+                > 1;
             for (n, &index) in siblings.iter().enumerate().rev() {
                 let last = n + 1 == siblings.len();
                 let has_children = !children[index].is_empty();
                 let folded = self.entries[index].folded && has_children;
+                let thinking = self.entries[index].node.kind == "thinking";
                 let mut prefix = gutter.clone();
-                if fork {
+                if thinking && !fork {
+                    prefix.push_str("· ");
+                } else if fork {
                     prefix.push(if last { '└' } else { '├' });
                     prefix.push_str(if folded {
                         "⊞ "
@@ -248,6 +258,9 @@ impl Tree {
                         let at = self.hit(&mouse)?;
                         self.selected = at;
                         let node = &self.entries[self.rows[at].index].node;
+                        if node.kind == "thinking" {
+                            return Some(Outcome::Redraw);
+                        }
                         return Some(Outcome::Select(self.seq, node.id.clone()));
                     }
                     _ => return None,
@@ -297,6 +310,9 @@ impl Tree {
             KeyCode::Left | KeyCode::Right if plain => self.branch(key.code == KeyCode::Right),
             KeyCode::Enter if plain => {
                 let node = &self.entries[self.rows.get(self.selected)?.index].node;
+                if node.kind == "thinking" {
+                    return Some(Outcome::Redraw);
+                }
                 return Some(Outcome::Select(self.seq, node.id.clone()));
             }
             _ => return None,
@@ -371,6 +387,7 @@ impl Tree {
                 let (label, color) = match entry.node.kind.as_str() {
                     "user" => ("user: ", Tone::Accent),
                     "tool" => ("[tool] ", Tone::Accent),
+                    "thinking" => ("thinking: ", Tone::Muted),
                     _ => ("assistant: ", Tone::Success),
                 };
                 push(&mut line, width, tone(color), label);
@@ -563,6 +580,91 @@ mod tests {
         assert_eq!(
             tree.handle(mouse(MouseEventKind::Down(MouseButton::Left), 0, 30)),
             Some(Outcome::Select(12, "start".into()))
+        );
+    }
+    #[test]
+    fn thinking_node_is_readonly_and_rendered() {
+        let nodes = [
+            ("start", None, "user"),
+            ("thought", Some("start"), "thinking"),
+            ("next", Some("start"), "assistant"),
+        ];
+        let mut tree = Tree::new(
+            12,
+            nodes
+                .into_iter()
+                .map(|(id, parent, kind)| Node {
+                    id: id.into(),
+                    parent: parent.map(str::to_owned),
+                    label: if id == "thought" {
+                        "consider".into()
+                    } else {
+                        id.into()
+                    },
+                    kind: kind.into(),
+                })
+                .collect(),
+            Some("start"),
+        );
+        let lines = tree.page(80, 10);
+        assert!(text(&lines).contains("thinking: consider"));
+        tree.set_origin(0, 0);
+        assert_eq!(tree.handle(key(KeyCode::Down)), Some(Outcome::Redraw));
+        assert_eq!(tree.selected, 1);
+        assert_eq!(tree.handle(key(KeyCode::Enter)), Some(Outcome::Redraw));
+        assert_eq!(
+            tree.handle(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3)),
+            Some(Outcome::Redraw)
+        );
+        assert_eq!(tree.selected, 1);
+        assert_eq!(
+            tree.handle(mouse(MouseEventKind::Down(MouseButton::Left), 5, 4)),
+            Some(Outcome::Select(12, "next".into()))
+        );
+        assert_eq!(tree.handle(key(KeyCode::Up)), Some(Outcome::Redraw));
+        assert_eq!(tree.selected, 1);
+        assert_eq!(tree.handle(key(KeyCode::Enter)), Some(Outcome::Redraw));
+    }
+    #[test]
+    fn thinking_leaves_do_not_accumulate_indentation() {
+        let nodes = [
+            ("start", None, "user"),
+            ("t1", Some("start"), "thinking"),
+            ("read", Some("start"), "tool"),
+            ("t2", Some("read"), "thinking"),
+            ("next", Some("read"), "assistant"),
+            ("t3", Some("next"), "thinking"),
+            ("reply", Some("next"), "assistant"),
+        ];
+        let tree = Tree::new(
+            12,
+            nodes
+                .into_iter()
+                .map(|(id, parent, kind)| Node {
+                    id: id.into(),
+                    parent: parent.map(str::to_owned),
+                    label: id.into(),
+                    kind: kind.into(),
+                })
+                .collect(),
+            Some("reply"),
+        );
+        let prefixes: Vec<_> = tree
+            .rows
+            .iter()
+            .map(|row| (tree.entries[row.index].node.id.clone(), row.prefix.clone()))
+            .collect();
+        assert_eq!(
+            prefixes,
+            [
+                ("start".into(), String::new()),
+                ("t1".into(), "· ".into()),
+                ("read".into(), String::new()),
+                ("t2".into(), "· ".into()),
+                ("next".into(), String::new()),
+                ("t3".into(), "· ".into()),
+                ("reply".into(), String::new()),
+            ]
         );
     }
     #[test]

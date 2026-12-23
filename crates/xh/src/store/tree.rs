@@ -1,9 +1,11 @@
 //! Branches reference immutable turns. A cursor can also point into a turn,
 //! immediately before or after one tool, without replaying its side effects.
 use super::{Store, header, read_turn};
-use crate::protocol::{MAX_TURNS, Node, Snapshot, Status, Turn};
+use crate::detail::{Detail, Kind};
+use crate::protocol::{Anchor, MAX_TURNS, Node, Snapshot, Status, Turn};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 
 pub(super) const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS heads(session TEXT PRIMARY KEY REFERENCES sessions(id),node TEXT NOT NULL);
@@ -24,25 +26,60 @@ pub(super) fn head(db: &Connection, session: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
+fn add_node(
+    nodes: &mut Vec<Node>,
+    parent: Option<String>,
+    turn: &str,
+    suffix: &str,
+    kind: &str,
+    label: &str,
+) {
+    let mut label = label
+        .split_whitespace()
+        .take(96)
+        .collect::<Vec<_>>()
+        .join(" ");
+    label.truncate(label.floor_char_boundary(192));
+    nodes.push(Node {
+        id: format!("{turn}:{suffix}"),
+        parent,
+        kind: kind.into(),
+        label,
+    });
+}
+
+fn push_node(
+    nodes: &mut Vec<Node>,
+    prev: &mut Option<String>,
+    turn: &str,
+    suffix: &str,
+    kind: &str,
+    label: &str,
+) {
+    let id = format!("{turn}:{suffix}");
+    let parent = prev.replace(id);
+    add_node(nodes, parent, turn, suffix, kind, label);
+}
+
+fn push_leaf(
+    nodes: &mut Vec<Node>,
+    parent: &Option<String>,
+    turn: &str,
+    suffix: &str,
+    kind: &str,
+    label: &str,
+) {
+    add_node(nodes, parent.clone(), turn, suffix, kind, label);
+}
+
 fn nodes(turn: &Turn, parent: &str) -> Vec<Node> {
+    nodes_with(turn, parent, &[])
+}
+
+fn nodes_with(turn: &Turn, parent: &str, thoughts: &[(Anchor, &str)]) -> Vec<Node> {
     let mut nodes = vec![];
     let mut prev = (!parent.is_empty()).then(|| parent.to_owned());
-    let mut push = |suffix: &str, kind: &str, label: &str| {
-        let id = format!("{}:{suffix}", turn.id);
-        let mut label = label
-            .split_whitespace()
-            .take(96)
-            .collect::<Vec<_>>()
-            .join(" ");
-        label.truncate(label.floor_char_boundary(192));
-        nodes.push(Node {
-            id: id.clone(),
-            parent: prev.replace(id),
-            kind: kind.into(),
-            label,
-        });
-    };
-    push("u", "user", &turn.prompt);
+    push_node(&mut nodes, &mut prev, &turn.id, "u", "user", &turn.prompt);
     let mut from = 0;
     let mut entries: Vec<_> = turn
         .tools
@@ -63,6 +100,7 @@ fn nodes(turn: &Turn, parent: &str) -> Vec<Node> {
             .map(|(i, input)| (input.at, format!("g{i}"), "user", input.prompt.clone())),
     );
     entries.sort_by_key(|e| e.0);
+    let mut thought = 0;
     for (at, suffix, kind, label) in entries {
         if let Some(part) = turn.output.get(from..at.offset)
             && !part.is_empty()
@@ -72,18 +110,52 @@ fn nodes(turn: &Turn, parent: &str) -> Vec<Node> {
             } else {
                 format!("p{}", &suffix[1..])
             };
-            push(&before, "assistant", part);
+            push_node(&mut nodes, &mut prev, &turn.id, &before, "assistant", part);
             from = at.offset;
         }
-        push(&suffix, kind, &label);
+        while thought < thoughts.len() && thoughts[thought].0 <= at {
+            let text = thoughts[thought].1;
+            let suffix = format!("r{thought}");
+            push_leaf(&mut nodes, &prev, &turn.id, &suffix, "thinking", text);
+            thought += 1;
+        }
+        push_node(&mut nodes, &mut prev, &turn.id, &suffix, kind, &label);
+    }
+    while let Some((_, text)) = thoughts.get(thought) {
+        let suffix = format!("r{thought}");
+        push_leaf(&mut nodes, &prev, &turn.id, &suffix, "thinking", text);
+        thought += 1;
     }
     let tail = &turn.output[from..];
     if tail.is_empty() {
-        push("a", "assistant", &turn.outcome());
+        push_node(
+            &mut nodes,
+            &mut prev,
+            &turn.id,
+            "a",
+            "assistant",
+            &turn.outcome(),
+        );
     } else {
-        push("a", "assistant", tail);
+        push_node(&mut nodes, &mut prev, &turn.id, "a", "assistant", tail);
     }
     nodes
+}
+
+fn thinking_by_turn(details: &[Detail]) -> HashMap<&str, Vec<(Anchor, &str)>> {
+    let mut thoughts: HashMap<&str, Vec<(Anchor, &str)>> = HashMap::new();
+    for detail in details {
+        if detail.kind == Kind::Thinking {
+            thoughts
+                .entry(detail.turn.as_str())
+                .or_default()
+                .push((detail.at, detail.text.as_str()));
+        }
+    }
+    for list in thoughts.values_mut() {
+        list.sort_by_key(|(at, _)| *at);
+    }
+    thoughts
 }
 
 /// A selected tool is a historical boundary. Preserve the user's request and
@@ -240,7 +312,17 @@ const AT_NODE: &str =
 
 impl Store {
     pub async fn tree(&self, session: String) -> Result<(u64, Vec<Node>, Option<String>)> {
+        let rows = self.tree_thoughts(&session).await?;
+        self.tree_with_thoughts(session, rows).await
+    }
+
+    pub async fn tree_with_thoughts(
+        &self,
+        session: String,
+        rows: Vec<Detail>,
+    ) -> Result<(u64, Vec<Node>, Option<String>)> {
         self.run(move |db| {
+            let details = thinking_by_turn(&rows);
             let (_, seq) = header(db, &session)?;
             let mut stmt = db.prepare(
                 "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats,p.node
@@ -256,7 +338,8 @@ impl Store {
             while let Some(r) = rows.next()? {
                 let turn = read_turn(r)?;
                 let parent: Option<String> = r.get(11)?;
-                for mut node in nodes(&turn, parent.as_deref().unwrap_or(&last)) {
+                let thoughts = details.get(turn.id.as_str()).map_or(&[][..], Vec::as_slice);
+                for mut node in nodes_with(&turn, parent.as_deref().unwrap_or(&last), thoughts) {
                     if let Some(ref mut id) = node.parent
                         && let Some(parent) = hidden.get(id)
                     {
@@ -340,5 +423,139 @@ impl Store {
             Ok((snapshot, draft))
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Guidance, ToolStatus};
+
+    fn at(offset: usize, seq: u64) -> Anchor {
+        Anchor { offset, seq }
+    }
+
+    fn detail(turn: &str, offset: usize, seq: u64, kind: Kind, text: &str) -> Detail {
+        Detail {
+            at: at(offset, seq),
+            turn: turn.into(),
+            kind,
+            preview: None,
+            text: text.into(),
+            started_ms: None,
+            elapsed_ms: None,
+        }
+    }
+
+    fn turn() -> Turn {
+        Turn {
+            guidance: vec![Guidance {
+                id: "g".into(),
+                prompt: "focus".into(),
+                at: at(15, 3),
+            }],
+            context_tokens: None,
+            boundary: None,
+            choice: None,
+            max_requests: None,
+            stats: None,
+            id: "t1".into(),
+            prompt: "question".into(),
+            output: "0123456789abcdefghij".into(),
+            status: Status::Completed,
+            tools: vec![crate::protocol::ToolStep {
+                agent: None,
+                at: at(10, 2),
+                index: 0,
+                name: "read".into(),
+                status: ToolStatus::Done,
+            }],
+            error: None,
+        }
+    }
+
+    #[test]
+    fn thinking_details_are_grouped_sorted_and_only_include_thinking() {
+        let details = vec![
+            detail("t1", 10, 2, Kind::Thinking, "second"),
+            detail("t1", 5, 1, Kind::Thinking, "first"),
+            detail("t1", 1, 0, Kind::Call(0), "ignored"),
+            detail("t1", 2, 0, Kind::Result(0), "ignored too"),
+            detail("t2", 3, 4, Kind::Thinking, "other"),
+        ];
+        let grouped = thinking_by_turn(&details);
+        let t1 = grouped.get("t1").expect("t1 details");
+        assert_eq!(
+            t1.iter().map(|(_, text)| *text).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(t1[0].0, at(5, 1));
+        assert_eq!(t1[1].0, at(10, 2));
+        let t2 = grouped.get("t2").expect("t2 details");
+        assert_eq!(
+            t2.iter().map(|(_, text)| *text).collect::<Vec<_>>(),
+            ["other"]
+        );
+    }
+
+    #[test]
+    fn thinking_leaves_follow_at_order_without_changing_real_parents() {
+        let turn = turn();
+        let details = vec![
+            detail("t1", 18, 0, Kind::Thinking, "fourth"),
+            detail("t1", 10, 1, Kind::Thinking, "second"),
+            detail("t1", 5, 4, Kind::Thinking, "first"),
+            detail("t1", 12, 0, Kind::Thinking, "third"),
+        ];
+        let grouped = thinking_by_turn(&details);
+        let nodes = nodes_with(&turn, "base", grouped.get("t1").unwrap());
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "t1:u", "t1:s0", "t1:r0", "t1:r1", "t1:t0", "t1:p0", "t1:r2", "t1:g0", "t1:r3",
+                "t1:a"
+            ]
+        );
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| node.parent.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("base"),
+                Some("t1:u"),
+                Some("t1:s0"),
+                Some("t1:s0"),
+                Some("t1:s0"),
+                Some("t1:t0"),
+                Some("t1:p0"),
+                Some("t1:p0"),
+                Some("t1:g0"),
+                Some("t1:g0"),
+            ]
+        );
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|node| node.kind == "thinking")
+                .map(|node| (node.id.as_str(), node.label.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("t1:r0", "first"),
+                ("t1:r1", "second"),
+                ("t1:r2", "third"),
+                ("t1:r3", "fourth"),
+            ]
+        );
+        // The real navigation path is identical to the detail-free projection.
+        let real: Vec<_> = nodes
+            .iter()
+            .filter(|node| node.kind != "thinking")
+            .cloned()
+            .collect();
+        assert_eq!(real, nodes_with(&turn, "base", &[]));
     }
 }

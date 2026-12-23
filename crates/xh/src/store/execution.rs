@@ -1,0 +1,701 @@
+//! Formal execution history for main-session turns across restarts and model switches.
+use crate::{
+    protocol::{Boundary, Status, Turn},
+    provider::{
+        Protocol,
+        message::{Call, Message},
+    },
+};
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS turn_executions (
+    session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY(session, turn)
+);";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Producer {
+    pub provider: String,
+    pub protocol: Protocol,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RecordedTool {
+    pub call: Call,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<usize>,
+    pub content: String,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Step {
+    Prompt {
+        text: String,
+    },
+    User {
+        text: String,
+        offset: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guidance_id: Option<String>,
+    },
+    AssistantText {
+        text: String,
+        offset_end: usize,
+    },
+    Round {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<Value>,
+        offset_end: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<RecordedTool>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct TurnExecution {
+    pub producer: Producer,
+    pub steps: Vec<Step>,
+}
+
+impl TurnExecution {
+    pub(crate) fn new(producer: Producer, prompt: String) -> Self {
+        Self {
+            producer,
+            steps: vec![Step::Prompt { text: prompt }],
+        }
+    }
+
+    pub(crate) fn push_user(&mut self, text: String, offset: usize, guidance_id: Option<String>) {
+        self.steps.push(Step::User {
+            text,
+            offset,
+            guidance_id,
+        });
+    }
+
+    pub(crate) fn push_assistant_text(&mut self, text: String, offset_end: usize) {
+        if !text.is_empty() {
+            self.steps.push(Step::AssistantText { text, offset_end });
+        }
+    }
+
+    pub(crate) fn push_round(
+        &mut self,
+        text: String,
+        replay: Option<Value>,
+        offset_end: usize,
+        tools: Vec<RecordedTool>,
+    ) {
+        let replay = if tools.is_empty() { None } else { replay };
+        if !text.is_empty() || !tools.is_empty() {
+            self.steps.push(Step::Round {
+                text,
+                replay,
+                offset_end,
+                tools,
+            });
+        }
+    }
+
+    pub(crate) fn messages(&self, turn: &Turn, target: &Producer) -> Vec<Message> {
+        let same_producer = &self.producer == target;
+        let mut out = Vec::new();
+        let Some(boundary) = turn.boundary else {
+            for step in &self.steps {
+                match step {
+                    Step::Prompt { text } | Step::User { text, .. } => {
+                        out.push(Message::user(text.clone()));
+                    }
+                    Step::AssistantText { text, .. } => {
+                        if !text.is_empty() {
+                            out.push(Message::assistant(text.clone()));
+                        }
+                    }
+                    Step::Round {
+                        text,
+                        replay,
+                        tools,
+                        ..
+                    } => {
+                        let kept_replay = if same_producer && !tools.is_empty() {
+                            replay.clone()
+                        } else {
+                            None
+                        };
+                        let calls: Vec<Call> = tools.iter().map(|t| t.call.clone()).collect();
+                        if !text.is_empty() || !calls.is_empty() || kept_replay.is_some() {
+                            out.push(Message::Assistant {
+                                text: text.clone(),
+                                calls,
+                                replay: kept_replay,
+                            });
+                        }
+                        for tool in tools {
+                            out.push(Message::Tool {
+                                id: tool.call.id.clone(),
+                                name: tool.call.name.clone(),
+                                content: tool.content.clone(),
+                                is_error: tool.is_error,
+                            });
+                        }
+                    }
+                }
+            }
+            return out;
+        };
+
+        let limit = turn.output.len();
+        let is_before = matches!(boundary, Boundary::Before(_));
+        let last_allowed_tool = turn.tools.iter().map(|s| s.index).max();
+        let tool_allowed = |idx: usize| last_allowed_tool.is_some_and(|max| idx <= max);
+        let allowed_guidance: HashSet<&str> = turn.guidance.iter().map(|g| g.id.as_str()).collect();
+        let mut passed_last_tool = false;
+
+        for (pos, step) in self.steps.iter().enumerate() {
+            match step {
+                Step::Prompt { text } => {
+                    out.push(Message::user(text.clone()));
+                }
+                Step::User {
+                    text,
+                    guidance_id: Some(id),
+                    ..
+                } => {
+                    if allowed_guidance.contains(id.as_str()) {
+                        out.push(Message::user(text.clone()));
+                    }
+                }
+                Step::User {
+                    text,
+                    offset,
+                    guidance_id: None,
+                } => {
+                    let within_offset = if is_before {
+                        *offset < limit
+                    } else {
+                        *offset <= limit
+                    };
+                    if within_offset && !passed_last_tool {
+                        out.push(Message::user(text.clone()));
+                    }
+                }
+                Step::AssistantText { text, offset_end } => {
+                    if *offset_end <= limit && !text.is_empty() && !passed_last_tool {
+                        out.push(Message::assistant(text.clone()));
+                    }
+                }
+                Step::Round {
+                    text,
+                    replay,
+                    offset_end,
+                    tools,
+                } => {
+                    if tools.is_empty() {
+                        if *offset_end <= limit && !text.is_empty() && !passed_last_tool {
+                            out.push(Message::assistant(text.clone()));
+                        }
+                        continue;
+                    }
+                    let has_later_kept = self.steps[pos + 1..].iter().any(|later| match later {
+                        Step::User {
+                            guidance_id: Some(id),
+                            ..
+                        } => allowed_guidance.contains(id.as_str()),
+                        Step::AssistantText { text, offset_end } => {
+                            *offset_end <= limit && !text.is_empty()
+                        }
+                        Step::Round {
+                            text,
+                            offset_end,
+                            tools,
+                            ..
+                        } => {
+                            tools.iter().any(|t| t.step_index.is_some_and(tool_allowed))
+                                || (*offset_end <= limit && !text.is_empty())
+                        }
+                        _ => false,
+                    });
+                    let kept_tools: Vec<&RecordedTool> = tools
+                        .iter()
+                        .filter(|t| t.step_index.map_or(has_later_kept, tool_allowed))
+                        .collect();
+                    if !kept_tools.is_empty() {
+                        let all_kept = kept_tools.len() == tools.len();
+                        let kept_text = if *offset_end <= limit {
+                            text.clone()
+                        } else {
+                            String::new()
+                        };
+                        let kept_replay = if same_producer && all_kept && *offset_end <= limit {
+                            replay.clone()
+                        } else {
+                            None
+                        };
+                        out.push(Message::Assistant {
+                            text: kept_text,
+                            calls: kept_tools.iter().map(|t| t.call.clone()).collect(),
+                            replay: kept_replay,
+                        });
+                        for tool in &kept_tools {
+                            out.push(Message::Tool {
+                                id: tool.call.id.clone(),
+                                name: tool.call.name.clone(),
+                                content: tool.content.clone(),
+                                is_error: tool.is_error,
+                            });
+                        }
+                        if !is_before
+                            && last_allowed_tool.is_some()
+                            && kept_tools.iter().any(|t| t.step_index == last_allowed_tool)
+                        {
+                            passed_last_tool = true;
+                        }
+                        if !all_kept || (!is_before && passed_last_tool) {
+                            break;
+                        }
+                    } else {
+                        if *offset_end <= limit && !text.is_empty() {
+                            out.push(Message::assistant(text.clone()));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+pub(super) fn save(
+    db: &Connection,
+    session: &str,
+    turn: &str,
+    execution: &TurnExecution,
+) -> Result<()> {
+    let mut sanitized = execution.clone();
+    for step in &mut sanitized.steps {
+        if let Step::Round { tools, replay, .. } = step {
+            if tools.is_empty() {
+                *replay = None;
+            } else {
+                for tool in tools {
+                    crate::provider::compact_call(&mut tool.call, replay);
+                }
+            }
+        }
+    }
+    let payload = serde_json::to_string(&sanitized)?;
+    db.execute(
+        "INSERT INTO turn_executions(session, turn, payload)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(session, turn) DO UPDATE SET payload = excluded.payload",
+        params![session, turn, payload],
+    )?;
+    Ok(())
+}
+
+fn load_turn_executions(
+    db: &Connection,
+    session: &str,
+    ids: &[String],
+) -> Result<HashMap<String, TurnExecution>> {
+    let mut executions = HashMap::with_capacity(ids.len());
+    let mut stmt =
+        db.prepare_cached("SELECT payload FROM turn_executions WHERE session = ?1 AND turn = ?2")?;
+    for id in ids {
+        if executions.contains_key(id) {
+            continue;
+        }
+        if let Some(payload) = stmt
+            .query_row(params![session, id], |row| row.get::<_, String>(0))
+            .optional()?
+            && let Ok(execution) = serde_json::from_str::<TurnExecution>(&payload)
+        {
+            executions.insert(id.clone(), execution);
+        }
+    }
+    Ok(executions)
+}
+
+impl super::Store {
+    pub(crate) async fn turn_executions(
+        &self,
+        session: &str,
+        turns: &[Turn],
+    ) -> Result<HashMap<String, TurnExecution>> {
+        let ids: Vec<String> = turns
+            .iter()
+            .filter(|turn| turn.status == Status::Completed)
+            .map(|turn| turn.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let session = session.to_owned();
+        self.run(move |db| load_turn_executions(db, &session, &ids))
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Anchor, ToolStatus, ToolStep};
+    use serde_json::json;
+
+    fn producer(model: &str) -> Producer {
+        Producer {
+            provider: "test".into(),
+            protocol: Protocol::Anthropic,
+            model: model.into(),
+        }
+    }
+
+    fn call(id: &str, name: &str, path: &str) -> Call {
+        Call {
+            id: id.into(),
+            name: name.into(),
+            arguments: json!({ "path": path }).to_string(),
+        }
+    }
+
+    fn tool_step(index: usize, offset: usize) -> ToolStep {
+        ToolStep {
+            agent: None,
+            at: Anchor {
+                offset,
+                seq: index as u64 + 1,
+            },
+            index,
+            name: "read".into(),
+            status: ToolStatus::Done,
+        }
+    }
+
+    fn completed_turn(id: &str, prompt: &str, output: &str, tools: Vec<ToolStep>) -> Turn {
+        Turn {
+            guidance: vec![],
+            context_tokens: None,
+            boundary: None,
+            choice: None,
+            max_requests: None,
+            stats: None,
+            id: id.into(),
+            prompt: prompt.into(),
+            output: output.into(),
+            status: Status::Completed,
+            tools,
+            error: None,
+        }
+    }
+
+    fn sample_two_tool_execution() -> (TurnExecution, Turn, Value) {
+        let prod = producer("demo");
+        let first_call = call("call-1", "read", "first.txt");
+        let second_call = call("call-2", "read", "second.txt");
+        let replay = json!([
+            {"type": "thinking", "thinking": "private-thought", "signature": "sig-1"},
+            {"type": "tool_use", "id": "call-1", "name": "read", "input": {"path": "first.txt"}},
+            {"type": "tool_use", "id": "call-2", "name": "read", "input": {"path": "second.txt"}}
+        ]);
+        let mut exec = TurnExecution::new(prod, "inspect files".into());
+        exec.push_round(
+            String::new(),
+            Some(replay.clone()),
+            0,
+            vec![
+                RecordedTool {
+                    call: first_call,
+                    step_index: Some(0),
+                    content: "result-first".into(),
+                    is_error: false,
+                },
+                RecordedTool {
+                    call: second_call,
+                    step_index: Some(1),
+                    content: "result-second".into(),
+                    is_error: false,
+                },
+            ],
+        );
+        exec.push_round(
+            "old-answer".into(),
+            Some(json!([{"type": "thinking", "thinking": "plain-thought", "signature": "sig-2"}])),
+            "old-answer".len(),
+            vec![],
+        );
+        let turn = completed_turn(
+            "t1",
+            "inspect files",
+            "old-answer",
+            vec![tool_step(0, 0), tool_step(1, 0)],
+        );
+        (exec, turn, replay)
+    }
+
+    #[test]
+    fn same_producer_replays_calls_results_and_protocol_replay() {
+        let (exec, turn, expected_replay) = sample_two_tool_execution();
+        let messages = exec.messages(&turn, &producer("demo"));
+        assert_eq!(
+            messages,
+            vec![
+                Message::user("inspect files"),
+                Message::Assistant {
+                    text: String::new(),
+                    calls: vec![
+                        call("call-1", "read", "first.txt"),
+                        call("call-2", "read", "second.txt"),
+                    ],
+                    replay: Some(expected_replay),
+                },
+                Message::Tool {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    content: "result-first".into(),
+                    is_error: false,
+                },
+                Message::Tool {
+                    id: "call-2".into(),
+                    name: "read".into(),
+                    content: "result-second".into(),
+                    is_error: false,
+                },
+                Message::assistant("old-answer"),
+            ]
+        );
+    }
+
+    #[test]
+    fn switching_model_strips_replay_while_preserving_tool_pairing() {
+        let (exec, turn, _) = sample_two_tool_execution();
+        let messages = exec.messages(&turn, &producer("other"));
+        assert_eq!(
+            messages,
+            vec![
+                Message::user("inspect files"),
+                Message::Assistant {
+                    text: String::new(),
+                    calls: vec![
+                        call("call-1", "read", "first.txt"),
+                        call("call-2", "read", "second.txt"),
+                    ],
+                    replay: None,
+                },
+                Message::Tool {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    content: "result-first".into(),
+                    is_error: false,
+                },
+                Message::Tool {
+                    id: "call-2".into(),
+                    name: "read".into(),
+                    content: "result-second".into(),
+                    is_error: false,
+                },
+                Message::assistant("old-answer"),
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_text_rounds_never_persist_replay() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions(id TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('s1');",
+        )
+        .unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+
+        let prod = producer("demo");
+        let mut exec = TurnExecution::new(prod.clone(), "hello".into());
+        exec.push_round(
+            "world".into(),
+            Some(json!([{"type": "thinking", "thinking": "SECRET_THOUGHT", "signature": "SECRET_SIG"}])),
+            5,
+            vec![],
+        );
+        assert!(matches!(
+            exec.steps.as_slice(),
+            [
+                Step::Prompt { .. },
+                Step::Round {
+                    replay: None,
+                    tools,
+                    ..
+                }
+            ] if tools.is_empty()
+        ));
+
+        // Even if constructed directly with Some(replay) on a tool-free round, save() strips it.
+        let manual = TurnExecution {
+            producer: prod.clone(),
+            steps: vec![
+                Step::Prompt {
+                    text: "hello".into(),
+                },
+                Step::Round {
+                    text: "world".into(),
+                    replay: Some(json!("SECRET_REASONING")),
+                    offset_end: 5,
+                    tools: vec![],
+                },
+            ],
+        };
+        save(&conn, "s1", "t-plain", &manual).unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM turn_executions WHERE session='s1' AND turn='t-plain'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!raw.contains("SECRET_REASONING"));
+
+        conn.execute(
+            "INSERT INTO turn_executions(session, turn, payload) VALUES ('s1', 't-corrupt', '{bad json')",
+            [],
+        )
+        .unwrap();
+        let loaded =
+            load_turn_executions(&conn, "s1", &["t-plain".into(), "t-corrupt".into()]).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let turn = completed_turn("t-plain", "hello", "world", vec![]);
+        assert_eq!(
+            loaded["t-plain"].messages(&turn, &prod),
+            vec![Message::user("hello"), Message::assistant("world")]
+        );
+    }
+
+    #[test]
+    fn tree_boundary_through_first_sibling_tool_keeps_only_first_pair_and_strips_replay() {
+        let (exec, mut turn, _) = sample_two_tool_execution();
+        // Simulate store/tree.rs::project(&mut turn, "t0"):
+        turn.boundary = Some(Boundary::Through(Anchor { offset: 0, seq: 1 }));
+        turn.output.clear();
+        turn.tools.retain(|s| s.index == 0);
+
+        let messages = exec.messages(&turn, &producer("demo"));
+        assert_eq!(
+            messages,
+            vec![
+                Message::user("inspect files"),
+                Message::Assistant {
+                    text: String::new(),
+                    calls: vec![call("call-1", "read", "first.txt")],
+                    replay: None,
+                },
+                Message::Tool {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    content: "result-first".into(),
+                    is_error: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_boundary_before_tool_keeps_intro_assistant_text_and_drops_calls() {
+        let prod = producer("demo");
+        let mut exec = TurnExecution::new(prod.clone(), "check".into());
+        exec.push_round(
+            "Let me check.".into(),
+            Some(json!([{"type": "thinking", "thinking": "t", "signature": "s"}])),
+            "Let me check.".len(),
+            vec![RecordedTool {
+                call: call("call-1", "read", "a.txt"),
+                step_index: Some(0),
+                content: "data".into(),
+                is_error: false,
+            }],
+        );
+        exec.push_round("Done.".into(), None, "Let me check.Done.".len(), vec![]);
+
+        let mut turn = completed_turn("t2", "check", "Let me check.", vec![]);
+        turn.boundary = Some(Boundary::Before(Anchor {
+            offset: "Let me check.".len(),
+            seq: 1,
+        }));
+        assert_eq!(
+            exec.messages(&turn, &prod),
+            vec![Message::user("check"), Message::assistant("Let me check.")]
+        );
+    }
+
+    #[test]
+    fn save_compacts_oversized_tool_call_arguments_and_keeps_replay_in_sync() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions(id TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('s1');",
+        )
+        .unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+
+        let prod = producer("demo");
+        let huge = "b".repeat(750 * 1024);
+        let args = json!({"path": "original.bin", "content": huge});
+        let replay = json!([
+            {"type": "thinking", "thinking": "plan", "signature": "sig"},
+            {"type": "tool_use", "id": "call-big", "name": "write", "input": args.clone()}
+        ]);
+        let mut exec = TurnExecution::new(prod.clone(), "write big".into());
+        exec.push_round(
+            String::new(),
+            Some(replay),
+            0,
+            vec![RecordedTool {
+                call: Call {
+                    id: "call-big".into(),
+                    name: "write".into(),
+                    arguments: args.to_string(),
+                },
+                step_index: Some(0),
+                content: "Tool error: file size limit".into(),
+                is_error: true,
+            }],
+        );
+        exec.push_round("done".into(), None, 4, vec![]);
+        save(&conn, "s1", "t-big", &exec).unwrap();
+
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM turn_executions WHERE session='s1' AND turn='t-big'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(raw.len() < 2048, "payload too large: {}", raw.len());
+        assert!(raw.contains("original.bin"));
+        assert!(raw.contains("[xh compacted content:"));
+
+        let loaded = load_turn_executions(&conn, "s1", &["t-big".into()]).unwrap();
+        let turn = completed_turn("t-big", "write big", "done", vec![tool_step(0, 0)]);
+        let messages = loaded["t-big"].messages(&turn, &prod);
+        assert_eq!(messages.len(), 4);
+        let Message::Assistant {
+            calls,
+            replay: Some(saved_replay),
+            ..
+        } = &messages[1]
+        else {
+            panic!("expected assistant tool round");
+        };
+        assert_eq!(calls[0].id, "call-big");
+        assert!(calls[0].arguments.contains("original.bin"));
+        assert!(calls[0].arguments.contains("[xh compacted content:"));
+        assert_eq!(saved_replay[1]["input"]["path"], "original.bin");
+    }
+}

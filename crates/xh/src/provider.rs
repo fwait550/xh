@@ -12,7 +12,9 @@ pub(crate) mod sse;
 mod stream;
 mod transport;
 mod worker;
+pub(crate) use agent::compact_call;
 pub(crate) use compact::{CompactOutput, CompactStream};
+pub(crate) use registry::Protocol;
 
 use crate::protocol::{Choice, ImageData, Model, Route, ToolMode, ToolStep, Turn, Workspace};
 use anyhow::{Context, Result, bail, ensure};
@@ -285,6 +287,13 @@ impl Remote {
     fn metadata(&self) -> &Metadata {
         &self.connection().definition.model_metadata[&self.route.model]
     }
+    pub(crate) fn producer(&self) -> crate::store::execution::Producer {
+        crate::store::execution::Producer {
+            provider: self.route.provider.clone(),
+            protocol: self.connection().definition.protocol,
+            model: self.route.model.clone(),
+        }
+    }
     fn select(&self, name: &str, choice: &Choice) -> Result<Self> {
         let conn = self.connections.get(name).context("unknown provider")?;
         ensure!(
@@ -316,6 +325,7 @@ pub(crate) struct History<'a> {
     pub previous: &'a [Turn],
     pub summary: Option<&'a str>,
     pub details: &'a crate::detail::Details,
+    pub executions: &'a std::collections::HashMap<String, crate::store::execution::TurnExecution>,
 }
 
 impl Provider {
@@ -552,6 +562,8 @@ impl Remote {
         current: TurnInput<'_>,
     ) -> Stream {
         let id = current.turn.id.clone();
+        let prompt = current.turn.prompt.clone();
+        let producer = self.producer();
         let (tx, rx) = mpsc::channel(8);
         let (wake, updates) = tokio::sync::watch::channel(false);
         let input = agent::messages(
@@ -560,12 +572,22 @@ impl Remote {
             history.details,
             history.summary,
             &current.images,
+            &producer,
+            history.executions,
         );
         let meter = crate::metrics::Meter::new(self.request_limit(current.turn.max_requests));
         let progress = agent::Progress::parent(tx.clone(), meter.clone());
         let task = tokio::spawn(async move {
             let result = self
-                .complete(input, workspace, current.shell, roster, progress, updates)
+                .complete(
+                    prompt,
+                    input,
+                    workspace,
+                    current.shell,
+                    roster,
+                    progress,
+                    updates,
+                )
                 .await;
             let _ = tx.send(Output::Finished(result)).await;
         });
@@ -590,7 +612,7 @@ pub(crate) enum Output {
         step: ToolStep,
         committed: tokio::sync::oneshot::Sender<()>,
     },
-    Finished(Result<(), String>),
+    Finished(Result<crate::store::execution::TurnExecution, String>),
 }
 
 pub(crate) struct Stream {

@@ -1,7 +1,9 @@
 """Live previews use executor metadata. Only explicit expansion shows file contents."""
 import json
 import re
+import sqlite3
 import tempfile
+import time
 
 from images import png_bytes
 from terminal import Terminal
@@ -63,10 +65,37 @@ def check(h):
         b.close()
     private = ('notes.txt', 'entry-19', 'secret-body-marker', 'start_line', PRIVATE)
     assert all(s not in json.dumps(h.run('history', sid)) for s in private)
-    for db in h.profile.glob('sessions.sqlite3*'):
-        data = db.read_bytes()
-        assert all(s.encode() not in data for s in private), db
+    assert not list(h.profile.glob('previews.sqlite3*'))
+    with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
+        for row in db.execute(
+            "SELECT prompt, output, coalesce(error, ''), tools FROM turns WHERE session=?",
+            (sid,),
+        ):
+            text = json.dumps(row)
+            assert all(s not in text for s in private), text
+        for (payload,) in db.execute('SELECT payload FROM events WHERE session=?', (sid,)):
+            assert all(s not in payload for s in private), payload
+    # Let the idle session actor be evicted, then exercise a full restart too.
+    time.sleep(1.5)
+    for restart in (False, True):
+        if restart:
+            h.run('server', 'stop')
+        view = Terminal(h.env, 'attach', sid, size=(58, 100))
+        try:
+            view.wait('finished-reply', 'read notes.txt:2-4', '22 files', absent=hidden)
+            click(view, 'notes.txt')
+            view.wait('secret-body-marker', 'Input', absent=('Details unavailable',))
+            view.send('\x14')
+            view.wait(PRIVATE)
+            view.send('/tree\r')
+            view.wait('Session tree', 'notes.txt:2-4', 'thinking: ' + PRIVATE)
+            view.send('\x1b')
+            view.wait('finished-reply', absent=('Session tree',))
+            view.detach()
+        finally:
+            view.close()
     h.run('server', 'stop')
+    h.env['XH_PREVIEWS'] = '0'
     view = Terminal(h.env, 'attach', sid)
     try:
         view.wait('finished-reply', 'read', absent=(*private, '· done'))

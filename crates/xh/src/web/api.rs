@@ -36,6 +36,15 @@ struct HistoryInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DetailsInput {
+    session: String,
+    agent: Option<String>,
+    turns: Vec<String>,
+    focus: Option<crate::detail::Kind>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GetInput {
     session: String,
     id: String,
@@ -161,6 +170,15 @@ pub(super) async fn request(profile: &Profile, input: Value, view: bool) -> Resu
             Request::History {
                 session: input.session,
                 before: input.before,
+            }
+        }
+        "details" => {
+            let input: DetailsInput = parse(body)?;
+            Request::Details {
+                session: input.session,
+                agent: input.agent,
+                turns: input.turns,
+                focus: input.focus,
             }
         }
         "get" => {
@@ -346,6 +364,7 @@ fn is_read_only(request: &Request) -> bool {
         Request::List
         | Request::Status
         | Request::History { .. }
+        | Request::Details { .. }
         | Request::Get { .. }
         | Request::Tree { .. } => true,
         Request::Agents { action, .. } => matches!(action, AgentOp::Status),
@@ -507,6 +526,35 @@ mod tests {
                 before: Some("turn_1".into())
             }
         );
+        assert_eq!(
+            request(
+                &profile,
+                json!({
+                    "op": "details",
+                    "session": "s1",
+                    "agent": "worker-1",
+                    "turns": ["turn_1", "turn_2"],
+                    "focus": {"Result": 0}
+                }),
+                true
+            )
+            .await
+            .unwrap(),
+            Request::Details {
+                session: "s1".into(),
+                agent: Some("worker-1".into()),
+                turns: vec!["turn_1".into(), "turn_2".into()],
+                focus: Some(crate::detail::Kind::Result(0))
+            }
+        );
+        for invalid in [
+            json!({"op": "details", "session": "s1", "turns": []}),
+            json!({"op": "details", "session": "s1", "turns": (0..65).map(|i| format!("t{i}")).collect::<Vec<_>>()}),
+            json!({"op": "details", "session": "s1", "turns": ["turn_1"], "focus": {"Call": -1}}),
+            json!({"op": "details", "session": "s1", "turns": ["turn_1"], "extra": true}),
+        ] {
+            assert!(request(&profile, invalid, true).await.is_err());
+        }
         assert_eq!(
             request(
                 &profile,

@@ -74,6 +74,7 @@ pub(crate) struct Ticket {
     _done: oneshot::Sender<()>,
     store: Store,
     key: String,
+    session: String,
     _notify: NotifyOnDrop,
 }
 
@@ -274,6 +275,7 @@ impl Roster {
         }
         let (done, tail) = oneshot::channel();
         let ticket = Ticket {
+            session: self.session.clone(),
             work_id,
             report_id,
             duplicate,
@@ -334,10 +336,11 @@ impl Roster {
             (member.key.clone(), member.feed.subscribe())
         };
         let saved = if rx.borrow().is_none() {
-            Some(View::history(
-                &key,
-                &history(&self.store, key.clone()).await?.0,
-            ))
+            let mut view = View::history(&key, &history(&self.store, key.clone()).await?.0);
+            self.store
+                .restore_agent_previews(&self.session, &key, &mut view)
+                .await;
+            Some(view)
         } else {
             None
         };
@@ -354,14 +357,17 @@ impl Roster {
             let member = members.get(name).context("agent is not open")?;
             ensure!(ids.insert(member.key.clone()), "duplicate agent name");
         }
+        let session = self.session.clone();
         self.store
             .run(move |db| {
+                super::previews::ensure_schema(db)?;
                 let tx = db.transaction()?;
                 for id in ids {
                     ensure!(
-                        tx.execute("DELETE FROM agents WHERE agent_id=?", [id])? == 1,
+                        tx.execute("DELETE FROM agents WHERE agent_id=?", [&id])? == 1,
                         "agent closed"
                     );
+                    super::previews::delete_agent(&tx, &session, &id)?;
                 }
                 tx.commit()?;
                 Ok(())
@@ -464,8 +470,35 @@ impl Ticket {
     pub async fn history(&self) -> Result<WorkerHistory> {
         history(&self.store, self.key.clone()).await
     }
-    pub fn start(&self, previous: &[(String, String)], task: &str) -> Run {
-        self.feed.start(&self.key, previous, task)
+    pub async fn start(&self, previous: &[(String, String)], task: &str) -> Run {
+        let mut view = View::history(&self.key, previous);
+        if !previous.is_empty() {
+            self.store
+                .restore_agent_previews(&self.session, &self.key, &mut view)
+                .await;
+        }
+        let id = format!("{}-{}", self.key, previous.len());
+        self.feed.start_view_with_id(view, id, task)
+    }
+    pub async fn save_previews(&self, result: &str) {
+        let (mut turn, details) = {
+            let rx = self.feed.subscribe();
+            let state = rx.borrow();
+            let Some(view) = state.as_ref() else { return };
+            let Some(turn) = view.snapshot.turns.last() else {
+                return;
+            };
+            let mut details = crate::detail::Details::default();
+            for row in view.details.rows.iter().filter(|row| row.turn == turn.id) {
+                details.push(row.clone());
+            }
+            (turn.clone(), details)
+        };
+        // Streaming can include intermediate messages absent from the final reply.
+        turn.output = result.to_owned();
+        self.store
+            .save_agent_previews(&self.session, &self.key, &turn, &details)
+            .await;
     }
     pub fn work(&self) -> work::Work {
         work::Work::new(self.store.clone(), self.work_id.clone())
@@ -550,7 +583,7 @@ mod tests {
         changes.changed().await?;
         assert!(roster.parent_waiting());
         let ticket = roster.reserve("reader", None, "default").await?;
-        let run = ticket.start(&[], "task");
+        let run = ticket.start(&[], "task").await;
         assert!(*changes.borrow_and_update());
         drop(run);
         drop(ticket);
@@ -626,6 +659,72 @@ mod tests {
                 .is_err()
         );
         assert!(fresh.history().await?.0.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_previews_use_stable_turn_ids_and_clean_up_on_close() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sessions.sqlite3");
+        let agent_key = {
+            let db = Store::open(path.clone()).await?;
+            db.create("s", "example", None, None, None).await?;
+            let roster = Roster::load(&db, "s").await?;
+            let ticket = roster.reserve("reader", None, "default").await?;
+            let key = ticket.key.clone();
+            let run = ticket.start(&[], "inspect").await;
+            run.detail(crate::detail::Kind::Thinking, "worker-thought", None);
+            let mut step = crate::protocol::ToolStep {
+                agent: None,
+                at: crate::protocol::Anchor::default(),
+                index: 0,
+                name: "read".into(),
+                status: crate::protocol::ToolStatus::Running,
+            };
+            run.tool(&step);
+            run.detail(
+                crate::detail::Kind::Call(0),
+                r#"{"path":"notes.txt"}"#,
+                None,
+            );
+            run.detail(crate::detail::Kind::Result(0), "secret-note-body", None);
+            step.status = crate::protocol::ToolStatus::Done;
+            run.tool(&step);
+            run.text("worker-done");
+            run.finish(crate::protocol::Status::Completed);
+            ticket.save_previews("worker-done").await;
+            ticket
+                .save(vec![("inspect".into(), "worker-done".into())])
+                .await?;
+            key
+        };
+
+        let db = Store::open(path).await?;
+        let expected_turn = format!("{agent_key}-0");
+        let details = db
+            .history_details(
+                "s",
+                Some(&agent_key),
+                std::slice::from_ref(&expected_turn),
+                None,
+            )
+            .await?;
+        assert_eq!(details.len(), 3);
+        assert!(details.iter().any(|row| row.text == "secret-note-body"));
+
+        let roster = Roster::load(&db, "s").await?;
+        let (_rx, saved) = roster.observe("reader").await?;
+        let saved = saved.expect("restored worker view");
+        assert_eq!(saved.snapshot.turns.len(), 1);
+        assert_eq!(saved.snapshot.turns[0].id, expected_turn);
+        assert_eq!(saved.snapshot.turns[0].tools.len(), 1);
+        assert_eq!(saved.details.rows.len(), 3);
+
+        roster.control(&AgentOp::Close("reader".into())).await?;
+        let cleared = db
+            .history_details("s", Some(&agent_key), &[expected_turn], None)
+            .await?;
+        assert!(cleared.is_empty());
         Ok(())
     }
 }

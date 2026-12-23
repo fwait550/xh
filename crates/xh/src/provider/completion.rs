@@ -216,8 +216,10 @@ fn encode_message(message: &Message) -> Value {
                         })
                         .collect(),
                 );
-                if let Some(reasoning) = replay {
-                    item["reasoning_content"] = reasoning.clone();
+                if let Some(Value::String(reasoning)) = replay
+                    && !reasoning.is_empty()
+                {
+                    item["reasoning_content"] = Value::String(reasoning.clone());
                 }
             }
             item
@@ -518,5 +520,81 @@ mod tests {
             a.append(chunk.to_string().as_bytes(), true).unwrap_err(),
             BATCH_TOO_LARGE
         );
+    }
+    #[test]
+    fn restored_tool_groups_pair_with_results_with_and_without_replay() {
+        let calls = vec![
+            Call {
+                id: "call-1".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"a"}"#.into(),
+            },
+            Call {
+                id: "call-2".into(),
+                name: "write".into(),
+                arguments: r#"{"path":"b"}"#.into(),
+            },
+        ];
+        let tail = || {
+            vec![
+                Message::Tool {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    content: "one".into(),
+                    is_error: false,
+                },
+                Message::Tool {
+                    id: "call-2".into(),
+                    name: "write".into(),
+                    content: "two".into(),
+                    is_error: true,
+                },
+            ]
+        };
+        let mut same = vec![Message::Assistant {
+            text: "calling".into(),
+            calls: calls.clone(),
+            replay: Some(json!("plan")),
+        }];
+        same.extend(tail());
+        let body = encode("m", &same, &[], None, false, false);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["content"], "calling");
+        assert_eq!(messages[0]["reasoning_content"], "plan");
+        assert_eq!(messages[0]["tool_calls"][0]["id"], "call-1");
+        assert_eq!(messages[0]["tool_calls"][1]["id"], "call-2");
+        assert_eq!(
+            messages[1],
+            json!({"role":"tool","tool_call_id":"call-1","content":"one"})
+        );
+        assert_eq!(
+            messages[2],
+            json!({"role":"tool","tool_call_id":"call-2","content":"two"})
+        );
+
+        let mut cross = vec![Message::Assistant {
+            text: "calling".into(),
+            calls: calls.clone(),
+            replay: None,
+        }];
+        cross.extend(tail());
+        let body = encode("m", &cross, &[], None, false, false);
+        let messages = body["messages"].as_array().unwrap();
+        assert!(messages[0].get("reasoning_content").is_none());
+        assert_eq!(messages[0]["content"], "calling");
+        assert_eq!(messages[0]["tool_calls"][0]["id"], "call-1");
+        assert_eq!(messages[0]["tool_calls"][1]["id"], "call-2");
+        assert_eq!(messages[1]["tool_call_id"], "call-1");
+        assert_eq!(messages[2]["tool_call_id"], "call-2");
+
+        let foreign = vec![Message::Assistant {
+            text: "calling".into(),
+            calls,
+            replay: Some(json!([{"type":"thinking","signature":"opaque"}])),
+        }];
+        let body = encode("m", &foreign, &[], None, false, false);
+        assert!(body["messages"][0].get("reasoning_content").is_none());
+        assert!(!body.to_string().contains("opaque"));
+        assert_eq!(body["messages"][0]["tool_calls"][0]["id"], "call-1");
     }
 }
