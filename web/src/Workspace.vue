@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch, onMounted, onUnmounted } from "vue";
+import { computed, nextTick, ref, watch, onMounted, onUnmounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { Splitpanes, Pane } from "splitpanes";
 import {
@@ -23,8 +23,13 @@ import { useSync, rpc, type Summary, type Snapshot } from "./sync";
 import { clearSnapshots, loadSnapshots, saveSnapshot } from "./offline";
 import { push } from "./push";
 import { HardDrive, Download } from "lucide-vue-next";
-const sync = useSync(),
-  transfer = ref<HTMLInputElement>();
+import { t, label } from "./i18n";
+import Language from "./Language.vue";
+import DirectoryField from "./DirectoryField.vue";
+import XInput from "./components/XInput.vue";
+import XSelect from "./components/XSelect.vue";
+import AgentConversation from "./AgentConversation.vue";
+const sync = useSync();
 async function exportSession() {
   try {
     const { data } = await rpc<{ data: unknown }>({
@@ -39,7 +44,7 @@ async function exportSession() {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 3000);
   } catch (e) {
-    toast.error((e as Error).message);
+    toast.error(label((e as Error).message));
   }
 }
 const caching = ref(localStorage.xhOffline === "1"),
@@ -52,8 +57,8 @@ async function toggleOffline() {
   else await cacheCurrent();
   toast.info(
     caching.value
-      ? "Offline copies enabled for up to 10 sessions on this device"
-      : "Offline copies removed",
+      ? t("Offline copies enabled for up to 10 sessions on this device")
+      : t("Offline copies removed"),
   );
 }
 async function cacheCurrent() {
@@ -78,9 +83,10 @@ const mobile = matchMedia("(max-width: 900px)"),
   right = ref(!small.value),
   search = ref(""),
   create = ref<HTMLDialogElement>(),
-  title = ref(""),
+  picking = ref(false),
+  formError = ref(""),
   directory = ref(""),
-  mode = ref("read"),
+  mode = ref("full"),
   creating = ref(false),
   user = ref<{
     id: string;
@@ -92,14 +98,20 @@ const mobile = matchMedia("(max-width: 900px)"),
   offline = ref(false),
   composer = ref<InstanceType<typeof Composer>>(),
   collapsed = ref(new Set<string>());
+function displayTitle(title: string) {
+  return title === "New session" ? t("New session") : title;
+}
 const session = computed(() => String(route.params.session || "")),
   current = computed(() => sync.sessions.find((s) => s.id === session.value)),
+  heading = computed(() =>
+    current.value?.title ? displayTitle(current.value.title) : t("Workspace"),
+  ),
   groups = computed(() => {
     const result = new Map<string, Summary[]>();
     for (const s of sync.sessions) {
       const key = s.directory || "";
       if (
-        !`${s.title} ${s.id} ${key}`
+        !`${displayTitle(s.title)} ${s.id} ${key}`
           .toLowerCase()
           .includes(search.value.trim().toLowerCase())
       )
@@ -109,6 +121,20 @@ const session = computed(() => String(route.params.session || "")),
     }
     return [...result];
   });
+const selectedAgent = ref("");
+const agent = computed(() =>
+  sync.agents.find((a) => a.name === selectedAgent.value),
+);
+function showAgent(name: string) {
+  selectedAgent.value = name;
+  if (small.value) right.value = false;
+}
+watch(agent, (current) => {
+  if (!current) selectedAgent.value = "";
+});
+const projects = computed(() => [
+  ...new Set(sync.sessions.map((s) => s.directory || "").filter(Boolean)),
+]);
 const alerting = ref(localStorage.xhAlerts === "1"),
   unread = ref(new Set<string>());
 function resize() {
@@ -128,7 +154,7 @@ async function refreshHosts() {
     const rows = await r.json();
     if (machinesOpen.value) machines.value = rows;
   } catch (e) {
-    toast.error((e as Error).message);
+    toast.error(label((e as Error).message));
   }
 }
 function toggleMachines() {
@@ -141,35 +167,31 @@ function toggleMachines() {
 }
 function showNew() {
   directory.value = current.value?.directory || "";
-  if (transfer.value) transfer.value.value = "";
-  title.value = "";
-  create.value?.showModal();
+  picking.value = false;
+  formError.value = "";
+  mode.value = "full";
+  nextTick(() => create.value?.showModal());
 }
 function go(id: string) {
+  selectedAgent.value = "";
   router.push("/" + encodeURIComponent(id));
   if (small.value) left.value = right.value = false;
   unread.value.delete(id);
 }
 async function newSession() {
+  if (creating.value || picking.value || !directory.value.trim()) return;
   creating.value = true;
+  formError.value = "";
   try {
-    const target = {
-      title: title.value.trim() || undefined,
-      directory: directory.value.trim() || undefined,
+    const reply = await rpc<{ session: string }>({
+      op: "create",
+      directory: directory.value,
       mode: mode.value,
-    };
-    const file = transfer.value?.files?.[0];
-    if (file && file.size > 2 * 1024 * 1024)
-      throw Error("Choose an xh archive up to 2 MiB");
-    const reply = await rpc<{ session: string }>(
-      file
-        ? { op: "import", target, data: JSON.parse(await file.text()) }
-        : { op: "create", ...target },
-    );
+    });
     create.value?.close();
     go(reply.session);
   } catch (e) {
-    toast.error((e as Error).message);
+    formError.value = (e as Error).message;
   } finally {
     creating.value = false;
   }
@@ -184,7 +206,7 @@ async function logout() {
       throw Error("Unable to revoke this device");
     window.dispatchEvent(new Event("xh-logout"));
   } catch (e) {
-    toast.error((e as Error).message);
+    toast.error(label((e as Error).message));
   }
 }
 async function connect() {
@@ -203,25 +225,27 @@ async function connect() {
 }
 async function alerts() {
   if (!("Notification" in window))
-    return toast.info("System notifications are unavailable on this device.");
+    return toast.info(
+      t("System notifications are unavailable on this device."),
+    );
   if (!alerting.value && (await Notification.requestPermission()) !== "granted")
-    return toast.info("Enable notifications in your browser settings.");
+    return toast.info(t("Enable notifications in your browser settings."));
   const registered = await push(!alerting.value);
   if (alerting.value && !registered)
-    return toast.error("Unable to disable push. Check the connection.");
+    return toast.error(t("Unable to disable push. Check the connection."));
   alerting.value = !alerting.value;
   localStorage.xhPush = registered && alerting.value ? "1" : "0";
   localStorage.xhAlerts = alerting.value ? "1" : "0";
   toast.success(
     alerting.value
       ? registered
-        ? "Push notifications enabled"
-        : "Notifications on while connected"
-      : "Notifications off",
+        ? t("Push notifications enabled")
+        : t("Notifications on while connected")
+      : t("Notifications off"),
   );
 }
-function notify(message: string) {
-  if (message !== "Task finished" || document.hidden) toast.info(message);
+function notify(message: "Task finished" | "Agent approval requested") {
+  if (message !== "Task finished" || document.hidden) toast.info(t(message));
   if (message === "Task finished" && localStorage.xhPush === "1") return;
   if (
     document.hidden &&
@@ -231,7 +255,7 @@ function notify(message: string) {
   )
     navigator.serviceWorker?.ready
       .then((reg) =>
-        reg.showNotification("xh", { body: message, icon: "/icon.svg" }),
+        reg.showNotification("xh", { body: t(message), icon: "/icon.svg" }),
       )
       .catch(() => {});
 }
@@ -257,6 +281,7 @@ watch(
   },
 );
 watch(session, (id) => {
+  selectedAgent.value = "";
   if (user.value) sync.watch(id);
   if (id) unread.value.delete(id);
 });
@@ -270,15 +295,17 @@ watch(
 watch(
   () => sync.error,
   (msg) => {
-    if (msg) toast.error(msg);
+    if (msg) toast.error(label(msg));
   },
 );
 watch(
-  () => [unread.value.size, current.value?.title],
+  () => [unread.value.size, heading.value],
   () =>
-    (document.title = `${unread.value.size ? "(" + unread.value.size + ") " : ""}${current.value?.title || "Workspace"} · xh`),
+    (document.title = `${unread.value.size ? "(" + unread.value.size + ") " : ""}${heading.value} · xh`),
+  { immediate: true },
 );
 function draft(text: string, images?: any[]) {
+  showAgent("");
   composer.value?.restore(text, images);
   if (small.value) right.value = false;
 }
@@ -314,34 +341,42 @@ onUnmounted(() => {
         :max-size="small ? 0 : 28"
       >
         <div class="brand">
-          <img src="/icon.svg" alt="xh" width="29" />Workspace<button
+          <img src="/icon.svg" alt="xh" width="29" /><span>{{
+            t("Workspace")
+          }}</span
+          ><Language /><button
             v-if="small"
             @click="left = false"
-            aria-label="Close sessions"
+            :aria-label="t('Close sessions')"
           >
             <X />
           </button>
         </div>
         <button v-if="!user.view" class="primary new" @click="showNew">
-          <Plus />New session
+          <Plus />{{ t("New session") }}
         </button>
         <label class="search"
-          ><Search /><input placeholder="Search sessions" v-model="search"
+          ><Search /><XInput
+            :placeholder="t('Search sessions')"
+            v-model="search"
         /></label>
         <nav>
           <div v-if="user.hosts" class="project">
             <button @click="toggleMachines">
-              <UsersRound />Other hosts<ChevronDown
-                :class="{ fold: !machinesOpen }"
-              />
+              <UsersRound />{{ t("Other hosts")
+              }}<ChevronDown :class="{ fold: !machinesOpen }" />
             </button>
             <template v-if="machinesOpen"
-              ><p v-if="!machines.length">Pair hosts with xh remote.</p>
+              ><p v-if="!machines.length">
+                {{ t("Pair hosts with xh remote.") }}
+              </p>
               <div v-for="host in machines" :key="host.name" class="project">
                 <a :href="host.url" target="_blank" rel="noreferrer"
                   >{{ host.name }} ·
                   {{
-                    host.sessions ? host.sessions.length + " active" : "offline"
+                    host.sessions
+                      ? t("{count} active", { count: host.sessions.length })
+                      : t("offline")
                   }}</a
                 ><a
                   v-for="s in host.sessions || []"
@@ -349,7 +384,9 @@ onUnmounted(() => {
                   :href="host.url + '/#/' + encodeURIComponent(s.id)"
                   target="_blank"
                   rel="noreferrer"
-                  ><span class="dot working" /><span>{{ s.title }}</span></a
+                  ><span class="dot working" /><span>{{
+                    displayTitle(s.title)
+                  }}</span></a
                 >
               </div></template
             >
@@ -362,7 +399,7 @@ onUnmounted(() => {
               "
             >
               <Folder /><strong>{{
-                dir.split(/[/\\]/).pop() || dir || "Sessions"
+                dir.split(/[/\\]/).pop() || dir || t("Sessions")
               }}</strong
               ><ChevronDown :class="{ fold: collapsed.has(dir) }" />
             </button>
@@ -371,28 +408,28 @@ onUnmounted(() => {
                 v-for="s in items"
                 :key="s.id"
                 :href="'#/' + s.id"
-                :title="s.title"
+                :title="displayTitle(s.title)"
                 @click.prevent="go(s.id)"
                 :class="{ chosen: s.id === session }"
                 ><span
                   class="dot"
                   :class="{ working: s.running, unread: unread.has(s.id) }"
-                /><span>{{ s.title || s.id }}</span
+                /><span>{{ displayTitle(s.title) || s.id }}</span
                 ><small v-if="s.queued">{{ s.queued }}</small></a
               ></template
             >
           </div>
-          <p v-if="!groups.length && sync.listed">
-            {{ search ? "No matches" : "No sessions yet" }}
+          <p class="sessions-empty" v-if="!groups.length && sync.listed">
+            {{ search ? t("No matches") : t("No sessions yet") }}
           </p>
         </nav>
         <footer>
           <button
-            aria-label="Offline history"
+            :aria-label="t('Offline history')"
             :title="
               caching
-                ? 'Remove offline copies'
-                : 'Save offline history on this device'
+                ? t('Remove offline copies')
+                : t('Save offline history on this device')
             "
             @click="toggleOffline"
           >
@@ -402,14 +439,14 @@ onUnmounted(() => {
             <i :class="{ live: sync.online }" /><span>{{ user.name }}</span>
           </div>
           <button
-            title="Notifications"
-            aria-label="Notifications"
+            :title="t('Notifications')"
+            :aria-label="t('Notifications')"
             @click="alerts"
           >
             <BellRing v-if="alerting" /><Bell v-else /></button
           ><button
-            title="Disconnect this device"
-            aria-label="Disconnect this device"
+            :title="t('Disconnect this device')"
+            :aria-label="t('Disconnect this device')"
             @click="logout"
           >
             <LogOut />
@@ -418,21 +455,25 @@ onUnmounted(() => {
       </Pane>
       <Pane class="center" :min-size="small ? 100 : 38"
         ><header>
-          <button aria-label="Sessions" title="Sessions" @click="left = !left">
+          <button
+            :aria-label="t('Sessions')"
+            :title="t('Sessions')"
+            @click="left = !left"
+          >
             <PanelLeft />
           </button>
           <div>
-            <b>{{ current?.title || "Workspace" }}</b
+            <b>{{ heading }}</b
             ><small>{{
               sync.online
                 ? current?.directory || `xh ${user.version}`
-                : "Reconnecting…"
+                : t("Reconnecting…")
             }}</small>
           </div>
           <button
             v-if="session && !user.view"
-            aria-label="Export session"
-            title="Download text history"
+            :aria-label="t('Export session')"
+            :title="t('Download text history')"
             @click="exportSession"
           >
             <Download />
@@ -440,8 +481,8 @@ onUnmounted(() => {
           <span class="people" v-if="session"
             ><UsersRound />{{ sync.connected }}</span
           ><button
-            aria-label="Session details"
-            title="Session details"
+            :aria-label="t('Session details')"
+            :title="t('Session details')"
             v-if="session"
             @click="right = !right"
           >
@@ -451,35 +492,50 @@ onUnmounted(() => {
             />
           </button>
         </header>
-        <template v-if="session && sync.snapshot?.id === session"
-          ><Timeline
+        <template v-if="session && sync.snapshot?.id === session">
+          <AgentConversation
+            :session="session"
+            :key="session + '-agent'"
+            :agent="agent"
+            :view="user.view"
+            @back="showAgent('')"
+          />
+          <Timeline
+            v-show="!agent"
             :sync="sync"
             :view="user.view"
             :key="session"
             @draft="draft"
           /><Composer
             v-if="!user.view"
+            v-show="!agent"
             :sync="sync"
             :device="user.id"
             ref="composer"
             :key="session + '-composer'"
           />
-          <div v-else class="view">Read-only device</div></template
+          <div v-else-if="!agent" class="view">
+            {{ t("Read-only device") }}
+          </div></template
         >
         <div class="empty" v-else>
           <MessagesSquare :size="34" />
           <h2>
             {{
               session
-                ? sync.error || "Connecting…"
+                ? label(sync.error || "") || t("Connecting…")
                 : sync.listed
-                  ? "Your sessions"
-                  : "Connecting…"
+                  ? t("Your sessions")
+                  : t("Connecting…")
             }}
           </h2>
           <p v-if="!session">
-            Open a session from the sidebar{{
-              user.view ? "." : " or start one on this machine."
+            {{
+              user.view
+                ? t("Open a session from the sidebar.")
+                : t(
+                    "Open a session from the sidebar or start one on this machine.",
+                  )
             }}
           </p>
           <button
@@ -487,9 +543,9 @@ onUnmounted(() => {
             v-if="!user.view && !session"
             @click="showNew"
           >
-            <Plus />New session</button
+            <Plus />{{ t("New session") }}</button
           ><button v-if="session && sync.error" @click="go('')">
-            Back to workspace
+            {{ t("Back to workspace") }}
           </button>
         </div>
       </Pane>
@@ -500,70 +556,78 @@ onUnmounted(() => {
         :max-size="small ? 0 : 40"
         :min-size="small ? 0 : 24"
         ><button class="close" v-if="small" @click="right = false">
-          <X /> Close</button
+          <X /> {{ t("Close") }}</button
         ><Inspector
+          :selected-agent="selectedAgent"
+          @agent="showAgent"
           :sync="sync"
           :view="user.view"
           @draft="draft"
           :key="session"
       /></Pane>
     </Splitpanes>
-    <dialog ref="create">
+    <dialog
+      ref="create"
+      aria-labelledby="create-title"
+      @close="picking = false"
+      @keydown.esc.stop
+    >
       <form @submit.prevent="newSession">
         <div>
-          <Terminal /><b>New session</b
-          ><button type="button" @click="create?.close()" aria-label="Close">
+          <Terminal /><b id="create-title">{{ t("New session") }}</b>
+          <button
+            type="button"
+            @click="create?.close()"
+            :aria-label="t('Close')"
+          >
             <X />
           </button>
         </div>
-        <label
-          >Title<input
-            autofocus
-            placeholder="Session name"
-            maxlength="100"
-            v-model="title"
-        /></label>
-        <label
-          >Working directory<input
-            required
-            placeholder="Absolute path on the host"
-            list="projects"
-            v-model="directory" /><datalist id="projects">
-            <option
-              v-for="[path] in groups"
-              :key="path"
-              :value="path"
-            /></datalist
-        ></label>
-        <label
-          >Import text history (optional)<input
-            ref="transfer"
-            type="file"
-            accept="application/json,.json" /></label
-        ><label
-          >Tool access<select v-model="mode">
-            <option value="read">Read files</option>
-            <option value="edit">Read and edit files</option>
-            <option value="full">Full access including shell</option>
-          </select></label
-        ><small
-          >Tools run with the host account’s permissions, including outside this
-          directory.</small
+        <DirectoryField
+          v-model="directory"
+          v-model:open="picking"
+          :projects="projects"
+        />
+        <div class="mode-field">
+          <span>{{ t("Access mode") }}</span>
+          <XSelect
+            v-model="mode"
+            :aria-label="t('Access mode')"
+            :options="[
+              { value: 'read', label: t('Read') },
+              { value: 'edit', label: t('Edit') },
+              { value: 'full', label: t('Full') },
+            ]"
+          />
+        </div>
+        <small
+          >{{
+            t(
+              "Tools run with the host account’s permissions, including outside this directory.",
+            )
+          }}
+          <template v-if="mode === 'full'">{{
+            t("Full access includes running shell commands.")
+          }}</template></small
         >
-        <button class="primary" :disabled="creating">
-          <Check />Create session
+        <span v-if="formError" role="alert">{{ label(formError) }}</span>
+        <button
+          class="primary"
+          :disabled="creating || picking || !directory.trim()"
+        >
+          <Check />{{ t("Create session") }}
         </button>
       </form>
     </dialog>
   </main>
   <div class="empty" v-else-if="offline">
-    <p>Cannot reach xh server.</p>
+    <p>{{ t("Cannot reach xh server.") }}</p>
     <details
       v-for="row in saved"
       :key="row.id"
       style="max-width: 750px; width: 100%; text-align: left; overflow: auto"
     >
-      <summary>Offline · {{ row.title }}</summary>
+      <summary>{{ t("Offline") }} · {{ displayTitle(row.title) }}</summary>
       <div
         v-for="turn in row.turns"
         :key="turn.id"
@@ -575,6 +639,6 @@ onUnmounted(() => {
         {{ turn.output }}
       </div>
     </details>
-    <button class="primary" @click="connect">Retry</button>
+    <button class="primary" @click="connect">{{ t("Retry") }}</button>
   </div>
 </template>

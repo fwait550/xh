@@ -316,6 +316,8 @@ export interface SyncState {
   snapshot: Snapshot | null;
   agents: AgentInfo[];
   details: Detail[];
+  /** Bumped when live details are replaced (snapshot, reconnect, reset). */
+  detailEpoch: number;
   ready: ReadyReply | null;
   workspace: Workspace | null;
   compaction: CompactionState | null;
@@ -484,6 +486,7 @@ export function useSync(): Sync {
     snapshot: null,
     agents: [],
     details: [],
+    detailEpoch: 0,
     ready: null,
     workspace: null,
     compaction: null,
@@ -560,6 +563,7 @@ export function useSync(): Sync {
     state.snapshot = null;
     state.agents = [];
     state.details = [];
+    state.detailEpoch++;
     state.ready = null;
     state.workspace = null;
     state.compaction = null;
@@ -740,6 +744,7 @@ export function useSync(): Sync {
         viewResync = false;
         sync.snapshot = snapshot;
         sync.details = [];
+        sync.detailEpoch++;
         sync.hasOlder = snapshot.turns.length > 0;
         break;
       }
@@ -773,8 +778,10 @@ export function useSync(): Sync {
           snapshot?: Snapshot;
           rows?: Detail[];
         };
+        // Child previews carry the child feed ID, not the parent session ID.
+        // The socket generation check discards frames from a previous selection.
         const snapshot = reply.snapshot;
-        if (!snapshot || snapshot.id !== sync.current) return;
+        if (!snapshot || !sync.observing) return;
         sync.snapshot = snapshot;
         sync.details = Array.isArray(reply.rows) ? reply.rows : [];
         sync.hasOlder = false;
@@ -797,8 +804,10 @@ export function useSync(): Sync {
         };
         if (reply.session !== sync.current) return;
         const rows = Array.isArray(reply.rows) ? reply.rows : [];
-        if (reply.reset === true) sync.details = rows;
-        else sync.details = [...sync.details, ...rows];
+        if (reply.reset === true) {
+          sync.details = rows;
+          sync.detailEpoch++;
+        } else sync.details = [...sync.details, ...rows];
         break;
       }
       case "ready": {

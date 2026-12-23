@@ -1,5 +1,11 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { ref, watchEffect } from "vue";
+import { label, t } from "./i18n";
+import Language from "./Language.vue";
+import XInput from "./components/XInput.vue";
+watchEffect(() => {
+  document.title = `${t("Connect this device")} · xh`;
+});
 import { useRoute, useRouter } from "vue-router";
 import {
   ArrowRight,
@@ -24,7 +30,7 @@ async function copy() {
     copied.value = true;
     setTimeout(() => (copied.value = false), 2000);
   } catch {
-    toast.error("Select the command to copy it manually.");
+    toast.error(t("Select the command to copy it manually."));
   }
 }
 async function pair() {
@@ -41,7 +47,7 @@ async function pair() {
     });
     if (!res.ok) throw Error((await res.json()).message);
     await router.replace("/");
-    toast.success("Device paired");
+    toast.success(t("Device paired"));
   } catch (e) {
     error.value = (e as Error).message;
   } finally {
@@ -52,53 +58,62 @@ async function pair() {
 <template>
   <main class="pair">
     <section>
-      <header><img src="/icon.svg" width="38" alt="xh" /> Workspace</header>
-      <h1>Connect this device</h1>
+      <header>
+        <img src="/icon.svg" width="38" alt="xh" /> {{ t("Workspace")
+        }}<Language />
+      </header>
+      <h1>{{ t("Connect this device") }}</h1>
       <p>
-        Run this command in your terminal to get a single-use code. It expires
-        in two minutes.
+        {{
+          t(
+            "Run this command in your terminal to get a single-use code. It expires in two minutes.",
+          )
+        }}
       </p>
       <div class="command">
         <Terminal :size="18" /><code>xh web pair</code
-        ><button type="button" aria-label="Copy command" @click="copy">
+        ><button type="button" :aria-label="t('Copy command')" @click="copy">
           <Check v-if="copied" /><Copy v-else />
         </button>
       </div>
       <form @submit.prevent="pair">
         <label
-          >Device name
+          >{{ t("Device name") }}
           <div>
-            <MonitorSmartphone /><input
+            <MonitorSmartphone /><XInput
               required
               maxlength="64"
-              placeholder="My laptop"
+              :placeholder="t('My laptop')"
               v-model="name"
               autocomplete="off"
               autofocus
             /></div
         ></label>
         <label
-          >Pairing code
+          >{{ t("Pairing code") }}
           <div>
-            <KeyRound /><input
+            <KeyRound /><XInput
               type="password"
               required
               autocomplete="off"
-              placeholder="Paste code"
+              :placeholder="t('Paste code')"
               v-model="code"
             /></div
         ></label>
-        <span role="alert" v-if="error">{{ error }}</span
+        <span role="alert" v-if="error">{{ label(error) }}</span
         ><button
           class="primary"
           :disabled="busy || !name.trim() || !code.trim()"
         >
-          {{ busy ? "Connecting…" : "Connect device" }} <ArrowRight />
+          {{ busy ? t("Connecting…") : t("Connect device") }} <ArrowRight />
         </button>
       </form>
       <footer>
-        Only pair devices you trust. Control access lets this device run tasks
-        on your machine.
+        {{
+          t(
+            "Only pair devices you trust. Control access lets this device run tasks on your machine.",
+          )
+        }}
       </footer>
     </section>
   </main>

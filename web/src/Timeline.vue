@@ -9,6 +9,7 @@ import {
   watch,
 } from "vue";
 import MarkdownIt from "markdown-it";
+import XInput from "./components/XInput.vue";
 import { toast } from "vue-sonner";
 import {
   AlertTriangle,
@@ -31,7 +32,9 @@ import {
   Wrench,
   X,
 } from "lucide-vue-next";
-import { rpc } from "./sync";
+import { rpc, type DetailKind } from "./sync";
+import { DetailBook } from "./historyDetails";
+import { t, label as translate } from "./i18n";
 
 const props = defineProps<{
   sync: any;
@@ -105,7 +108,9 @@ md.renderer.rules.link_open = (tokens, idx, options, _env, self) => {
 md.renderer.rules.image = (tokens, idx) => {
   const token = tokens[idx];
   const alt = token.content ?? "";
-  const label = alt.trim() ? `Image blocked: ${alt.trim()}` : "Image blocked";
+  const label = alt.trim()
+    ? `${t("Image blocked")}: ${alt.trim()}`
+    : t("Image blocked");
   return `<span class="blocked-image" role="img" aria-label="${escapeHtml(
     label,
   )}">${escapeHtml(label)}</span>`;
@@ -152,7 +157,7 @@ function renderPrompt(turn: any): string {
   let html = md.render(tokenized);
   html = html.replace(/@@XHIMAGE(\d+)@@/g, (_match, index) => {
     const n = numbers[Number(index)];
-    const label = Number.isFinite(n) ? `Image #${n}` : "Image";
+    const label = Number.isFinite(n) ? `${t("Image")} #${n}` : t("Image");
     return `<span class="image-chip">${escapeHtml(label)}</span>`;
   });
   if (source.length <= 20000) remember(promptCache, source, html);
@@ -288,12 +293,7 @@ function normalizeDetail(raw: any, fallbackKey: string): NormalDetail {
       : parsed.type === "thinking"
         ? -1
         : (finiteNumber(raw?.step) ?? -1);
-  const thinking =
-    parsed.type === "thinking"
-      ? typeof raw?.thinking === "string"
-        ? raw.thinking
-        : rawText
-      : "";
+  const thinking = parsed.type === "thinking" ? rawText : "";
   let key = fallbackKey;
   if (!rawId && parsed.type === "thinking") {
     key = `${turn}:thinking:${at?.offset ?? ""}:${at?.seq ?? ""}`;
@@ -386,6 +386,7 @@ interface ArchiveState {
   loadingItems: Record<string, boolean>;
 }
 
+const historyDetails = ref<any[]>([]);
 const archive = reactive<ArchiveState>({
   session: "",
   loaded: false,
@@ -413,6 +414,7 @@ function ensureArchiveForSession() {
 }
 
 async function loadArchive(force = false): Promise<void> {
+  if (props.sync?.observing) return;
   const sid = sessionId.value;
   if (!sid) return;
   if (archive.loading) return;
@@ -622,11 +624,49 @@ const combinedDetails = computed<NormalDetail[]>(() => {
     )}:${raw?.at?.offset ?? ""}:${raw?.at?.seq ?? ""}`;
     push(normalizeDetail(raw, fallback));
   });
+  arrayOf(historyDetails.value).forEach((raw, index) => {
+    push(normalizeDetail(raw, `history:${index}`));
+  });
   for (const [id, raw] of Object.entries(archive.items)) {
     push(normalizeDetail(raw, `archive:${id}`));
   }
   return result;
 });
+
+function detailAgentId(): string | undefined {
+  const observing = props.sync?.observing;
+  if (!observing) return undefined;
+  const agents = arrayOf(props.sync?.agents);
+  const info = agents.find((agent: any) => agent?.name === observing);
+  for (const field of ["agent_id", "stable_id", "id"]) {
+    const value = info?.[field];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return String(observing);
+}
+
+const detailBook = new DetailBook({
+  context: () => ({
+    session: sessionId.value,
+    agent: detailAgentId(),
+    revision: Number(props.sync?.detailEpoch ?? 0),
+  }),
+  onChange: (rows) => {
+    historyDetails.value = rows;
+  },
+});
+
+function hasAnyDetailForTurn(turnId: string): boolean {
+  return combinedDetails.value.some((detail) => detail.turn === turnId);
+}
+
+function ensureLoadedTurnDetails(): Promise<void> {
+  if (!sessionId.value) return Promise.resolve();
+  const ids = turns.value
+    .map((turn: any) => String(turn?.id ?? ""))
+    .filter(Boolean);
+  return detailBook.ensureTurns(ids, hasAnyDetailForTurn);
+}
 
 function detailsFor(turnId: unknown): NormalDetail[] {
   const id = String(turnId ?? "");
@@ -657,6 +697,26 @@ function stepCall(turnId: unknown, index: unknown): NormalDetail | undefined {
 
 function stepResult(turnId: unknown, index: unknown): NormalDetail | undefined {
   return pickStepDetail(turnId, "result", index);
+}
+
+function ensureToolDetails(turnId: string, index: number): Promise<void> {
+  if (!turnId) return Promise.resolve();
+  const call = stepCall(turnId, index);
+  const result = stepResult(turnId, index);
+  const needCall = !call || (!call.inputText && !call.preview);
+  const needResult =
+    !result ||
+    (!result.outputText && !result.error && !result.preview && !result.status);
+  if (!needCall && !needResult) return Promise.resolve();
+  const focus: DetailKind = needCall ? { Call: index } : { Result: index };
+  return detailBook.ensureFocus(turnId, focus);
+}
+
+function ensureThinkingDetails(detail: NormalDetail): Promise<void> {
+  const turnId = String(detail?.turn ?? "");
+  if (!turnId) return Promise.resolve();
+  if (String(detail?.thinking ?? "").trim()) return Promise.resolve();
+  return detailBook.ensureFocus(turnId, "Thinking");
 }
 
 function previewObject(preview: any): { kind: string; data: any } {
@@ -730,13 +790,11 @@ function previewBlocks(preview: any): PreviewBlock[] {
     const search = parsed.data ?? {};
     const files = finiteNumber(search.files) ?? 0;
     const lines = finiteNumber(search.lines) ?? 0;
-    const truncated = search.truncated ? " · truncated" : "";
+    const truncated = search.truncated ? ` · ${t("truncated")}` : "";
     return [
       {
         kind: "text",
-        text: `${files} file${files === 1 ? "" : "s"} · ${lines} line${
-          lines === 1 ? "" : "s"
-        }${truncated}`,
+        text: `${t(files === 1 ? "{count} file" : "{count} files", { count: files })} · ${t(lines === 1 ? "{count} line" : "{count} lines", { count: lines })}${truncated}`,
       },
     ];
   }
@@ -747,7 +805,10 @@ function previewBlocks(preview: any): PreviewBlock[] {
     return [
       {
         kind: "text",
-        text: bytes !== undefined ? `${mime} · ${bytes} bytes` : mime,
+        text:
+          bytes !== undefined
+            ? `${mime} · ${t("{count} bytes", { count: bytes })}`
+            : mime,
       },
     ];
   }
@@ -816,7 +877,7 @@ function rawInputObject(detail: NormalDetail | undefined): any {
   return null;
 }
 
-function toolSummary(step: any, call: NormalDetail | undefined): string {
+function toolSummary(call: NormalDetail | undefined): string {
   const obj = rawInputObject(call);
   if (obj) {
     const keys = [
@@ -970,7 +1031,7 @@ function thinkingPreview(detail: NormalDetail, active: boolean): string {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
-  if (!lines.length) return active ? "Thinking…" : "Thought";
+  if (!lines.length) return active ? t("Thinking…") : t("Thought");
   if (active) return lines[lines.length - 1];
   return lines.join(" ");
 }
@@ -985,27 +1046,28 @@ function activeLabel(turn: any): string {
   const running = toolsFor(turn).filter((step: any) => isToolRunning(step));
   if (running.length === 1) {
     const name = String(running[0]?.name ?? "tool").trim();
-    return name ? `Running ${name}` : "Running tool";
+    return name ? t("Running {name}", { name }) : t("Running tool");
   }
-  if (running.length > 1) return `Running ${running.length} tools`;
+  if (running.length > 1)
+    return t("Running {count} tools", { count: running.length });
   const thoughts = thoughtsFor(turn?.id);
   if (thoughts.some((detail) => detail.durationMs === undefined)) {
-    return "Thinking";
+    return t("Thinking");
   }
-  if (String(turn?.output ?? "").length > 0) return "Responding";
-  return "Working";
+  if (String(turn?.output ?? "").length > 0) return t("Responding");
+  return t("Working");
 }
 
 function turnNote(turn: any): string {
   const status = statusKey(turn?.status);
-  if (status === "failed") return turn?.error ? "" : "Failed";
-  if (status === "stopped") return "Stopped";
+  if (status === "failed") return turn?.error ? "" : t("Failed");
+  if (status === "stopped") return t("Stopped");
   if (
     status === "interrupted" ||
     status === "cancelled" ||
     status === "canceled"
   ) {
-    return "Interrupted";
+    return t("Interrupted");
   }
   return "";
 }
@@ -1040,7 +1102,7 @@ function haystackFor(turn: any): string {
     parts.push(
       String(step?.name ?? ""),
       String(step?.status ?? ""),
-      toolSummary(step, stepCall(turn?.id, step?.index)),
+      toolSummary(stepCall(turn?.id, step?.index)),
     );
   }
   for (const detail of detailsFor(turn?.id)) {
@@ -1111,11 +1173,13 @@ const expandedThinking = ref<Record<string, boolean>>({});
 const expandedTools = ref<Record<string, boolean>>({});
 const toolLoading = ref<Record<string, boolean>>({});
 
-function toggleThinking(detail: NormalDetail) {
+async function toggleThinking(detail: NormalDetail) {
+  const opening = !expandedThinking.value[detail.key];
   expandedThinking.value = {
     ...expandedThinking.value,
-    [detail.key]: !expandedThinking.value[detail.key],
+    [detail.key]: opening,
   };
+  if (opening) await ensureThinkingDetails(detail);
 }
 
 function isThinkingOpen(detail: NormalDetail): boolean {
@@ -1137,7 +1201,10 @@ async function toggleTool(turn: any, step: any) {
   if (!opening) return;
   toolLoading.value = { ...toolLoading.value, [key]: true };
   try {
-    await loadToolArchive(turn?.id, step?.index);
+    await Promise.all([
+      loadToolArchive(turn?.id, step?.index),
+      ensureToolDetails(String(turn?.id ?? ""), Number(step?.index ?? 0)),
+    ]);
   } finally {
     toolLoading.value = { ...toolLoading.value, [key]: false };
   }
@@ -1224,7 +1291,7 @@ async function withdrawQueued(turn: any) {
     emit("draft", prompt, images.length ? images : undefined);
   } catch (error) {
     toast.error(
-      `Could not withdraw message: ${errorText(error, "the request failed")}`,
+      `${t("Could not withdraw message")}: ${errorText(error, t("the request failed"))}`,
     );
   } finally {
     withdrawBusy.value = null;
@@ -1254,6 +1321,9 @@ async function loadOlder() {
   try {
     await props.sync.older();
     await nextTick();
+    if (sessionId.value) {
+      void ensureLoadedTurnDetails();
+    }
     if (scroller && !wasAtBottom && !atBottom.value && previousHeight) {
       scroller.scrollTop =
         previousTop + (scroller.scrollHeight - previousHeight);
@@ -1263,7 +1333,7 @@ async function loadOlder() {
     }
   } catch (error) {
     toast.error(
-      `Could not load older messages: ${errorText(error, "the request failed")}`,
+      `${t("Could not load older messages")}: ${errorText(error, t("the request failed"))}`,
     );
   } finally {
     suppressNew = false;
@@ -1388,6 +1458,8 @@ watch(
     expandedThinking.value = {};
     expandedTools.value = {};
     toolLoading.value = {};
+    historyDetails.value = [];
+    detailBook.refreshNow();
     withdrawBusy.value = null;
     olderBusy.value = false;
     atBottom.value = true;
@@ -1404,6 +1476,7 @@ watch(
   () => turns.value.map((turn: any) => String(turn?.id ?? "")).join("|"),
   async (key, previous) => {
     if (!sessionId.value) return;
+    void ensureLoadedTurnDetails();
     if (!archive.loaded && !archive.loading) {
       await loadArchive();
     } else if (previous !== undefined && !archive.loading) {
@@ -1421,13 +1494,30 @@ watch(
   { immediate: true },
 );
 
+watch(
+  [
+    sessionId,
+    () => props.sync?.observing ?? "",
+    () => Number(props.sync?.detailEpoch ?? 0),
+  ],
+  async () => {
+    detailBook.refreshIfChanged();
+    if (!sessionId.value) {
+      return;
+    }
+    await nextTick();
+    await ensureLoadedTurnDetails();
+  },
+  { immediate: true },
+);
+
 const lightbox = ref<{ src: string; alt: string } | null>(null);
 
 function openLightbox(entry: any) {
   const src = imageSrc(entry);
   if (!src) return;
   const number = imageNumber(entry);
-  lightbox.value = { src, alt: `Attached image ${number}` };
+  lightbox.value = { src, alt: `${t("Attached image")} ${number}` };
 }
 
 function closeLightbox() {
@@ -1461,18 +1551,18 @@ onBeforeUnmount(() => {
   <section
     class="timeline"
     :class="{ 'is-view': view }"
-    aria-label="Transcript"
+    :aria-label="t('Transcript')"
   >
     <header class="bar">
       <div class="bar-inner">
         <div class="search-box">
           <Search class="search-icon" :size="14" aria-hidden="true" />
-          <input
+          <XInput
             v-model="query"
             class="search-input"
             type="search"
-            placeholder="Search loaded history"
-            aria-label="Search loaded history"
+            :placeholder="t('Search loaded history')"
+            :aria-label="t('Search loaded history')"
             autocomplete="off"
             spellcheck="false"
           />
@@ -1480,8 +1570,8 @@ onBeforeUnmount(() => {
             v-if="query"
             class="clear-search"
             type="button"
-            aria-label="Clear search"
-            title="Clear search"
+            :aria-label="t('Clear search')"
+            :title="t('Clear search')"
             @click="clearSearch"
           >
             <X :size="13" aria-hidden="true" />
@@ -1495,7 +1585,7 @@ onBeforeUnmount(() => {
           class="older-btn"
           type="button"
           :disabled="olderLoading"
-          title="Load older messages"
+          :title="t('Load older messages')"
           @click="loadOlder"
         >
           <LoaderCircle
@@ -1505,7 +1595,7 @@ onBeforeUnmount(() => {
             aria-hidden="true"
           />
           <History v-else :size="14" aria-hidden="true" />
-          <span>{{ olderLoading ? "Loading" : "Older" }}</span>
+          <span>{{ olderLoading ? t("Loading") : t("Older") }}</span>
         </button>
       </div>
     </header>
@@ -1522,9 +1612,15 @@ onBeforeUnmount(() => {
           <div v-if="!visibleTurns.length" class="empty">
             <template v-if="searchActive">
               <Search :size="22" aria-hidden="true" />
-              <p>No loaded messages match “{{ query.trim() }}”</p>
+              <p>
+                {{
+                  t("No loaded messages match “{query}”", {
+                    query: query.trim(),
+                  })
+                }}
+              </p>
               <button type="button" class="empty-btn" @click="clearSearch">
-                Clear search
+                {{ t("Clear search") }}
               </button>
             </template>
             <template v-else-if="!props.sync?.snapshot">
@@ -1535,14 +1631,16 @@ onBeforeUnmount(() => {
                 aria-hidden="true"
               />
               <MessageSquare v-else :size="22" aria-hidden="true" />
-              <p>{{ ready ? "No messages yet" : "Connecting to session…" }}</p>
+              <p>
+                {{ ready ? t("No messages yet") : t("Connecting to session…") }}
+              </p>
             </template>
             <template v-else>
               <MessageSquare :size="22" aria-hidden="true" />
-              <p>No messages yet</p>
-              <span
-                >Send a prompt from the composer to start the transcript.</span
-              >
+              <p>{{ t("No messages yet") }}</p>
+              <span>{{
+                t("Send a prompt from the composer to start the transcript.")
+              }}</span>
             </template>
           </div>
 
@@ -1569,12 +1667,12 @@ onBeforeUnmount(() => {
                         v-if="imageSrc(img)"
                         class="thumb"
                         type="button"
-                        :title="`Attached image #${imageNumber(img)}`"
+                        :title="`${t('Attached image')} #${imageNumber(img)}`"
                         @click="openLightbox(img)"
                       >
                         <img
                           :src="imageSrc(img)"
-                          :alt="`Attached image ${imageNumber(img)}`"
+                          :alt="`${t('Attached image')} ${imageNumber(img)}`"
                           loading="lazy"
                         />
                       </button>
@@ -1591,7 +1689,7 @@ onBeforeUnmount(() => {
                         />
                         <template v-else>
                           <ImageIcon :size="15" aria-hidden="true" />
-                          <span>Unavailable</span>
+                          <span>{{ t("Unavailable") }}</span>
                         </template>
                       </div>
                     </template>
@@ -1599,14 +1697,14 @@ onBeforeUnmount(() => {
                   <div class="queued-foot">
                     <span class="queued-label">
                       <Clock :size="12" aria-hidden="true" />
-                      Queued
+                      {{ t("Queued") }}
                     </span>
                     <button
                       v-if="!view"
                       class="withdraw-btn"
                       type="button"
                       :disabled="withdrawBusy === turn.id"
-                      title="Withdraw and restore as draft"
+                      :title="t('Withdraw and restore as draft')"
                       @click="withdrawQueued(turn)"
                     >
                       <LoaderCircle
@@ -1616,7 +1714,7 @@ onBeforeUnmount(() => {
                         aria-hidden="true"
                       />
                       <Undo2 v-else :size="12" aria-hidden="true" />
-                      <span>Withdraw</span>
+                      <span>{{ t("Withdraw") }}</span>
                     </button>
                   </div>
                 </div>
@@ -1638,12 +1736,12 @@ onBeforeUnmount(() => {
                         v-if="imageSrc(img)"
                         class="thumb"
                         type="button"
-                        :title="`Attached image #${imageNumber(img)}`"
+                        :title="`${t('Attached image')} #${imageNumber(img)}`"
                         @click="openLightbox(img)"
                       >
                         <img
                           :src="imageSrc(img)"
-                          :alt="`Attached image ${imageNumber(img)}`"
+                          :alt="`${t('Attached image')} ${imageNumber(img)}`"
                           loading="lazy"
                         />
                       </button>
@@ -1660,7 +1758,7 @@ onBeforeUnmount(() => {
                         />
                         <template v-else>
                           <ImageIcon :size="15" aria-hidden="true" />
-                          <span>Unavailable</span>
+                          <span>{{ t("Unavailable") }}</span>
                         </template>
                       </div>
                     </template>
@@ -1679,7 +1777,7 @@ onBeforeUnmount(() => {
                     <div class="guidance">
                       <div class="guidance-label">
                         <Sparkles :size="11" aria-hidden="true" />
-                        Guidance
+                        {{ t("Guidance") }}
                       </div>
                       <div
                         class="markdown guidance-markdown"
@@ -1706,8 +1804,8 @@ onBeforeUnmount(() => {
                         <span class="thinking-label">
                           {{
                             thinkingActive(detail, turn)
-                              ? "Thinking"
-                              : "Thought"
+                              ? t("Thinking")
+                              : t("Thought")
                           }}
                         </span>
                         <span class="thinking-preview">
@@ -1753,7 +1851,7 @@ onBeforeUnmount(() => {
                         class="tool-row"
                         type="button"
                         :aria-expanded="isToolOpen(turn.id, step)"
-                        :title="`Tool ${step.name ?? 'call'}`"
+                        :title="`${t('Tool')} ${step.name ?? 'call'}`"
                         @click="toggleTool(turn, step)"
                       >
                         <component
@@ -1764,7 +1862,7 @@ onBeforeUnmount(() => {
                         />
                         <span class="tool-name">{{ step.name || "tool" }}</span>
                         <span class="tool-arg">
-                          {{ toolSummary(step, stepCall(turn.id, step.index)) }}
+                          {{ toolSummary(stepCall(turn.id, step.index)) }}
                         </span>
                         <span
                           class="tool-meta"
@@ -1775,13 +1873,13 @@ onBeforeUnmount(() => {
                         >
                           <span v-if="isToolFailed(step)" class="tool-failed">
                             <AlertTriangle :size="12" aria-hidden="true" />
-                            Failed
+                            {{ t("Failed") }}
                           </span>
                           <span
                             v-else-if="isToolStopped(step)"
                             class="tool-stopped"
                           >
-                            Stopped
+                            {{ t("Stopped") }}
                           </span>
                           <LoaderCircle
                             v-if="isToolRunning(step)"
@@ -1819,14 +1917,14 @@ onBeforeUnmount(() => {
                             :size="14"
                             aria-hidden="true"
                           />
-                          Loading details…
+                          {{ t("Loading details…") }}
                         </div>
                         <template v-else>
                           <div
                             v-if="stepInput(turn.id, step.index)"
                             class="detail-block"
                           >
-                            <div class="detail-label">Input</div>
+                            <div class="detail-label">{{ t("Input") }}</div>
                             <pre>{{ stepInput(turn.id, step.index) }}</pre>
                           </div>
 
@@ -1834,7 +1932,7 @@ onBeforeUnmount(() => {
                             v-if="stepError(turn.id, step.index)"
                             class="detail-block detail-error"
                           >
-                            <div class="detail-label">Error</div>
+                            <div class="detail-label">{{ t("Error") }}</div>
                             <pre>{{ stepError(turn.id, step.index) }}</pre>
                           </div>
 
@@ -1842,7 +1940,7 @@ onBeforeUnmount(() => {
                             v-if="stepOutput(turn.id, step.index)"
                             class="detail-block"
                           >
-                            <div class="detail-label">Result</div>
+                            <div class="detail-label">{{ t("Result") }}</div>
                             <pre>{{ stepOutput(turn.id, step.index) }}</pre>
                           </div>
 
@@ -1857,7 +1955,7 @@ onBeforeUnmount(() => {
                               <div class="diff-head">
                                 <FileDiff :size="13" aria-hidden="true" />
                                 <span class="diff-path">
-                                  {{ block.path || "Diff" }}
+                                  {{ block.path || t("Diff") }}
                                 </span>
                                 <span class="diff-stats">
                                   <span class="diff-added">
@@ -1871,7 +1969,7 @@ onBeforeUnmount(() => {
                                   v-if="block.truncated"
                                   class="diff-truncated"
                                 >
-                                  truncated
+                                  {{ t("truncated") }}
                                 </span>
                               </div>
                               <div
@@ -1911,7 +2009,7 @@ onBeforeUnmount(() => {
                                 </template>
                               </div>
                               <div v-else class="diff-empty">
-                                {{ block.note || "No diff hunks" }}
+                                {{ translate(block.note || "No diff hunks") }}
                               </div>
                             </div>
                             <div v-else class="preview-note">
@@ -1927,7 +2025,7 @@ onBeforeUnmount(() => {
                             "
                             class="detail-empty"
                           >
-                            No details available for this tool call.
+                            {{ t("No details available for this tool call.") }}
                           </div>
                         </template>
                       </div>
@@ -1971,7 +2069,7 @@ onBeforeUnmount(() => {
         @click="jumpToBottom"
       >
         <ArrowDown :size="13" aria-hidden="true" />
-        <span>{{ hasNew ? "New messages" : "Jump to latest" }}</span>
+        <span>{{ hasNew ? t("New messages") : t("Jump to latest") }}</span>
       </button>
     </div>
 
@@ -1981,14 +2079,14 @@ onBeforeUnmount(() => {
         class="lightbox"
         role="dialog"
         aria-modal="true"
-        aria-label="Attached image preview"
+        :aria-label="t('Attached image preview')"
         @click.self="closeLightbox"
       >
         <button
           class="lightbox-close"
           type="button"
-          aria-label="Close image preview"
-          title="Close"
+          :aria-label="t('Close image preview')"
+          :title="t('Close')"
           @click="closeLightbox"
         >
           <X :size="18" aria-hidden="true" />

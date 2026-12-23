@@ -1,7 +1,7 @@
 <script setup lang="ts">
+import { t, label as translate } from "./i18n";
 import {
   computed,
-  nextTick,
   onBeforeUnmount,
   onMounted,
   reactive,
@@ -23,22 +23,22 @@ import {
   LoaderCircle,
   Minimize2,
   RefreshCw,
-  Sparkles,
   Square,
-  User,
-  Wrench,
   X,
 } from "lucide-vue-next";
 import { toast } from "vue-sonner";
 import { rpc } from "./sync";
+import SessionTree from "./SessionTree.vue";
 
 const props = defineProps<{
   sync: any;
   view: boolean;
+  selectedAgent: string;
 }>();
 
 const emit = defineEmits<{
   (e: "draft", value: string): void;
+  (e: "agent", name: string): void;
 }>();
 
 type TabId = "agents" | "tree" | "stats" | "changes";
@@ -125,12 +125,14 @@ function fmtDuration(ms: number | null | undefined): string {
 function fmtAgo(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms)) return "";
   const delta = Math.max(0, nowMs.value - ms);
-  if (delta < 1500) return "just now";
-  return `${fmtDuration(delta)} ago`;
+  if (delta < 1500) return t("just now");
+  return t("{time} ago", { time: fmtDuration(delta) });
 }
 
 function titleCase(value: string): string {
-  return value.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  return translate(
+    value.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+  );
 }
 
 // ---------- agents ----------
@@ -152,6 +154,37 @@ const agents = computed<any[]>(
     localAgents.value ??
     (Array.isArray(props.sync?.agents) ? props.sync.agents : []),
 );
+
+const mainAgent = computed(() => {
+  const list = turns.value;
+  const running = list.find((turn: any) => turn?.status === "running");
+  const queued = list.filter((turn: any) => turn?.status === "queued");
+  const last = list.length ? list[list.length - 1] : null;
+  const active = running || queued[0] || last;
+  const ready = props.sync?.ready ?? {};
+  const state = running
+    ? t("Working")
+    : queued.length
+      ? `${t("Queued")} ${queued.length}`
+      : t("Idle");
+  return {
+    running: !!running,
+    queued: queued.length,
+    state,
+    task: active?.prompt
+      ? String(active.prompt)
+          .trim()
+          .replace(/^\/agent (\S+) /, "@$1 · ")
+      : "",
+    model: ready.model ?? "",
+    effort: ready.effort ?? "",
+    provider: ready.provider ?? "",
+  };
+});
+
+function selectAgent(name: string) {
+  emit("agent", name);
+}
 
 const loadingAgents = computed(() => !!agentBusy["status"]);
 
@@ -178,7 +211,7 @@ async function sendAgentAction(
     localParentWaiting.value = !!reply?.parent_waiting;
     if (success) toast.success(success);
   } catch (error) {
-    toast.error(errorMessage(error, failure));
+    toast.error(translate(errorMessage(error, failure)));
   } finally {
     delete agentBusy[busyId];
   }
@@ -199,7 +232,7 @@ function approveAgent(agent: any) {
   return sendAgentAction(
     { approve: { name: agent.name, id: approval.id } },
     `${agent.name}:approve`,
-    `Approved ${approval.tool}`,
+    t("Approved {tool}", { tool: approval.tool }),
   );
 }
 
@@ -209,7 +242,7 @@ function denyAgent(agent: any) {
   return sendAgentAction(
     { deny: { name: agent.name, id: approval.id } },
     `${agent.name}:deny`,
-    `Denied ${approval.tool}`,
+    t("Denied {tool}", { tool: approval.tool }),
   );
 }
 
@@ -217,7 +250,7 @@ function stopAgent(agent: any) {
   return sendAgentAction(
     { stop: agent.name },
     `${agent.name}:stop`,
-    `Stop requested for ${agent.name}`,
+    t("Stop requested for {name}", { name: agent.name }),
   );
 }
 
@@ -225,7 +258,7 @@ function closeAgent(agent: any) {
   return sendAgentAction(
     { close: agent.name },
     `${agent.name}:close`,
-    `Closed ${agent.name}`,
+    t("Closed {name}", { name: agent.name }),
   );
 }
 
@@ -240,7 +273,7 @@ const phaseLabels: Record<string, string> = {
 
 function phaseLabel(phase?: string | null): string {
   if (!phase) return "";
-  return phaseLabels[phase] ?? titleCase(phase);
+  return translate(phaseLabels[phase] ?? titleCase(phase));
 }
 
 function agentWaiting(agent: any): boolean {
@@ -248,10 +281,10 @@ function agentWaiting(agent: any): boolean {
 }
 
 function agentState(agent: any): string {
-  if (agentWaiting(agent)) return "Approval";
+  if (agentWaiting(agent)) return t("Approval");
   if (agent.running)
-    return agent.progress ? phaseLabel(agent.progress.phase) : "Running";
-  if ((agent.queued ?? 0) > 0) return `Queued ${agent.queued}`;
+    return agent.progress ? phaseLabel(agent.progress.phase) : t("Running");
+  if ((agent.queued ?? 0) > 0) return `${t("Queued")} ${agent.queued}`;
   return titleCase(agent.state || "Idle");
 }
 
@@ -277,7 +310,9 @@ function agentProgressText(agent: any): string {
     return titleCase(String(progress.waiting_reason));
   const tool = progress.current_tool ?? progress.last_tool;
   if (tool?.name) {
-    return progress.current_tool ? `Running ${tool.name}` : `Last ${tool.name}`;
+    return progress.current_tool
+      ? t("Running {name}", { name: tool.name })
+      : t("Last {name}", { name: tool.name });
   }
   return "";
 }
@@ -289,8 +324,8 @@ function agentToolSummary(agent: any): string {
   const finished = progress.tools_finished ?? 0;
   const failed = progress.tools_failed ?? 0;
   if (!started && !finished && !failed) return "";
-  let text = `${finished}/${started} tools`;
-  if (failed) text += ` · ${failed} failed`;
+  let text = t("{done}/{total} tools", { done: finished, total: started });
+  if (failed) text += ` · ${t("{count} failed", { count: failed })}`;
   return text;
 }
 
@@ -300,7 +335,7 @@ function agentContextSummary(agent: any): string {
   if (agent.context_window) {
     return `${fmtTokens(progress.context_tokens)} / ${fmtTokens(agent.context_window)}`;
   }
-  return `${fmtTokens(progress.context_tokens)} ctx`;
+  return t("{count} ctx", { count: fmtTokens(progress.context_tokens) });
 }
 
 function showAgentProgress(agent: any): boolean {
@@ -317,278 +352,33 @@ function showAgentProgress(agent: any): boolean {
   );
 }
 
-// ---------- observe modal ----------
-
-const observeBodyRef = ref<HTMLElement | null>(null);
-const observe = reactive({
-  open: false,
-  name: "",
-  status: "closed" as "closed" | "connecting" | "open" | "error",
-  snapshot: null as any,
-  rows: [] as any[],
-  error: "",
-});
-
-let observeSocket: WebSocket | null = null;
-let observePingTimer: number | null = null;
-let observeGeneration = 0;
-
-const observeLastTurn = computed<any | null>(() => {
-  const list = observe.snapshot?.turns;
-  return Array.isArray(list) && list.length ? list[list.length - 1] : null;
-});
-
-function observeStateLabel(): string {
-  if (observe.status === "open") return "Live";
-  if (observe.status === "connecting") return "Connecting";
-  if (observe.status === "error") return "Unavailable";
-  return "Disconnected";
-}
-
-function stopObservePing() {
-  if (observePingTimer != null) {
-    window.clearInterval(observePingTimer);
-    observePingTimer = null;
-  }
-}
-
-function disposeObserveSocket() {
-  observeGeneration += 1;
-  stopObservePing();
-  if (observeSocket) {
-    const socket = observeSocket;
-    observeSocket = null;
-    socket.onopen = null;
-    socket.onmessage = null;
-    socket.onerror = null;
-    socket.onclose = null;
-    try {
-      socket.close();
-    } catch {
-      // already closed
-    }
-  }
-}
-
-function openObserve(name: string) {
-  observe.open = true;
-  observe.name = name;
-  observe.snapshot = null;
-  observe.rows = [];
-  observe.error = "";
-  connectObserve(name);
-  nextTick(() => scrollObserve(true));
-}
-
-function connectObserve(name: string) {
-  disposeObserveSocket();
-  observe.status = "connecting";
-  observe.error = "";
-
-  const sid = sessionId.value;
-  if (!sid) {
-    observe.status = "error";
-    observe.error = "No active session.";
-    return;
-  }
-  if (typeof window === "undefined" || typeof WebSocket === "undefined") {
-    observe.status = "error";
-    observe.error = "WebSocket is not available.";
-    return;
-  }
-
-  const scheme = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const url = `${scheme}//${window.location.host}/api/v1/ws?session=${encodeURIComponent(sid)}&agent=${encodeURIComponent(name)}`;
-  const generation = ++observeGeneration;
-
-  let socket: WebSocket;
-  try {
-    socket = new WebSocket(url);
-  } catch (error) {
-    observe.status = "error";
-    observe.error = errorMessage(error, "Could not open agent preview.");
-    return;
-  }
-  observeSocket = socket;
-
-  socket.onopen = () => {
-    if (generation !== observeGeneration) return;
-    observe.status = "open";
-    observe.error = "";
-    stopObservePing();
-    observePingTimer = window.setInterval(() => {
-      if (socket.readyState === WebSocket.OPEN) {
-        try {
-          socket.send("ping");
-        } catch {
-          // connection closing
-        }
-      }
-    }, 15_000);
-  };
-
-  socket.onmessage = (event) => {
-    if (generation !== observeGeneration) return;
-    handleObserveMessage(typeof event.data === "string" ? event.data : "");
-  };
-
-  socket.onerror = () => {
-    if (generation !== observeGeneration) return;
-    if (!observe.error) observe.error = "Agent view connection failed.";
-  };
-
-  socket.onclose = () => {
-    if (generation !== observeGeneration) return;
-    stopObservePing();
-    observeSocket = null;
-    if (!observe.open) return;
-    observe.status = "error";
-    if (!observe.error) observe.error = "Agent view disconnected.";
-  };
-}
-
-function handleObserveMessage(data: string) {
-  const text = data.trim();
-  if (!text || text === "pong") return;
-  if (text === "ping") {
-    try {
-      observeSocket?.send("pong");
-    } catch {
-      // ignore
-    }
-    return;
-  }
-
-  let message: any;
-  try {
-    message = JSON.parse(text);
-  } catch {
-    return;
-  }
-  if (!message || typeof message !== "object") return;
-
-  if (message.type === "preview") {
-    observe.snapshot = message.snapshot ?? null;
-    observe.rows = Array.isArray(message.rows) ? message.rows : [];
-    observe.error = "";
-    observe.status = "open";
-    void scrollObserve(false);
-    return;
-  }
-  if (message.type === "details") {
-    const rows = Array.isArray(message.rows) ? message.rows : [];
-    observe.rows = message.reset ? rows : [...observe.rows, ...rows];
-    void scrollObserve(false);
-    return;
-  }
-  if (message.type === "error") {
-    observe.status = "error";
-    observe.error = message.message || "Agent view unavailable.";
-    return;
-  }
-  if (message.type === "agents" && Array.isArray(message.agents)) {
-    localAgents.value = message.agents;
-  }
-}
-
-async function scrollObserve(force: boolean) {
-  await nextTick();
-  const element = observeBodyRef.value;
-  if (!element) return;
-  const nearBottom =
-    element.scrollHeight - element.scrollTop - element.clientHeight < 120;
-  if (force || nearBottom) element.scrollTop = element.scrollHeight;
-}
-
-function closeObserve() {
-  observe.open = false;
-  observe.status = "closed";
-  observe.error = "";
-  disposeObserveSocket();
-}
-
-function detailKind(row: any): {
-  type: "thinking" | "call" | "result";
-  index?: number;
-} {
-  const kind = row?.kind;
-  if (typeof kind === "string") {
-    const lower = kind.toLowerCase();
-    if (lower === "thinking" || lower === "call" || lower === "result") {
-      return { type: lower };
-    }
-  }
-  if (kind && typeof kind === "object") {
-    const key = Object.keys(kind)[0] ?? "";
-    const lower = key.toLowerCase();
-    const index = Number(kind[key]);
-    if (lower === "thinking" || lower === "call" || lower === "result") {
-      return {
-        type: lower,
-        index: Number.isFinite(index) ? index : undefined,
-      };
-    }
-  }
-  return { type: "result" };
-}
-
-function detailKindLabel(row: any): string {
-  const kind = detailKind(row);
-  if (kind.type === "thinking") return "Thinking";
-  if (kind.type === "call")
-    return kind.index != null ? `Call #${kind.index}` : "Call";
-  return kind.index != null ? `Result #${kind.index}` : "Result";
-}
-
-function detailIcon(row: any) {
-  const kind = detailKind(row);
-  if (kind.type === "thinking") return Sparkles;
-  if (kind.type === "call") return Wrench;
-  return ChevronRight;
-}
-
-function previewSummary(preview: any): string {
-  if (!preview) return "";
-  if (typeof preview === "string") {
-    if (preview === "directory") return "Directory listing";
-    if (preview === "background") return "Background task";
-    return titleCase(preview);
-  }
-  if (preview.write) {
-    const write = preview.write;
-    const parts = [`Write ${write.path}`];
-    if (write.diff)
-      parts.push(`+${write.diff.added ?? 0} −${write.diff.removed ?? 0}`);
-    else if (write.created) parts.push("new file");
-    return parts.join(" · ");
-  }
-  if (preview.batch && Array.isArray(preview.batch.files)) {
-    const paths = preview.batch.files
-      .filter((file: any) => file?.write?.path)
-      .map((file: any) => file.write.path as string);
-    if (paths.length) {
-      const head = paths.slice(0, 3).join(", ");
-      return `${paths.length} files: ${head}${paths.length > 3 ? "…" : ""}`;
-    }
-    return `${preview.batch.files.length} files`;
-  }
-  if (preview.search) {
-    const search = preview.search;
-    return `${search.files ?? 0} files · ${search.lines ?? 0} lines${search.truncated ? " · truncated" : ""}`;
-  }
-  if (preview.image) {
-    const image = preview.image;
-    return `Image ${image.mime ?? ""} · ${fmtBytes(image.bytes ?? 0)}`;
-  }
-  if (preview.skill?.description) {
-    return `Skill · ${preview.skill.description}`;
-  }
-  return "";
-}
-
 // ---------- tree ----------
 
-const treeNodes = ref<any[]>([]);
+const rawNodes = ref<any[]>([]);
+const treeNodes = computed(() => {
+  const targets = new Map<string, string>();
+  for (const row of details.value) {
+    const index = row.kind?.Call ?? row.kind?.call;
+    if (index == null) continue;
+    try {
+      const args = JSON.parse(row.text);
+      const target =
+        args.command ?? args.path ?? args.pattern ?? args.files?.[0]?.path;
+      if (typeof target === "string") {
+        targets.set(
+          `${row.turn}:t${index}`,
+          target.replace(/\s+/g, " ").slice(0, 160),
+        );
+      }
+    } catch {
+      // A bounded preview may end in the middle of the arguments.
+    }
+  }
+  return rawNodes.value.map((node) => {
+    const target = node.kind === "tool" && targets.get(node.id);
+    return target ? { ...node, label: `${node.label} · ${target}` } : node;
+  });
+});
 const treeActive = ref<string | null>(null);
 const treeSeq = ref<number>(0);
 const treeLoading = ref(false);
@@ -597,40 +387,13 @@ const treeError = ref("");
 const jumpTarget = ref<any | null>(null);
 const jumping = ref(false);
 
-const treeNodeMap = computed(() => {
-  const map = new Map<string, any>();
-  for (const node of treeNodes.value) map.set(node.id, node);
-  return map;
-});
-
-function treeDepth(node: any): number {
-  let depth = 0;
-  let parent = node?.parent;
-  const seen = new Set<string>([node?.id]);
-  while (parent && !seen.has(parent)) {
-    seen.add(parent);
-    depth += 1;
-    parent = treeNodeMap.value.get(parent)?.parent;
-    if (depth > 512) break;
-  }
-  return depth;
-}
-
-function nodeIcon(node: any) {
-  const kind = String(node?.kind ?? "").toLowerCase();
-  if (kind === "user") return User;
-  if (kind === "assistant") return Sparkles;
-  if (kind === "worker") return Bot;
-  if (kind === "tool") return Wrench;
-  return GitBranch;
-}
-
 function nodeKindLabel(node: any): string {
   const kind = String(node?.kind ?? "").toLowerCase();
-  if (kind === "user") return "User";
-  if (kind === "assistant") return "Assistant";
-  if (kind === "worker") return "Worker";
-  if (kind === "tool") return "Tool";
+  if (kind === "user") return t("User");
+  if (kind === "assistant") return t("Assistant");
+  if (kind === "worker") return t("Worker");
+  if (kind === "tool") return t("Tool");
+  if (kind === "thinking") return t("Thinking");
   return titleCase(kind || "Node");
 }
 
@@ -644,7 +407,7 @@ function nodeLabel(node: any): string {
 async function loadTree(silent = false) {
   const sid = sessionId.value;
   if (!sid) {
-    treeNodes.value = [];
+    rawNodes.value = [];
     treeActive.value = null;
     treeError.value = "";
     return;
@@ -663,7 +426,7 @@ async function loadTree(silent = false) {
     if (sessionId.value !== sid) return;
     if (reply?.type === "tree") {
       treeSeq.value = Number(reply.seq ?? props.sync?.snapshot?.seq ?? 0);
-      treeNodes.value = Array.isArray(reply.nodes) ? reply.nodes : [];
+      rawNodes.value = Array.isArray(reply.nodes) ? reply.nodes : [];
       treeActive.value = reply.active ?? null;
     } else {
       treeError.value = "Unexpected tree response.";
@@ -671,7 +434,7 @@ async function loadTree(silent = false) {
   } catch (error) {
     const message = errorMessage(error, "Could not load branch tree");
     treeError.value = message;
-    if (!silent) toast.error(message);
+    if (!silent) toast.error(translate(message));
   } finally {
     treeLoading.value = false;
     if (treeReloadPending) {
@@ -708,15 +471,15 @@ async function confirmJump() {
     if (reply?.type === "navigated") {
       emit("draft", typeof reply.draft === "string" ? reply.draft : "");
       jumpTarget.value = null;
-      toast.success("Switched branch");
+      toast.success(t("Switched branch"));
       await loadTree(true);
     } else if (reply?.type !== "error") {
-      toast.success("Switched branch");
+      toast.success(t("Switched branch"));
       jumpTarget.value = null;
       await loadTree(true);
     }
   } catch (error) {
-    toast.error(errorMessage(error, "Could not switch branch"));
+    toast.error(translate(errorMessage(error, "Could not switch branch")));
   } finally {
     jumping.value = false;
   }
@@ -892,14 +655,16 @@ async function onCompact() {
       cancelling ? "Could not cancel compaction" : "Could not start compaction",
     ) as any;
     if (reply?.state) localCompaction.value = reply.state;
-    toast.success(cancelling ? "Cancellation requested" : "Compaction started");
+    toast.success(
+      cancelling ? t("Cancellation requested") : t("Compaction started"),
+    );
   } catch (error) {
     toast.error(
       errorMessage(
         error,
         cancelling
-          ? "Could not cancel compaction"
-          : "Could not start compaction",
+          ? t("Could not cancel compaction")
+          : t("Could not start compaction"),
       ),
     );
   } finally {
@@ -991,13 +756,12 @@ function diffSign(kind: string): string {
 
 watch([activeTab, sessionId], ([tab, sid], [previousTab, previousSid]) => {
   if (sid !== previousSid) {
-    treeNodes.value = [];
+    rawNodes.value = [];
     treeActive.value = null;
     treeSeq.value = 0;
     treeError.value = "";
     jumpTarget.value = null;
     expandedPaths.clear();
-    closeObserve();
   }
   if (
     tab === "tree" &&
@@ -1022,9 +786,7 @@ function onGlobalKeydown(event: KeyboardEvent) {
   if (event.key !== "Escape") return;
   if (jumpTarget.value) {
     if (!jumping.value) jumpTarget.value = null;
-    return;
   }
-  if (observe.open) closeObserve();
 }
 
 onMounted(() => {
@@ -1040,13 +802,12 @@ onBeforeUnmount(() => {
     window.clearInterval(clockTimer);
     clockTimer = null;
   }
-  disposeObserveSocket();
 });
 </script>
 
 <template>
-  <aside class="inspector" aria-label="Session inspector">
-    <nav class="tab-bar" role="tablist" aria-label="Inspector sections">
+  <aside class="inspector" :aria-label="t('Session inspector')">
+    <nav class="tab-bar" role="tablist" :aria-label="t('Inspector sections')">
       <button
         v-for="tab in tabs"
         :key="tab.id"
@@ -1056,16 +817,17 @@ onBeforeUnmount(() => {
         role="tab"
         :aria-selected="activeTab === tab.id"
         :aria-controls="`inspector-${tab.id}`"
+        :data-tab="tab.id"
         @click="activeTab = tab.id"
       >
         <component :is="tab.icon" :size="13" :stroke-width="1.8" />
-        <span>{{ tab.label }}</span>
+        <span>{{ translate(tab.label) }}</span>
       </button>
     </nav>
 
     <div v-if="view" class="readonly-strip">
       <Eye :size="11" />
-      <span>Read-only device</span>
+      <span>{{ t("Read-only device") }}</span>
     </div>
 
     <div class="panel-body">
@@ -1075,21 +837,21 @@ onBeforeUnmount(() => {
         id="inspector-agents"
         class="panel-section"
         role="tabpanel"
-        aria-label="Agents"
+        :aria-label="t('Agents')"
       >
         <div class="section-head">
           <div class="section-title">
-            <span>Agents</span>
-            <span v-if="agents.length" class="count">{{ agents.length }}</span>
-            <span v-if="localParentWaiting" class="parent-wait"
-              >Parent waiting</span
-            >
+            <span>{{ t("Agents") }}</span>
+            <span class="count">{{ agents.length + 1 }}</span>
+            <span v-if="localParentWaiting" class="parent-wait">{{
+              t("Parent waiting")
+            }}</span>
           </div>
           <button
             type="button"
             class="icon-btn"
-            title="Refresh agents"
-            aria-label="Refresh agents"
+            :title="t('Refresh agents')"
+            :aria-label="t('Refresh agents')"
             :disabled="loadingAgents || !sessionId"
             @click="refreshAgents"
           >
@@ -1097,20 +859,69 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-if="!agents.length" class="empty">
-          <Bot :size="24" :stroke-width="1.5" />
-          <span>No agents are open in this session.</span>
-        </div>
+        <div class="stack">
+          <article
+            class="agent-card selectable"
+            :class="{
+              running: mainAgent.running,
+              selected: selectedAgent === '',
+            }"
+            @click="selectAgent('')"
+          >
+            <button
+              type="button"
+              class="agent-select"
+              data-agent=""
+              :aria-pressed="selectedAgent === ''"
+              @click.stop="selectAgent('')"
+            >
+              <span class="agent-id">
+                <span
+                  class="status-dot"
+                  :class="mainAgent.running ? 'live' : 'muted'"
+                  aria-hidden="true"
+                />
+                <span class="agent-name">{{ t("Main agent") }}</span>
+              </span>
+              <span
+                class="badge"
+                :class="mainAgent.running ? 'live' : 'muted'"
+                >{{ mainAgent.state }}</span
+              >
+            </button>
+            <div
+              v-if="mainAgent.model || mainAgent.effort || mainAgent.provider"
+              class="agent-meta"
+            >
+              <span v-if="mainAgent.provider">{{ mainAgent.provider }}</span>
+              <span v-if="mainAgent.model">{{ mainAgent.model }}</span>
+              <span v-if="mainAgent.effort">
+                {{ t("Effort") }} {{ mainAgent.effort }}
+              </span>
+            </div>
+            <p v-if="mainAgent.task" class="agent-task" :title="mainAgent.task">
+              {{ mainAgent.task }}
+            </p>
+          </article>
 
-        <div v-else class="stack">
           <article
             v-for="agent in agents"
             :key="agent.name"
-            class="agent-card"
-            :class="{ running: agent.running }"
+            class="agent-card selectable"
+            :class="{
+              running: agent.running,
+              selected: selectedAgent === agent.name,
+            }"
+            @click="selectAgent(agent.name)"
           >
-            <header class="agent-head">
-              <div class="agent-id">
+            <button
+              type="button"
+              class="agent-select"
+              :data-agent="agent.name"
+              :aria-pressed="selectedAgent === agent.name"
+              @click.stop="selectAgent(agent.name)"
+            >
+              <span class="agent-id">
                 <span
                   class="status-dot"
                   :class="agentTone(agent)"
@@ -1122,11 +933,11 @@ onBeforeUnmount(() => {
                 <span v-if="agent.profile" class="agent-profile">{{
                   agent.profile
                 }}</span>
-              </div>
+              </span>
               <span class="badge" :class="agentTone(agent)">{{
                 agentState(agent)
               }}</span>
-            </header>
+            </button>
 
             <div
               v-if="
@@ -1139,7 +950,9 @@ onBeforeUnmount(() => {
             >
               <span v-if="agent.provider">{{ agent.provider }}</span>
               <span v-if="agent.model">{{ agent.model }}</span>
-              <span v-if="agent.effort">{{ agent.effort }} effort</span>
+              <span v-if="agent.effort">
+                {{ t("Effort") }} {{ agent.effort }}
+              </span>
               <span v-if="agentContextSummary(agent)" class="mono-num">
                 {{ agentContextSummary(agent) }}
               </span>
@@ -1151,11 +964,13 @@ onBeforeUnmount(() => {
 
             <div v-if="showAgentProgress(agent)" class="agent-progress">
               <div class="progress-line">
-                <span class="progress-phase">{{
-                  phaseLabel(agent.progress?.phase)
-                }}</span>
+                <span
+                  v-if="phaseLabel(agent.progress?.phase) !== agentState(agent)"
+                  class="progress-phase"
+                  >{{ phaseLabel(agent.progress?.phase) }}</span
+                >
                 <span v-if="agentToolSummary(agent)" class="progress-extra">
-                  · {{ agentToolSummary(agent) }}
+                  {{ agentToolSummary(agent) }}
                 </span>
                 <span class="flex-spacer" />
                 <span v-if="agentElapsed(agent)" class="mono-num">
@@ -1174,13 +989,13 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div v-if="agent.approval" class="approval">
+            <div v-if="agent.approval" class="approval" @click.stop>
               <div class="approval-head">
                 <AlertTriangle :size="13" />
                 <span class="approval-tool">{{ agent.approval.tool }}</span>
-                <span v-if="agent.approval.user_only" class="badge warn"
-                  >User only</span
-                >
+                <span v-if="agent.approval.user_only" class="badge warn">{{
+                  t("User only")
+                }}</span>
               </div>
               <p v-if="agent.approval.summary" class="approval-summary">
                 {{ agent.approval.summary }}
@@ -1202,7 +1017,7 @@ onBeforeUnmount(() => {
                     :size="12"
                   />
                   <Check v-else :size="12" />
-                  Approve
+                  {{ t("Approve") }}
                 </button>
                 <button
                   type="button"
@@ -1220,30 +1035,19 @@ onBeforeUnmount(() => {
                     :size="12"
                   />
                   <X v-else :size="12" />
-                  Deny
+                  {{ t("Deny") }}
                 </button>
               </div>
             </div>
 
-            <div class="agent-actions">
-              <button
-                type="button"
-                class="action-btn"
-                title="Observe live preview"
-                :disabled="!sessionId"
-                @click="openObserve(agent.name)"
-              >
-                <Eye :size="12" />
-                Observe
-              </button>
+            <div class="agent-actions" @click.stop>
               <span class="flex-spacer" />
               <button
                 type="button"
                 class="action-btn"
-                title="Stop agent"
-                :disabled="
-                  view || !agent.running || isAgentBusy(agent.name, 'stop')
-                "
+                v-if="agent.running"
+                :title="t('Stop agent')"
+                :disabled="view || isAgentBusy(agent.name, 'stop')"
                 @click="stopAgent(agent)"
               >
                 <LoaderCircle
@@ -1252,12 +1056,12 @@ onBeforeUnmount(() => {
                   :size="12"
                 />
                 <Square v-else :size="11" />
-                Stop
+                {{ t("Stop") }}
               </button>
               <button
                 type="button"
                 class="action-btn danger"
-                title="Close agent"
+                :title="t('Close agent')"
                 :disabled="view || isAgentBusy(agent.name, 'close')"
                 @click="closeAgent(agent)"
               >
@@ -1267,7 +1071,7 @@ onBeforeUnmount(() => {
                   :size="12"
                 />
                 <X v-else :size="12" />
-                Close
+                {{ t("Close") }}
               </button>
             </div>
           </article>
@@ -1280,21 +1084,20 @@ onBeforeUnmount(() => {
         id="inspector-tree"
         class="panel-section"
         role="tabpanel"
-        aria-label="Conversation tree"
+        :aria-label="t('Conversation tree')"
       >
         <div class="section-head">
           <div class="section-title">
-            <span>Branches</span>
+            <span>{{ t("Conversation tree") }}</span>
             <span v-if="treeNodes.length" class="count">{{
               treeNodes.length
             }}</span>
-            <span v-if="treeSeq" class="head-meta">seq {{ treeSeq }}</span>
           </div>
           <button
             type="button"
             class="icon-btn"
-            title="Refresh tree"
-            aria-label="Refresh tree"
+            :title="t('Refresh tree')"
+            :aria-label="t('Refresh tree')"
             :disabled="treeLoading || !sessionId"
             @click="loadTree()"
           >
@@ -1304,45 +1107,30 @@ onBeforeUnmount(() => {
 
         <div v-if="treeError && !treeNodes.length" class="empty">
           <AlertTriangle :size="22" :stroke-width="1.5" />
-          <span>{{ treeError }}</span>
-          <button type="button" class="btn" @click="loadTree()">Retry</button>
+          <span>{{ translate(treeError) }}</span>
+          <button type="button" class="btn" @click="loadTree()">
+            {{ t("Retry") }}
+          </button>
         </div>
         <div v-else-if="treeLoading && !treeNodes.length" class="empty">
           <LoaderCircle class="spin" :size="20" />
-          <span>Loading branches…</span>
+          <span>{{ t("Loading branches…") }}</span>
         </div>
         <div v-else-if="!treeNodes.length" class="empty">
           <GitBranch :size="24" :stroke-width="1.5" />
-          <span v-if="!sessionId">Open a session to inspect its branches.</span>
-          <span v-else>No branch points yet.</span>
+          <span v-if="!sessionId">{{
+            t("Open a session to inspect its branches.")
+          }}</span>
+          <span v-else>{{ t("No branch points yet.") }}</span>
         </div>
-        <div v-else class="tree-list">
-          <button
-            v-for="node in treeNodes"
-            :key="node.id"
-            type="button"
-            class="tree-item"
-            :class="{
-              active: node.id === treeActive,
-              readonly: view && node.id !== treeActive,
-            }"
-            :style="{ paddingLeft: `${8 + treeDepth(node) * 14}px` }"
-            :title="nodeLabel(node)"
-            :aria-current="node.id === treeActive ? 'true' : undefined"
-            @click="askJump(node)"
-          >
-            <component
-              :is="nodeIcon(node)"
-              class="tree-icon"
-              :size="12"
-              :stroke-width="1.75"
-            />
-            <span class="tree-label">{{ nodeLabel(node) }}</span>
-            <span v-if="node.id === treeActive" class="tree-current"
-              >Current</span
-            >
-          </button>
-        </div>
+        <SessionTree
+          v-else
+          :key="sessionId"
+          :nodes="treeNodes"
+          :active="treeActive"
+          :view="view"
+          @jump="askJump"
+        />
       </section>
 
       <!-- Stats -->
@@ -1351,10 +1139,12 @@ onBeforeUnmount(() => {
         id="inspector-stats"
         class="panel-section"
         role="tabpanel"
-        aria-label="Session statistics"
+        :aria-label="t('Session statistics')"
       >
         <div class="section-head">
-          <div class="section-title"><span>Stats</span></div>
+          <div class="section-title">
+            <span>{{ t("Stats") }}</span>
+          </div>
         </div>
 
         <div class="metric-grid">
@@ -1362,7 +1152,7 @@ onBeforeUnmount(() => {
             <span class="metric-value">{{
               fmtNum(statsSummary.requests)
             }}</span>
-            <span class="metric-label">Requests</span>
+            <span class="metric-label">{{ t("Requests") }}</span>
           </div>
           <div class="metric">
             <span class="metric-value">
@@ -1372,23 +1162,23 @@ onBeforeUnmount(() => {
                   : "—"
               }}
             </span>
-            <span class="metric-label">Tokens</span>
+            <span class="metric-label">{{ t("Tokens") }}</span>
           </div>
           <div class="metric">
             <span class="metric-value">{{ fmtNum(statsSummary.tools) }}</span>
-            <span class="metric-label">Tools</span>
+            <span class="metric-label">{{ t("Tools") }}</span>
           </div>
           <div class="metric">
             <span class="metric-value">{{
               fmtDuration(statsSummary.elapsedMs)
             }}</span>
-            <span class="metric-label">Elapsed</span>
+            <span class="metric-label">{{ t("Elapsed") }}</span>
           </div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <div class="card-title"><Cpu :size="12" /> Context</div>
+            <div class="card-title"><Cpu :size="12" /> {{ t("Context") }}</div>
             <span v-if="modelLabel" class="card-meta" :title="modelLabel">{{
               modelLabel
             }}</span>
@@ -1409,8 +1199,10 @@ onBeforeUnmount(() => {
             <span>
               {{
                 statsSummary.contextTokens != null
-                  ? `${fmtNum(statsSummary.contextTokens)} tokens used`
-                  : "No context usage recorded yet"
+                  ? t("{count} tokens used", {
+                      count: fmtNum(statsSummary.contextTokens),
+                    })
+                  : t("No context usage recorded yet")
               }}
             </span>
           </div>
@@ -1419,11 +1211,11 @@ onBeforeUnmount(() => {
         <div class="card">
           <dl class="stat-list">
             <div class="stat-row">
-              <dt>Turns</dt>
+              <dt>{{ t("Turns") }}</dt>
               <dd>{{ fmtNum(turns.length) }}</dd>
             </div>
             <div class="stat-row">
-              <dt>Model requests</dt>
+              <dt>{{ t("Model requests") }}</dt>
               <dd>
                 {{ fmtNum(statsSummary.requestsMain) }}
                 <span v-if="statsSummary.requestsWorker" class="muted-inline">
@@ -1432,39 +1224,39 @@ onBeforeUnmount(() => {
               </dd>
             </div>
             <div class="stat-row">
-              <dt>Failed requests</dt>
+              <dt>{{ t("Failed requests") }}</dt>
               <dd :class="{ 'value-danger': statsSummary.failedRequests > 0 }">
                 {{ fmtNum(statsSummary.failedRequests) }}
               </dd>
             </div>
             <div v-if="statsSummary.workerTools" class="stat-row">
-              <dt>Worker tools</dt>
+              <dt>{{ t("Worker tools") }}</dt>
               <dd>{{ fmtNum(statsSummary.workerTools) }}</dd>
             </div>
             <div class="stat-row">
-              <dt>Failed tools</dt>
+              <dt>{{ t("Failed tools") }}</dt>
               <dd :class="{ 'value-danger': statsSummary.toolsFailed > 0 }">
                 {{ fmtNum(statsSummary.toolsFailed) }}
               </dd>
             </div>
             <div class="stat-row">
-              <dt>Model time</dt>
+              <dt>{{ t("Model time") }}</dt>
               <dd>{{ fmtDuration(statsSummary.modelMs) }}</dd>
             </div>
             <div class="stat-row">
-              <dt>Tool time</dt>
+              <dt>{{ t("Tool time") }}</dt>
               <dd>{{ fmtDuration(statsSummary.toolMs) }}</dd>
             </div>
             <div class="stat-row">
-              <dt>Peak request</dt>
+              <dt>{{ t("Peak request") }}</dt>
               <dd>{{ fmtBytes(statsSummary.peakRequestBytes) }}</dd>
             </div>
             <div class="stat-row">
-              <dt>Compacted</dt>
+              <dt>{{ t("Compacted") }}</dt>
               <dd>{{ fmtBytes(statsSummary.compactedBytes) }}</dd>
             </div>
             <div v-if="statsSummary.duplicateResults" class="stat-row">
-              <dt>Duplicate results</dt>
+              <dt>{{ t("Duplicate results") }}</dt>
               <dd>{{ fmtNum(statsSummary.duplicateResults) }}</dd>
             </div>
           </dl>
@@ -1472,7 +1264,9 @@ onBeforeUnmount(() => {
 
         <div class="card">
           <div class="card-head">
-            <div class="card-title"><Minimize2 :size="12" /> Compaction</div>
+            <div class="card-title">
+              <Minimize2 :size="12" /> {{ t("Compaction") }}
+            </div>
             <button
               type="button"
               class="btn"
@@ -1483,18 +1277,18 @@ onBeforeUnmount(() => {
               <LoaderCircle v-if="compactBusy" class="spin" :size="12" />
               <X v-else-if="compactionActive" :size="12" />
               <Minimize2 v-else :size="12" />
-              {{ compactionActive ? "Cancel" : "Compact" }}
+              {{ compactionActive ? t("Cancel") : t("Compact") }}
             </button>
           </div>
 
           <template v-if="!compactionIdle">
             <div class="compaction-state">
               <span class="badge" :class="compactionTone">{{
-                compactionLabel
+                translate(compactionLabel)
               }}</span>
-              <span v-if="compaction.automatic" class="badge muted"
-                >Automatic</span
-              >
+              <span v-if="compaction.automatic" class="badge muted">{{
+                t("Automatic")
+              }}</span>
               <span class="flex-spacer" />
               <span v-if="compaction.started_at_ms" class="muted-inline">
                 {{ fmtAgo(compaction.started_at_ms) }}
@@ -1522,7 +1316,7 @@ onBeforeUnmount(() => {
             </p>
           </template>
           <p v-else class="hint">
-            Summarize older turns to free context space.
+            {{ t("Summarize older turns to free context space.") }}
           </p>
         </div>
       </section>
@@ -1533,11 +1327,11 @@ onBeforeUnmount(() => {
         id="inspector-changes"
         class="panel-section"
         role="tabpanel"
-        aria-label="File changes"
+        :aria-label="t('File changes')"
       >
         <div class="section-head">
           <div class="section-title">
-            <span>Changes</span>
+            <span>{{ t("Changes") }}</span>
             <span v-if="changedFiles.length" class="count">{{
               changedFiles.length
             }}</span>
@@ -1546,7 +1340,7 @@ onBeforeUnmount(() => {
 
         <div v-if="!changedFiles.length" class="empty">
           <FileDiff :size="24" :stroke-width="1.5" />
-          <span>No file changes in this session yet.</span>
+          <span>{{ t("No file changes in this session yet.") }}</span>
         </div>
 
         <div v-else class="stack">
@@ -1590,10 +1384,12 @@ onBeforeUnmount(() => {
                 v-if="file.created || file.lines || file.bytes"
                 class="change-meta"
               >
-                <span v-if="file.created" class="badge live">Created</span>
-                <span v-if="file.lines" class="muted-inline"
-                  >{{ file.lines }} lines</span
-                >
+                <span v-if="file.created" class="badge live">{{
+                  t("Created")
+                }}</span>
+                <span v-if="file.lines" class="muted-inline">{{
+                  t("{count} lines", { count: file.lines })
+                }}</span>
                 <span v-if="file.bytes" class="muted-inline">{{
                   fmtBytes(file.bytes)
                 }}</span>
@@ -1601,7 +1397,7 @@ onBeforeUnmount(() => {
 
               <template v-if="file.diff && file.diff.hunks?.length">
                 <div v-if="file.diff.truncated" class="diff-note">
-                  Preview truncated
+                  {{ t("Preview truncated") }}
                 </div>
                 <div class="diff-hunks">
                   <template
@@ -1629,128 +1425,20 @@ onBeforeUnmount(() => {
                 <div class="diff-note">
                   {{
                     file.diff.truncated
-                      ? "Diff preview truncated"
-                      : "No diff hunks"
+                      ? t("Diff preview truncated")
+                      : t("No diff hunks")
                   }}
                 </div>
                 <p v-if="file.text" class="diff-fallback">{{ file.text }}</p>
               </template>
               <p v-else class="diff-fallback">
-                {{ file.text || "Diff preview unavailable." }}
+                {{ file.text || t("Diff preview unavailable.") }}
               </p>
             </div>
           </article>
         </div>
       </section>
     </div>
-
-    <!-- Observe preview modal -->
-    <Teleport to="body">
-      <div v-if="observe.open" class="overlay" @mousedown.self="closeObserve">
-        <section
-          class="modal observe-modal"
-          role="dialog"
-          aria-modal="true"
-          :aria-label="`Observe ${observe.name}`"
-        >
-          <header class="modal-head">
-            <div class="modal-title">
-              <span
-                class="status-dot"
-                :class="observe.status === 'open' ? 'live' : 'muted'"
-              />
-              <span class="modal-name">{{ observe.name }}</span>
-              <span class="modal-sub">Observe</span>
-              <span
-                class="badge"
-                :class="observe.status === 'open' ? 'live' : 'muted'"
-              >
-                {{ observeStateLabel() }}
-              </span>
-              <span v-if="observe.snapshot?.seq" class="head-meta">
-                seq {{ observe.snapshot.seq }}
-              </span>
-            </div>
-            <button
-              type="button"
-              class="icon-btn"
-              title="Close preview"
-              aria-label="Close preview"
-              @click="closeObserve"
-            >
-              <X :size="15" />
-            </button>
-          </header>
-
-          <div ref="observeBodyRef" class="observe-body">
-            <div v-if="observe.error" class="banner error">
-              <AlertTriangle :size="14" />
-              <span>{{ observe.error }}</span>
-              <button
-                v-if="observe.status !== 'connecting'"
-                type="button"
-                class="link-btn"
-                @click="connectObserve(observe.name)"
-              >
-                Retry
-              </button>
-            </div>
-
-            <div v-if="observe.status === 'connecting'" class="empty small">
-              <LoaderCircle class="spin" :size="16" />
-              <span>Connecting to agent view…</span>
-            </div>
-
-            <template v-else>
-              <div
-                v-if="observeLastTurn || observe.snapshot?.id"
-                class="observe-turn"
-              >
-                <div v-if="observe.snapshot?.id" class="observe-turn-meta">
-                  <span class="muted-inline"
-                    >Session {{ observe.snapshot.id }}</span
-                  >
-                  <span v-if="observeLastTurn?.status" class="badge muted">
-                    {{ titleCase(String(observeLastTurn.status)) }}
-                  </span>
-                </div>
-                <p v-if="observeLastTurn?.prompt" class="turn-prompt">
-                  {{ observeLastTurn.prompt }}
-                </p>
-              </div>
-
-              <div
-                v-if="!observe.rows.length && observe.status === 'open'"
-                class="empty small"
-              >
-                <span>No activity yet.</span>
-              </div>
-
-              <div
-                v-for="(row, index) in observe.rows"
-                :key="index"
-                class="detail-row"
-                :class="detailKind(row).type"
-              >
-                <div class="detail-head">
-                  <span class="detail-kind">
-                    <component :is="detailIcon(row)" :size="12" />
-                    {{ detailKindLabel(row) }}
-                  </span>
-                  <span v-if="row.elapsed_ms" class="mono-num">
-                    {{ fmtDuration(row.elapsed_ms) }}
-                  </span>
-                </div>
-                <pre class="detail-text">{{ row.text }}</pre>
-                <div v-if="previewSummary(row.preview)" class="detail-preview">
-                  {{ previewSummary(row.preview) }}
-                </div>
-              </div>
-            </template>
-          </div>
-        </section>
-      </div>
-    </Teleport>
 
     <!-- Branch switch confirmation -->
     <Teleport to="body">
@@ -1759,15 +1447,18 @@ onBeforeUnmount(() => {
           class="modal confirm-dialog"
           role="dialog"
           aria-modal="true"
-          aria-label="Switch branch"
+          :aria-label="t('Switch branch')"
         >
           <header class="confirm-head">
             <GitBranch :size="15" />
-            <h2>Switch branch?</h2>
+            <h2>{{ t("Switch branch?") }}</h2>
           </header>
           <p class="confirm-text">
-            Jump to this point in the conversation tree. The active branch
-            changes and any saved draft for that branch is restored.
+            {{
+              t(
+                "Jump to this point in the conversation tree. The active branch changes and any saved draft for that branch is restored.",
+              )
+            }}
           </p>
           <div class="confirm-target">
             <span class="badge muted">{{ nodeKindLabel(jumpTarget) }}</span>
@@ -1780,7 +1471,7 @@ onBeforeUnmount(() => {
               :disabled="jumping"
               @click="closeConfirm"
             >
-              Cancel
+              {{ t("Cancel") }}
             </button>
             <button
               type="button"
@@ -1790,7 +1481,7 @@ onBeforeUnmount(() => {
             >
               <LoaderCircle v-if="jumping" class="spin" :size="12" />
               <GitBranch v-else :size="12" />
-              Switch branch
+              {{ t("Switch branch") }}
             </button>
           </div>
         </section>
@@ -1919,7 +1610,6 @@ button:disabled {
 }
 
 .panel-body::-webkit-scrollbar,
-.observe-body::-webkit-scrollbar,
 .approval-summary::-webkit-scrollbar,
 .diff-hunks::-webkit-scrollbar {
   width: 6px;
@@ -1927,7 +1617,6 @@ button:disabled {
 }
 
 .panel-body::-webkit-scrollbar-thumb,
-.observe-body::-webkit-scrollbar-thumb,
 .approval-summary::-webkit-scrollbar-thumb,
 .diff-hunks::-webkit-scrollbar-thumb {
   background: var(--line);
@@ -1942,17 +1631,21 @@ button:disabled {
 
 .section-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
+  min-width: 0;
   min-height: 24px;
 }
 
 .section-title {
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
   color: var(--muted);
   font-size: 10.5px;
   font-weight: 650;
@@ -1971,15 +1664,6 @@ button:disabled {
   font-weight: 600;
   letter-spacing: 0;
   line-height: 1.35;
-}
-
-.head-meta {
-  color: var(--muted);
-  font-size: 10px;
-  font-weight: 500;
-  letter-spacing: 0;
-  text-transform: none;
-  font-variant-numeric: tabular-nums;
 }
 
 .parent-wait {
@@ -2167,23 +1851,50 @@ button:disabled {
 .agent-card {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px 10px;
+  gap: 5px;
+  padding: 7px 8px;
   border: 1px solid var(--line);
-  border-radius: 7px;
+  border-radius: 6px;
   background: var(--panel);
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+
+.agent-card.selectable {
+  cursor: pointer;
 }
 
 .agent-card.running {
-  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--line));
 }
 
-.agent-head {
+.agent-card.selected {
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--line));
+  background: color-mix(in srgb, var(--accent) 5%, var(--panel));
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.agent-select {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-width: 0;
+  width: 100%;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.agent-select:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .agent-id {
@@ -2195,41 +1906,66 @@ button:disabled {
 
 .agent-name {
   color: var(--fg);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+.agent-select[aria-pressed="true"] .agent-name {
+  color: var(--accent);
+}
+
 .agent-profile {
   flex: 0 0 auto;
-  padding: 0 5px;
-  border-radius: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
   background: var(--soft);
   color: var(--muted);
-  font-size: 10px;
+  font-size: 9.5px;
   line-height: 1.5;
 }
 
 .agent-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 2px 8px;
+  gap: 1px 7px;
+  min-width: 0;
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 10px;
+  line-height: 1.4;
 }
 
 .agent-task {
   margin: 0;
   color: var(--fg);
-  font-size: 11.5px;
-  line-height: 1.42;
+  font-size: 11px;
+  line-height: 1.4;
   overflow-wrap: anywhere;
   display: -webkit-box;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+@media (pointer: coarse) {
+  .agent-select {
+    min-height: 32px;
+  }
+  .agent-actions .action-btn,
+  .approval-actions .action-btn {
+    padding: 6px 8px;
+  }
+}
+
+@container (max-width: 260px) {
+  .agent-card {
+    padding: 6px;
+  }
+  .agent-actions {
+    gap: 0;
+  }
 }
 
 .agent-progress {
@@ -2338,8 +2074,10 @@ button:disabled {
 
 .agent-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
+  min-width: 0;
   margin-top: 1px;
 }
 
@@ -2365,77 +2103,6 @@ button:disabled {
 
 .action-btn.danger:hover:not(:disabled) {
   color: var(--danger);
-}
-
-/* Tree */
-
-.tree-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.tree-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  padding: 5px 8px;
-  border-radius: 5px;
-  color: var(--fg);
-  text-align: left;
-  font-size: 11.5px;
-  line-height: 1.4;
-  transition:
-    background 0.14s ease,
-    color 0.14s ease;
-}
-
-.tree-item:hover {
-  background: var(--soft);
-}
-
-.tree-item.readonly {
-  cursor: default;
-}
-
-.tree-item.readonly:hover {
-  background: transparent;
-}
-
-.tree-item.active {
-  background: color-mix(in srgb, var(--accent) 9%, transparent);
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-
-.tree-icon {
-  flex: 0 0 auto;
-  color: var(--muted);
-}
-
-.tree-item.active .tree-icon {
-  color: var(--accent);
-}
-
-.tree-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tree-item.active .tree-label {
-  font-weight: 600;
-}
-
-.tree-current {
-  flex: 0 0 auto;
-  color: var(--accent);
-  font-size: 9.5px;
-  font-weight: 650;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
 }
 
 /* Stats */
@@ -2812,186 +2479,6 @@ button:disabled {
 .modal button:disabled {
   opacity: 0.42;
   cursor: default;
-}
-
-.observe-modal {
-  width: min(760px, 100%);
-  max-height: min(82vh, 720px);
-}
-
-.modal-head {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg);
-}
-
-.modal-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.modal-name {
-  color: var(--fg);
-  font-size: 12.5px;
-  font-weight: 650;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 220px;
-}
-
-.modal-sub {
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.modal .icon-btn {
-  color: var(--muted);
-}
-
-.modal .icon-btn:hover:not(:disabled) {
-  background: var(--soft);
-  color: var(--fg);
-}
-
-.observe-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  scrollbar-width: thin;
-  scrollbar-color: var(--line) transparent;
-}
-
-.banner.error {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 7px 9px;
-  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--danger) 8%, transparent);
-  color: var(--danger);
-  font-size: 11px;
-}
-
-.banner.error > span {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.link-btn {
-  flex: 0 0 auto;
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 600;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-
-.observe-turn {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg);
-}
-
-.observe-turn-meta {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 10.5px;
-}
-
-.turn-prompt {
-  margin: 0;
-  max-height: 96px;
-  overflow: auto;
-  color: var(--fg);
-  font-size: 11.5px;
-  line-height: 1.45;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.detail-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--line);
-}
-
-.detail-row:last-child {
-  padding-bottom: 0;
-  border-bottom: 0;
-}
-
-.detail-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  color: var(--muted);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
-.detail-kind {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.detail-row.call .detail-kind {
-  color: var(--accent);
-}
-
-.detail-text {
-  margin: 0;
-  color: var(--fg);
-  font-family: inherit;
-  font-size: 11.5px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.detail-row.thinking .detail-text {
-  color: var(--muted);
-  font-style: italic;
-}
-
-.detail-row.call .detail-text {
-  font-weight: 550;
-}
-
-.detail-preview {
-  display: inline-flex;
-  align-self: flex-start;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: var(--soft);
-  color: var(--muted);
-  font-size: 10.5px;
-  overflow-wrap: anywhere;
 }
 
 .confirm-dialog {

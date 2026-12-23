@@ -10,7 +10,9 @@ import {
   CloudOff,
 } from "lucide-vue-next";
 import { toast } from "vue-sonner";
+import { t, label } from "./i18n";
 import { rpc, type Sync } from "./sync";
+import XSelect from "./components/XSelect.vue";
 const props = defineProps<{ sync: Sync; device: string }>(),
   session = props.sync.snapshot!.id;
 const running = computed(() =>
@@ -23,7 +25,22 @@ const running = computed(() =>
     () =>
       props.sync.ready?.models?.find((m) => m.id === model.value)?.efforts ||
       [],
-  );
+  ),
+  modelOptions = computed(() =>
+    (props.sync.ready?.models || []).map((m) => ({
+      value: m.id,
+      label: m.id,
+    })),
+  ),
+  effortOptions = computed(() => [
+    { value: "", label: t("Auto") },
+    ...options.value.map((v) => ({ value: v, label: label(v) })),
+  ]),
+  modeOptions = computed(() => [
+    { value: "read", label: t("Read") },
+    { value: "edit", label: t("Edit") },
+    { value: "full", label: t("Full") },
+  ]);
 interface Image {
   mime: string;
   data: string;
@@ -63,7 +80,7 @@ function restore(value: string, imgs: Image[] = []) {
 }
 defineExpose({ restore });
 function showError(e: unknown) {
-  toast.error((e as Error).message);
+  toast.error(label((e as Error).message));
 }
 async function load() {
   if (!cloud.value) return;
@@ -117,8 +134,8 @@ async function toggle() {
   }
   toast.info(
     cloud.value
-      ? "Text drafts sync to paired control devices"
-      : "Draft sync off. Previous copies expire in 30 days.",
+      ? t("Text drafts sync to paired control devices")
+      : t("Draft sync off. Previous copies expire in 30 days."),
   );
 }
 watch(
@@ -210,15 +227,7 @@ function key(e: KeyboardEvent) {
     send(e.altKey);
   }
 }
-function select(e: Event, kind: string) {
-  const el = e.target as HTMLSelectElement;
-  const value = el.value;
-  el.value =
-    kind === "mode"
-      ? props.sync.workspace?.mode || ""
-      : kind === "model"
-        ? model.value || ""
-        : props.sync.snapshot?.choice?.effort || props.sync.ready?.effort || "";
+function select(kind: "mode" | "model" | "effort", value: string) {
   rpc(
     kind === "mode"
       ? { op: "set_tools", mode: value, seq: props.sync.snapshot?.seq, session }
@@ -242,7 +251,7 @@ function select(e: Event, kind: string) {
           :key="i"
           :disabled="busy"
           @click="images.splice(i, 1)"
-          title="Remove image"
+          :title="t('Remove image')"
         >
           <img
             width="52"
@@ -252,6 +261,7 @@ function select(e: Event, kind: string) {
         </button>
       </div>
       <textarea
+        class="x-textarea"
         ref="input"
         :disabled="busy"
         v-model="text"
@@ -265,7 +275,7 @@ function select(e: Event, kind: string) {
             }
           }
         "
-        :placeholder="running ? 'Add instructions…' : 'Message xh…'"
+        :placeholder="running ? t('Add instructions…') : t('Message xh…')"
       />
       <div class="bar">
         <input
@@ -277,51 +287,47 @@ function select(e: Event, kind: string) {
           @change="attach(files?.files || null)"
         /><button
           :disabled="busy"
-          aria-label="Attach image"
-          title="Attach image"
+          :aria-label="t('Attach image')"
+          :title="t('Attach image')"
           @click="files?.click()"
         >
           <Paperclip />
         </button>
         <button
-          title="Sync text drafts"
-          aria-label="Sync text drafts"
+          :title="t('Sync text drafts')"
+          :aria-label="t('Sync text drafts')"
           @click="toggle"
         >
           <Cloud v-if="cloud" /><CloudOff v-else />
         </button>
-        <select
-          aria-label="Model"
+        <XSelect
           v-if="sync.ready?.models?.length"
-          :value="model"
-          @change="select($event, 'model')"
-        >
-          <option v-for="m in sync.ready.models" :key="m.id">{{ m.id }}</option>
-        </select>
-        <select
+          :aria-label="t('Model')"
+          :model-value="model || ''"
+          :options="modelOptions"
+          @update:model-value="select('model', $event)"
+        />
+        <XSelect
           v-if="options.length"
-          aria-label="Effort"
-          :value="sync.snapshot?.choice?.effort || sync.ready?.effort || ''"
-          @change="select($event, 'effort')"
-        >
-          <option value="">Auto</option>
-          <option v-for="v in options" :key="v">{{ v }}</option>
-        </select>
-        <select
+          :aria-label="t('Effort')"
+          :model-value="
+            sync.snapshot?.choice?.effort || sync.ready?.effort || ''
+          "
+          :options="effortOptions"
+          @update:model-value="select('effort', $event)"
+        />
+        <XSelect
           v-if="sync.workspace"
-          aria-label="Tools"
-          :value="sync.workspace.mode"
-          @change="select($event, 'mode')"
-        >
-          <option>read</option>
-          <option>edit</option>
-          <option>full</option>
-        </select>
+          :aria-label="t('Access mode')"
+          :model-value="sync.workspace.mode"
+          :options="modeOptions"
+          @update:model-value="select('mode', $event)"
+        />
         <div class="actions">
           <button
             v-if="running"
-            title="Cancel task"
-            aria-label="Cancel task"
+            :title="t('Cancel task')"
+            :aria-label="t('Cancel task')"
             @click="
               rpc({ op: 'cancel', session, id: running.id }).catch(showError)
             "
@@ -329,8 +335,8 @@ function select(e: Event, kind: string) {
             <Square /></button
           ><button
             v-if="running"
-            title="Queue (Alt+Enter)"
-            aria-label="Queue"
+            :title="t('Queue (Alt+Enter)')"
+            :aria-label="t('Queue')"
             :disabled="!enabled"
             @click="send(true)"
           >
@@ -338,8 +344,8 @@ function select(e: Event, kind: string) {
           ><button
             class="primary"
             :disabled="!enabled"
-            aria-label="Send"
-            title="Send (Enter)"
+            :aria-label="t('Send')"
+            :title="t('Send (Enter)')"
             @click="send()"
           >
             <ArrowUp />
@@ -356,8 +362,10 @@ function select(e: Event, kind: string) {
           drafts = [];
         "
       >
-        Append draft from {{ row.name }}</button
-      ><button @click="drafts = []"><X /></button>
+        {{ t("Append draft from {name}", { name: row.name }) }}</button
+      ><button :aria-label="t('Close')" @click="drafts = []">
+        <X />
+      </button>
     </div>
   </section>
 </template>
@@ -409,15 +417,23 @@ textarea {
 .actions {
   margin-left: auto;
 }
-.bar select {
+.bar :deep(.xselect) {
+  max-width: 31%;
+}
+.bar :deep(.xselect-trigger) {
   background: var(--panel);
   color: var(--muted);
   font-size: 12px;
   cursor: pointer;
   border: 0;
-  max-width: 31%;
+  max-width: 100%;
   padding: 6px;
   border-radius: 7px;
+  gap: 3px;
+}
+.bar :deep(.xselect-trigger:hover:not(:disabled)) {
+  background: var(--panel);
+  color: var(--muted);
 }
 .thumbs img {
   object-fit: cover;
@@ -437,7 +453,7 @@ textarea {
   .bar button {
     padding: 6px;
   }
-  .bar select {
+  .bar :deep(.xselect) {
     max-width: 26%;
   }
 }

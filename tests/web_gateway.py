@@ -237,6 +237,43 @@ def check(h):
     assert by_name["Full Browser"]["id"] == full_id and not by_name["Full Browser"]["view"]
     assert by_name["Viewer"]["id"] == view_id and by_name["Viewer"]["view"]
     for device in listed: assert device["expires_at"] - device["created_at"] == 30 * 24 * 60 * 60, device
+    # Directory picker: control-only, home default, sorted dirs, symlinks, parent and errors.
+    home = Path(h.env["HOME"]); browse = home / "browse-fixture"
+    for name in ("zeta", "beta"): (browse / name).mkdir(parents=True, exist_ok=True)
+    (browse / "note.txt").write_text("not a directory")
+    target = home / "linked-target"; target.mkdir(exist_ok=True)
+    link = browse / "linked-dir"
+    try: link.symlink_to(target, target_is_directory=True)
+    except OSError: linked = False
+    else: linked = True
+    def directories(token=full_token, path=OMIT):
+        suffix = "" if path is OMIT else "?" + urllib.parse.urlencode({"path": path})
+        return call(port, "GET", "/api/v1/directories" + suffix, headers={"Host": host, **({"Cookie": f"xh={token}"} if token else {})})
+    st, _, raw = directories(); assert st == 200, (st, raw)
+    root_listing = js(raw)
+    try:
+        import pwd
+        server_home = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except ImportError:
+        server_home = None
+    if server_home:
+        assert root_listing["path"] == server_home, root_listing
+    else:
+        assert os.path.isabs(root_listing["path"]) and os.path.isdir(root_listing["path"]), root_listing
+    root_names = [entry["name"] for entry in root_listing["directories"]]
+    assert root_names == sorted(root_names), root_listing
+    st, _, raw = directories(path=str(browse)); assert st == 200, (st, raw)
+    listing = js(raw); assert listing["path"] == os.path.realpath(browse), listing
+    assert listing["parent"] == os.path.realpath(browse.parent), listing
+    expected = sorted(["beta", "zeta"] + (["linked-dir"] if linked else []))
+    assert [entry["name"] for entry in listing["directories"]] == expected, listing
+    for entry in listing["directories"]:
+        assert entry["path"] == os.path.join(listing["path"], entry["name"]), entry
+    st, _, raw = directories(path=listing["parent"]); assert st == 200 and js(raw)["path"] == listing["parent"], raw
+    for path in ("relative/path", str(browse / "note.txt")):
+        st, _, raw = directories(path=path); assert st == 400 and "message" in js(raw), (path, st, raw)
+    st, _, raw = directories(token=None); assert st == 401, (st, raw)
+    st, _, raw = directories(token=view_token); assert st == 403 and "control" in js(raw).get("message", ""), (st, raw)
     # RPC guards, auth, empty list, denied control routes/ops and create.
     for options in bad_headers:
         st, _, raw = post(port, origin, full_token, "/api/v1/rpc", {"op": "list"}, **options)

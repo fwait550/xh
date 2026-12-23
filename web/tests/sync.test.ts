@@ -635,7 +635,7 @@ describe("heartbeat and lifecycle", () => {
 
     view.frame({
       type: "preview",
-      snapshot: snapshot("s1", 8, [turn("a")]),
+      snapshot: snapshot("agent-key", 8, [turn("a")]),
       rows: [detail("a", "one")],
     });
     expect(sync.current).toBe("s1");
@@ -645,12 +645,64 @@ describe("heartbeat and lifecycle", () => {
 
     view.frame({
       type: "preview",
-      snapshot: snapshot("s1", 9, [turn("a", { output: "updated" })]),
+      snapshot: snapshot("agent-key", 9, [turn("a", { output: "updated" })]),
       rows: [detail("a", "two")],
     });
     expect(sync.snapshot?.seq).toBe(9);
     expect(sync.snapshot?.turns[0].output).toBe("updated");
     expect(sync.details.map((row) => row.text)).toEqual(["two"]);
+    sync.observe("s1", "beta");
+    view.frame({
+      type: "preview",
+      snapshot: snapshot("agent-key", 10, [turn("old")]),
+    });
+    expect(sync.snapshot).toBeNull();
+    expect(sync.details).toEqual([]);
+    sync.watch("");
+    expect(sync.observing).toBeNull();
+  });
+
+  it("restores snapshot initial details when re-entering a session", () => {
+    const sync = createSync();
+    sync.start();
+    browseSocket().open();
+
+    sync.watch("s1");
+    let view = viewSocket();
+    view.open();
+    view.frame({
+      type: "snapshot",
+      session: snapshot("s1", 4, [turn("t1")]),
+    });
+    view.frame({
+      type: "details",
+      session: "s1",
+      reset: true,
+      rows: [detail("t1", "thinking"), detail("t1", "call")],
+    });
+    expect(sync.details.map((row) => row.text)).toEqual(["thinking", "call"]);
+
+    sync.watch("s2");
+    view = viewSocket();
+    view.open();
+    view.frame({ type: "snapshot", session: snapshot("s2", 1, []) });
+    expect(sync.details).toEqual([]);
+
+    sync.watch("s1");
+    view = viewSocket();
+    view.open();
+    view.frame({
+      type: "snapshot",
+      session: snapshot("s1", 5, [turn("t1")]),
+    });
+    expect(sync.details).toEqual([]);
+    view.frame({
+      type: "details",
+      session: "s1",
+      reset: true,
+      rows: [detail("t1", "thinking"), detail("t1", "call")],
+    });
+    expect(sync.details.map((row) => row.text)).toEqual(["thinking", "call"]);
   });
 
   it("stops reconnect after a Closing frame until explicitly watched again", () => {

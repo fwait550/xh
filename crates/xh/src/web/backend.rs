@@ -1,7 +1,7 @@
 use super::{
     api,
     auth::{Auth, Device},
-    drafts,
+    directories, drafts,
 };
 use crate::{
     protocol::{Reply, Request},
@@ -98,6 +98,7 @@ impl Gateway {
             .route("/api/v1/logout", post(logout))
             .route("/api/v1/me", get(me))
             .route("/api/v1/hosts", get(hosts))
+            .route("/api/v1/directories", get(directories::list))
             .route("/api/v1/push", post(push))
             .route("/api/v1/rpc", post(rpc))
             .route("/api/v1/ws", get(ws))

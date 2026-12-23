@@ -1,4 +1,8 @@
-import { createApp } from "vue";
+import { createApp, watchEffect } from "vue";
+import { locale } from "./i18n";
+watchEffect(() => {
+  document.documentElement.lang = locale.value;
+});
 import { createRouter, createWebHashHistory } from "vue-router";
 import "vue-sonner/style.css";
 import "splitpanes/dist/splitpanes.css";
@@ -25,4 +29,12 @@ window.addEventListener("xh-logout", () => {
 });
 createApp(App).use(router).mount("#app");
 if ("serviceWorker" in navigator)
-  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  navigator.serviceWorker
+    .register("/sw.js")
+    .then(() => navigator.serviceWorker.ready)
+    .then((reg) => {
+      const update = () => reg.active?.postMessage({ language: locale.value });
+      navigator.serviceWorker.addEventListener("controllerchange", update);
+      watchEffect(update);
+    })
+    .catch(() => {});

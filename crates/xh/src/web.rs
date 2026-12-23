@@ -2,6 +2,7 @@
 mod api;
 mod auth;
 mod backend;
+mod directories;
 pub(crate) mod drafts;
 pub(crate) mod push;
 pub(crate) use backend::Gateway;

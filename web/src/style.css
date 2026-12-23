@@ -42,8 +42,8 @@ body,
 }
 button,
 input,
-select,
 textarea {
+  appearance: none;
   font: inherit;
   color: inherit;
 }
@@ -149,8 +149,13 @@ a {
   letter-spacing: -0.4px;
   padding-left: 20px;
 }
+.brand span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .brand button {
-  margin-left: auto;
+  flex-shrink: 0;
 }
 .center > header {
   border-bottom: 1px solid var(--line);
@@ -198,6 +203,12 @@ a {
   flex: 1;
   overflow: auto;
   padding: 8px 10px;
+}
+.rail .sessions-empty {
+  margin: 0 6px;
+  padding: 10px 11px;
+  line-height: 20px;
+  font-size: 13px;
 }
 .project {
   margin-bottom: 16px;
@@ -292,12 +303,13 @@ i.live,
   display: grid;
   gap: 16px;
 }
-.desk > dialog label {
+.desk > dialog label,
+.desk > dialog .mode-field {
+  display: grid;
   font-size: 13px;
   gap: 6px;
 }
-.desk > dialog input,
-.desk > dialog select {
+.desk > dialog input {
   border: 1px solid var(--line);
   border-radius: 9px;
   padding: 10px;
@@ -305,19 +317,26 @@ i.live,
   width: 100%;
   font-size: 16px;
 }
+.desk > dialog form {
+  grid-template-columns: minmax(0, 1fr);
+}
+.desk > dialog [role="alert"] {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
 .desk > dialog input:focus {
   border-color: var(--accent);
 }
 .desk > dialog small {
   color: var(--muted);
 }
-.desk > dialog form > div {
+.desk > dialog form > div:first-child {
   display: flex;
   align-items: center;
   gap: 10px;
   font-size: 17px;
 }
-.desk > dialog form > div button {
+.desk > dialog form > div:first-child button {
   margin-left: auto;
 }
 .scrim,
