@@ -481,23 +481,29 @@ impl Ticket {
         self.feed.start_view_with_id(view, id, task)
     }
     pub async fn save_previews(&self, result: &str) {
-        let (mut turn, details) = {
+        let mut turn = {
             let rx = self.feed.subscribe();
             let state = rx.borrow();
             let Some(view) = state.as_ref() else { return };
             let Some(turn) = view.snapshot.turns.last() else {
                 return;
             };
-            let mut details = crate::detail::Details::default();
-            for row in view.details.rows.iter().filter(|row| row.turn == turn.id) {
-                details.push(row.clone());
-            }
-            (turn.clone(), details)
+            turn.clone()
         };
         // Streaming can include intermediate messages absent from the final reply.
         turn.output = result.to_owned();
+        let rx = self.feed.subscribe();
+        let details_snapshot = {
+            let state = rx.borrow();
+            let Some(view) = state.as_ref() else { return };
+            let mut full = crate::detail::Details::default();
+            for row in view.details.rows_for_save(&turn.id) {
+                full.record_saved_for_agent(row);
+            }
+            full
+        };
         self.store
-            .save_agent_previews(&self.session, &self.key, &turn, &details)
+            .save_agent_previews(&self.session, &self.key, &turn, &details_snapshot)
             .await;
     }
     pub fn work(&self) -> work::Work {

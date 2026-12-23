@@ -157,19 +157,39 @@ impl Preview {
             _ => 0,
         }
     }
+
+    pub(crate) fn strip_raster(&mut self) -> usize {
+        match self {
+            Self::Image { raster, .. } => raster.take().map_or(0, |pic| pic.bytes()),
+            Self::Batch { files } => files.iter_mut().map(Self::strip_raster).sum(),
+            _ => 0,
+        }
+    }
 }
 
 impl Detail {
     fn bytes(&self) -> usize {
         self.text.len() + self.preview.as_ref().map_or(0, Preview::bytes)
     }
+
+    pub(crate) fn strip_raster(&mut self) -> usize {
+        self.preview.as_mut().map_or(0, Preview::strip_raster)
+    }
 }
+
+const MAX_LIVE_BYTES: usize = 512 * 1024;
+const MAX_LIVE_ROWS: usize = 1024;
+const COMPACT_CALL_BYTES: usize = 2048;
+const MAX_TURN_TEXT_BYTES: usize = 64 * 1024;
+const MAX_TURN_ROWS: usize = 4096;
 
 #[derive(Debug, Default)]
 pub(crate) struct Details {
     pub rows: VecDeque<Detail>,
     bytes: usize,
     thinking_open: bool,
+    turn_id: String,
+    turn_rows: Vec<Detail>,
 }
 impl Details {
     pub fn visible(&self, turns: &[crate::protocol::Turn]) -> Vec<Detail> {
@@ -217,6 +237,16 @@ impl Details {
                 .iter()
                 .rev()
                 .find(|row| row.turn == detail.turn && row.kind == Kind::Call(index))
+                .or_else(|| {
+                    (self.turn_id == detail.turn)
+                        .then(|| {
+                            self.turn_rows
+                                .iter()
+                                .rev()
+                                .find(|row| row.kind == Kind::Call(index))
+                        })
+                        .flatten()
+                })
                 .and_then(|row| row.started_ms),
         };
         if matches!(detail.kind, Kind::Result(_)) {
@@ -224,8 +254,50 @@ impl Details {
                 .zip(detail.started_ms)
                 .map(|(end, start)| end.saturating_sub(start));
         }
+        self.record_turn_row(&detail);
         self.push(detail.clone());
         detail
+    }
+
+    fn record_turn_row(&mut self, detail: &Detail) {
+        if self.turn_id != detail.turn {
+            self.turn_id.clone_from(&detail.turn);
+            self.turn_rows.clear();
+        }
+        let mut saved = detail.clone();
+        saved.strip_raster();
+        if saved.text.len() > MAX_TURN_TEXT_BYTES {
+            saved
+                .text
+                .truncate(saved.text.floor_char_boundary(MAX_TURN_TEXT_BYTES));
+        }
+        if let Some(last) = self.turn_rows.last_mut()
+            && saved.kind == Kind::Thinking
+            && last.at == saved.at
+            && last.turn == saved.turn
+            && last.kind == Kind::Thinking
+            && last.text.len() + saved.text.len() <= MAX_TURN_TEXT_BYTES
+        {
+            last.text.push_str(&saved.text);
+            last.elapsed_ms = saved.elapsed_ms;
+        } else if self.turn_rows.len() < MAX_TURN_ROWS {
+            self.turn_rows.push(saved);
+        }
+    }
+
+    pub fn rows_for_save(&self, turn: &str) -> Vec<Detail> {
+        if self.turn_id == turn && !self.turn_rows.is_empty() {
+            return self.turn_rows.clone();
+        }
+        self.rows
+            .iter()
+            .filter(|row| row.turn == turn)
+            .cloned()
+            .collect()
+    }
+
+    pub fn record_saved_for_agent(&mut self, row: Detail) {
+        self.record_turn_row(&row);
     }
 
     // A timestamp-only delta completes the last thought, or a tool that was
@@ -273,6 +345,32 @@ impl Details {
                 break;
             }
         }
+        if self.turn_id == turn {
+            let mut turn_done = std::collections::BTreeSet::new();
+            for row in self.turn_rows.iter_mut().rev() {
+                match row.kind {
+                    Kind::Result(index)
+                        if finished
+                            && row.elapsed_ms.is_some()
+                            && !matches!(row.preview, Some(Preview::Background)) =>
+                    {
+                        turn_done.insert(index);
+                        continue;
+                    }
+                    Kind::Call(index) if finished && !turn_done.contains(&index) => (),
+                    Kind::Thinking => (),
+                    _ => continue,
+                }
+                if let Some(start) = row.started_ms
+                    && row.elapsed_ms.is_none()
+                {
+                    row.elapsed_ms = Some(now.saturating_sub(start));
+                }
+                if !finished {
+                    break;
+                }
+            }
+        }
         updates
     }
 
@@ -305,7 +403,30 @@ impl Details {
         } else {
             self.rows.push_back(detail);
         }
-        while self.bytes > 512 * 1024 || self.rows.len() > 1024 {
+        while self.bytes > MAX_LIVE_BYTES {
+            let keep_newest = self.rows.len().saturating_sub(1);
+            let Some(freed) = self.rows.iter_mut().take(keep_newest).find_map(|row| {
+                let freed = row.strip_raster();
+                (freed > 0).then_some(freed)
+            }) else {
+                break;
+            };
+            self.bytes -= freed;
+            discarded = true;
+        }
+        while self.bytes > MAX_LIVE_BYTES || self.rows.len() > MAX_LIVE_ROWS {
+            if self.bytes > MAX_LIVE_BYTES
+                && let Some(idx) = self.rows.iter().position(|row| {
+                    !matches!(row.kind, Kind::Call(_)) || row.bytes() > COMPACT_CALL_BYTES
+                })
+            {
+                let Some(removed) = self.rows.remove(idx) else {
+                    break;
+                };
+                self.bytes -= removed.bytes();
+                discarded = true;
+                continue;
+            }
             let Some(first) = self.rows.pop_front() else {
                 break;
             };
@@ -413,6 +534,124 @@ mod tests {
                 assert!(details.bytes <= 512 * 1024);
             }
         }
+    }
+
+    #[test]
+    fn multiple_large_images_strip_older_rasters_without_dropping_tool_calls() {
+        let rgb = base64::prelude::Engine::encode(
+            &base64::prelude::BASE64_STANDARD,
+            vec![42u8; 256 * 200 * 3],
+        );
+        let big_raster: crate::raster::Raster = serde_json::from_value(serde_json::json!({
+            "width": 1280,
+            "height": 800,
+            "thumb_width": 256,
+            "thumb_height": 200,
+            "rgb": rgb,
+        }))
+        .unwrap();
+
+        let mut details = Details::default();
+        for index in 0..6 {
+            details.record(
+                Detail {
+                    at: crate::protocol::Anchor::default(),
+                    turn: "t1".into(),
+                    kind: Kind::Call(index),
+                    preview: None,
+                    text: format!(r#"{{"path":"/tmp/shot-{index}.png"}}"#),
+                    started_ms: None,
+                    elapsed_ms: None,
+                },
+                Some(index as u64 * 10),
+            );
+            details.record(
+                Detail {
+                    at: crate::protocol::Anchor::default(),
+                    turn: "t1".into(),
+                    kind: Kind::Result(index),
+                    preview: Some(Preview::Image {
+                        raster: Some(big_raster.clone()),
+                        mime: "image/png".into(),
+                        bytes: 50_000 + index,
+                    }),
+                    text: format!("Image {index}"),
+                    started_ms: None,
+                    elapsed_ms: None,
+                },
+                Some(index as u64 * 10 + 5),
+            );
+        }
+
+        assert!(details.bytes <= MAX_LIVE_BYTES);
+        for index in 0..6 {
+            assert!(
+                details.rows.iter().any(|row| row.kind == Kind::Call(index)
+                    && row.text.contains(&format!("shot-{index}.png"))),
+                "missing Call({index})"
+            );
+            let result = details
+                .rows
+                .iter()
+                .find(|row| row.kind == Kind::Result(index))
+                .unwrap_or_else(|| panic!("missing Result({index})"));
+            assert!(matches!(result.preview, Some(Preview::Image { .. })));
+        }
+        let newest = details
+            .rows
+            .iter()
+            .find(|row| row.kind == Kind::Result(5))
+            .unwrap();
+        assert!(matches!(
+            newest.preview,
+            Some(Preview::Image {
+                raster: Some(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn large_text_results_preserve_compact_tool_calls_and_full_turn_save() {
+        let mut details = Details::default();
+        let big_body = "x".repeat(60 * 1024);
+        for index in 0..14 {
+            details.record(
+                Detail {
+                    at: crate::protocol::Anchor::default(),
+                    turn: "t1".into(),
+                    kind: Kind::Call(index),
+                    preview: None,
+                    text: format!(r#"{{"command":"printf step-{index}"}}"#),
+                    started_ms: None,
+                    elapsed_ms: None,
+                },
+                Some(index as u64 * 10),
+            );
+            details.record(
+                Detail {
+                    at: crate::protocol::Anchor::default(),
+                    turn: "t1".into(),
+                    kind: Kind::Result(index),
+                    preview: None,
+                    text: big_body.clone(),
+                    started_ms: None,
+                    elapsed_ms: None,
+                },
+                Some(index as u64 * 10 + 4),
+            );
+        }
+
+        assert!(details.bytes <= MAX_LIVE_BYTES);
+        for index in 0..14 {
+            assert!(
+                details.rows.iter().any(|row| row.kind == Kind::Call(index)
+                    && row.text.contains(&format!("step-{index}"))),
+                "compact Call({index}) must survive Result eviction"
+            );
+        }
+        let saved = details.rows_for_save("t1");
+        assert_eq!(saved.len(), 28);
     }
 }
 

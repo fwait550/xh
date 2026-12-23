@@ -656,8 +656,23 @@ const detailBook = new DetailBook({
   },
 });
 
-function hasAnyDetailForTurn(turnId: string): boolean {
-  return combinedDetails.value.some((detail) => detail.turn === turnId);
+function hasCompleteDetailsForTurn(turnId: string): boolean {
+  const turn = turns.value.find(
+    (item: any) => String(item?.id ?? "") === turnId,
+  );
+  const steps = arrayOf(turn?.tools);
+  if (!steps.length) {
+    return combinedDetails.value.some((detail) => detail.turn === turnId);
+  }
+  return steps.every((step: any) => {
+    const index = Number(step?.index ?? 0);
+    if (!stepCall(turnId, index)) return false;
+    const st = statusKey(step?.status);
+    if (st === "done" || st === "failed") {
+      return Boolean(stepResult(turnId, index));
+    }
+    return true;
+  });
 }
 
 function ensureLoadedTurnDetails(): Promise<void> {
@@ -665,7 +680,7 @@ function ensureLoadedTurnDetails(): Promise<void> {
   const ids = turns.value
     .map((turn: any) => String(turn?.id ?? ""))
     .filter(Boolean);
-  return detailBook.ensureTurns(ids, hasAnyDetailForTurn);
+  return detailBook.ensureTurns(ids, hasCompleteDetailsForTurn);
 }
 
 function detailsFor(turnId: unknown): NormalDetail[] {

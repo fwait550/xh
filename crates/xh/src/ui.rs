@@ -868,31 +868,19 @@ impl State {
         } else {
             None
         };
-        let active: Vec<(String, bool)> = if child_active {
+        let active_turns: &[crate::protocol::Turn] = if child_active {
             self.child
                 .as_ref()
-                .map(|child| {
-                    child
-                        .turns
-                        .iter()
-                        .map(|turn| (turn.id.clone(), turn.status.is_finished()))
-                        .collect()
-                })
-                .unwrap_or_default()
+                .map_or(&[], |child| child.turns.as_slice())
         } else {
-            main.turns
-                .iter()
-                .map(|turn| (turn.id.clone(), turn.status.is_finished()))
-                .collect()
+            main.turns.as_slice()
         };
         let focus = if child_active {
-            let active = &active;
             self.child_view
-                .take_focus_request(|turn| active.iter().any(|(id, _)| id == turn))
+                .take_focus_request(|turn| active_turns.iter().any(|t| t.id == turn))
         } else {
-            let active = &active;
             self.transcript
-                .take_focus_request(|turn| active.iter().any(|(id, _)| id == turn))
+                .take_focus_request(|turn| active_turns.iter().any(|t| t.id == turn))
         };
         if let Some((turn, kind)) = focus {
             return self.begin_load(crate::protocol::Request::Details {
@@ -927,13 +915,15 @@ impl State {
             } else {
                 &self.main_requested
             };
-            active
+            active_turns
                 .iter()
-                .filter(|(id, finished)| {
-                    *finished && !requested.contains(id) && !view.has_details(id)
+                .filter(|turn| {
+                    turn.status.is_finished()
+                        && !requested.contains(&turn.id)
+                        && view.turn_needs_details(turn)
                 })
                 .take(crate::protocol::MAX_TURNS)
-                .map(|(id, _)| id.clone())
+                .map(|turn| turn.id.clone())
                 .collect()
         };
         if missing.is_empty() {
@@ -1019,7 +1009,7 @@ impl State {
                     if focus.is_some() {
                         self.child_view.update_replace(rows);
                     } else {
-                        self.child_view.update(false, rows);
+                        self.child_view.merge_history(&child.turns, rows);
                     }
                     if (self.menu.hint == NO_THINKING && self.child_view.available(true))
                         || (self.menu.hint == NO_CALLS && self.child_view.available(false))
@@ -1039,7 +1029,7 @@ impl State {
                     if focus.is_some() {
                         self.transcript.update_replace(rows);
                     } else {
-                        self.transcript.update(false, rows);
+                        self.transcript.merge_history(&main.turns, rows);
                     }
                     if (self.menu.hint == NO_THINKING && self.transcript.available(true))
                         || (self.menu.hint == NO_CALLS && self.transcript.available(false))
@@ -4522,6 +4512,66 @@ mod tests {
             details_reply("sess-1", vec![detail("t1", Kind::Call(0), "full")]),
         );
         assert!(state.transcript.has_details("t1"));
+    }
+
+    #[test]
+    fn partially_resident_turn_fetches_missing_tool_details_once() {
+        use crate::detail::Kind;
+        use crate::protocol::{Request, ToolStatus, ToolStep};
+
+        let mut turn1 = turn("t1", "inspect", "done", Status::Completed);
+        for index in 0..2 {
+            turn1.tools.push(ToolStep {
+                agent: None,
+                at: Default::default(),
+                index,
+                name: "read".into(),
+                status: ToolStatus::Done,
+            });
+        }
+        let mut main = snapshot(vec![turn1]);
+        let mut state = State::default();
+        state.snapshot_reset(&main);
+        // Simulate an attach snapshot where only tool 1 survived in memory.
+        state.transcript.update(
+            false,
+            vec![
+                detail("t1", Kind::Call(1), r#"{"path":"second.txt"}"#),
+                detail("t1", Kind::Result(1), "1\tline"),
+            ],
+        );
+        assert!(state.transcript.has_details("t1"));
+
+        let load = state
+            .take_load(&main)
+            .expect("partially resident turn must request missing details");
+        assert!(matches!(
+            &load.request,
+            Request::Details { turns, focus: None, .. } if turns == &vec!["t1".to_string()]
+        ));
+        state.finish_load(
+            &load,
+            &mut main,
+            details_reply(
+                "sess-1",
+                vec![
+                    detail("t1", Kind::Call(0), r#"{"path":"first.txt"}"#),
+                    detail("t1", Kind::Result(0), "1\tfirst"),
+                    detail("t1", Kind::Call(1), r#"{"path":"second.txt"}"#),
+                    detail("t1", Kind::Result(1), "1\tline"),
+                ],
+            ),
+        );
+        assert!(state.take_load(&main).is_none());
+        let frame = state.frame(&main, 0, "", 80, 20);
+        let text = frame
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("read first.txt"), "{text}");
+        assert!(text.contains("read second.txt"), "{text}");
     }
 
     #[test]

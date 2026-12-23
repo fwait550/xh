@@ -148,9 +148,68 @@ def check_kitty(h):
     print('PASS: xt native RGB tool and draft previews, chunking, exact pixels, reuse and removal')
 
 
+def check_many_images_and_tools(h):
+    skill = h.root / '.xh/skills/browser-demo'
+    skill.mkdir(parents=True)
+    (skill / 'SKILL.md').write_text('---\ndescription: capture screenshots\n---\nbody')
+    width, height = 256, 128
+    row = bytes(range(256)) * 3
+    image = (PNG_SIG + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+             + chunk(b'IDAT', zlib.compress((b'\0' + row) * height)) + chunk(b'IEND', b''))
+    for i in range(7):
+        (h.root / f'shot-{i}.png').write_bytes(image)
+    sid = h.run('new', '--tools', 'full')['session']
+    steps = [
+        ('skill', {'name': 'browser-demo'}),
+        ('shell', {'command': 'printf cmd-alpha'}),
+        ('shell', {'command': 'printf cmd-beta'}),
+        ('shell', {'command': 'printf cmd-gamma'}),
+        *(('read', {'path': f'shot-{i}.png'}) for i in range(7)),
+    ]
+    h.script = [steps, 'screenshots reviewed']
+    live = Terminal(h.env, 'attach', sid, size=(42, 116))
+    try:
+        live.wait('────')
+        live.send('inspect all screenshots\r')
+        live.wait_status(
+            None,
+            'screenshots reviewed',
+            'Load 1 skill · Run 3 commands · Read 7 images',
+            'skill browser-demo',
+            'shell printf cmd-alpha',
+            'shell printf cmd-beta',
+            'shell printf cmd-gamma',
+            'read shot-0.png',
+            'read shot-6.png',
+        )
+        live.detach()
+    finally:
+        live.close()
+    h.run('server', 'stop')
+    restarted = Terminal(h.env, 'attach', sid, size=(42, 116))
+    try:
+        restarted.wait(
+            'screenshots reviewed',
+            'Load 1 skill · Run 3 commands · Read 7 images',
+            'skill browser-demo',
+            'shell printf cmd-alpha',
+            'shell printf cmd-beta',
+            'shell printf cmd-gamma',
+            'read shot-0.png',
+            'read shot-6.png',
+            absent=('▀',),
+        )
+        restarted.detach()
+    finally:
+        restarted.close()
+    print('PASS: multi-image turn preserves all earlier tool arguments and image counts live and after restart')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-graphics-') as base, Harness(base) as h:
         check_kitty(h)
+    with tempfile.TemporaryDirectory(prefix='xh-multi-img-') as base, Harness(base) as h:
+        check_many_images_and_tools(h)
     for grouped in (False, True):
         with tempfile.TemporaryDirectory(prefix='xh-pictures-') as base, Harness(base) as h:
             check(h, grouped)

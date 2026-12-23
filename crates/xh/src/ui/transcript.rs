@@ -99,8 +99,93 @@ impl Transcript {
         self.dirty = true;
     }
 
+    pub(super) fn merge_history(&mut self, turns: &[Turn], rows: Vec<Detail>) {
+        if rows.is_empty() {
+            return;
+        }
+        let turn_rank: HashMap<&str, usize> = turns
+            .iter()
+            .enumerate()
+            .map(|(idx, turn)| (turn.id.as_str(), idx))
+            .collect();
+        let previous = std::mem::take(&mut self.details);
+        let existing: Vec<Detail> = previous.rows.into_iter().collect();
+        let mut combined: Vec<(usize, usize, Detail)> =
+            Vec::with_capacity(existing.len() + rows.len());
+        for (seq, row) in rows.into_iter().enumerate() {
+            let duplicate = existing.iter().any(|old| {
+                old.turn == row.turn
+                    && old.kind == row.kind
+                    && (!matches!(row.kind, Kind::Thinking) || old.at == row.at)
+            });
+            if !duplicate {
+                self.changed.insert(row.turn.clone());
+                let rank = turn_rank
+                    .get(row.turn.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                combined.push((rank, seq, row));
+            }
+        }
+        let offset = combined.len();
+        for (seq, row) in existing.into_iter().enumerate() {
+            let rank = turn_rank
+                .get(row.turn.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            combined.push((rank, offset + seq, row));
+        }
+        combined.sort_by(|(ra, sa, a), (rb, sb, b)| {
+            ra.cmp(rb)
+                .then_with(|| a.at.cmp(&b.at))
+                .then_with(|| kind_order(&a.kind).cmp(&kind_order(&b.kind)))
+                .then_with(|| sa.cmp(sb))
+        });
+        self.details = Details::default();
+        for (_, _, row) in combined {
+            let discarded = self.details.push(row);
+            self.dirty |= discarded;
+        }
+        self.dirty = true;
+    }
+
+    #[cfg(test)]
     pub(super) fn has_details(&self, turn: &str) -> bool {
         self.details.rows.iter().any(|row| row.turn == turn)
+    }
+
+    pub(super) fn turn_needs_details(&self, turn: &Turn) -> bool {
+        let mut has_any = false;
+        let mut calls = BTreeSet::new();
+        let mut results = BTreeSet::new();
+        for row in &self.details.rows {
+            if row.turn != turn.id {
+                continue;
+            }
+            has_any = true;
+            match row.kind {
+                Kind::Call(index) => {
+                    calls.insert(index);
+                }
+                Kind::Result(index) => {
+                    results.insert(index);
+                }
+                Kind::Thinking => (),
+            }
+        }
+        let mut has_tools = false;
+        for step in turn.visible_tools() {
+            has_tools = true;
+            if !calls.contains(&step.index) {
+                return true;
+            }
+            if matches!(step.status, ToolStatus::Done | ToolStatus::Failed)
+                && !results.contains(&step.index)
+            {
+                return true;
+            }
+        }
+        !has_tools && !has_any
     }
 
     pub(super) fn mark_history(&mut self) {
@@ -454,6 +539,14 @@ impl Transcript {
     #[cfg(test)]
     pub(super) fn first_buffer(&self) -> *const u8 {
         self.turns[0].text.as_ptr()
+    }
+}
+
+fn kind_order(kind: &Kind) -> (usize, u8) {
+    match *kind {
+        Kind::Thinking => (0, 0),
+        Kind::Call(index) => (index, 1),
+        Kind::Result(index) => (index, 2),
     }
 }
 

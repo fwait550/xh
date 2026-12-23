@@ -598,7 +598,11 @@ impl Store {
                     {
                         continue;
                     }
-                    let priority = u8::from(!matches!(detail.kind, Kind::Thinking));
+                    let priority = match detail.kind {
+                        Kind::Thinking => 0,
+                        Kind::Call(_) => 1,
+                        Kind::Result(_) => 2,
+                    };
                     candidates.push(Candidate {
                         turn_index,
                         order,
@@ -797,12 +801,7 @@ impl Store {
         let Some(now) = now_ms() else {
             return;
         };
-        let mut rows: Vec<_> = details
-            .rows
-            .iter()
-            .filter(|row| row.turn == turn)
-            .cloned()
-            .collect();
+        let mut rows = details.rows_for_save(turn);
         if rows.is_empty() && child.is_none() {
             return;
         }
