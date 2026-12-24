@@ -10,7 +10,7 @@ use std::{
 use tokio::sync::watch;
 
 pub(super) const MAX_PENDING: usize = 64;
-pub(super) const MAX_BYTES: usize = 64 * 1024;
+pub(super) const MAX_BYTES: usize = 8 * crate::protocol::MAX_PROMPT_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SteerMessage {
@@ -18,11 +18,17 @@ pub(super) enum SteerMessage {
     User(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WakeState {
+    pending: bool,
+    interrupt: bool,
+}
+
 struct Active {
     attempt: u64,
     pending: VecDeque<SteerMessage>,
     bytes: usize,
-    wake: watch::Sender<bool>,
+    wake: watch::Sender<WakeState>,
 }
 
 struct State {
@@ -112,7 +118,7 @@ impl ParentSteer {
             .pending
             .push_back(SteerMessage::Parent(message.to_owned()));
         active.bytes += message.len();
-        active.wake.send_replace(true);
+        active.wake.send_modify(|wake| wake.pending = true);
         Ok(())
     }
     pub fn steer_user(&self, name: &str, message: &str) -> Result<bool> {
@@ -136,7 +142,10 @@ impl ParentSteer {
             .pending
             .push_back(SteerMessage::User(message.to_owned()));
         active.bytes += message.len();
-        active.wake.send_replace(true);
+        active.wake.send_replace(WakeState {
+            pending: true,
+            interrupt: true,
+        });
         Ok(true)
     }
     pub fn discard(&self, name: &str) {
@@ -158,7 +167,7 @@ pub(super) struct ChildSteer {
     attempt: u64,
     epoch: u64,
     active: bool,
-    rx: Option<watch::Receiver<bool>>,
+    rx: Option<watch::Receiver<WakeState>>,
 }
 
 impl ChildSteer {
@@ -175,7 +184,7 @@ impl ChildSteer {
             "agent {} already has an active task",
             self.name
         );
-        let (wake, rx) = watch::channel(false);
+        let (wake, rx) = watch::channel(WakeState::default());
         state.active.insert(
             self.name.clone(),
             Active {
@@ -190,11 +199,11 @@ impl ChildSteer {
         Ok(())
     }
     pub fn has_pending(&self) -> bool {
-        self.active && self.rx.as_ref().is_some_and(|rx| *rx.borrow())
+        self.active && self.rx.as_ref().is_some_and(|rx| rx.borrow().pending)
     }
     pub async fn wait(&mut self) {
         if let Some(rx) = &mut self.rx
-            && rx.wait_for(|ready| *ready).await.is_ok()
+            && rx.wait_for(|wake| wake.interrupt).await.is_ok()
         {
             return;
         }
@@ -219,7 +228,7 @@ impl ChildSteer {
             return Vec::new();
         }
         active.bytes = 0;
-        active.wake.send_replace(false);
+        active.wake.send_replace(WakeState::default());
         active.pending.drain(..).collect()
     }
     pub fn finish_or_take(&mut self) -> Option<Vec<SteerMessage>> {
@@ -239,7 +248,7 @@ impl ChildSteer {
         }
         if !active.pending.is_empty() {
             active.bytes = 0;
-            active.wake.send_replace(false);
+            active.wake.send_replace(WakeState::default());
             return Some(active.pending.drain(..).collect());
         }
         state.active.remove(&self.name);

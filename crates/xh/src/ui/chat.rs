@@ -53,7 +53,8 @@ impl State {
             "Press Ctrl+C again to exit".to_owned()
         } else if editor.limit_hit {
             format!(
-                "Input clipped at {MAX_PROMPT_BYTES} bytes. Edit before sending or Ctrl+U to clear."
+                "Input clipped at {} KiB · Enter to send or Ctrl+U to clear",
+                MAX_PROMPT_BYTES / 1024
             )
         } else {
             let hint = if !self.menu.hint.is_empty() {

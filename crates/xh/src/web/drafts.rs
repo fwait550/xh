@@ -58,7 +58,10 @@ pub(super) async fn access(
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM drafts WHERE updated < unixepoch()-2592000", [])?;
         if let Some(d) = draft {
-            ensure!(d.text.len() <= 32768, "draft too large");
+            ensure!(
+                d.text.len() <= crate::protocol::MAX_PROMPT_BYTES,
+                "draft too large"
+            );
             let revision: u64 = tx.query_row(
                 "SELECT coalesce(max(revision),0) FROM drafts WHERE session=? AND device=?",
                 params![session, device.id],
@@ -118,5 +121,27 @@ mod tests {
         assert_eq!(read().await.unwrap()["drafts"][0]["text"], "hello");
         clear(root.path(), "s").await;
         assert_eq!(read().await.unwrap()["drafts"], json!([]));
+
+        let max_ok = Draft {
+            session: "s2".into(),
+            text: "x".repeat(crate::protocol::MAX_PROMPT_BYTES),
+            revision: 0,
+        };
+        assert_eq!(
+            access(root.path(), device("web"), "s2".into(), Some(max_ok))
+                .await
+                .unwrap()["revision"],
+            1
+        );
+        let too_large = Draft {
+            session: "s2".into(),
+            text: "x".repeat(crate::protocol::MAX_PROMPT_BYTES + 1),
+            revision: 1,
+        };
+        assert!(
+            access(root.path(), device("web"), "s2".into(), Some(too_large))
+                .await
+                .is_err()
+        );
     }
 }

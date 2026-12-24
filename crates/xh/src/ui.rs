@@ -58,6 +58,8 @@ const NO_THINKING: &str = "Thinking enabled · no provider thinking text availab
 const NO_CALLS: &str = "Tool details enabled · no calls available yet";
 const PASTE_HINT: &str = "Clipboard unavailable · paste text in the terminal or use /image PATH";
 const MAX_INLINE_CHARS: usize = 256;
+const LARGE_PASTE_CHARS: usize = 1000;
+const LARGE_PASTE_LINES: usize = 10;
 const MAX_COMPOSER_LINES: usize = 5;
 const SCROLL_STEP: usize = 3;
 const EXIT_CONFIRMATION: std::time::Duration = std::time::Duration::from_secs(2);
@@ -450,17 +452,17 @@ impl Terminal {
     pub(crate) fn recall_check(&self, prompt: &str) -> Result<()> {
         let editor = &self.state.editor;
         anyhow::ensure!(
-            !editor.limit_hit && sanitize_input(prompt) == prompt,
+            sanitize_input(prompt) == prompt,
             "Draft cannot hold this message unchanged"
         );
         anyhow::ensure!(
-            prompt.len() + editor.text.len() + usize::from(!editor.text.is_empty())
+            prompt.len() + editor.expanded_len() + usize::from(!editor.text.is_empty())
                 <= MAX_PROMPT_BYTES,
             "Keep or clear your current draft before recalling this message"
         );
         anyhow::ensure!(
             !prompt.contains("[Image #")
-                || (self.state.images.is_empty() && !editor.text.contains("[Image #")),
+                || (self.state.images.is_empty() && !editor.expanded_text().contains("[Image #")),
             "Send or clear your current images before recalling this message"
         );
         Ok(())
@@ -471,7 +473,7 @@ impl Terminal {
         let combined = if editor.text.is_empty() {
             prompt.to_owned()
         } else {
-            format!("{prompt}\n{}", editor.text)
+            format!("{prompt}\n{}", editor.expanded_text())
         };
         editor.restore(combined);
         if !images.is_empty() {
@@ -623,7 +625,10 @@ fn parse_draft_command(text: &str) -> Result<DraftCommand, String> {
         "list" if arg.trim().is_empty() => Ok(DraftCommand::List),
         "list" => Err("Use /draft list without arguments".into()),
         "save" if arg.is_empty() => Err("Usage: /draft save TEXT".into()),
-        "save" if arg.len() > 32 * 1024 => Err("Draft is too large (32 KiB max)".into()),
+        "save" if arg.len() > MAX_PROMPT_BYTES => Err(format!(
+            "Draft is too large ({} KiB max)",
+            MAX_PROMPT_BYTES / 1024
+        )),
         "save" => Ok(DraftCommand::Save(arg.to_owned())),
         "load" if arg.trim().is_empty() => Ok(DraftCommand::Load(None)),
         "load" => match arg.trim().parse::<usize>() {
@@ -1224,7 +1229,7 @@ impl State {
                     }
                     return Some(Action::PasteImage(crate::clipboard::Source::DataUrl(text)));
                 }
-                if self.editor.insert_text(&text) {
+                if self.editor.paste_text(&text) {
                     self.show_status = false;
                     Some(Action::Redraw)
                 } else {
@@ -1348,6 +1353,10 @@ impl State {
                 }
             }
         }
+        self.editor.snap_cursor_out_of_pasted(
+            down && moved,
+            draft_rows(&self.editor.text, previous, width).2,
+        );
         Some(Action::Redraw)
     }
 
@@ -1449,7 +1458,7 @@ impl State {
                 self.last_escape = Some(std::time::Instant::now());
                 return None;
             }
-            KeyCode::Enter if plain_key(key) && !self.editor.limit_hit => {
+            KeyCode::Enter if plain_key(key) => {
                 if let Some(action) = self.accept_menu(true) {
                     return Some(action);
                 }
@@ -1552,11 +1561,11 @@ impl State {
         );
         let label = image_label(self.images.len());
         anyhow::ensure!(
-            !self.editor.text.contains(&label),
+            !self.editor.expanded_text().contains(&label),
             "Remove the duplicate {label} before attaching"
         );
         anyhow::ensure!(
-            !self.editor.limit_hit && self.editor.text.len() + label.len() <= MAX_PROMPT_BYTES,
+            self.editor.expanded_len() + label.len() <= MAX_PROMPT_BYTES,
             "No room for the image placeholder"
         );
         self.editor.insert_text(&label);
@@ -1587,7 +1596,7 @@ impl State {
                 self.editor.cursor = if before { start } else { end };
                 return true;
             }
-            self.editor.text.replace_range(start..end, "");
+            self.editor.replace_text_range(start..end, "");
             self.editor.cursor = start;
             self.editor.preferred_visual_col = None;
             self.editor.limit_hit = false;
@@ -1596,26 +1605,29 @@ impl State {
                 self.editor.thumbnails.remove(i);
             }
             for slot in i..self.images.len() {
-                self.editor.text = self
-                    .editor
-                    .text
-                    .replace(&image_label(slot + 1), &image_label(slot));
+                let from = image_label(slot + 1);
+                let to = image_label(slot);
+                let mut search_from = 0;
+                while let Some(rel) = self.editor.text[search_from..].find(&from) {
+                    let pos = search_from + rel;
+                    self.editor.replace_text_range(pos..pos + from.len(), &to);
+                    if self.editor.cursor > pos {
+                        self.editor.cursor = self.editor.cursor - from.len() + to.len();
+                    }
+                    search_from = pos + to.len();
+                }
             }
             return true;
         }
         false
     }
     fn submit(&mut self) -> Option<Action> {
-        if !self.images.is_empty() && is_draft_command(&self.editor.text) {
-            return Some(self.hint("Drafts are text-only · remove images"));
-        }
         if !self.images.is_empty() {
-            if self.editor.limit_hit {
-                return None;
+            let expanded = self.editor.expanded_text();
+            if is_draft_command(&expanded) {
+                return Some(self.hint("Drafts are text-only · remove images"));
             }
-            if !(0..self.images.len())
-                .all(|i| self.editor.text.matches(&image_label(i)).count() == 1)
-            {
+            if !(0..self.images.len()).all(|i| expanded.matches(&image_label(i)).count() == 1) {
                 return Some(self.hint("Missing or duplicate image placeholder · Ctrl+U to clear"));
             }
             return Some(Action::SubmitWithImages {
@@ -1706,10 +1718,27 @@ struct PromptHistory {
     images: Vec<ImageData>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PastedBlock {
+    #[cfg_attr(not(test), allow(dead_code))]
+    id: usize,
+    label: String,
+    text: String,
+    start: usize,
+}
+
+impl PastedBlock {
+    fn end(&self) -> usize {
+        self.start + self.label.len()
+    }
+}
+
 #[derive(Debug, Default)]
 struct Editor {
     history: Option<Box<PromptHistory>>,
     thumbnails: Vec<Option<crate::raster::Raster>>,
+    pasted: Vec<PastedBlock>,
+    next_paste_id: usize,
     text: String,
     cursor: usize,
     limit_hit: bool,
@@ -1717,20 +1746,86 @@ struct Editor {
 }
 
 impl Editor {
+    fn is_valid_block(&self, block: &PastedBlock) -> bool {
+        self.text.get(block.start..block.end()) == Some(block.label.as_str())
+    }
+
+    fn replace_text_range(&mut self, range: std::ops::Range<usize>, replacement: &str) {
+        let old_len = range.end - range.start;
+        let new_len = replacement.len();
+        self.text.replace_range(range.clone(), replacement);
+        self.pasted.retain_mut(|block| {
+            if block.end() <= range.start {
+                true
+            } else if block.start >= range.end {
+                block.start = block.start - old_len + new_len;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn expanded_len(&self) -> usize {
+        let mut total = self.text.len();
+        let mut last_end = 0;
+        for block in &self.pasted {
+            if block.start >= last_end && self.is_valid_block(block) {
+                total = total - block.label.len() + block.text.len();
+                last_end = block.end();
+            }
+        }
+        total
+    }
+
+    fn expanded_text(&self) -> String {
+        if self.pasted.is_empty() {
+            return self.text.clone();
+        }
+        let mut out = String::with_capacity(self.expanded_len());
+        let mut cursor = 0;
+        for block in &self.pasted {
+            if block.start >= cursor && self.is_valid_block(block) {
+                out.push_str(&self.text[cursor..block.start]);
+                out.push_str(&block.text);
+                cursor = block.end();
+            }
+        }
+        out.push_str(&self.text[cursor..]);
+        out
+    }
+
+    fn snap_cursor_out_of_pasted(&mut self, move_to_end: bool, fallback_col: usize) {
+        if let Some(block) = self
+            .pasted
+            .iter()
+            .find(|b| self.is_valid_block(b) && b.start < self.cursor && self.cursor < b.end())
+        {
+            self.cursor = if move_to_end {
+                block.end()
+            } else {
+                block.start
+            };
+            self.preferred_visual_col.get_or_insert(fallback_col);
+        }
+    }
+
     fn insert_char(&mut self, c: char) -> bool {
         if c.is_control() {
             return false;
         }
-        if self.text.len() + c.len_utf8() > MAX_PROMPT_BYTES {
+        if self.expanded_len() + c.len_utf8() > MAX_PROMPT_BYTES {
             if self.limit_hit {
                 return false;
             }
             self.limit_hit = true;
             return true;
         }
+        let mut buf = [0u8; 4];
+        let encoded = c.encode_utf8(&mut buf);
         self.history = None;
-        self.text.insert(self.cursor, c);
-        self.cursor += c.len_utf8();
+        self.replace_text_range(self.cursor..self.cursor, encoded);
+        self.cursor += encoded.len();
         self.limit_hit = false;
         self.preferred_visual_col = None;
         true
@@ -1741,25 +1836,76 @@ impl Editor {
         if clean.is_empty() {
             return false;
         }
-        let end = paste_boundary(&clean, MAX_PROMPT_BYTES.saturating_sub(self.text.len()));
+        let end = paste_boundary(&clean, MAX_PROMPT_BYTES.saturating_sub(self.expanded_len()));
         let was_limited = self.limit_hit;
         self.limit_hit = end < clean.len();
-        self.text.insert_str(self.cursor, &clean[..end]);
-        self.cursor += end;
         if end > 0 {
+            self.replace_text_range(self.cursor..self.cursor, &clean[..end]);
+            self.cursor += end;
             self.history = None;
             self.preferred_visual_col = None;
         }
         end > 0 || self.limit_hit != was_limited
     }
 
+    fn paste_text(&mut self, raw: &str) -> bool {
+        let clean = sanitize_input(raw);
+        if clean.is_empty() {
+            return false;
+        }
+        let end = paste_boundary(&clean, MAX_PROMPT_BYTES.saturating_sub(self.expanded_len()));
+        let was_limited = self.limit_hit;
+        self.limit_hit = end < clean.len();
+        if end == 0 {
+            return self.limit_hit != was_limited;
+        }
+        let slice = &clean[..end];
+        let line_count = slice
+            .strip_suffix('\n')
+            .unwrap_or(slice)
+            .split('\n')
+            .count();
+        let id = self.next_paste_id + 1;
+        let noun = if line_count == 1 { "line" } else { "lines" };
+        let label = format!("[Pasted text #{id}, {line_count} {noun}]");
+        let should_fold = (slice.chars().take(LARGE_PASTE_CHARS + 1).count() > LARGE_PASTE_CHARS
+            || line_count > LARGE_PASTE_LINES)
+            && slice.len() > label.len();
+        if should_fold {
+            self.next_paste_id = id;
+            let start = self.cursor;
+            self.replace_text_range(start..start, &label);
+            self.cursor += label.len();
+            let pos = self.pasted.partition_point(|block| block.start < start);
+            self.pasted.insert(
+                pos,
+                PastedBlock {
+                    id,
+                    label,
+                    text: slice.to_owned(),
+                    start,
+                },
+            );
+        } else {
+            self.replace_text_range(self.cursor..self.cursor, slice);
+            self.cursor += slice.len();
+        }
+        self.history = None;
+        self.preferred_visual_col = None;
+        true
+    }
+
     fn backspace(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
         }
-        let prev = prev_boundary(&self.text, self.cursor);
+        let prev = self
+            .pasted
+            .iter()
+            .find(|b| self.is_valid_block(b) && b.end() == self.cursor)
+            .map_or_else(|| prev_boundary(&self.text, self.cursor), |b| b.start);
         self.history = None;
-        self.text.replace_range(prev..self.cursor, "");
+        self.replace_text_range(prev..self.cursor, "");
         self.cursor = prev;
         self.limit_hit = false;
         self.preferred_visual_col = None;
@@ -1770,9 +1916,13 @@ impl Editor {
         if self.cursor >= self.text.len() {
             return false;
         }
-        let next = next_boundary(&self.text, self.cursor);
+        let next = self
+            .pasted
+            .iter()
+            .find(|b| self.is_valid_block(b) && b.start == self.cursor)
+            .map_or_else(|| next_boundary(&self.text, self.cursor), PastedBlock::end);
         self.history = None;
-        self.text.replace_range(self.cursor..next, "");
+        self.replace_text_range(self.cursor..next, "");
         self.limit_hit = false;
         self.preferred_visual_col = None;
         true
@@ -1782,7 +1932,15 @@ impl Editor {
         if self.cursor == 0 {
             return false;
         }
-        self.cursor = prev_boundary(&self.text, self.cursor);
+        if let Some(block) = self
+            .pasted
+            .iter()
+            .find(|b| self.is_valid_block(b) && b.end() == self.cursor)
+        {
+            self.cursor = block.start;
+        } else {
+            self.cursor = prev_boundary(&self.text, self.cursor);
+        }
         self.preferred_visual_col = None;
         true
     }
@@ -1791,7 +1949,15 @@ impl Editor {
         if self.cursor >= self.text.len() {
             return false;
         }
-        self.cursor = next_boundary(&self.text, self.cursor);
+        if let Some(block) = self
+            .pasted
+            .iter()
+            .find(|b| self.is_valid_block(b) && b.start == self.cursor)
+        {
+            self.cursor = block.end();
+        } else {
+            self.cursor = next_boundary(&self.text, self.cursor);
+        }
         self.preferred_visual_col = None;
         true
     }
@@ -1848,12 +2014,14 @@ impl Editor {
         let (cursor, landed) = cursor_in_row(&self.text, &rows[target_row], desired, width);
         self.cursor = cursor;
         self.preferred_visual_col = (landed < desired).then_some(desired);
+        self.snap_cursor_out_of_pasted(down, current_col);
         true
     }
 
     fn submit(&mut self) -> Option<Action> {
-        let trimmed = self.text.trim();
-        if self.limit_hit || trimmed.is_empty() {
+        let expanded = self.expanded_text();
+        let trimmed = expanded.trim();
+        if trimmed.is_empty() {
             return None;
         }
         if trimmed == "/detach" {
@@ -1864,23 +2032,25 @@ impl Editor {
             self.clear();
             return Some(Action::Cancel);
         }
-        let text = self.take();
-        Some(Action::Submit(text))
+        self.clear();
+        Some(Action::Submit(expanded))
     }
 
     fn take(&mut self) -> String {
-        self.history = None;
-        self.thumbnails.clear();
-        let text = std::mem::take(&mut self.text);
-        self.cursor = 0;
-        self.limit_hit = false;
-        self.preferred_visual_col = None;
+        let text = if self.pasted.is_empty() {
+            std::mem::take(&mut self.text)
+        } else {
+            self.expanded_text()
+        };
+        self.clear();
         text
     }
 
     fn clear(&mut self) {
         self.history = None;
         self.thumbnails.clear();
+        self.pasted.clear();
+        self.next_paste_id = 0;
         self.text.clear();
         self.cursor = 0;
         self.limit_hit = false;
@@ -1890,6 +2060,8 @@ impl Editor {
     fn restore(&mut self, text: String) {
         self.history = None;
         self.thumbnails.clear();
+        self.pasted.clear();
+        self.next_paste_id = 0;
         self.text = sanitize_input(&text);
         self.cursor = self.text.len();
         self.limit_hit = false;
@@ -2808,12 +2980,12 @@ mod tests {
 
     #[test]
     fn input_limit_counts_bytes_and_clears_after_backspace() {
+        assert_eq!(MAX_PROMPT_BYTES, 256 * 1024);
         let mut editor = Editor::default();
         let long = "a".repeat(MAX_PROMPT_BYTES + 5);
         assert!(editor.insert_text(&long));
         assert_eq!(editor.text.len(), MAX_PROMPT_BYTES);
         assert!(editor.limit_hit);
-        assert_eq!(editor.submit(), None);
         assert!(!editor.insert_char('b'));
         assert!(!editor.insert_text("b"));
         assert!(editor.backspace());
@@ -2821,6 +2993,22 @@ mod tests {
         assert!(editor.insert_char('b'));
         assert!(!editor.limit_hit);
         assert_eq!(editor.text.len(), MAX_PROMPT_BYTES);
+
+        // Clipping still allows submitting the clipped draft and resets limit_hit.
+        let mut clipped = State::default();
+        assert!(clipped.editor.insert_text(&long));
+        assert!(clipped.editor.limit_hit);
+        let notice = clipped.frame(&snapshot(vec![]), 1, "", 100, 12).text();
+        assert!(
+            notice.contains("Input clipped at 256 KiB · Enter to send or Ctrl+U to clear"),
+            "{notice}"
+        );
+        assert_eq!(
+            clipped.handle_event(key(KeyCode::Enter)),
+            Some(Action::Submit("a".repeat(MAX_PROMPT_BYTES)))
+        );
+        assert!(!clipped.editor.limit_hit);
+        assert!(clipped.editor.text.is_empty());
 
         if MAX_PROMPT_BYTES >= 3 {
             let mut cjk = Editor::default();
@@ -4782,5 +4970,366 @@ mod tests {
         );
         assert!(!state.has_older);
         assert!(state.input(key(KeyCode::PageUp), &main).is_none());
+    }
+
+    #[test]
+    fn short_pastes_remain_inline_without_folding() {
+        let mut state = State::default();
+        let ten_lines = (1..=10)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            state.handle_event(Event::Paste(ten_lines.clone())),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, ten_lines);
+        assert!(state.editor.pasted.is_empty());
+
+        state.editor.clear();
+        let thousand_chars = "a".repeat(LARGE_PASTE_CHARS);
+        assert_eq!(
+            state.handle_event(Event::Paste(thousand_chars.clone())),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, thousand_chars);
+        assert!(state.editor.pasted.is_empty());
+
+        // More than 10 lines but shorter than its folded label stays inline so
+        // expanded_len() >= text.len() always holds.
+        state.editor.clear();
+        let bare_newlines = "\n".repeat(LARGE_PASTE_LINES + 1);
+        assert_eq!(
+            state.handle_event(Event::Paste(bare_newlines.clone())),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, bare_newlines);
+        assert!(state.editor.pasted.is_empty());
+        assert_eq!(state.editor.expanded_len(), state.editor.text.len());
+    }
+
+    #[test]
+    fn large_and_multiline_pastes_fold_move_delete_and_expand() {
+        let png = &crate::raster::test_png();
+        let mut state = State::new(0, ThinkingDisplay::default());
+
+        // Multi-line (> 10 lines) paste with CRLF, tabs, and control chars.
+        let multiline_raw = (1..=12)
+            .map(|i| format!("row\t{i}\x1b[31m"))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            + "\r\n";
+        let multiline_clean = sanitize_input(&multiline_raw);
+        state.editor.insert_text("before ");
+        assert_eq!(
+            state.handle_event(Event::Paste(multiline_raw)),
+            Some(Action::Redraw)
+        );
+        state.editor.insert_text(" after");
+        assert_eq!(state.editor.text, "before [Pasted text #1, 12 lines] after");
+        assert_eq!(state.editor.pasted.len(), 1);
+        assert_eq!(state.editor.pasted[0].id, 1);
+        assert_eq!(state.editor.pasted[0].start, "before ".len());
+        assert_eq!(
+            state.editor.expanded_text(),
+            format!("before {multiline_clean} after")
+        );
+        assert_eq!(
+            state.editor.expanded_len(),
+            state.editor.expanded_text().len()
+        );
+
+        // Atomic Left/Right movement across the folded token.
+        let block_start = "before ".len();
+        let block_end = block_start + "[Pasted text #1, 12 lines]".len();
+        state.editor.cursor = block_end;
+        assert_eq!(state.handle_event(key(KeyCode::Left)), Some(Action::Redraw));
+        assert_eq!(state.editor.cursor, block_start);
+        assert_eq!(
+            state.handle_event(key(KeyCode::Right)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.cursor, block_end);
+
+        // Atomic Up/Down snapping: cursor never lands inside a folded block.
+        let mut vert = State::new(0, ThinkingDisplay::default());
+        vert.editor.insert_text("top line\n");
+        let pasted_12 = (1..=12)
+            .map(|i| format!("line-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            vert.handle_event(Event::Paste(pasted_12.clone())),
+            Some(Action::Redraw)
+        );
+        vert.editor.insert_text("\nbottom line");
+        let v_start = "top line\n".len();
+        let v_end = v_start + "[Pasted text #1, 12 lines]".len();
+        vert.editor.cursor = 4; // column 4 on "top line"
+        assert!(vert.editor.move_down(80));
+        assert_eq!(vert.editor.cursor, v_end);
+        assert!(vert.editor.move_down(80));
+        assert_eq!(vert.editor.cursor, v_end + 1 + 4);
+        assert!(vert.editor.move_up(80));
+        assert_eq!(vert.editor.cursor, v_start);
+        assert!(vert.editor.move_up(80));
+        assert_eq!(vert.editor.cursor, 4);
+
+        // Narrow terminal soft-wrapping inside the label also snaps cleanly via vertical_key.
+        let mut narrow = State::new(0, ThinkingDisplay::default());
+        narrow.handle_event(Event::Paste(pasted_12.clone()));
+        assert_eq!(narrow.editor.cursor, "[Pasted text #1, 12 lines]".len());
+        assert!(narrow.editor.move_up(10));
+        assert_eq!(narrow.editor.cursor, 0);
+        assert!(narrow.editor.move_down(10));
+        assert_eq!(narrow.editor.cursor, "[Pasted text #1, 12 lines]".len());
+
+        // Atomic Backspace and Delete remove the entire folded block.
+        state.editor.cursor = block_end;
+        assert_eq!(
+            state.handle_event(key(KeyCode::Backspace)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "before  after");
+        assert!(state.editor.pasted.is_empty());
+
+        // Paste again (gets #2) and delete from block.start with Delete key.
+        assert_eq!(
+            state.handle_event(Event::Paste(pasted_12.clone())),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "before [Pasted text #2, 12 lines] after");
+        assert_eq!(state.handle_event(key(KeyCode::Left)), Some(Action::Redraw));
+        assert_eq!(state.editor.cursor, "before ".len());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Delete)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "before  after");
+        assert!(state.editor.pasted.is_empty());
+
+        // Coexist with [Image #1], [Image #2], delete [Image #1], and submit with images.
+        state.editor.clear();
+        state
+            .add_image(ImageData::from_bytes(png).unwrap(), None)
+            .unwrap();
+        state
+            .add_image(ImageData::from_bytes(png).unwrap(), None)
+            .unwrap();
+        state.editor.insert_text(" ");
+        let large_cjk = "中文代码测试fn main() { println!(\"你好\"); }\n".repeat(1200);
+        assert!(large_cjk.len() > 50 * 1024);
+        assert_eq!(
+            state.handle_event(Event::Paste(large_cjk.clone())),
+            Some(Action::Redraw)
+        );
+        assert_eq!(
+            state.editor.text,
+            "[Image #1][Image #2] [Pasted text #1, 1200 lines]"
+        );
+        // Delete [Image #1]; [Image #2] renames to [Image #1] and pasted span stays exact.
+        state.editor.cursor = "[Image #1]".len();
+        assert_eq!(
+            state.handle_event(key(KeyCode::Backspace)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "[Image #1] [Pasted text #1, 1200 lines]");
+        assert_eq!(state.editor.pasted[0].start, "[Image #1] ".len());
+        match state.handle_event(key(KeyCode::Enter)).unwrap() {
+            Action::SubmitWithImages { prompt, images } => {
+                assert_eq!(prompt, format!("[Image #1] {large_cjk}"));
+                assert_eq!(images.len(), 1);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(state.editor.pasted.is_empty());
+        assert_eq!(state.editor.next_paste_id, 0);
+
+        // Single-line large (> 1000 chars) paste uses singular "1 line" and expands on Alt+Enter.
+        let one_line = "x".repeat(LARGE_PASTE_CHARS + 50);
+        assert_eq!(
+            state.handle_event(Event::Paste(one_line.clone())),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "[Pasted text #1, 1 line]");
+        let alt_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert_eq!(
+            state.handle_event(alt_enter.clone()),
+            Some(Action::Enqueue(one_line.clone()))
+        );
+        assert!(state.editor.text.is_empty());
+        assert!(state.editor.pasted.is_empty());
+
+        // Focused subagent view expands folded paste on both Enter and Alt+Enter.
+        state.focus = Some("worker".into());
+        assert_eq!(
+            state.handle_event(Event::Paste(pasted_12.clone())),
+            Some(Action::Redraw)
+        );
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Submit(format!("/agent worker {pasted_12}")))
+        );
+        assert_eq!(
+            state.handle_event(Event::Paste(pasted_12.clone())),
+            Some(Action::Redraw)
+        );
+        assert_eq!(
+            state.handle_event(alt_enter),
+            Some(Action::Enqueue(format!("/agent worker {pasted_12}")))
+        );
+        state.focus = None;
+
+        // /draft save with folded paste expands before saving and enforces 256 KiB cap.
+        state.editor.insert_text("/draft save ");
+        assert_eq!(
+            state.handle_event(Event::Paste(pasted_12.clone())),
+            Some(Action::Redraw)
+        );
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.pending_draft, Some(DraftCommand::Save(pasted_12)));
+        let max_draft = format!("/draft save {}", "z".repeat(MAX_PROMPT_BYTES));
+        assert!(parse_draft_command(&max_draft).is_ok());
+        let over_draft = format!("/draft save {}", "z".repeat(MAX_PROMPT_BYTES + 1));
+        assert_eq!(
+            parse_draft_command(&over_draft).unwrap_err(),
+            "Draft is too large (256 KiB max)"
+        );
+
+        // Whitespace-only folded paste does not submit.
+        state.editor.clear();
+        let spaces = "    \n".repeat(15);
+        assert_eq!(
+            state.handle_event(Event::Paste(spaces)),
+            Some(Action::Redraw)
+        );
+        assert_eq!(state.editor.text, "[Pasted text #1, 15 lines]");
+        assert_eq!(state.handle_event(key(KeyCode::Enter)), None);
+    }
+
+    #[test]
+    fn literal_pasted_label_is_never_expanded() {
+        let mut state = State::default();
+        let literal = "[Pasted text #1, 12 lines]";
+        state.editor.insert_text(literal);
+        assert!(state.editor.pasted.is_empty());
+        assert_eq!(state.editor.expanded_text(), literal);
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Submit(literal.to_owned()))
+        );
+
+        // Even alongside a real folded paste with the exact same label text,
+        // only the registered span expands.
+        let real = (1..=12)
+            .map(|i| format!("real line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        state.editor.insert_text(literal);
+        state.editor.insert_text(" | ");
+        assert_eq!(
+            state.handle_event(Event::Paste(real.clone())),
+            Some(Action::Redraw)
+        );
+        assert_eq!(
+            state.editor.text,
+            "[Pasted text #1, 12 lines] | [Pasted text #1, 12 lines]"
+        );
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Submit(format!("{literal} | {real}")))
+        );
+    }
+
+    #[test]
+    fn multiple_folded_pastes_track_spans_and_clip_cleanly_on_overflow() {
+        let mut state = State::default();
+        let first = (1..=11)
+            .map(|i| format!("first-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let second = (1..=13)
+            .map(|i| format!("second-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Paste #1, then move home and paste #2 before #1, plus edits around both.
+        assert_eq!(
+            state.handle_event(Event::Paste(first.clone())),
+            Some(Action::Redraw)
+        );
+        state.editor.move_home();
+        assert_eq!(
+            state.handle_event(Event::Paste(second.clone())),
+            Some(Action::Redraw)
+        );
+        state.editor.insert_text(" :: ");
+        state.editor.move_home();
+        state.editor.insert_text("HEAD ");
+        state.editor.move_end();
+        state.editor.insert_text(" TAIL");
+        assert_eq!(
+            state.editor.text,
+            "HEAD [Pasted text #2, 13 lines] :: [Pasted text #1, 11 lines] TAIL"
+        );
+        assert_eq!(
+            state.editor.expanded_text(),
+            format!("HEAD {second} :: {first} TAIL")
+        );
+        // Delete " :: " between the two folded blocks and verify spans stay exact.
+        let gap_end = "HEAD [Pasted text #2, 13 lines] :: ".len();
+        state.editor.cursor = gap_end;
+        for _ in 0..4 {
+            assert!(state.editor.backspace());
+        }
+        assert_eq!(
+            state.editor.text,
+            "HEAD [Pasted text #2, 13 lines][Pasted text #1, 11 lines] TAIL"
+        );
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Submit(format!("HEAD {second}{first} TAIL")))
+        );
+
+        // Enforce expanded_len() <= MAX_PROMPT_BYTES across multiple folded pastes,
+        // clipping at grapheme boundaries on overflow while still allowing Enter.
+        let chunk_a = "A".repeat(150 * 1024);
+        assert_eq!(
+            state.handle_event(Event::Paste(chunk_a.clone())),
+            Some(Action::Redraw)
+        );
+        assert!(!state.editor.limit_hit);
+        assert_eq!(state.editor.expanded_len(), chunk_a.len());
+        assert_eq!(state.editor.text, "[Pasted text #1, 1 line]");
+
+        let remaining = MAX_PROMPT_BYTES - chunk_a.len();
+        let cjk_overflow = "你".repeat(remaining / 3 + 50);
+        assert_eq!(
+            state.handle_event(Event::Paste(cjk_overflow)),
+            Some(Action::Redraw)
+        );
+        assert!(state.editor.limit_hit);
+        let expected_cjk = "你".repeat(remaining / 3);
+        assert_eq!(
+            state.editor.expanded_len(),
+            chunk_a.len() + expected_cjk.len()
+        );
+        assert!(state.editor.expanded_len() <= MAX_PROMPT_BYTES);
+        assert_eq!(
+            state.editor.text,
+            "[Pasted text #1, 1 line][Pasted text #2, 1 line]"
+        );
+
+        // Submitting the clipped draft with Enter succeeds and clears limit_hit.
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Submit(format!("{chunk_a}{expected_cjk}")))
+        );
+        assert!(!state.editor.limit_hit);
+        assert!(state.editor.text.is_empty());
+        assert!(state.editor.pasted.is_empty());
     }
 }

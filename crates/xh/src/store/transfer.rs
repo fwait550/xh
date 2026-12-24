@@ -580,7 +580,7 @@ mod tests {
             json!({"format":"xh-session","version":1,"source":"s","turns":[{"prompt":"","output":"o"}]}),
             json!({"format":"xh-session","version":1,"source":"s","turns":[{"prompt":"p","output":""}]}),
             json!({"format":"xh-session","version":1,"source":"s","turns":[{"prompt":"p","output":"o","tools":[]}]}),
-            json!({"format":"xh-session","version":1,"source":"s","turns":[{"prompt":"x".repeat(8193),"output":"o"}]}),
+            json!({"format":"xh-session","version":1,"source":"s","turns":[{"prompt":"x".repeat(crate::protocol::MAX_PROMPT_BYTES + 1),"output":"o"}]}),
             json!({"format":"xh-session","version":1,"source":"s","turns":[{"prompt":"p","output":"x".repeat(64 * 1024 + 1)}]}),
         ];
         for (i, data) in bad_values.into_iter().enumerate() {

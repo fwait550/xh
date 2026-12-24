@@ -26,8 +26,9 @@ mod windows;
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 // Both submit and withdrawal carry the prepared images. Source bytes never
 // cross the socket. Leave room for the envelope, escaped prompt and route.
-const IMAGE_FRAME: usize =
-    crate::protocol::MAX_IMAGES * crate::raster::MAX_ENCODED_BYTES + 128 * 1024;
+const IMAGE_FRAME: usize = crate::protocol::MAX_IMAGES * crate::raster::MAX_ENCODED_BYTES
+    + crate::protocol::MAX_PROMPT_BYTES * 6
+    + 128 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Profile {

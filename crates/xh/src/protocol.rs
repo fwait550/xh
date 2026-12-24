@@ -150,7 +150,7 @@ impl Workspace {
 }
 
 pub(crate) const DEFAULT_TITLE: &str = "New session";
-pub(crate) const MAX_PROMPT_BYTES: usize = 8192;
+pub(crate) const MAX_PROMPT_BYTES: usize = 256 * 1024;
 // Large enough to always include the running turn and the entire queue.
 pub(crate) const MAX_TURNS: usize = 64;
 
