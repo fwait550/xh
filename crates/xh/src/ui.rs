@@ -98,7 +98,7 @@ pub(crate) struct Terminal {
 
 impl Terminal {
     pub(crate) fn enter(display: DisplaySettings) -> Result<Self> {
-        let screen = Screen::enter(&display.theme)?;
+        let screen = Screen::enter(display.theme)?;
         Ok(Self {
             screen,
             state: State::new(display.padding, display.thinking_display),
@@ -202,6 +202,10 @@ impl Terminal {
                     }
 
                     return Ok(self.state.hint(PASTE_HINT));
+                }
+                input::InputEvent::ThemeChanged => return Ok(Action::Redraw),
+                input::InputEvent::ColorScheme { .. } | input::InputEvent::TerminalBg(_) => {
+                    continue;
                 }
                 input::InputEvent::Event(event) => event,
             };

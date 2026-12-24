@@ -71,6 +71,10 @@ pub(super) struct Screen {
     paste: Option<futures_core::future::BoxFuture<'static, Result<Option<String>>>>,
     animation: tokio::time::Interval,
     dot_visible: bool,
+    theme: Theme,
+    detected: DetectedTerminal,
+    #[cfg(unix)]
+    mode_2031: bool,
     palette: Palette,
     kitty: Option<kitty::Kitty>,
     signals: Signals,
@@ -186,7 +190,7 @@ fn probe_terminal_theme() -> DetectedTerminal {
 }
 
 impl Screen {
-    pub(super) fn enter(theme: &Theme) -> Result<Self> {
+    pub(super) fn enter(theme: Theme) -> Result<Self> {
         ensure_interactive()?;
         let signals = Signals::new()?;
         let mut animation = tokio::time::interval(BLINK_INTERVAL);
@@ -194,25 +198,38 @@ impl Screen {
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
         let mut raw_guard = RawModeGuard { active: true };
         let detected = probe_terminal_theme();
-        let palette = Palette::detect_with(theme, detected);
+        let palette = Palette::detect_with(&theme, detected);
         let input = input::Input::open().context("open terminal input")?;
         let kitty = kitty::detect().then(kitty::Kitty::new);
         let mut stdout = io::stdout();
         #[cfg(unix)]
-        crossterm::execute!(
-            stdout,
-            EnterAlternateScreen,
-            DisableLineWrap,
-            EnableMouseCapture,
-            EnableBracketedPaste,
-            // Holding Ctrl+C must not count as two presses on capable terminals.
-            PushKeyboardEnhancementFlags(
-                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-            ),
-            Hide
-        )
-        .context("enter terminal screen")?;
+        let mut mode_2031 = false;
+        #[cfg(unix)]
+        {
+            crossterm::execute!(
+                stdout,
+                EnterAlternateScreen,
+                DisableLineWrap,
+                EnableMouseCapture,
+                EnableBracketedPaste,
+                // Holding Ctrl+C must not count as two presses on capable terminals.
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                ),
+                Hide
+            )
+            .context("enter terminal screen")?;
+            if Palette::should_probe() {
+                stdout
+                    .write_all(b"\x1b[?2031h")
+                    .context("enable terminal color scheme updates")?;
+                stdout
+                    .flush()
+                    .context("flush terminal color scheme updates")?;
+                mode_2031 = true;
+            }
+        }
         #[cfg(windows)]
         {
             crossterm::execute!(
@@ -235,12 +252,28 @@ impl Screen {
             paste: None,
             animation,
             dot_visible: true,
+            theme,
+            detected,
+            #[cfg(unix)]
+            mode_2031,
             palette,
             kitty,
             signals,
         };
         raw_guard.disarm();
         Ok(screen)
+    }
+
+    fn apply_detected_theme(&mut self) -> bool {
+        let next = Palette::detect_with(&self.theme, self.detected);
+        if next == self.palette {
+            return false;
+        }
+        self.palette = next;
+        self.previous = Frame::default();
+        self.deferred = None;
+        self.selection.clear();
+        true
     }
 
     pub(super) async fn next_event(
@@ -272,8 +305,33 @@ impl Screen {
                     }
                 }, if self.paste.is_none() || self.copies.is_empty() => event?,
             };
-            let Some(input::InputEvent::Event(mut event)) = event else {
-                return Ok(event);
+            let mut event = match event {
+                Some(input::InputEvent::ColorScheme { light }) => {
+                    self.detected.light = Some(light);
+                    if self.detected.bg.is_some_and(|bg| bg.is_light() != light) {
+                        self.detected.bg = None;
+                    }
+                    if Palette::should_probe() && self.input.can_query_terminal() {
+                        let _ = self.stdout.write_all(b"\x1b]11;?\x1b\\");
+                        let _ = self.stdout.flush();
+                    }
+                    if self.apply_detected_theme() {
+                        return Ok(Some(input::InputEvent::ThemeChanged));
+                    }
+                    continue;
+                }
+                Some(input::InputEvent::TerminalBg(rgb)) => {
+                    self.detected.bg = Some(rgb);
+                    if self.detected.light.is_none() {
+                        self.detected.light = Some(rgb.is_light());
+                    }
+                    if self.apply_detected_theme() {
+                        return Ok(Some(input::InputEvent::ThemeChanged));
+                    }
+                    continue;
+                }
+                Some(input::InputEvent::Event(event)) => event,
+                other => return Ok(other),
             };
             if matches!(event, Event::Resize(..)) {
                 self.previous = Frame::default();
@@ -486,7 +544,12 @@ impl Drop for Screen {
             }
         }
         #[cfg(unix)]
-        let _ = crossterm::execute!(self.stdout, PopKeyboardEnhancementFlags);
+        {
+            if self.mode_2031 {
+                let _ = self.stdout.write_all(b"\x1b[?2031l");
+            }
+            let _ = crossterm::execute!(self.stdout, PopKeyboardEnhancementFlags);
+        }
         let _ = crossterm::execute!(
             self.stdout,
             Show,

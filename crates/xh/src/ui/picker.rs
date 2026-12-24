@@ -32,10 +32,13 @@ impl Terminal {
                     picker.notice = "Clipboard text unavailable".into();
                     return Ok(Pick::Redraw);
                 }
+                super::input::InputEvent::ThemeChanged => return Ok(Pick::Redraw),
                 super::input::InputEvent::Selection
                 | super::input::InputEvent::ImageTooLarge
                 | super::input::InputEvent::PasteFailed
-                | super::input::InputEvent::Image(_) => {
+                | super::input::InputEvent::Image(_)
+                | super::input::InputEvent::ColorScheme { .. }
+                | super::input::InputEvent::TerminalBg(_) => {
                     continue;
                 }
             };

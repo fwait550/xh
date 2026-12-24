@@ -603,6 +603,10 @@ pub(crate) fn parse_terminal_probe(bytes: &[u8]) -> (DetectedTerminal, bool) {
     )
 }
 
+pub(crate) fn parse_osc11_packet(bytes: &[u8]) -> Option<Rgb> {
+    parse_osc11(bytes).and_then(|(rgb, _, len)| (len == bytes.len()).then_some(rgb))
+}
+
 fn parse_osc11(bytes: &[u8]) -> Option<(Rgb, bool, usize)> {
     const PREFIX: &[u8] = b"\x1b]11;rgb:";
     let rest = bytes.strip_prefix(PREFIX)?;
@@ -781,7 +785,7 @@ impl Level {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(crate) struct Palette(BTreeMap<Tone, String>, u8);
 impl Palette {
     pub fn pixels(&self, out: &mut Vec<u8>, fg: [u8; 3], bg: [u8; 3], n: usize) {

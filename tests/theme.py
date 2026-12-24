@@ -103,6 +103,129 @@ def render_probed(h, sid):
         os.close(slave)
 
 
+def check_live_theme_switch(h, sid):
+    fd, slave = pty.openpty()
+    size = (42, 100)
+    termios.tcsetwinsize(slave, size)
+    env = dict(h.env, TERM='xterm-256color')
+    env.pop('COLORFGBG', None)
+    env.pop('COLORTERM', None)
+    env.pop('TERM_PROGRAM', None)
+
+    def attach_ctty():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    process = subprocess.Popen(
+        [BINARY, 'attach', sid],
+        env=env,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        preexec_fn=attach_ctty,
+    )
+    screen = Screen(*size)
+    seen = b''
+    probe = b'\x1b]11;?\x1b\\\x1b[?996n\x1b[c'
+    osc11_query = b'\x1b]11;?\x1b\\'
+    light_reply = b'\x1b]11;rgb:efef/f1f1/f5f5\x1b\\\x1b[?997;2n\x1b[?62;22c'
+    markers = ('sample-code', 'Thinking…', 'persistent', 'read item', 'failed', 'check-prompt')
+
+    def latest_style(raw, token):
+        for style, body in reversed(list(styled_runs(raw))):
+            if token in body:
+                return style
+        return None
+
+    def wait_repaint(expected_prompt, expected_thinking, osc11_reply):
+        nonlocal seen
+        answered_bg = False
+        deadline = time.monotonic() + 6
+        while True:
+            if not answered_bg and osc11_query in seen:
+                os.write(fd, osc11_reply)
+                answered_bg = True
+            prompt_style = latest_style(seen, 'check-prompt')
+            thinking_style = latest_style(seen, 'Thinking…')
+            if (
+                answered_bg
+                and prompt_style == expected_prompt
+                and thinking_style is not None
+                and expected_thinking in thinking_style
+            ):
+                visible = screen.text()
+                assert '11;rgb' not in visible and '997;' not in visible, visible
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise AssertionError(
+                    f'live theme switch did not repaint (answered_bg={answered_bg}, '
+                    f'prompt={prompt_style!r}, thinking={thinking_style!r}), screen:\n{screen.text()}'
+                )
+            chunk = os.read(fd, 65536)
+            screen.feed(chunk)
+            seen += chunk
+
+    try:
+        answered = False
+        deadline = time.monotonic() + 6
+        while True:
+            visible = screen.text()
+            if answered and all(m in visible for m in markers):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise AssertionError(
+                    f'live theme terminal did not render (answered={answered}), screen:\n{visible}'
+                )
+            chunk = os.read(fd, 65536)
+            screen.feed(chunk)
+            seen += chunk
+            if not answered and probe in seen:
+                os.write(fd, light_reply)
+                answered = True
+        assert b'\x1b[?2031h' in seen, 'DEC Mode 2031 was not enabled on enter'
+        assert latest_style(seen, 'check-prompt') == '38;2;76;79;105;48;2;227;229;233'
+        assert '38;2;92;95;119' in (latest_style(seen, 'Thinking…') or '')
+
+        # Live Light -> Dark flip via DEC Mode 2031 + OSC 11 reply.
+        seen = b''
+        os.write(fd, b'\x1b[?997;1n')
+        wait_repaint(
+            '38;2;205;214;244;48;2;49;50;68',
+            '38;2;147;153;178',
+            b'\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\',
+        )
+
+        # Live Dark -> Light flip via DEC Mode 2031 + OSC 11 reply.
+        seen = b''
+        os.write(fd, b'\x1b[?997;2n')
+        wait_repaint(
+            '38;2;76;79;105;48;2;227;229;233',
+            '38;2;92;95;119',
+            b'\x1b]11;rgb:efef/f1f1/f5f5\x1b\\',
+        )
+
+        seen = b''
+        os.write(fd, b'\x04')
+        detach_deadline = time.monotonic() + 3
+        while 'Detached.' not in screen.text():
+            remaining = detach_deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise AssertionError(f'live theme terminal did not detach, screen:\n{screen.text()}')
+            chunk = os.read(fd, 65536)
+            screen.feed(chunk)
+            seen += chunk
+        assert b'\x1b[?2031l' in seen, 'DEC Mode 2031 was not disabled on drop'
+        assert process.wait(timeout=3) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=3)
+        os.close(fd)
+        os.close(slave)
+
+
 def check(h):
     h.config['effort'] = 'persistent'
     h.save()
@@ -122,6 +245,7 @@ def check(h):
     probed = render_probed(h, sid)
     assert probed['check-prompt'] == '38;2;76;79;105;48;2;227;229;233', probed
     assert '38;2;32;159;181' in probed['sample-code'] and '38;2;92;95;119' in probed['Thinking…']
+    check_live_theme_switch(h, sid)
     h.config['theme_mode'] = 'dark'
     h.config['dark_theme'] = 'catppuccin-macchiato'
     h.config['light_theme'] = 'catppuccin-latte'

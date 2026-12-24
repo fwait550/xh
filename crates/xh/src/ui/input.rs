@@ -1,10 +1,11 @@
-//! Terminal input owner for the SSH raw-input path.
+//! Terminal input owner for Unix raw input and Windows crossterm input.
 //!
-//! On Unix, SSH sessions use a nonblocking terminal descriptor (never the
-//! inherited stdin flags), decode the keys, SGR mouse, bracketed paste and
-//! resize signals used by xh, and route every raw byte through the OSC 5522
-//! image reader before decoding. Local Unix sessions and Windows keep
-//! crossterm's `EventStream` unchanged.
+//! On Unix, sessions use a nonblocking terminal descriptor (never the
+//! inherited stdin flags) and decode keys, SGR mouse, bracketed paste, live
+//! terminal color-scheme reports (`CSI ? 997 ; 1/2 n`), `OSC 11` background
+//! replies, and resize signals. SSH sessions also route every raw byte through
+//! the OSC 5522 image reader before decoding. Windows keeps crossterm's
+//! `EventStream` unchanged.
 
 #![cfg_attr(all(not(unix), not(test)), allow(dead_code))]
 
@@ -12,19 +13,23 @@ use super::terminal_image::Outcome;
 #[cfg(unix)]
 use super::terminal_image::{Config, PasteReader};
 use anyhow::{Context, Result};
+#[cfg(not(unix))]
+use crossterm::event::EventStream;
 use crossterm::event::{
-    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+#[cfg(not(unix))]
 use futures_core::Stream;
 #[cfg(unix)]
 use rustix::fs::{Mode, OFlags, open};
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::fs::File;
+#[cfg(not(unix))]
 use std::future::poll_fn;
 #[cfg(unix)]
 use std::io::{self, Read};
+#[cfg(not(unix))]
 use std::pin::Pin;
 #[cfg(unix)]
 use std::time::Duration;
@@ -43,6 +48,7 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 const MAX_IMAGE_DATA_URL_BYTES: usize = MAX_SOURCE_BYTES.div_ceil(3) * 4 + 256;
 const MAX_LEADING_WHITESPACE: usize = 256;
 const MAX_CSI_BYTES: usize = 64;
+const MAX_OSC_BYTES: usize = 512;
 
 pub(super) enum InputEvent {
     Event(Event),
@@ -51,9 +57,13 @@ pub(super) enum InputEvent {
     Image(Vec<u8>),
     ImageTooLarge,
     PasteFailed,
+    ColorScheme { light: bool },
+    TerminalBg(crate::theme::Rgb),
+    ThemeChanged,
 }
 
 pub(super) enum Input {
+    #[cfg(not(unix))]
     Crossterm(EventStream),
     #[cfg(unix)]
     Raw(Box<RawInput>),
@@ -62,33 +72,54 @@ pub(super) enum Input {
 impl Input {
     pub(super) fn open() -> Result<Self> {
         #[cfg(unix)]
-        if is_ssh_session() {
-            return Ok(Self::Raw(Box::new(RawInput::open()?)));
+        {
+            Ok(Self::Raw(Box::new(RawInput::open(is_ssh_session())?)))
         }
-        Ok(Self::Crossterm(EventStream::new()))
+        #[cfg(not(unix))]
+        {
+            Ok(Self::Crossterm(EventStream::new()))
+        }
     }
 
     pub(super) fn is_remote(&self) -> bool {
         match self {
+            #[cfg(not(unix))]
             Self::Crossterm(_) => false,
             #[cfg(unix)]
-            Self::Raw(_) => true,
+            Self::Raw(raw) => raw.remote,
+        }
+    }
+
+    pub(super) fn can_query_terminal(&self) -> bool {
+        match self {
+            #[cfg(not(unix))]
+            Self::Crossterm(_) => false,
+            #[cfg(unix)]
+            Self::Raw(raw) => {
+                raw.decoder.paste.is_none()
+                    && (!raw.remote || raw.paste.next_deadline_ms().is_none())
+            }
         }
     }
 
     pub(super) fn begin_paste(&mut self, prefer_text: bool) -> Option<&'static [u8]> {
         match self {
+            #[cfg(not(unix))]
             Self::Crossterm(_) => {
                 let _ = prefer_text;
                 None
             }
             #[cfg(unix)]
-            Self::Raw(raw) => raw.paste.begin(raw.now_ms(), prefer_text).ok(),
+            Self::Raw(raw) => raw
+                .remote
+                .then(|| raw.paste.begin(raw.now_ms(), prefer_text).ok())
+                .flatten(),
         }
     }
 
     pub(super) async fn next(&mut self) -> Result<Option<InputEvent>> {
         match self {
+            #[cfg(not(unix))]
             Self::Crossterm(events) => poll_fn(|cx| Pin::new(&mut *events).poll_next(cx))
                 .await
                 .transpose()
@@ -114,6 +145,7 @@ fn is_ssh_session() -> bool {
 pub(super) struct RawInput {
     fd: AsyncFd<File>,
     winch: Signal,
+    remote: bool,
     started: Instant,
     decoder: Decoder,
     paste: PasteReader,
@@ -123,7 +155,7 @@ pub(super) struct RawInput {
 
 #[cfg(unix)]
 impl RawInput {
-    fn open() -> Result<Self> {
+    fn open(remote: bool) -> Result<Self> {
         let file = open_terminal().context("open terminal input")?;
         // Tokio 1.54 deprecated its safe constructor in favor of an unsafe
         // registration API; this workspace forbids unsafe code.
@@ -133,6 +165,7 @@ impl RawInput {
         Ok(Self {
             fd,
             winch,
+            remote,
             started: Instant::now(),
             decoder: Decoder::default(),
             paste: PasteReader::new(Config {
@@ -199,6 +232,10 @@ impl RawInput {
     }
 
     fn consume(&mut self, bytes: &[u8]) {
+        if !self.remote {
+            self.apply(bytes.to_vec(), None);
+            return;
+        }
         let now = self.now_ms();
         let mut passthrough = Vec::with_capacity(bytes.len());
         // An Enter that arrives in the same terminal read as DONE must
@@ -212,6 +249,9 @@ impl RawInput {
     }
 
     fn poll_image(&mut self) {
+        if !self.remote {
+            return;
+        }
         let now = self.now_ms();
         let mut passthrough = Vec::new();
         let outcome = self.paste.poll(now, &mut passthrough);
@@ -296,11 +336,12 @@ enum Step {
 struct Decoder {
     buf: VecDeque<u8>,
     paste: Option<Paste>,
+    skip_osc_esc: Option<bool>,
 }
 
 impl Decoder {
     fn has_pending(&self) -> bool {
-        !self.buf.is_empty()
+        !self.buf.is_empty() || self.skip_osc_esc.is_some()
     }
 
     fn feed(&mut self, bytes: &[u8], out: &mut Vec<InputEvent>) {
@@ -344,9 +385,27 @@ impl Decoder {
         if self.paste.is_some() {
             return;
         }
+        if self.skip_osc_esc.is_some() {
+            self.skip_osc_esc = None;
+            self.buf.clear();
+            return;
+        }
         while !self.buf.is_empty() {
             if self.parse_one(out) == Step::Progress {
                 continue;
+            }
+            if self.buf.len() == 2 && self.buf[0] == ESC && self.buf[1] == b']' {
+                self.buf.drain(..2);
+                push_event(out, key(KeyCode::Char(']'), KeyModifiers::ALT));
+                continue;
+            }
+            if self.buf.len() >= 3
+                && self.buf[0] == ESC
+                && self.buf[1] == b']'
+                && self.buf[2].is_ascii_digit()
+            {
+                self.buf.clear();
+                break;
             }
             let byte = self.buf.pop_front().expect("non-empty");
             if byte == ESC {
@@ -358,6 +417,37 @@ impl Decoder {
     }
 
     fn parse_one(&mut self, out: &mut Vec<InputEvent>) -> Step {
+        if let Some(saw_esc) = self.skip_osc_esc {
+            let Some(&byte) = self.buf.front() else {
+                return Step::NeedMore;
+            };
+            if saw_esc {
+                self.skip_osc_esc = None;
+                if byte == b'\\' {
+                    self.buf.pop_front();
+                } else {
+                    self.buf.push_front(ESC);
+                }
+                return Step::Progress;
+            }
+            match byte {
+                0x07 => {
+                    self.buf.pop_front();
+                    self.skip_osc_esc = None;
+                }
+                ESC => {
+                    self.buf.pop_front();
+                    self.skip_osc_esc = Some(true);
+                }
+                0x00..=0x1f => {
+                    self.skip_osc_esc = None;
+                }
+                _ => {
+                    self.buf.pop_front();
+                }
+            }
+            return Step::Progress;
+        }
         let Some(&byte) = self.buf.front() else {
             return Step::NeedMore;
         };
@@ -389,6 +479,7 @@ impl Decoder {
         }
         match self.buf[1] {
             b'[' => self.parse_csi(out),
+            b']' => self.parse_osc(out),
             b'O' => {
                 if self.buf.len() < 3 {
                     return Step::NeedMore;
@@ -442,6 +533,73 @@ impl Decoder {
         }
     }
 
+    fn parse_osc(&mut self, out: &mut Vec<InputEvent>) -> Step {
+        if self.buf.len() == 2 {
+            return Step::NeedMore;
+        }
+        if !self.buf[2].is_ascii_digit() {
+            self.buf.drain(..2);
+            push_event(out, key(KeyCode::Char(']'), KeyModifiers::ALT));
+            return Step::Progress;
+        }
+        enum OscScan {
+            Complete(usize),
+            Aborted(usize),
+            Oversized,
+            NeedMore,
+        }
+        let scan = {
+            let bytes = self.buf.make_contiguous();
+            let mut result = OscScan::NeedMore;
+            for (k, &byte) in bytes[2..].iter().enumerate() {
+                let pos = 2 + k;
+                if byte == 0x07 {
+                    result = OscScan::Complete(pos + 1);
+                    break;
+                }
+                if byte == ESC {
+                    if pos + 1 == bytes.len() {
+                        result = OscScan::NeedMore;
+                    } else if bytes[pos + 1] == b'\\' {
+                        result = OscScan::Complete(pos + 2);
+                    } else {
+                        result = OscScan::Aborted(pos);
+                    }
+                    break;
+                }
+                if byte < 0x20 {
+                    result = OscScan::Aborted(pos);
+                    break;
+                }
+                if k >= MAX_OSC_BYTES {
+                    result = OscScan::Oversized;
+                    break;
+                }
+            }
+            result
+        };
+        match scan {
+            OscScan::Complete(end) => {
+                let packet = self.buf.make_contiguous()[..end].to_vec();
+                self.buf.drain(..end);
+                if let Some(rgb) = crate::theme::parse_osc11_packet(&packet) {
+                    out.push(InputEvent::TerminalBg(rgb));
+                }
+                Step::Progress
+            }
+            OscScan::Aborted(pos) => {
+                self.buf.drain(..pos);
+                Step::Progress
+            }
+            OscScan::Oversized => {
+                self.buf.drain(..2 + MAX_OSC_BYTES);
+                self.skip_osc_esc = Some(false);
+                Step::Progress
+            }
+            OscScan::NeedMore => Step::NeedMore,
+        }
+    }
+
     fn parse_csi(&mut self, out: &mut Vec<InputEvent>) -> Step {
         let (end, malformed) = {
             let bytes = self.buf.make_contiguous();
@@ -476,6 +634,14 @@ impl Decoder {
             return Step::Progress;
         }
         if final_byte == b'~' && params == b"201" {
+            return Step::Progress;
+        }
+        if final_byte == b'n' && params == b"?997;1" {
+            out.push(InputEvent::ColorScheme { light: false });
+            return Step::Progress;
+        }
+        if final_byte == b'n' && params == b"?997;2" {
+            out.push(InputEvent::ColorScheme { light: true });
             return Step::Progress;
         }
         if let Some(event) = parse_csi_event(params, final_byte) {
@@ -634,7 +800,16 @@ fn parse_csi_u(text: &str) -> Option<Event> {
         9 if modifiers.contains(KeyModifiers::SHIFT) => KeyCode::BackTab,
         9 => KeyCode::Tab,
         127 => KeyCode::Backspace,
+        57364..=57398 => KeyCode::F((code - 57363) as u8),
+        57399..=57408 => KeyCode::Char((b'0' + (code - 57399) as u8) as char),
+        57409 => KeyCode::Char('.'),
+        57410 => KeyCode::Char('/'),
+        57411 => KeyCode::Char('*'),
+        57412 => KeyCode::Char('-'),
+        57413 => KeyCode::Char('+'),
         57414 => KeyCode::Enter,
+        57415 => KeyCode::Char('='),
+        57416 => KeyCode::Char(','),
         57417 => KeyCode::Left,
         57418 => KeyCode::Right,
         57419 => KeyCode::Up,
@@ -645,6 +820,7 @@ fn parse_csi_u(text: &str) -> Option<Event> {
         57424 => KeyCode::End,
         57425 => KeyCode::Insert,
         57426 => KeyCode::Delete,
+        0xE000..=0xF8FF => return None,
         _ => KeyCode::Char(char::from_u32(code)?),
     };
     if matches!(keycode, KeyCode::Char(_))
@@ -1329,5 +1505,123 @@ mod tests {
         assert!(chunks > 1);
         assert_eq!(pasted, text, "text paste lost or reordered bytes");
         assert!(tail.is_some(), "key after paste must follow it");
+    }
+
+    #[test]
+    fn dec_mode_2031_color_scheme_reports_decode_across_chunk_splits() {
+        let mut decoder = Decoder::default();
+        let mut events = Vec::new();
+        for &byte in b"\x1b[?997;1n\x1b[?997;2n" {
+            decoder.feed(&[byte], &mut events);
+        }
+        assert!(!decoder.has_pending());
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0],
+            InputEvent::ColorScheme { light: false }
+        ));
+        assert!(matches!(events[1], InputEvent::ColorScheme { light: true }));
+    }
+
+    #[test]
+    fn osc11_replies_decode_across_splits_without_leaking_text() {
+        let mut decoder = Decoder::default();
+        let mut events = Vec::new();
+        let stream = b"a\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\b\x1b]11;rgb:efef/f1f1/f5f5\x07c";
+        for &byte in stream {
+            decoder.feed(&[byte], &mut events);
+        }
+        assert!(!decoder.has_pending());
+        assert_eq!(events.len(), 5);
+        assert!(matches!(
+            events[0],
+            InputEvent::Event(Event::Key(KeyEvent {
+                code: KeyCode::Char('a'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            events[1],
+            InputEvent::TerminalBg(rgb) if rgb == crate::theme::Rgb::from_channels(0x1e, 0x1e, 0x2e)
+        ));
+        assert!(matches!(
+            events[2],
+            InputEvent::Event(Event::Key(KeyEvent {
+                code: KeyCode::Char('b'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            events[3],
+            InputEvent::TerminalBg(rgb) if rgb == crate::theme::Rgb::from_channels(0xef, 0xf1, 0xf5)
+        ));
+        assert!(matches!(
+            events[4],
+            InputEvent::Event(Event::Key(KeyEvent {
+                code: KeyCode::Char('c'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn alt_right_bracket_and_stalled_or_oversized_osc_behave_cleanly() {
+        // Alt+] followed by timeout emits Alt+].
+        let mut decoder = Decoder::default();
+        let mut events = Vec::new();
+        decoder.feed(b"\x1b]", &mut events);
+        assert!(events.is_empty() && decoder.has_pending());
+        decoder.flush_timeout(&mut events);
+        assert!(!decoder.has_pending());
+        assert_eq!(
+            events.drain(..).map(event).collect::<Vec<_>>(),
+            vec![press(KeyCode::Char(']'), KeyModifiers::ALT)]
+        );
+
+        // Alt+] followed immediately by non-digit 'a' emits Alt+] then 'a'.
+        assert_eq!(
+            decode(b"\x1b]a"),
+            vec![
+                press(KeyCode::Char(']'), KeyModifiers::ALT),
+                press(KeyCode::Char('a'), KeyModifiers::NONE),
+            ]
+        );
+
+        // Stalled partial OSC reply discards cleanly on timeout without leaking text.
+        decoder.feed(b"\x1b]11;rgb:1234", &mut events);
+        assert!(events.is_empty() && decoder.has_pending());
+        decoder.flush_timeout(&mut events);
+        assert!(events.is_empty() && !decoder.has_pending());
+
+        // Oversized OSC body skips cleanly up to ST and preserves following keys.
+        let mut big = b"\x1b]11;".to_vec();
+        big.resize(big.len() + MAX_OSC_BYTES + 64, b'x');
+        big.extend_from_slice(b"\x1b\\z");
+        let events = decode(&big);
+        assert_eq!(events, vec![press(KeyCode::Char('z'), KeyModifiers::NONE)]);
+    }
+
+    #[test]
+    fn kitty_csi_u_numpad_fkeys_and_modifier_only_pua_keys() {
+        // Modifier-only / lock PUA keys produce zero events.
+        assert_eq!(
+            decode(b"\x1b[57441;2u\x1b[57442;5u\x1b[57358u"),
+            Vec::<Event>::new()
+        );
+        // Numpad and F-keys decode cleanly.
+        assert_eq!(
+            decode(b"\x1b[57399u\x1b[57408u\x1b[57413u\x1b[57409u\x1b[57364u\x1b[57398u"),
+            vec![
+                press(KeyCode::Char('0'), KeyModifiers::NONE),
+                press(KeyCode::Char('9'), KeyModifiers::NONE),
+                press(KeyCode::Char('+'), KeyModifiers::NONE),
+                press(KeyCode::Char('.'), KeyModifiers::NONE),
+                press(KeyCode::F(1), KeyModifiers::NONE),
+                press(KeyCode::F(35), KeyModifiers::NONE),
+            ]
+        );
     }
 }
