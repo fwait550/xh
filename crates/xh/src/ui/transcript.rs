@@ -628,7 +628,11 @@ impl Block {
             pictures: BTreeMap::new(),
         };
         block.push("", Row::Prompt(None));
-        block.prompt(&turn.prompt, inner);
+        if let Some(agent) = &turn.agent {
+            block.prompt(&format!("@{agent} · {}", turn.prompt), inner);
+        } else {
+            block.prompt(&turn.prompt, inner);
+        }
         block.push("", Row::Prompt(None));
         // Tools are durable and previews are volatile. Anchor both against the
         // same assistant byte stream, even when the two sockets deliver out of order.
@@ -910,6 +914,7 @@ mod tests {
                 max_requests: None,
                 stats: None,
                 id: "t".into(),
+                agent: None,
                 prompt: "inspect".into(),
                 output: output.into(),
                 status: Status::Completed,

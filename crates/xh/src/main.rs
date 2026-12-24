@@ -356,7 +356,18 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
         Command::Sessions => rpc(&profile, Request::List, true).await?,
         Command::History {
             session, before, ..
-        } => rpc(&profile, Request::History { session, before }, true).await?,
+        } => {
+            rpc(
+                &profile,
+                Request::History {
+                    session,
+                    agent: None,
+                    before,
+                },
+                true,
+            )
+            .await?
+        }
         Command::Attach { session, after } => {
             return client::attach(&profile, session, after, interactive, json).await;
         }
@@ -436,6 +447,7 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
                         &profile,
                         Request::History {
                             session: session.clone(),
+                            agent: None,
                             before: None,
                         },
                         true,

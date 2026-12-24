@@ -25,7 +25,7 @@ use std::{
 use tokio::sync::{Semaphore, watch};
 
 const RETAIN_EVENTS: u64 = 512;
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const READER_POOL_SIZE: usize = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEMA: &str = "
@@ -43,6 +43,16 @@ CREATE TABLE IF NOT EXISTS agents (
     session TEXT NOT NULL REFERENCES sessions(id), name TEXT NOT NULL,
     agent_id TEXT NOT NULL UNIQUE, profile TEXT NOT NULL, history TEXT NOT NULL DEFAULT '[]',
     handoff TEXT, PRIMARY KEY(session,name)
+);
+CREATE TABLE IF NOT EXISTS agent_turns (
+    agent_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    turn_id TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    output TEXT NOT NULL,
+    guidance TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY(agent_id, ordinal),
+    UNIQUE(agent_id, turn_id)
 );
 CREATE TABLE IF NOT EXISTS session_routes (
     session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
@@ -63,7 +73,7 @@ CREATE TABLE IF NOT EXISTS turns (
     status TEXT NOT NULL CHECK(status IN ('queued','running','completed','cancelled','interrupted')),
     error TEXT, choice TEXT, tools TEXT NOT NULL DEFAULT '[]',
     guidance TEXT NOT NULL DEFAULT '[]', context_tokens INTEGER,
-    max_requests INTEGER, stats TEXT,
+    max_requests INTEGER, stats TEXT, agent TEXT,
     PRIMARY KEY(session,id), UNIQUE(session,ordinal)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_running ON turns(session) WHERE status='running';
@@ -218,7 +228,7 @@ impl Store {
             conn.execute_batch(execution::SCHEMA)?;
             previews::ensure_schema(&conn)?;
             let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if version < SCHEMA_VERSION {
+            if version < 1 {
                 // Legacy session_models rows are pre-provider route bindings and must
                 // not pin old sessions; current route bindings live in session_routes.
                 conn.execute_batch("DROP TABLE IF EXISTS session_models")?;
@@ -249,6 +259,50 @@ impl Store {
                 if let Some(dir) = archive_dir.as_deref() {
                     import_legacy_web_drafts(&mut conn, dir)?;
                 }
+            }
+            if version < 2 {
+                if !conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name='agent')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    conn.execute("ALTER TABLE turns ADD COLUMN agent TEXT", [])?;
+                }
+                let legacy: Vec<(String, String)> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT agent_id, history FROM agents WHERE history != '[]' AND history != ''",
+                    )?;
+                    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                if !legacy.is_empty() {
+                    let tx = conn.transaction()?;
+                    for (agent_id, history) in legacy {
+                        if let Ok(turns) = serde_json::from_str::<Vec<(String, String)>>(&history) {
+                            for (ordinal, (prompt, output)) in turns.into_iter().enumerate() {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO agent_turns
+                                        (agent_id, ordinal, turn_id, prompt, output, guidance)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, '[]')",
+                                    params![
+                                        agent_id,
+                                        ordinal as i64,
+                                        format!("{agent_id}-{ordinal}"),
+                                        prompt,
+                                        output
+                                    ],
+                                )?;
+                            }
+                            tx.execute(
+                                "UPDATE agents SET history='[]' WHERE agent_id=?1",
+                                [&agent_id],
+                            )?;
+                        }
+                    }
+                    tx.commit()?;
+                }
+            }
+            if version < SCHEMA_VERSION {
                 conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             }
             if !is_memory {
@@ -460,6 +514,10 @@ impl Store {
             ensure!(!busy, "Session has running or queued work");
             // Existing databases predate cascading foreign keys. Delete children
             // in dependency order, including every branch, in one transaction.
+            tx.execute(
+                "DELETE FROM agent_turns WHERE agent_id IN (SELECT agent_id FROM agents WHERE session=?1)",
+                [&session],
+            )?;
             for table in [
                 "pending_images",
                 "turn_images",
@@ -543,7 +601,7 @@ impl Store {
         self.read(move |db| {
             Ok(db
                 .query_row(
-                    "SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats FROM turns WHERE session=?1 AND id=?2",
+                    "SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats,agent FROM turns WHERE session=?1 AND id=?2",
                     params![session, id],
                     read_turn,
                 )
@@ -558,6 +616,83 @@ impl Store {
         self.read(move |db| {
             header(db, &drafts, &session)?;
             page(db, &session, before.as_deref())
+        })
+        .await
+    }
+
+    pub async fn agent_history(
+        &self,
+        session: &str,
+        agent: &str,
+        before: Option<&str>,
+    ) -> Result<Vec<Turn>> {
+        let (session, agent, before) = (
+            session.to_owned(),
+            agent.to_owned(),
+            before.map(str::to_owned),
+        );
+        let drafts = self.drafts.clone();
+        self.read(move |db| {
+            header(db, &drafts, &session)?;
+            let agent_id: String = db
+                .query_row(
+                    "SELECT agent_id FROM agents WHERE session=?1 AND (agent_id=?2 OR name=?2)",
+                    params![&session, &agent],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .context("agent not found")?;
+            let end: i64 = match before.as_deref() {
+                None => i64::MAX,
+                Some(cursor) => db
+                    .query_row(
+                        "SELECT ordinal FROM agent_turns WHERE agent_id=?1 AND turn_id=?2",
+                        params![&agent_id, cursor],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .context("unknown history cursor")?,
+            };
+            let mut stmt = db.prepare_cached(
+                "SELECT turn_id, prompt, output, guidance
+                 FROM agent_turns
+                 WHERE agent_id=?1 AND ordinal < ?2
+                 ORDER BY ordinal DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![&agent_id, end, MAX_TURNS as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut turns = Vec::with_capacity(rows.len());
+            for (id, prompt, output, guidance_json) in rows.into_iter().rev() {
+                let guidance = serde_json::from_str(&guidance_json).unwrap_or_default();
+                let mut turn = Turn {
+                    id,
+                    agent: None,
+                    prompt,
+                    output,
+                    status: Status::Completed,
+                    steering: false,
+                    guidance,
+                    context_tokens: None,
+                    boundary: None,
+                    choice: None,
+                    max_requests: None,
+                    stats: None,
+                    tools: vec![],
+                    error: None,
+                };
+                previews::restore_agent_turn_tools(db, &session, &agent_id, &mut turn)?;
+                turns.push(turn);
+            }
+            Ok(turns)
         })
         .await
     }
@@ -851,7 +986,7 @@ fn page(db: &Connection, session: &str, before: Option<&str>) -> Result<Vec<Turn
             .optional()?
             .context("unknown history cursor")?,
     };
-    let mut stmt = db.prepare("SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
+    let mut stmt = db.prepare("SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats,agent FROM turns WHERE session=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3")?;
     let mut turns: Vec<_> = stmt
         .query_map(params![session, end, MAX_TURNS], read_turn)?
         .collect::<rusqlite::Result<_>>()?;
@@ -898,6 +1033,7 @@ fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
                 )
             })?,
         id: r.get(0)?,
+        agent: r.get(11)?,
         prompt: r.get(1)?,
         output: r.get(2)?,
         status,
@@ -1135,14 +1271,15 @@ fn persist(
         Change::Selected {choice}=>db.execute("INSERT INTO session_choices(session,choice) VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET choice=excluded.choice", params![session,serde_json::to_string(choice)?])?,
         Change::Queued {
             id,
+            agent,
             prompt,
             max_requests,
             ..
         } => {
             let inserted = db.execute(
-                "INSERT INTO turns(session,id,ordinal,prompt,status,choice,max_requests)
-                 VALUES (?1,?2,?3,?4,'queued',(SELECT choice FROM session_choices WHERE session=?1),?5)",
-                params![session, id, seq, prompt, max_requests],
+                "INSERT INTO turns(session,id,ordinal,prompt,status,choice,max_requests,agent)
+                 VALUES (?1,?2,?3,?4,'queued',(SELECT choice FROM session_choices WHERE session=?1),?5,?6)",
+                params![session, id, seq, prompt, max_requests, agent],
             )?;
             for (ordinal, (mime, bytes)) in images.iter().enumerate() {
                 db.execute(
@@ -1269,6 +1406,7 @@ mod tests {
                 seq: 1,
                 change: Change::Queued {
                     id: "a".into(),
+                    agent: None,
                     prompt: "[Image #1] hi".into(),
                     max_requests: None,
                     steering: false,
@@ -1310,6 +1448,7 @@ mod tests {
                 seq: 3,
                 change: Change::Queued {
                     id: "b".into(),
+                    agent: None,
                     prompt: "[Image #1] cancel".into(),
                     max_requests: None,
                     steering: false,
@@ -1341,6 +1480,7 @@ mod tests {
                 seq: 5,
                 change: Change::Queued {
                     id: "c".into(),
+                    agent: None,
                     prompt: "[Image #1] recall".into(),
                     max_requests: None,
                     steering: false,
@@ -1406,6 +1546,7 @@ mod tests {
             seq: 2,
             change: Change::Queued {
                 id: "first".into(),
+                agent: None,
                 prompt: "hello".into(),
                 max_requests: None,
                 steering: false,
@@ -1462,6 +1603,7 @@ mod tests {
                 seq: 1,
                 change: Change::Queued {
                     id: "t".into(),
+                    agent: None,
                     prompt: "original".into(),
                     max_requests: None,
                     steering: false,
@@ -1517,6 +1659,7 @@ mod tests {
         for change in [
             Change::Queued {
                 id: "a".into(),
+                agent: None,
                 prompt: "test".into(),
                 max_requests: None,
                 steering: false,
@@ -1557,6 +1700,7 @@ mod tests {
         let event = |seq, change| Event { seq, change };
         let queue = |id: &str| Change::Queued {
             id: id.into(),
+            agent: None,
             prompt: "test".into(),
             max_requests: None,
             steering: false,
@@ -1594,6 +1738,7 @@ mod tests {
                     seq: i * 2 + 1,
                     change: Change::Queued {
                         id: id.clone(),
+                        agent: None,
                         prompt: "hi".into(),
                         max_requests: None,
                         steering: false,
@@ -1660,6 +1805,7 @@ mod tests {
         for change in [
             Change::Queued {
                 id: "a".into(),
+                agent: None,
                 prompt: "first".into(),
                 max_requests: Some(4),
                 steering: false,
@@ -1679,6 +1825,7 @@ mod tests {
             },
             Change::Queued {
                 id: "b".into(),
+                agent: None,
                 prompt: "cancelled".into(),
                 max_requests: Some(2),
                 steering: false,
@@ -1691,6 +1838,7 @@ mod tests {
             },
             Change::Queued {
                 id: "c".into(),
+                agent: None,
                 prompt: "interrupted".into(),
                 max_requests: Some(1),
                 steering: false,
@@ -1819,6 +1967,7 @@ mod tests {
                 seq: seq + 1,
                 change: Change::Queued {
                     id: "new".into(),
+                    agent: None,
                     prompt: "new".into(),
                     max_requests: Some(3),
                     steering: false,
@@ -1919,6 +2068,7 @@ mod tests {
                 seq: 1,
                 change: Change::Queued {
                     id: "a".into(),
+                    agent: None,
                     prompt: "[Image #1] hi".into(),
                     max_requests: None,
                     steering: false,
@@ -1990,6 +2140,7 @@ mod tests {
                 seq: 1,
                 change: Change::Queued {
                     id: "w".into(),
+                    agent: None,
                     prompt: "[Image #1] hi".into(),
                     max_requests: None,
                     steering: false,
@@ -2028,6 +2179,7 @@ mod tests {
                 seq: 1,
                 change: Change::Queued {
                     id: "run".into(),
+                    agent: None,
                     prompt: "first".into(),
                     max_requests: None,
                     steering: false,
@@ -2049,6 +2201,7 @@ mod tests {
                 seq: 3,
                 change: Change::Queued {
                     id: "steer-img".into(),
+                    agent: None,
                     prompt: "[Image #1] look".into(),
                     max_requests: None,
                     steering: true,
@@ -2096,6 +2249,7 @@ mod tests {
                     seq: 1,
                     change: Change::Queued {
                         id: "t1".into(),
+                        agent: None,
                         prompt: "hello".into(),
                         max_requests: None,
                         steering: false,
@@ -2283,6 +2437,95 @@ mod tests {
         assert_eq!(after_delete["drafts"], serde_json::json!([]));
         let other = crate::web::drafts::terminal(&store, "other".into(), None).await?;
         assert_eq!(other["drafts"][0]["text"], "keep me");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn schema_v2_migrates_legacy_agent_history_and_adds_turns_agent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sessions.sqlite3");
+        {
+            let legacy = Connection::open(&path)?;
+            legacy.execute_batch(
+                "PRAGMA user_version = 1;
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
+                    activity INTEGER NOT NULL UNIQUE
+                );
+                CREATE TABLE agents (
+                    session TEXT NOT NULL REFERENCES sessions(id), name TEXT NOT NULL,
+                    agent_id TEXT NOT NULL UNIQUE, profile TEXT NOT NULL,
+                    history TEXT NOT NULL DEFAULT '[]', handoff TEXT, PRIMARY KEY(session,name)
+                );
+                CREATE TABLE turns (
+                    session TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL, prompt TEXT NOT NULL, output TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL, error TEXT, choice TEXT,
+                    tools TEXT NOT NULL DEFAULT '[]', guidance TEXT NOT NULL DEFAULT '[]',
+                    context_tokens INTEGER, max_requests INTEGER, stats TEXT,
+                    PRIMARY KEY(session,id), UNIQUE(session,ordinal)
+                );
+                INSERT INTO sessions VALUES ('s', 'legacy', 1, 1);
+                INSERT INTO agents(session, name, agent_id, profile, history)
+                    VALUES ('s', 'worker', 'aid-1', 'default', '[[\"q0\",\"a0\"],[\"q1\",\"a1\"]]');
+                INSERT INTO agents(session, name, agent_id, profile, history)
+                    VALUES ('s', 'broken', 'aid-bad', 'default', 'not-valid-json');
+                INSERT INTO turns(session, id, ordinal, prompt, output, status)
+                    VALUES ('s', 't0', 1, 'hello', 'world', 'completed');",
+            )?;
+        }
+        let store = Store::open(path).await?;
+        let version: u32 = store
+            .read(|db| Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+            .await?;
+        assert_eq!(version, 2);
+        assert_eq!(SCHEMA_VERSION, 2);
+
+        // Legacy agents.history migrated into agent_turns and cleared.
+        let cleared: String = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT history FROM agents WHERE agent_id='aid-1'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await?;
+        assert_eq!(cleared, "[]");
+
+        let turns = store.agent_history("s", "worker", None).await?;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].id, "aid-1-0");
+        assert_eq!(turns[0].prompt, "q0");
+        assert_eq!(turns[0].output, "a0");
+        assert_eq!(turns[1].id, "aid-1-1");
+        assert_eq!(turns[1].prompt, "q1");
+        assert_eq!(turns[1].output, "a1");
+
+        // turns.agent column added and round-trips through persist + read_turn.
+        assert_eq!(store.turn("s", "t0").await?.unwrap().agent, None);
+        store
+            .append(
+                "s",
+                &Event {
+                    seq: 2,
+                    change: Change::Queued {
+                        id: "t1".into(),
+                        agent: Some("worker".into()),
+                        prompt: "direct task".into(),
+                        max_requests: None,
+                        steering: false,
+                    },
+                },
+            )
+            .await?;
+        let saved = store.turn("s", "t1").await?.unwrap();
+        assert_eq!(saved.agent.as_deref(), Some("worker"));
+        assert_eq!(saved.prompt, "direct task");
+        assert_eq!(
+            store.load("s").await?.turns[1].agent.as_deref(),
+            Some("worker")
+        );
         Ok(())
     }
 }

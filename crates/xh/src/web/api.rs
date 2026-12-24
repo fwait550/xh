@@ -75,6 +75,8 @@ enum ClientOp {
     Status {},
     History {
         session: String,
+        #[serde(default)]
+        agent: Option<String>,
         before: Option<String>,
     },
     Details {
@@ -104,6 +106,8 @@ enum ClientOp {
     },
     Submit {
         session: String,
+        #[serde(default)]
+        agent: Option<String>,
         id: String,
         prompt: String,
         #[serde(default)]
@@ -113,6 +117,8 @@ enum ClientOp {
     },
     Steer {
         session: String,
+        #[serde(default)]
+        agent: Option<String>,
         id: String,
         prompt: String,
         #[serde(default)]
@@ -215,7 +221,15 @@ pub(super) async fn request(profile: &Profile, input: Value, view: bool) -> Resu
     let request = match op {
         ClientOp::List {} => Request::List,
         ClientOp::Status {} => Request::Status,
-        ClientOp::History { session, before } => Request::History { session, before },
+        ClientOp::History {
+            session,
+            agent,
+            before,
+        } => Request::History {
+            session,
+            agent,
+            before,
+        },
         ClientOp::Details {
             session,
             agent,
@@ -241,6 +255,7 @@ pub(super) async fn request(profile: &Profile, input: Value, view: bool) -> Resu
         },
         ClientOp::Submit {
             session,
+            agent,
             id,
             prompt,
             images,
@@ -248,6 +263,7 @@ pub(super) async fn request(profile: &Profile, input: Value, view: bool) -> Resu
         } => Request::Submit {
             route: trusted_route(profile)?,
             session,
+            agent,
             id,
             prompt,
             images: parse_images(images)?,
@@ -255,12 +271,14 @@ pub(super) async fn request(profile: &Profile, input: Value, view: bool) -> Resu
         },
         ClientOp::Steer {
             session,
+            agent,
             id,
             prompt,
             images,
         } => Request::Steer {
             route: trusted_route(profile)?,
             session,
+            agent,
             id,
             prompt,
             images: parse_images(images)?,
@@ -446,7 +464,22 @@ mod tests {
             .unwrap(),
             Request::History {
                 session: "s1".into(),
+                agent: None,
                 before: Some("turn_1".into())
+            }
+        );
+        assert_eq!(
+            request(
+                &profile,
+                json!({"op": "history", "session": "s1", "agent": "worker", "before": "aid-1"}),
+                true
+            )
+            .await
+            .unwrap(),
+            Request::History {
+                session: "s1".into(),
+                agent: Some("worker".into()),
+                before: Some("aid-1".into())
             }
         );
         assert_eq!(
@@ -781,6 +814,7 @@ mod tests {
             Request::Submit {
                 route: Some(route.clone()),
                 session: "s1".into(),
+                agent: None,
                 id: "m1".into(),
                 prompt: "hello".into(),
                 images: vec![],
@@ -800,6 +834,7 @@ mod tests {
             Request::Steer {
                 route: Some(route.clone()),
                 session: "s1".into(),
+                agent: None,
                 id: "m1".into(),
                 prompt: "go".into(),
                 images: vec![],
@@ -824,6 +859,7 @@ mod tests {
             Request::Steer {
                 route: Some(route.clone()),
                 session: "s1".into(),
+                agent: None,
                 id: "m2".into(),
                 prompt: "".into(),
                 images: vec![ImageData {

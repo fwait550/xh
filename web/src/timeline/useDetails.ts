@@ -320,6 +320,7 @@ export function useTimelineDetails(options: TimelineDetailsOptions) {
   function haystackFor(turn: any): string {
     const parts: string[] = [
       String(turn?.id ?? ""),
+      String(turn?.agent ?? ""),
       String(turn?.prompt ?? ""),
       String(turn?.output ?? ""),
       String(turn?.error ?? ""),

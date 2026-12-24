@@ -47,13 +47,14 @@ pub(crate) async fn submit(
     prompt: String,
     max_requests: Option<u32>,
 ) -> Result<Turn> {
-    submit_images(profile, session, id, prompt, Vec::new(), max_requests).await
+    submit_images(profile, session, id, None, prompt, Vec::new(), max_requests).await
 }
 
 async fn submit_images(
     profile: &Profile,
     session: &str,
     id: &str,
+    agent: Option<String>,
     prompt: String,
     images: Vec<ImageData>,
     max_requests: Option<u32>,
@@ -61,6 +62,7 @@ async fn submit_images(
     let request = Request::Submit {
         route: Some(crate::provider::configured_route(&profile.dir)?),
         session: session.into(),
+        agent,
         id: id.into(),
         prompt,
         images,
@@ -281,7 +283,13 @@ pub(crate) async fn attach(
                         safe_text(choice.effort.as_deref().unwrap_or("default"))
                     )?,
                     Change::Guided { .. } => (),
-                    Change::Queued { prompt, .. } => writeln!(out, "\n> {}", safe_text(&prompt))?,
+                    Change::Queued { agent, prompt, .. } => {
+                        if let Some(agent) = agent {
+                            writeln!(out, "\n> @{} · {}", safe_text(&agent), safe_text(&prompt))?
+                        } else {
+                            writeln!(out, "\n> {}", safe_text(&prompt))?
+                        }
+                    }
                     Change::Withdrawn { id, .. } => writeln!(out, "[{id} recalled]")?,
                     Change::Started { id } => writeln!(out, "[{id} running]")?,
                     Change::Usage { .. } => (),
@@ -353,6 +361,7 @@ fn subscribe(profile: &Profile, request: Request, launch: bool) -> mpsc::Receive
 #[derive(Clone, PartialEq, Eq)]
 struct Pending {
     id: String,
+    agent: Option<String>,
     prompt: String,
     images: Vec<ImageData>,
 }
@@ -364,18 +373,22 @@ async fn send_prompt(
     session: &str,
     pending: &mut Option<Pending>,
     live: bool,
+    agent: Option<String>,
     prompt: String,
     images: Vec<ImageData>,
     notice: &mut String,
 ) {
     let id = pending
         .take()
-        .filter(|previous| previous.prompt == prompt && previous.images == images)
+        .filter(|previous| {
+            previous.agent == agent && previous.prompt == prompt && previous.images == images
+        })
         .map_or_else(new_id, |previous| previous.id);
     let result = if live {
         async {
             let req = Request::Steer {
                 session: session.to_owned(),
+                agent: agent.clone(),
                 id: id.clone(),
                 prompt: prompt.clone(),
                 images: images.clone(),
@@ -390,15 +403,28 @@ async fn send_prompt(
         }
         .await
     } else {
-        submit_images(profile, session, &id, prompt.clone(), images.clone(), None)
-            .await
-            .map(|_| ())
+        submit_images(
+            profile,
+            session,
+            &id,
+            agent.clone(),
+            prompt.clone(),
+            images.clone(),
+            None,
+        )
+        .await
+        .map(|_| ())
     };
     match result {
         Ok(_) => notice.clear(),
         Err(error) => {
             terminal.restore_draft(prompt.clone(), images.clone());
-            *pending = Some(Pending { id, prompt, images });
+            *pending = Some(Pending {
+                id,
+                agent,
+                prompt,
+                images,
+            });
             // The CLI needs the request ID for manual retries. The
             // editor keeps it with the draft, so lead with the cause.
             *notice = error.root_cause().to_string();
@@ -575,8 +601,11 @@ async fn conversation(
             }
             action = terminal.next_action(state, &mut notice) => action?,
         };
-        let live =
-            peer.steering && matches!(action, Action::Submit(_) | Action::SubmitWithImages { .. });
+        let live = peer.steering
+            && matches!(
+                action,
+                Action::Submit(_) | Action::SubmitAgent { .. } | Action::SubmitWithImages { .. }
+            );
         match action {
             Action::Detach => break,
             Action::Redraw => (),
@@ -745,6 +774,21 @@ async fn conversation(
                     &session,
                     pending,
                     live,
+                    None,
+                    prompt,
+                    Vec::new(),
+                    &mut notice,
+                )
+                .await;
+            }
+            Action::SubmitAgent { agent, prompt } | Action::EnqueueAgent { agent, prompt } => {
+                send_prompt(
+                    profile,
+                    terminal,
+                    &session,
+                    pending,
+                    live,
+                    Some(agent),
                     prompt,
                     Vec::new(),
                     &mut notice,
@@ -799,6 +843,7 @@ async fn conversation(
                     &session,
                     pending,
                     live,
+                    None,
                     prompt,
                     images,
                     &mut notice,

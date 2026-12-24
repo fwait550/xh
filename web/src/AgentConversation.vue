@@ -18,7 +18,12 @@ const drafts = new Map<
   string,
   {
     text: string;
-    retry?: { prompt: string; id: string; op: "steer" | "submit" };
+    retry?: {
+      agent: string;
+      prompt: string;
+      id: string;
+      op: "steer" | "submit";
+    };
     sending: boolean;
   }
 >();
@@ -47,10 +52,15 @@ async function send(queue = false) {
     !preview.online
   )
     return;
-  const prompt = `/agent ${props.agent.name} ${entry.text}`;
+  const agent = props.agent.name;
+  const prompt = entry.text;
   const op = !queue && props.steering !== false ? "steer" : "submit";
-  if (entry.retry?.prompt !== prompt || entry.retry?.op !== op)
-    entry.retry = { prompt, id: crypto.randomUUID(), op };
+  if (
+    entry.retry?.agent !== agent ||
+    entry.retry?.prompt !== prompt ||
+    entry.retry?.op !== op
+  )
+    entry.retry = { agent, prompt, id: crypto.randomUUID(), op };
   entry.sending = true;
   try {
     await rpc({ ...entry.retry, session: props.session });

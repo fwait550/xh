@@ -274,6 +274,9 @@ impl State {
                 KeyCode::Enter | KeyCode::Char('\r' | '\n') => {
                     return self.submit().map(|action| match action {
                         Action::Submit(text) => Action::Enqueue(text),
+                        Action::SubmitAgent { agent, prompt } => {
+                            Action::EnqueueAgent { agent, prompt }
+                        }
                         Action::SubmitWithImages { prompt, images } => {
                             Action::EnqueueWithImages { prompt, images }
                         }
@@ -382,11 +385,17 @@ impl State {
                 match self.scroll_up(page) {
                     Some(action) => Some(action),
                     None => {
-                        if self.focus.is_none()
-                            && self.has_older
-                            && !self.want_older
-                            && !main.turns.is_empty()
-                        {
+                        if self.focus.is_some() {
+                            if self.child_has_older
+                                && !self.child_want_older
+                                && self.child.as_ref().is_some_and(|c| !c.turns.is_empty())
+                            {
+                                self.child_want_older = true;
+                                Some(Action::Redraw)
+                            } else {
+                                None
+                            }
+                        } else if self.has_older && !self.want_older && !main.turns.is_empty() {
                             self.want_older = true;
                             Some(Action::Redraw)
                         } else {
@@ -509,15 +518,10 @@ impl State {
                 self.menu.reset();
                 Some(self.slash(text))
             }
-            Action::Submit(text) if self.focus.is_some() => {
-                let name = self.focus.as_deref().unwrap();
-                let prompt = format!("/agent {name} {text}");
-                if prompt.len() > MAX_PROMPT_BYTES {
-                    self.editor.restore(text);
-                    return Some(self.hint("Agent message is too long"));
-                }
-                Some(Action::Submit(prompt))
-            }
+            Action::Submit(text) if self.focus.is_some() => Some(Action::SubmitAgent {
+                agent: self.focus.clone().unwrap(),
+                prompt: text,
+            }),
             action => Some(action),
         }
     }

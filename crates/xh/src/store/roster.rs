@@ -175,7 +175,7 @@ impl Roster {
             .read(move |db| {
                 let mut query = db.prepare(
                     "SELECT a.name, a.agent_id, a.profile,
-                            coalesce(substr(w.task,1,160), substr(json_extract(a.history,'$[#-1][0]'),1,160), ''),
+                            coalesce(substr(w.task,1,160), (SELECT substr(prompt,1,160) FROM agent_turns WHERE agent_id=a.agent_id ORDER BY ordinal DESC LIMIT 1), ''),
                             s.settings, w.work_id, w.state
                      FROM agents a LEFT JOIN agent_settings s USING(agent_id)
                      LEFT JOIN agent_work w ON w.rowid=(SELECT max(rowid) FROM agent_work WHERE agent_id=a.agent_id)
@@ -345,11 +345,7 @@ impl Roster {
             (member.key.clone(), member.feed.subscribe())
         };
         let saved = if rx.borrow().is_none() {
-            let mut view = View::history(&key, &history(&self.store, key.clone()).await?.0);
-            self.store
-                .restore_agent_previews(&self.session, &key, &mut view)
-                .await;
-            Some(view)
+            Some(restored_view(&self.store, &self.session, &key).await?.0)
         } else {
             None
         };
@@ -372,6 +368,7 @@ impl Roster {
                 super::previews::ensure_schema(db)?;
                 let tx = db.transaction()?;
                 for id in ids {
+                    tx.execute("DELETE FROM agent_turns WHERE agent_id=?1", [&id])?;
                     ensure!(
                         tx.execute("DELETE FROM agents WHERE agent_id=?", [&id])? == 1,
                         "agent closed"
@@ -466,28 +463,112 @@ type WorkerHistory = (Vec<(String, String)>, Option<String>);
 async fn history(store: &Store, key: String) -> Result<WorkerHistory> {
     store
         .read(move |db| {
-            let (json, notes): (String, Option<String>) = db.query_row(
-                "SELECT history,handoff FROM agents WHERE agent_id=?",
-                [key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+            let notes: Option<String> = db.query_row(
+                "SELECT handoff FROM agents WHERE agent_id=?1",
+                [&key],
+                |r| r.get(0),
             )?;
-            Ok((serde_json::from_str(&json)?, notes))
+            let mut stmt = db.prepare_cached(
+                "SELECT prompt, output, guidance
+                 FROM agent_turns
+                 WHERE agent_id=?1
+                 ORDER BY ordinal",
+            )?;
+            let rows = stmt
+                .query_map([&key], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut turns = Vec::with_capacity(rows.len());
+            for (mut prompt, output, guidance_json) in rows {
+                if let Ok(guidance) =
+                    serde_json::from_str::<Vec<crate::protocol::Guidance>>(&guidance_json)
+                {
+                    for item in guidance {
+                        prompt.push_str("\n\n");
+                        prompt.push_str(&item.prompt);
+                    }
+                }
+                turns.push((prompt, output));
+            }
+            Ok((turns, notes))
         })
         .await
 }
+
+async fn restored_view(store: &Store, session: &str, key: &str) -> Result<(View, usize)> {
+    let key_owned = key.to_owned();
+    let (turns, total) = store
+        .read(move |db| {
+            let total: usize = db.query_row(
+                "SELECT count(*) FROM agent_turns WHERE agent_id=?1",
+                [&key_owned],
+                |r| r.get(0),
+            )?;
+            let mut stmt = db.prepare_cached(
+                "SELECT turn_id, prompt, output, guidance
+                 FROM agent_turns
+                 WHERE agent_id=?1
+                 ORDER BY ordinal DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![&key_owned, (crate::protocol::MAX_TURNS - 1) as i64],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let turns: Vec<crate::protocol::Turn> = rows
+                .into_iter()
+                .rev()
+                .map(
+                    |(id, prompt, output, guidance_json)| crate::protocol::Turn {
+                        id,
+                        agent: None,
+                        prompt,
+                        output,
+                        status: crate::protocol::Status::Completed,
+                        steering: false,
+                        guidance: serde_json::from_str(&guidance_json).unwrap_or_default(),
+                        context_tokens: None,
+                        boundary: None,
+                        choice: None,
+                        max_requests: None,
+                        stats: None,
+                        tools: vec![],
+                        error: None,
+                    },
+                )
+                .collect();
+            Ok((turns, total))
+        })
+        .await?;
+    let mut view = View::from_turns(key, turns);
+    if !view.snapshot.turns.is_empty() {
+        store.restore_agent_previews(session, key, &mut view).await;
+    }
+    Ok((view, total))
+}
+
 impl Ticket {
     pub async fn history(&self) -> Result<WorkerHistory> {
         history(&self.store, self.key.clone()).await
     }
-    pub async fn start(&self, previous: &[(String, String)], task: &str) -> Run {
-        let mut view = View::history(&self.key, previous);
-        if !previous.is_empty() {
-            self.store
-                .restore_agent_previews(&self.session, &self.key, &mut view)
-                .await;
-        }
-        let id = format!("{}-{}", self.key, previous.len());
-        self.feed.start_view_with_id(view, id, task)
+    pub async fn start(&self, task: &str) -> Result<Run> {
+        let (view, next_ordinal) = restored_view(&self.store, &self.session, &self.key).await?;
+        let id = format!("{}-{}", self.key, next_ordinal);
+        Ok(self.feed.start_view_with_id(view, id, task))
     }
     pub async fn save_previews(&self, result: &str) {
         let mut turn = {
@@ -543,6 +624,14 @@ impl Ticket {
         } else {
             "failed"
         };
+        let live_guidance: Option<(String, Vec<crate::protocol::Guidance>)> = {
+            let rx = self.feed.subscribe();
+            let state = rx.borrow();
+            state
+                .as_ref()
+                .and_then(|view| view.snapshot.turns.last())
+                .map(|turn| (turn.id.clone(), turn.guidance.clone()))
+        };
         self.store
             .run(move |db| {
                 let tx = db.transaction()?;
@@ -556,10 +645,32 @@ impl Ticket {
                 ensure!(changed == 1, "agent stopped");
                 if let Some((history, notes)) = history {
                     let changed = tx.execute(
-                        "UPDATE agents SET history=?1,handoff=?3 WHERE agent_id=?2",
-                        params![serde_json::to_string(&history)?, key, notes],
+                        "UPDATE agents SET handoff=?2 WHERE agent_id=?1",
+                        params![key, notes],
                     )?;
                     ensure!(changed == 1, "agent closed");
+                    let existing: usize = tx.query_row(
+                        "SELECT count(*) FROM agent_turns WHERE agent_id=?1",
+                        [&key],
+                        |r| r.get(0),
+                    )?;
+                    for (ordinal, (prompt, output)) in
+                        history.into_iter().enumerate().skip(existing)
+                    {
+                        let turn_id = format!("{key}-{ordinal}");
+                        let guidance = match &live_guidance {
+                            Some((live_id, items)) if live_id == &turn_id => {
+                                serde_json::to_string(items)?
+                            }
+                            _ => "[]".to_owned(),
+                        };
+                        tx.execute(
+                            "INSERT INTO agent_turns
+                                (agent_id, ordinal, turn_id, prompt, output, guidance)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![key, ordinal as i64, turn_id, prompt, output, guidance],
+                        )?;
+                    }
                 }
                 tx.commit()?;
                 Ok(())
@@ -598,7 +709,7 @@ mod tests {
         changes.changed().await?;
         assert!(roster.parent_waiting());
         let ticket = roster.reserve("reader", None, "default").await?;
-        let run = ticket.start(&[], "task").await;
+        let run = ticket.start("task").await?;
         assert!(*changes.borrow_and_update());
         drop(run);
         drop(ticket);
@@ -687,7 +798,7 @@ mod tests {
             let roster = Roster::load(&db, "s").await?;
             let ticket = roster.reserve("reader", None, "default").await?;
             let key = ticket.key.clone();
-            let run = ticket.start(&[], "inspect").await;
+            let run = ticket.start("inspect").await?;
             run.detail(crate::detail::Kind::Thinking, "worker-thought", None);
             let mut step = crate::protocol::ToolStep {
                 agent: None,
@@ -740,6 +851,141 @@ mod tests {
             .history_details("s", Some(&agent_key), &[expected_turn], None)
             .await?;
         assert!(cleared.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn guidance_survives_reopen_with_matching_preview_fingerprint_and_paginates_past_64()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sessions.sqlite3");
+        let total_turns = crate::protocol::MAX_TURNS + 6;
+        let agent_key = {
+            let db = Store::open(path.clone()).await?;
+            db.create("s", "example", None, None, None).await?;
+            let roster = Roster::load(&db, "s").await?;
+
+            // Turn 0 with live guidance and tool previews.
+            let ticket = roster.reserve("worker", None, "default").await?;
+            let key = ticket.key.clone();
+            ticket.begin().await?;
+            let run = ticket.start("initial task").await?;
+            let mut step = crate::protocol::ToolStep {
+                agent: None,
+                at: crate::protocol::Anchor::default(),
+                index: 0,
+                name: "read".into(),
+                status: crate::protocol::ToolStatus::Running,
+            };
+            run.tool(&step);
+            run.detail(crate::detail::Kind::Call(0), r#"{"path":"a.rs"}"#, None);
+            run.detail(crate::detail::Kind::Result(0), "file-body", None);
+            step.status = crate::protocol::ToolStatus::Done;
+            run.tool(&step);
+            run.text("partial ");
+            roster
+                .guide_live("worker", "g1".into(), "focus on tests".into())
+                .await;
+            run.text("final answer");
+            ticket
+                .finish(
+                    Some((
+                        vec![("initial task".into(), "partial final answer".into())],
+                        Some("saved-note".into()),
+                    )),
+                    None,
+                    false,
+                )
+                .await?;
+            run.finish(crate::protocol::Status::Completed);
+            ticket.save_previews("partial final answer").await;
+
+            // Append additional turns incrementally past MAX_TURNS (64).
+            for n in 1..total_turns {
+                let ticket = roster.reserve("worker", None, "default").await?;
+                ticket.begin().await?;
+                let (mut hist, _) = ticket.history().await?;
+                assert_eq!(hist.len(), n);
+                if n == 1 {
+                    // LLM history folds guidance onto the initial prompt.
+                    assert_eq!(hist[0].0, "initial task\n\nfocus on tests");
+                }
+                let prompt = format!("task-{n}");
+                let output = format!("reply-{n}");
+                let run = ticket.start(&prompt).await?;
+                run.text(&output);
+                hist.push((prompt, output.clone()));
+                ticket.finish(Some((hist, None)), None, false).await?;
+                run.finish(crate::protocol::Status::Completed);
+                ticket.save_previews(&output).await;
+            }
+            key
+        };
+
+        // Reopen store and verify guidance, preview tools, and >64 pagination.
+        let db = Store::open(path).await?;
+        let roster = Roster::load(&db, "s").await?;
+
+        // Observe restores the latest MAX_TURNS - 1 turns.
+        let (_rx, saved) = roster.observe("worker").await?;
+        let saved = saved.expect("restored view");
+        assert_eq!(saved.snapshot.turns.len(), crate::protocol::MAX_TURNS - 1);
+        assert_eq!(
+            saved.snapshot.turns.last().unwrap().id,
+            format!("{agent_key}-{}", total_turns - 1)
+        );
+
+        // Next start uses total_turns as ordinal (unique past 64 turns).
+        let next_ticket = roster.reserve("worker", None, "default").await?;
+        let next_run = next_ticket.start("after-reopen").await?;
+        {
+            let rx = roster.observe("worker").await?.0;
+            let live = rx.borrow();
+            let last = live.as_ref().unwrap().snapshot.turns.last().unwrap();
+            assert_eq!(last.id, format!("{agent_key}-{total_turns}"));
+        }
+        drop(next_run);
+        drop(next_ticket);
+
+        // Paginate backwards through Store::agent_history all the way to turn 0.
+        let page1 = db.agent_history("s", "worker", None).await?;
+        assert_eq!(page1.len(), crate::protocol::MAX_TURNS);
+        assert_eq!(
+            page1.last().unwrap().id,
+            format!("{agent_key}-{}", total_turns - 1)
+        );
+        let page2 = db
+            .agent_history("s", &agent_key, Some(&page1[0].id))
+            .await?;
+        assert_eq!(page2.len(), total_turns - crate::protocol::MAX_TURNS);
+        assert_eq!(page2[0].id, format!("{agent_key}-0"));
+        assert_eq!(page2[0].prompt, "initial task");
+        assert_eq!(page2[0].output, "partial final answer");
+        assert_eq!(page2[0].guidance.len(), 1);
+        assert_eq!(page2[0].guidance[0].prompt, "focus on tests");
+        assert_eq!(
+            page2[0].tools.len(),
+            1,
+            "preview fingerprint must match raw prompt + output even with guidance"
+        );
+        assert!(
+            db.agent_history("s", "worker", Some(&page2[0].id))
+                .await?
+                .is_empty()
+        );
+
+        // Closing removes agent_turns rows.
+        roster.control(&AgentOp::Close("worker".into())).await?;
+        let left: i64 = db
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM agent_turns WHERE agent_id=?1",
+                    [&agent_key],
+                    |r| r.get(0),
+                )?)
+            })
+            .await?;
+        assert_eq!(left, 0);
         Ok(())
     }
 }

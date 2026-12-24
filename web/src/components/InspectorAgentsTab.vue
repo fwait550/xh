@@ -74,9 +74,11 @@ const mainAgent = computed(() => {
     queued: queued.length,
     state,
     task: active?.prompt
-      ? String(active.prompt)
-          .trim()
-          .replace(/^\/agent (\S+) /, "@$1 · ")
+      ? active?.agent
+        ? `@${active.agent} · ${String(active.prompt).trim()}`
+        : String(active.prompt)
+            .trim()
+            .replace(/^\/agent (\S+) /, "@$1 · ")
       : "",
     model: ready.model ?? "",
     effort: ready.effort ?? "",

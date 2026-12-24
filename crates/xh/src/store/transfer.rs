@@ -419,6 +419,7 @@ mod tests {
                     seq: 2,
                     change: Change::Queued {
                         id: "current".into(),
+                        agent: None,
                         prompt: "next".into(),
                         max_requests: None,
                         steering: false,
@@ -513,6 +514,7 @@ mod tests {
                     seq: 3,
                     change: Change::Queued {
                         id: "next".into(),
+                        agent: None,
                         prompt: "next Q".into(),
                         max_requests: None,
                         steering: false,

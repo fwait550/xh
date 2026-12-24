@@ -276,6 +276,7 @@ impl Remote {
     pub(super) async fn complete(
         &self,
         raw_prompt: String,
+        target_agent: Option<String>,
         mut history: Vec<Message>,
         workspace: Option<Workspace>,
         shell: Option<Arc<crate::tools::shell::Shell>>,
@@ -320,73 +321,85 @@ impl Remote {
         let mut requested_skill = None;
         let mut direct_pending = false;
         let mut direct_written = 0usize;
-        match command {
-            "/skill" => {
-                let doc = tools
-                    .catalog
-                    .skills
-                    .get(name)
-                    .ok_or("unknown skill, run 'xh skills' and enable tools")?;
-                let step = progress.begin("skill", None).await?;
-                progress
-                    .call_detail(step.index(), &json!({"name":name}).to_string())
-                    .await?;
-                let body = progress
-                    .finish(
-                        step,
-                        Ok(doc.body.clone()),
-                        Some(Preview::Skill {
-                            description: doc.description.clone(),
-                        }),
-                    )
-                    .await?;
-                requested_skill = Some(format!("\n\nRequested skill {name}\n{body}"));
+        let direct_target = if let Some(agent_name) = target_agent.as_deref() {
+            let trimmed = prompt.trim();
+            if trimmed.is_empty() {
+                return Err("prompt cannot be empty".into());
             }
-            "/agent" => {
-                if name.is_empty() || task.is_empty() {
-                    return Err("usage: /agent NAME TASK".into());
+            Some((agent_name, trimmed))
+        } else {
+            match command {
+                "/skill" => {
+                    let doc = tools
+                        .catalog
+                        .skills
+                        .get(name)
+                        .ok_or("unknown skill, run 'xh skills' and enable tools")?;
+                    let step = progress.begin("skill", None).await?;
+                    progress
+                        .call_detail(step.index(), &json!({"name":name}).to_string())
+                        .await?;
+                    let body = progress
+                        .finish(
+                            step,
+                            Ok(doc.body.clone()),
+                            Some(Preview::Skill {
+                                description: doc.description.clone(),
+                            }),
+                        )
+                        .await?;
+                    requested_skill = Some(format!("\n\nRequested skill {name}\n{body}"));
+                    None
                 }
-                let step = progress
-                    .begin("subagent", Some(AgentStep::Delegate))
-                    .await?;
-                progress
-                    .call_detail(
-                        step.index(),
-                        &json!({"action":"message","name":name,"message":task}).to_string(),
-                    )
-                    .await?;
-                match children.direct(&tools, name, task).await {
-                    Ok(None) => {
-                        let note = format!(
-                            "Agent {name} is still working. Its report will arrive automatically. Answer the user first."
-                        );
-                        progress.finish(step, Ok(note.clone()), None).await?;
-                        execution.push_assistant_text(note.clone(), 0);
-                        history.push(Message::assistant(note));
+                "/agent" => {
+                    if name.is_empty() || task.is_empty() {
+                        return Err("usage: /agent NAME TASK".into());
                     }
-                    result => {
-                        let failed = result.is_err();
-                        let content = progress
-                            .finish(step, result.map(Option::unwrap_or_default), None)
-                            .await?;
-                        if failed {
-                            return Err(content);
-                        }
-                        let offset_end = content.len();
-                        execution.push_assistant_text(content.clone(), offset_end);
-                        tx.send(Output::Text(content.clone()))
-                            .await
-                            .map_err(|_| "Session closed")?;
-                        if children.try_finish_idle() {
-                            return Ok(execution);
-                        }
-                        history.push(Message::assistant(content));
-                        direct_pending = true;
-                        direct_written = offset_end;
+                    Some((name, task))
+                }
+                _ => None,
+            }
+        };
+        if let Some((name, task)) = direct_target {
+            let step = progress
+                .begin("subagent", Some(AgentStep::Delegate))
+                .await?;
+            progress
+                .call_detail(
+                    step.index(),
+                    &json!({"action":"message","name":name,"message":task}).to_string(),
+                )
+                .await?;
+            match children.direct(&tools, name, task).await {
+                Ok(None) => {
+                    let note = format!(
+                        "Agent {name} is still working. Its report will arrive automatically. Answer the user first."
+                    );
+                    progress.finish(step, Ok(note.clone()), None).await?;
+                    execution.push_assistant_text(note.clone(), 0);
+                    history.push(Message::assistant(note));
+                }
+                result => {
+                    let failed = result.is_err();
+                    let content = progress
+                        .finish(step, result.map(Option::unwrap_or_default), None)
+                        .await?;
+                    if failed {
+                        return Err(content);
                     }
+                    let offset_end = content.len();
+                    execution.push_assistant_text(content.clone(), offset_end);
+                    tx.send(Output::Text(content.clone()))
+                        .await
+                        .map_err(|_| "Session closed")?;
+                    if children.try_finish_idle() {
+                        return Ok(execution);
+                    }
+                    history.push(Message::assistant(content));
+                    direct_pending = true;
+                    direct_written = offset_end;
                 }
             }
-            _ => (),
         }
         // A direct /agent request only needs the worker's allowed servers.
         tools.activate(None).await.map_err(|e| e.to_string())?;
@@ -1046,6 +1059,7 @@ mod tests {
             boundary: None,
             choice: None,
             id: id.into(),
+            agent: None,
             prompt: prompt.into(),
             output: output.into(),
             status,

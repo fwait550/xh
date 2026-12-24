@@ -17,6 +17,8 @@ impl State {
         self.child_requested.clear();
         self.want_older = false;
         self.has_older = !main.turns.is_empty();
+        self.child_want_older = false;
+        self.child_has_older = false;
         self.transcript.update(true, Vec::new());
         self.transcript.drop_focus_requests();
         self.child_view.update(true, Vec::new());
@@ -29,6 +31,7 @@ impl State {
         self.main_requested.clear();
         self.child_requested.clear();
         self.want_older = false;
+        self.child_want_older = false;
         self.transcript.drop_focus_requests();
         self.child_view.drop_focus_requests();
     }
@@ -86,6 +89,20 @@ impl State {
             {
                 return self.begin_load(crate::protocol::Request::History {
                     session: main.id.clone(),
+                    agent: None,
+                    before: Some(oldest.id.clone()),
+                });
+            }
+        }
+        if child_active && self.child_want_older {
+            self.child_want_older = false;
+            if self.child_has_older
+                && let Some(child) = self.child.as_ref()
+                && let Some(oldest) = child.turns.first()
+            {
+                return self.begin_load(crate::protocol::Request::History {
+                    session: main.id.clone(),
+                    agent: Some(child.id.clone()),
                     before: Some(oldest.id.clone()),
                 });
             }
@@ -146,28 +163,53 @@ impl State {
         }
         match (&load.request, reply) {
             (
-                crate::protocol::Request::History { session, .. },
+                crate::protocol::Request::History { session, agent, .. },
                 crate::protocol::Reply::History {
                     session: answered,
                     turns,
                 },
             ) if session == &main.id && answered == main.id => {
-                let mut seen: std::collections::HashSet<String> =
-                    main.turns.iter().map(|turn| turn.id.clone()).collect();
-                let mut older = Vec::new();
-                for turn in turns {
-                    if seen.insert(turn.id.clone()) {
-                        older.push(turn);
+                if let Some(agent) = agent {
+                    let Some(child) = self.child.as_mut() else {
+                        return;
+                    };
+                    if self.focus.is_none() || &child.id != agent {
+                        return;
                     }
+                    let mut seen: std::collections::HashSet<String> =
+                        child.turns.iter().map(|turn| turn.id.clone()).collect();
+                    let mut older = Vec::new();
+                    for turn in turns {
+                        if seen.insert(turn.id.clone()) {
+                            older.push(turn);
+                        }
+                    }
+                    let any = !older.is_empty();
+                    if any {
+                        older.append(&mut child.turns);
+                        child.turns = older;
+                        self.child_view.mark_history();
+                    }
+                    self.child_has_older = any;
+                    self.child_want_older = false;
+                } else {
+                    let mut seen: std::collections::HashSet<String> =
+                        main.turns.iter().map(|turn| turn.id.clone()).collect();
+                    let mut older = Vec::new();
+                    for turn in turns {
+                        if seen.insert(turn.id.clone()) {
+                            older.push(turn);
+                        }
+                    }
+                    let any = !older.is_empty();
+                    if any {
+                        older.append(&mut main.turns);
+                        main.turns = older;
+                        self.transcript.mark_history();
+                    }
+                    self.has_older = any;
+                    self.want_older = false;
                 }
-                let any = !older.is_empty();
-                if any {
-                    older.append(&mut main.turns);
-                    main.turns = older;
-                    self.transcript.mark_history();
-                }
-                self.has_older = any;
-                self.want_older = false;
             }
             (
                 crate::protocol::Request::Details {
@@ -241,8 +283,12 @@ impl State {
             return;
         }
         self.inflight_load = None;
-        if matches!(load.request, crate::protocol::Request::History { .. }) {
-            self.want_older = false;
+        if let crate::protocol::Request::History { agent, .. } = &load.request {
+            if agent.is_some() {
+                self.child_want_older = false;
+            } else {
+                self.want_older = false;
+            }
         }
     }
 }

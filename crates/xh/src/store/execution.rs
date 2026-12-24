@@ -392,6 +392,7 @@ mod tests {
             max_requests: None,
             stats: None,
             id: id.into(),
+            agent: None,
             prompt: prompt.into(),
             output: output.into(),
             status: Status::Completed,

@@ -566,6 +566,7 @@ impl Remote {
     ) -> Stream {
         let id = current.turn.id.clone();
         let prompt = current.turn.prompt.clone();
+        let target_agent = current.turn.agent.clone();
         let producer = self.producer();
         let (tx, rx) = mpsc::channel(8);
         let (wake, updates) = tokio::sync::watch::channel(false);
@@ -585,6 +586,7 @@ impl Remote {
             let result = self
                 .complete(
                     prompt,
+                    target_agent,
                     input,
                     workspace,
                     current.shell,

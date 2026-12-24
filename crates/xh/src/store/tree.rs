@@ -249,7 +249,7 @@ pub(super) fn page(
     while !cursor.is_empty() && turns.len() < MAX_TURNS {
         let (id, suffix) = cursor.split_once(':').context("invalid branch cursor")?;
         let (mut turn, parent): (Turn, String) =
-            stmt.query_row([session, id], |r| Ok((read_turn(r)?, r.get(11)?)))?;
+            stmt.query_row([session, id], |r| Ok((read_turn(r)?, r.get(12)?)))?;
         project(&mut turn, suffix)?;
         turns.push(turn);
         cursor = parent;
@@ -261,7 +261,7 @@ pub(super) fn page(
 /// Return the active path, including partial turns at branch points.
 pub(super) fn branch(db: &Connection, session: &str) -> Result<Vec<(String, Turn)>> {
     let Some(mut cursor) = head(db, session)? else {
-        let mut stmt=db.prepare_cached("SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats FROM turns WHERE session=? ORDER BY ordinal")?;
+        let mut stmt=db.prepare_cached("SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats,agent FROM turns WHERE session=? ORDER BY ordinal")?;
         return Ok(stmt
             .query_map([session], |row| {
                 let turn = read_turn(row)?;
@@ -276,7 +276,7 @@ pub(super) fn branch(db: &Connection, session: &str) -> Result<Vec<(String, Turn
         ensure!(seen.insert(cursor.clone()), "branch cursor cycle");
         let (id, suffix) = cursor.split_once(':').context("invalid branch cursor")?;
         let (mut turn, parent): (Turn, String) =
-            stmt.query_row([session, id], |r| Ok((read_turn(r)?, r.get(11)?)))?;
+            stmt.query_row([session, id], |r| Ok((read_turn(r)?, r.get(12)?)))?;
         project(&mut turn, suffix)?;
         rows.push((cursor, turn));
         cursor = parent;
@@ -290,7 +290,7 @@ pub(super) fn node_turn(db: &Connection, session: &str, node: &str) -> Result<(T
     let (id, suffix) = node.split_once(':').context("invalid branch cursor")?;
     let (mut turn, parent) = db
         .prepare_cached(AT_NODE)?
-        .query_row([session, id], |row| Ok((read_turn(row)?, row.get(11)?)))?;
+        .query_row([session, id], |row| Ok((read_turn(row)?, row.get(12)?)))?;
     project(&mut turn, suffix)?;
     Ok((turn, parent))
 }
@@ -306,7 +306,7 @@ pub(super) fn parent_node(db: &Connection, session: &str, id: &str) -> Result<Op
 }
 
 const AT_NODE: &str =
-    "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats,p.node
+    "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats,t.agent,p.node
     FROM turns t JOIN parents p ON p.session=t.session AND p.id=t.id
     WHERE t.session=? AND t.id=?";
 
@@ -326,7 +326,7 @@ impl Store {
             let details = thinking_by_turn(&rows);
             let (_, seq) = header(db, &drafts, &session)?;
             let mut stmt = db.prepare(
-                "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats,p.node
+                "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats,t.agent,p.node
                  FROM turns t LEFT JOIN parents p ON p.session=t.session AND p.id=t.id
                  WHERE t.session=? ORDER BY t.ordinal",
             )?;
@@ -338,7 +338,7 @@ impl Store {
             let mut hidden = std::collections::HashMap::<String, String>::new();
             while let Some(r) = rows.next()? {
                 let turn = read_turn(r)?;
-                let parent: Option<String> = r.get(11)?;
+                let parent: Option<String> = r.get(12)?;
                 let thoughts = details.get(turn.id.as_str()).map_or(&[][..], Vec::as_slice);
                 for mut node in nodes_with(&turn, parent.as_deref().unwrap_or(&last), thoughts) {
                     if let Some(ref mut id) = node.parent
@@ -387,7 +387,7 @@ impl Store {
             let (id, suffix) = target.split_once(':').context("invalid tree node")?;
             let (turn, parent): (Turn, String) = tx
                 .query_row(AT_NODE, params![session, id], |r| {
-                    Ok((read_turn(r)?, r.get(11)?))
+                    Ok((read_turn(r)?, r.get(12)?))
                 })
                 .optional()?
                 .context("turn not found")?;
@@ -462,6 +462,7 @@ mod tests {
             max_requests: None,
             stats: None,
             id: "t1".into(),
+            agent: None,
             prompt: "question".into(),
             output: "0123456789abcdefghij".into(),
             status: Status::Completed,

@@ -9,7 +9,7 @@ use std::{fmt, path::PathBuf};
 
 /// Bump when clients can no longer use the server's message or tool contract.
 /// Binary versions can be identical across local development builds.
-pub const SERVICE_PROTOCOL: u32 = 5;
+pub const SERVICE_PROTOCOL: u32 = 6;
 pub const RESTART_SERVER: &str = "Incompatible xh server. Let tasks finish, save drafts, detach, run xh server stop, then reopen xh";
 
 /// A session is bound to a destination, never to credentials.
@@ -593,6 +593,8 @@ pub struct Turn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<Box<crate::metrics::Stats>>,
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub prompt: String,
     pub output: String,
     pub status: Status,
@@ -742,6 +744,8 @@ pub enum Change {
     },
     Queued {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
         prompt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_requests: Option<u32>,
@@ -805,6 +809,7 @@ impl Snapshot {
             Change::Selected { choice } => self.choice = Some(choice.clone()),
             Change::Queued {
                 id,
+                agent,
                 prompt,
                 max_requests,
                 steering,
@@ -822,6 +827,7 @@ impl Snapshot {
                     max_requests: *max_requests,
                     stats: None,
                     id: id.clone(),
+                    agent: agent.clone(),
                     prompt: prompt.clone(),
                     output: String::new(),
                     status: Status::Queued,
@@ -981,6 +987,8 @@ pub enum Request {
     },
     History {
         session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
         before: Option<String>,
     },
     Details {
@@ -999,6 +1007,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         route: Option<Route>,
         session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
         id: String,
         prompt: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1008,6 +1018,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         route: Option<Route>,
         session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
         id: String,
         prompt: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1125,7 +1137,14 @@ impl Request {
                 );
                 validate_id(session)
             }
-            Self::History { session, before } => {
+            Self::History {
+                session,
+                agent,
+                before,
+            } => {
+                if let Some(agent) = agent {
+                    validate_id(agent)?;
+                }
                 if let Some(cursor) = before {
                     validate_id(cursor)?;
                 }
@@ -1194,11 +1213,16 @@ impl Request {
             }
             Self::Steer {
                 session,
+                agent,
                 id,
                 prompt,
                 images,
                 ..
             } => {
+                if let Some(agent) = agent {
+                    validate_id(agent)?;
+                    ensure!(images.is_empty(), "Images are not supported in agent view");
+                }
                 validate_prompt_with_images(prompt, images.len())?;
                 ensure!(
                     images.iter().all(|i| i.data.len() <= MAX_ENCODED_BYTES),
@@ -1209,12 +1233,17 @@ impl Request {
             }
             Self::Submit {
                 session,
+                agent,
                 id,
                 prompt,
                 images,
                 max_requests,
                 ..
             } => {
+                if let Some(agent) = agent {
+                    validate_id(agent)?;
+                    ensure!(images.is_empty(), "Images are not supported in agent view");
+                }
                 validate_prompt_with_images(prompt, images.len())?;
                 ensure!(*max_requests != Some(0), "max_requests must be positive");
                 ensure!(
@@ -1401,6 +1430,7 @@ mod tests {
             seq: 1,
             change: Change::Queued {
                 id: "a".into(),
+                agent: None,
                 prompt: "你好".into(),
                 max_requests: None,
                 steering: false,
@@ -1472,6 +1502,7 @@ mod tests {
         let request = Request::Submit {
             route: None,
             session: "s".into(),
+            agent: None,
             id: "t".into(),
             prompt: "look".into(),
             images: vec![image],
@@ -1484,6 +1515,7 @@ mod tests {
         let text_only = Request::Submit {
             route: None,
             session: "s".into(),
+            agent: None,
             id: "t".into(),
             prompt: "look".into(),
             images: vec![],
@@ -1524,6 +1556,7 @@ mod tests {
         let empty_prompt = Request::Steer {
             route: None,
             session: "s".into(),
+            agent: None,
             id: "g1".into(),
             prompt: String::new(),
             images: vec![image.clone()],
@@ -1536,6 +1569,7 @@ mod tests {
         let too_big = Request::Steer {
             route: None,
             session: "s".into(),
+            agent: None,
             id: "g2".into(),
             prompt: "look".into(),
             images: vec![oversize],
@@ -1610,6 +1644,7 @@ mod tests {
         let bounded = Request::Submit {
             route: None,
             session: "s".into(),
+            agent: None,
             id: "t".into(),
             prompt: "hi".into(),
             images: vec![],
@@ -1658,6 +1693,7 @@ mod tests {
         );
         let with_budget = Change::Queued {
             id: "a".into(),
+            agent: None,
             prompt: "hi".into(),
             max_requests: Some(4),
             steering: false,
@@ -1707,6 +1743,7 @@ mod tests {
                 seq: 1,
                 change: Change::Queued {
                     id: "a".into(),
+                    agent: None,
                     prompt: "hi".into(),
                     max_requests: Some(5),
                     steering: false,
@@ -1992,6 +2029,7 @@ mod tests {
         };
         let queued_plain = serde_json::to_value(Change::Queued {
             id: "a".into(),
+            agent: None,
             prompt: "hi".into(),
             max_requests: None,
             steering: false,
@@ -2000,6 +2038,7 @@ mod tests {
         assert!(queued_plain.get("steering").is_none());
         let queued_steer = serde_json::to_value(Change::Queued {
             id: "s1".into(),
+            agent: None,
             prompt: "steer".into(),
             max_requests: None,
             steering: true,
@@ -2012,6 +2051,7 @@ mod tests {
                 seq: 1,
                 change: Change::Queued {
                     id: "a".into(),
+                    agent: None,
                     prompt: "first".into(),
                     max_requests: None,
                     steering: false,
@@ -2030,6 +2070,7 @@ mod tests {
                 seq: 3,
                 change: Change::Queued {
                     id: "s1".into(),
+                    agent: None,
                     prompt: "absorbed".into(),
                     max_requests: None,
                     steering: true,
@@ -2041,6 +2082,7 @@ mod tests {
                 seq: 4,
                 change: Change::Queued {
                     id: "s2".into(),
+                    agent: None,
                     prompt: "unabsorbed".into(),
                     max_requests: None,
                     steering: true,
@@ -2052,6 +2094,7 @@ mod tests {
                 seq: 5,
                 change: Change::Queued {
                     id: "q1".into(),
+                    agent: None,
                     prompt: "normal queue".into(),
                     max_requests: None,
                     steering: false,
@@ -2103,6 +2146,7 @@ mod tests {
                 seq: 8,
                 change: Change::Queued {
                     id: "s3".into(),
+                    agent: None,
                     prompt: "direct".into(),
                     max_requests: None,
                     steering: true,
@@ -2142,6 +2186,7 @@ mod tests {
                 seq: 12,
                 change: Change::Queued {
                     id: "s4".into(),
+                    agent: None,
                     prompt: "still true".into(),
                     max_requests: None,
                     steering: true,
@@ -2157,5 +2202,81 @@ mod tests {
             .unwrap();
         assert_eq!(model.turns[model.turns.len() - 2].status, Status::Running);
         assert!(!model.turns[model.turns.len() - 2].steering);
+    }
+
+    #[test]
+    fn structured_agent_targeting_supports_full_prompt_budget_and_rejects_images() {
+        let full_prompt = "a".repeat(MAX_PROMPT_BYTES);
+        let png = &crate::raster::test_png();
+        let image = ImageData::from_bytes(png).unwrap();
+
+        let submit = Request::Submit {
+            route: None,
+            session: "s1".into(),
+            agent: Some("worker".into()),
+            id: "t1".into(),
+            prompt: full_prompt.clone(),
+            images: vec![],
+            max_requests: None,
+        };
+        submit.validate().unwrap();
+        let json = serde_json::to_value(&submit).unwrap();
+        assert_eq!(json["agent"], "worker");
+
+        let steer = Request::Steer {
+            route: None,
+            session: "s1".into(),
+            agent: Some("worker".into()),
+            id: "t2".into(),
+            prompt: full_prompt,
+            images: vec![],
+        };
+        steer.validate().unwrap();
+
+        let with_image = Request::Submit {
+            route: None,
+            session: "s1".into(),
+            agent: Some("worker".into()),
+            id: "t3".into(),
+            prompt: "hi".into(),
+            images: vec![image],
+            max_requests: None,
+        };
+        assert!(with_image.validate().is_err());
+
+        let bad_agent = Request::History {
+            session: "s1".into(),
+            agent: Some("../bad".into()),
+            before: None,
+        };
+        assert!(bad_agent.validate().is_err());
+
+        let good_history = Request::History {
+            session: "s1".into(),
+            agent: Some("worker".into()),
+            before: Some("aid-0".into()),
+        };
+        good_history.validate().unwrap();
+
+        let mut model = Snapshot {
+            choice: None,
+            id: "s1".into(),
+            title: "test".into(),
+            seq: 0,
+            turns: vec![],
+        };
+        model
+            .apply(&Event {
+                seq: 1,
+                change: Change::Queued {
+                    id: "t1".into(),
+                    agent: Some("worker".into()),
+                    prompt: "check logs".into(),
+                    max_requests: None,
+                    steering: false,
+                },
+            })
+            .unwrap();
+        assert_eq!(model.turns[0].agent.as_deref(), Some("worker"));
     }
 }

@@ -54,12 +54,20 @@ const ACTIVITY_DOT: &str = "•";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Submit(String),
+    SubmitAgent {
+        agent: String,
+        prompt: String,
+    },
     PasteImage(crate::clipboard::Source),
     SubmitWithImages {
         prompt: String,
         images: Vec<ImageData>,
     },
     Enqueue(String),
+    EnqueueAgent {
+        agent: String,
+        prompt: String,
+    },
     EnqueueWithImages {
         prompt: String,
         images: Vec<ImageData>,
@@ -356,15 +364,25 @@ impl Terminal {
     pub(crate) fn focus(&self) -> Option<String> {
         self.state.focus.clone()
     }
-    pub(crate) fn preview(&mut self, snapshot: Snapshot, rows: Vec<crate::detail::Detail>) {
-        if self
+    pub(crate) fn preview(&mut self, mut snapshot: Snapshot, rows: Vec<crate::detail::Detail>) {
+        let fresh = self
             .state
             .child
             .as_ref()
-            .is_some_and(|child| child.id != snapshot.id)
-        {
+            .is_none_or(|child| child.id != snapshot.id);
+        if fresh {
             self.state.child_requested.clear();
             self.state.child_view.drop_focus_requests();
+            self.state.child_want_older = false;
+            self.state.child_has_older = !snapshot.turns.is_empty();
+        } else if let Some(prev) = self.state.child.as_ref()
+            && let Some(first_new) = snapshot.turns.first()
+            && let Some(pos) = prev.turns.iter().position(|t| t.id == first_new.id)
+            && pos > 0
+        {
+            let mut merged = prev.turns[..pos].to_vec();
+            merged.append(&mut snapshot.turns);
+            snapshot.turns = merged;
         }
         self.state.child_view.update(true, rows);
         self.state.child = Some(snapshot);
@@ -468,15 +486,6 @@ impl Terminal {
         Ok(())
     }
     pub(crate) fn restore_draft(&mut self, text: String, images: Vec<ImageData>) {
-        // The worker prefix is implicit while the worker is focused.
-        let text = if images.is_empty()
-            && let Some(name) = &self.state.focus
-            && let Some(body) = text.strip_prefix(&format!("/agent {name} "))
-        {
-            body.to_string()
-        } else {
-            text
-        };
         self.state.editor.restore(text);
         self.state.images = images;
     }
@@ -533,6 +542,8 @@ struct State {
     pending_draft: Option<DraftCommand>,
     has_older: bool,
     want_older: bool,
+    child_has_older: bool,
+    child_want_older: bool,
     load_generation: u64,
     load_id: u64,
     inflight_load: Option<u64>,
@@ -585,6 +596,8 @@ impl State {
             pending_draft: None,
             has_older: false,
             want_older: false,
+            child_has_older: false,
+            child_want_older: false,
             load_generation: 0,
             load_id: 0,
             inflight_load: None,
@@ -658,6 +671,8 @@ impl State {
             self.child_view = transcript::Transcript::new(self.thinking_display);
             self.child_requested.clear();
             self.want_older = false;
+            self.child_has_older = false;
+            self.child_want_older = false;
         }
     }
 

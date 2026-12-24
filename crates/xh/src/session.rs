@@ -43,8 +43,15 @@ enum Command {
     Select(Choice, Answer<Choice>),
     RefreshModels(Provider, Answer<()>),
     SetTools(u64, ToolMode, Answer<Workspace>),
-    Submit(String, String, Vec<ImageData>, Option<u32>, Answer<Turn>),
-    Steer(String, String, Vec<ImageData>, Answer<()>),
+    Submit(
+        String,
+        Option<String>,
+        String,
+        Vec<ImageData>,
+        Option<u32>,
+        Answer<Turn>,
+    ),
+    Steer(String, Option<String>, String, Vec<ImageData>, Answer<()>),
     Withdraw(String, String, Answer<Vec<ImageData>>),
     Cancel(String, Answer<Turn>),
     Compact(Answer<CompactionState>),
@@ -154,22 +161,29 @@ impl Session {
         self.call(|reply| Command::Select(choice, reply)).await
     }
 
-    pub async fn steer(&self, id: String, prompt: String, images: Vec<ImageData>) -> Result<()> {
-        self.call(|reply| Command::Steer(id, prompt, images, reply))
+    pub async fn steer(
+        &self,
+        id: String,
+        agent: Option<String>,
+        prompt: String,
+        images: Vec<ImageData>,
+    ) -> Result<()> {
+        self.call(|reply| Command::Steer(id, agent, prompt, images, reply))
             .await
     }
     #[cfg(test)]
     pub async fn submit(&self, id: String, prompt: String) -> Result<Turn> {
-        self.submit_images(id, prompt, Vec::new(), None).await
+        self.submit_images(id, None, prompt, Vec::new(), None).await
     }
     pub async fn submit_images(
         &self,
         id: String,
+        agent: Option<String>,
         prompt: String,
         images: Vec<ImageData>,
         max_requests: Option<u32>,
     ) -> Result<Turn> {
-        self.call(|reply| Command::Submit(id, prompt, images, max_requests, reply))
+        self.call(|reply| Command::Submit(id, agent, prompt, images, max_requests, reply))
             .await
     }
 
@@ -444,11 +458,12 @@ impl Actor {
     async fn submit(
         &mut self,
         id: String,
+        agent: Option<String>,
         prompt: String,
         images: Vec<ImageData>,
         requested: Option<u32>,
     ) -> Result<Turn> {
-        self.submit_with_mode(id, prompt, images, requested, false)
+        self.submit_with_mode(id, agent, prompt, images, requested, false)
             .await
     }
 
@@ -476,6 +491,7 @@ impl Actor {
     async fn submit_with_mode(
         &mut self,
         id: String,
+        agent: Option<String>,
         prompt: String,
         images: Vec<ImageData>,
         requested: Option<u32>,
@@ -486,6 +502,10 @@ impl Actor {
             .bound(self.route.as_ref())?
             .request_limit(requested);
         ensure!(max_requests != Some(0), "max_requests must be positive");
+        if let Some(name) = agent.as_deref() {
+            ensure!(images.is_empty(), "Images are not supported in agent view");
+            crate::protocol::validate_id(name)?;
+        }
         let prompt = validate_prompt_with_images(&prompt, images.len())?;
         let decoded = images
             .iter()
@@ -493,7 +513,7 @@ impl Actor {
             .collect::<Result<Vec<_>>>()?;
         if let Some(existing) = self.store.turn(&self.state.id, &id).await? {
             ensure!(
-                existing.prompt == prompt,
+                existing.prompt == prompt && existing.agent == agent,
                 "request ID already used with another prompt"
             );
             ensure!(
@@ -523,6 +543,7 @@ impl Actor {
         self.publish_images(
             Change::Queued {
                 id,
+                agent,
                 prompt,
                 max_requests,
                 steering: steering && self.state.running().is_some(),
@@ -541,23 +562,59 @@ impl Actor {
         &mut self,
         active: Option<&mut Stream>,
         id: String,
+        agent: Option<String>,
         prompt: String,
         images: Vec<ImageData>,
     ) -> Result<()> {
         self.provider.bound(self.route.as_ref())?;
+        if let Some(name) = agent.as_deref() {
+            ensure!(images.is_empty(), "Images are not supported in agent view");
+            crate::protocol::validate_id(name)?;
+        }
         let normalized = validate_prompt_with_images(&prompt, images.len())?;
         let decoded = images
             .iter()
             .map(ImageData::decode)
             .collect::<Result<Vec<_>>>()?;
-        if self.store.guided(&self.state.id, &id, &normalized).await? {
+        if agent.is_none() && self.store.guided(&self.state.id, &id, &normalized).await? {
             return Ok(());
         }
         if let Some(turn) = self.state.turns.iter().find(|t| t.id == id) {
             ensure!(
-                turn.prompt == normalized && self.same_turn_images(&id, &decoded).await?,
+                turn.prompt == normalized
+                    && turn.agent == agent
+                    && self.same_turn_images(&id, &decoded).await?,
                 "request ID already used with another prompt"
             );
+            return Ok(());
+        }
+        if let Some(name) = agent {
+            let operation = format!("agent:{name}:{normalized}");
+            if let Some(existing) = self.store.input_receipt(&self.state.id, &id).await? {
+                ensure!(
+                    existing == operation,
+                    "request ID already used with another prompt"
+                );
+                return Ok(());
+            }
+            if let Some(stream) = active
+                && self.state.running().is_some()
+            {
+                match stream
+                    .direct_agent(id.clone(), name.clone(), normalized.clone())
+                    .await?
+                {
+                    crate::provider::DirectOutcome::Delivered => {
+                        self.store
+                            .record_input_receipt(&self.state.id, &id, &operation)
+                            .await?;
+                        return Ok(());
+                    }
+                    crate::provider::DirectOutcome::TurnEnded => (),
+                }
+            }
+            self.submit_with_mode(id, Some(name), normalized, images, None, false)
+                .await?;
             return Ok(());
         }
         if first_command(&normalized) == Some("/agent") {
@@ -602,7 +659,7 @@ impl Actor {
                     crate::provider::DirectOutcome::TurnEnded => (),
                 }
             }
-            self.submit_with_mode(id, normalized, images, None, false)
+            self.submit_with_mode(id, None, normalized, images, None, false)
                 .await?;
             return Ok(());
         }
@@ -641,7 +698,7 @@ impl Actor {
         }
         let steering = stream.is_some() && self.state.running().is_some();
         let accepted = self
-            .submit_with_mode(id.clone(), normalized, images, None, steering)
+            .submit_with_mode(id.clone(), None, normalized, images, None, steering)
             .await?;
         if accepted.status == Status::Queued
             && let Some(stream) = stream
@@ -1185,10 +1242,16 @@ impl Actor {
                     Some(Command::Navigate(seq,target,reply))=>{let _=reply.send(self.navigate(seq,target).await);}
                     Some(Command::SetTools(seq,mode,reply))=>{let _=reply.send(self.set_tools(seq,mode).await);}
                     Some(Command::Select(choice,reply))=>{let _=reply.send(self.select(choice).await);}
-                    Some(Command::Steer(id, prompt, images, reply)) => {
-                        let _ = reply.send(self.steer(active.as_mut(), id, prompt, images).await);
+                    Some(Command::Steer(id, agent, prompt, images, reply)) => {
+                        let _ = reply.send(
+                            self.steer(active.as_mut(), id, agent, prompt, images).await,
+                        );
                     }
-                    Some(Command::Submit(id, prompt, images, max_requests, reply)) => { let _ = reply.send(self.submit(id, prompt, images, max_requests).await); }
+                    Some(Command::Submit(id, agent, prompt, images, max_requests, reply)) => {
+                        let _ = reply.send(
+                            self.submit(id, agent, prompt, images, max_requests).await,
+                        );
+                    }
                     Some(Command::Withdraw(id,operation,reply))=> {
                         let result=self.withdraw(id.clone(),operation).await;
                         if result.is_ok() && let Some(stream)=active.as_mut(){stream.forget(&id);}
@@ -1455,7 +1518,7 @@ mod tests {
         let image = ImageData::from_bytes(&crate::raster::test_png()).unwrap();
         let mut sub = session.subscribe(None, false).await.unwrap();
         let turn = session
-            .submit_images("a".into(), "look".into(), vec![image], None)
+            .submit_images("a".into(), None, "look".into(), vec![image], None)
             .await
             .unwrap();
         assert_eq!(turn.prompt, "[Image #1] look");
@@ -1517,7 +1580,7 @@ mod tests {
         let mut big = ImageData::from_bytes(&crate::raster::test_png()).unwrap();
         big.data = "A".repeat(crate::raster::MAX_ENCODED_BYTES + 4);
         let err = session
-            .submit_images("big".into(), "x".into(), vec![big], None)
+            .submit_images("big".into(), None, "x".into(), vec![big], None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("5 MiB"));
@@ -1537,6 +1600,7 @@ mod tests {
                     seq: 1,
                     change: Change::Queued {
                         id: "queued".into(),
+                        agent: None,
                         max_requests: None,
                         prompt: "old prompt".into(),
                         steering: false,
@@ -1570,7 +1634,7 @@ mod tests {
         assert!(!session.is_busy());
         let image = ImageData::from_bytes(&crate::raster::test_png())?;
         let error = session
-            .submit_images("photo".into(), "".into(), vec![image], None)
+            .submit_images("photo".into(), None, "".into(), vec![image], None)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), crate::provider::CONFIGURE_MODEL);
@@ -1597,6 +1661,7 @@ mod tests {
                     seq: 1,
                     change: Change::Queued {
                         id: "img".into(),
+                        agent: None,
                         max_requests: None,
                         prompt: "[Image #1] hi".into(),
                         steering: false,
@@ -1727,7 +1792,7 @@ mod tests {
         let b = test_image([4, 15, 108, 129]);
         let mut sub = session.subscribe(None, false).await.unwrap();
         let run = session
-            .submit_images("run".into(), "look".into(), vec![a.clone()], None)
+            .submit_images("run".into(), None, "look".into(), vec![a.clone()], None)
             .await
             .unwrap();
         assert_eq!(run.status, Status::Queued);
@@ -1744,7 +1809,7 @@ mod tests {
         assert!(store.pending_images("dup", "run").await.unwrap().is_empty());
         assert_eq!(
             session
-                .submit_images("run".into(), "look".into(), vec![a.clone()], None)
+                .submit_images("run".into(), None, "look".into(), vec![a.clone()], None)
                 .await
                 .unwrap()
                 .status,
@@ -1752,25 +1817,43 @@ mod tests {
         );
         assert!(
             session
-                .submit_images("run".into(), "look".into(), vec![b.clone()], None)
+                .submit_images("run".into(), None, "look".into(), vec![b.clone()], None)
                 .await
                 .is_err()
         );
         assert!(
             session
-                .submit_images("run".into(), "[Image #1] look".into(), Vec::new(), None)
+                .submit_images(
+                    "run".into(),
+                    None,
+                    "[Image #1] look".into(),
+                    Vec::new(),
+                    None
+                )
                 .await
                 .is_err()
         );
 
         let queued = session
-            .submit_images("q".into(), "q".into(), vec![a.clone(), b.clone()], None)
+            .submit_images(
+                "q".into(),
+                None,
+                "q".into(),
+                vec![a.clone(), b.clone()],
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(queued.status, Status::Queued);
         assert_eq!(
             session
-                .submit_images("q".into(), "q".into(), vec![a.clone(), b.clone()], None)
+                .submit_images(
+                    "q".into(),
+                    None,
+                    "q".into(),
+                    vec![a.clone(), b.clone()],
+                    None
+                )
                 .await
                 .unwrap()
                 .status,
@@ -1778,13 +1861,19 @@ mod tests {
         );
         assert!(
             session
-                .submit_images("q".into(), "q".into(), vec![b.clone(), a.clone()], None)
+                .submit_images(
+                    "q".into(),
+                    None,
+                    "q".into(),
+                    vec![b.clone(), a.clone()],
+                    None
+                )
                 .await
                 .is_err()
         );
         assert!(
             session
-                .submit_images("q".into(), "q".into(), vec![a.clone()], None)
+                .submit_images("q".into(), None, "q".into(), vec![a.clone()], None)
                 .await
                 .is_err()
         );
@@ -1794,7 +1883,13 @@ mod tests {
         );
         assert_eq!(
             session
-                .submit_images("q".into(), "q".into(), vec![a.clone(), b.clone()], None)
+                .submit_images(
+                    "q".into(),
+                    None,
+                    "q".into(),
+                    vec![a.clone(), b.clone()],
+                    None
+                )
                 .await
                 .unwrap()
                 .status,
@@ -1802,7 +1897,13 @@ mod tests {
         );
         assert!(
             session
-                .submit_images("q".into(), "q".into(), vec![b.clone(), a.clone()], None)
+                .submit_images(
+                    "q".into(),
+                    None,
+                    "q".into(),
+                    vec![b.clone(), a.clone()],
+                    None
+                )
                 .await
                 .is_err()
         );
@@ -1816,7 +1917,7 @@ mod tests {
         let b = test_image([4, 15, 108, 129]);
         let mut sub = session.subscribe(None, false).await.unwrap();
         let queued = session
-            .submit_images("done".into(), "look".into(), vec![a.clone()], None)
+            .submit_images("done".into(), None, "look".into(), vec![a.clone()], None)
             .await
             .unwrap();
         assert_eq!(queued.status, Status::Queued);
@@ -1847,7 +1948,7 @@ mod tests {
         assert_eq!(store.turn_image_count("restart", "done").await.unwrap(), 0);
         assert_eq!(
             session
-                .submit_images("done".into(), "look".into(), vec![a.clone()], None)
+                .submit_images("done".into(), None, "look".into(), vec![a.clone()], None)
                 .await
                 .unwrap()
                 .status,
@@ -1855,13 +1956,19 @@ mod tests {
         );
         assert!(
             session
-                .submit_images("done".into(), "look".into(), vec![b.clone()], None)
+                .submit_images("done".into(), None, "look".into(), vec![b.clone()], None)
                 .await
                 .is_err()
         );
         assert!(
             session
-                .submit_images("done".into(), "[Image #1] look".into(), Vec::new(), None)
+                .submit_images(
+                    "done".into(),
+                    None,
+                    "[Image #1] look".into(),
+                    Vec::new(),
+                    None
+                )
                 .await
                 .is_err()
         );
@@ -1882,7 +1989,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             session
-                .submit_images("done".into(), "look".into(), vec![a.clone()], None)
+                .submit_images("done".into(), None, "look".into(), vec![a.clone()], None)
                 .await
                 .unwrap()
                 .status,
@@ -1890,7 +1997,7 @@ mod tests {
         );
         assert!(
             session
-                .submit_images("done".into(), "look".into(), vec![b.clone()], None)
+                .submit_images("done".into(), None, "look".into(), vec![b.clone()], None)
                 .await
                 .is_err()
         );
@@ -1918,13 +2025,19 @@ mod tests {
             .unwrap();
         assert!(
             session
-                .submit_images("done".into(), "look".into(), vec![a.clone()], None)
+                .submit_images("done".into(), None, "look".into(), vec![a.clone()], None)
                 .await
                 .is_err()
         );
         assert!(
             session
-                .submit_images("done".into(), "[Image #1] look".into(), Vec::new(), None)
+                .submit_images(
+                    "done".into(),
+                    None,
+                    "[Image #1] look".into(),
+                    Vec::new(),
+                    None
+                )
                 .await
                 .is_err()
         );

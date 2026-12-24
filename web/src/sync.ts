@@ -110,6 +110,7 @@ export interface Turn {
   max_requests?: number;
   stats?: Stats;
   id: string;
+  agent?: string;
   prompt: string;
   output: string;
   status: Status;
@@ -248,6 +249,7 @@ export type Change =
   | {
       kind: "queued";
       id: string;
+      agent?: string;
       prompt: string;
       max_requests?: number;
       steering?: boolean;
@@ -789,9 +791,20 @@ export function useSync(): Sync {
         // The socket generation check discards frames from a previous selection.
         const snapshot = reply.snapshot;
         if (!snapshot || !sync.observing) return;
+        const prev = sync.snapshot;
+        const fresh = !prev || prev.id !== snapshot.id;
+        if (!fresh && prev && snapshot.turns.length > 0) {
+          const firstNew = snapshot.turns[0].id;
+          const pos = prev.turns.findIndex((turn) => turn.id === firstNew);
+          if (pos > 0) {
+            snapshot.turns = [...prev.turns.slice(0, pos), ...snapshot.turns];
+          }
+        }
         sync.snapshot = snapshot;
         sync.details = Array.isArray(reply.rows) ? reply.rows : [];
-        sync.hasOlder = false;
+        if (fresh) {
+          sync.hasOlder = snapshot.turns.length > 0;
+        }
         break;
       }
       case "agents": {
@@ -1050,13 +1063,13 @@ export function useSync(): Sync {
 
   async function older(): Promise<void> {
     const session = state.current;
+    const observing = state.observing;
     const snapshot = state.snapshot;
     if (
       !session ||
-      state.observing !== null ||
       state.loadingOlder ||
       !snapshot ||
-      snapshot.id !== session ||
+      (observing === null ? snapshot.id !== session : !snapshot.id) ||
       snapshot.turns.length === 0 ||
       !state.hasOlder
     ) {
@@ -1064,17 +1077,22 @@ export function useSync(): Sync {
     }
     state.loadingOlder = true;
     state.error = null;
+    const snapshotId = snapshot.id;
     const before = snapshot.turns[0].id;
     try {
-      const reply = await rpc<HistoryReply>({ op: "history", session, before });
-      if (state.current !== session) return;
+      const request =
+        observing !== null
+          ? { op: "history", session, agent: observing, before }
+          : { op: "history", session, before };
+      const reply = await rpc<HistoryReply>(request);
+      if (state.current !== session || state.observing !== observing) return;
       if (!isRecord(reply) || reply.type !== "history") {
         throw new Error("unexpected history reply");
       }
       if (reply.session !== session) return;
       const turns = Array.isArray(reply.turns) ? reply.turns : [];
       const current = state.snapshot;
-      if (!current || current.id !== session) return;
+      if (!current || current.id !== snapshotId) return;
       const known = new Set(current.turns.map((turn) => turn.id));
       const olderTurns = turns.filter((turn) => !known.has(turn.id));
       if (olderTurns.length === 0) {
@@ -1084,7 +1102,9 @@ export function useSync(): Sync {
       current.turns = [...olderTurns, ...current.turns];
       state.hasOlder = true;
     } catch (reason) {
-      if (state.current === session) state.error = errorMessage(reason);
+      if (state.current === session && state.observing === observing) {
+        state.error = errorMessage(reason);
+      }
     } finally {
       state.loadingOlder = false;
     }
@@ -1168,6 +1188,7 @@ export function applyEvent(snapshot: Snapshot, event: SessionEvent): boolean {
       }
       snapshot.turns.push({
         ...(snapshot.choice ? { choice: snapshot.choice } : {}),
+        ...(event.agent !== undefined ? { agent: event.agent } : {}),
         ...(event.max_requests !== undefined
           ? { max_requests: event.max_requests }
           : {}),

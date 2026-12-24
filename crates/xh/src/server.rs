@@ -364,9 +364,23 @@ impl Hub {
                 self.store.list_changes.send_replace(());
                 Reply::Deleted { session }
             }
-            Request::History { session, before } => {
-                let mut turns = self.store.history(&session, before.as_deref()).await?;
-                self.with_live_stats(&session, &mut turns).await?;
+            Request::History {
+                session,
+                agent,
+                before,
+            } => {
+                let turns = match agent.as_deref() {
+                    Some(agent) => {
+                        self.store
+                            .agent_history(&session, agent, before.as_deref())
+                            .await?
+                    }
+                    None => {
+                        let mut turns = self.store.history(&session, before.as_deref()).await?;
+                        self.with_live_stats(&session, &mut turns).await?;
+                        turns
+                    }
+                };
                 Reply::History { session, turns }
             }
             Request::Details {
@@ -422,6 +436,7 @@ impl Hub {
             }
             Request::Steer {
                 session,
+                agent,
                 id,
                 prompt,
                 images,
@@ -430,11 +445,12 @@ impl Hub {
                 self.provider.check(route.as_ref())?;
                 let target = self.session(&session).await?.session.clone();
                 self.shells.bind(&session, env);
-                target.steer(id.clone(), prompt, images).await?;
+                target.steer(id.clone(), agent, prompt, images).await?;
                 Reply::Accepted { id }
             }
             Request::Submit {
                 session,
+                agent,
                 id,
                 prompt,
                 images,
@@ -445,7 +461,7 @@ impl Hub {
                 let target = self.session(&session).await?.session.clone();
                 self.shells.bind(&session, env);
                 let turn = target
-                    .submit_images(id, prompt, images, max_requests)
+                    .submit_images(id, agent, prompt, images, max_requests)
                     .await?;
                 Reply::Turn { session, turn }
             }

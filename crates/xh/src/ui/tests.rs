@@ -31,6 +31,7 @@ fn turn(id: &str, prompt: &str, output: &str, status: Status) -> Turn {
         max_requests: None,
         stats: None,
         id: id.to_string(),
+        agent: None,
         prompt: prompt.to_string(),
         output: output.to_string(),
         status,
@@ -2443,7 +2444,7 @@ fn page_up_at_history_top_loads_older_page_without_moving_scroll() {
     let load = state.take_load(&main).unwrap();
     assert!(matches!(
         &load.request,
-        Request::History { session, before: Some(cursor) }
+        Request::History { session, agent: None, before: Some(cursor) }
             if session == "sess-1" && cursor == "t2"
     ));
     state.finish_load(
@@ -2680,7 +2681,10 @@ fn large_and_multiline_pastes_fold_move_delete_and_expand() {
     );
     assert_eq!(
         state.handle_event(key(KeyCode::Enter)),
-        Some(Action::Submit(format!("/agent worker {pasted_12}")))
+        Some(Action::SubmitAgent {
+            agent: "worker".into(),
+            prompt: pasted_12.clone(),
+        })
     );
     assert_eq!(
         state.handle_event(Event::Paste(pasted_12.clone())),
@@ -2688,7 +2692,10 @@ fn large_and_multiline_pastes_fold_move_delete_and_expand() {
     );
     assert_eq!(
         state.handle_event(alt_enter),
-        Some(Action::Enqueue(format!("/agent worker {pasted_12}")))
+        Some(Action::EnqueueAgent {
+            agent: "worker".into(),
+            prompt: pasted_12.clone(),
+        })
     );
     state.focus = None;
 
@@ -2843,4 +2850,92 @@ fn multiple_folded_pastes_track_spans_and_clip_cleanly_on_overflow() {
     assert!(!state.editor.limit_hit);
     assert!(state.editor.text.is_empty());
     assert!(state.editor.pasted.is_empty());
+}
+
+#[test]
+fn focused_subagent_accepts_full_256k_prompt_and_pages_older_history() {
+    let mut state = State::default();
+    let main = snapshot(vec![turn("m1", "main", "ok", Status::Completed)]);
+    state.snapshot_reset(&main);
+
+    // Full 256 KiB prompt in focused subagent view submits via Action::SubmitAgent
+    // without losing any bytes to a "/agent NAME " prefix.
+    state.focus = Some("worker".into());
+    let full = "w".repeat(MAX_PROMPT_BYTES);
+    assert_eq!(
+        state.handle_event(Event::Paste(full.clone())),
+        Some(Action::Redraw)
+    );
+    assert!(!state.editor.limit_hit);
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::SubmitAgent {
+            agent: "worker".into(),
+            prompt: full.clone(),
+        })
+    );
+    assert_eq!(
+        state.handle_event(Event::Paste(full.clone())),
+        Some(Action::Redraw)
+    );
+    assert_eq!(
+        state.handle_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT))),
+        Some(Action::EnqueueAgent {
+            agent: "worker".into(),
+            prompt: full,
+        })
+    );
+
+    // PageUp at top of focused child view triggers Request::History with agent: Some(child.id).
+    let body = "line\n".repeat(20);
+    let child_snap = Snapshot {
+        choice: None,
+        id: "aid-worker".into(),
+        title: String::new(),
+        seq: 0,
+        turns: vec![
+            turn("aid-worker-1", "q1", &body, Status::Completed),
+            turn("aid-worker-2", "q2", &body, Status::Completed),
+        ],
+    };
+    state.child = Some(child_snap);
+    state.child_has_older = true;
+    let _ = state.frame(&main, 0, "", 40, 12);
+    state.scroll_back = state.max_scroll;
+    assert!(state.scroll_back > 0);
+
+    let mut main_mut = main.clone();
+    assert_eq!(
+        state.input(key(KeyCode::PageUp), &main_mut),
+        Some(Action::Redraw)
+    );
+    let load = state.take_load(&main_mut).unwrap();
+    assert!(matches!(
+        &load.request,
+        crate::protocol::Request::History {
+            session,
+            agent: Some(agent),
+            before: Some(cursor),
+        } if session == "sess-1" && agent == "aid-worker" && cursor == "aid-worker-1"
+    ));
+    state.finish_load(
+        &load,
+        &mut main_mut,
+        crate::protocol::Reply::History {
+            session: "sess-1".into(),
+            turns: vec![turn("aid-worker-0", "q0", &body, Status::Completed)],
+        },
+    );
+    assert_eq!(
+        state
+            .child
+            .as_ref()
+            .unwrap()
+            .turns
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["aid-worker-0", "aid-worker-1", "aid-worker-2"]
+    );
+    assert!(state.child_has_older);
 }

@@ -61,6 +61,7 @@ fn turn(id: String, prompt: &str, output: &str, status: Status) -> Turn {
         stats: None,
         boundary: None,
         id,
+        agent: None,
         prompt: prompt.into(),
         output: output.into(),
         status,
@@ -72,15 +73,7 @@ fn turn(id: String, prompt: &str, output: &str, status: Status) -> Turn {
 }
 
 impl View {
-    pub fn history(id: &str, previous: &[(String, String)]) -> Self {
-        let turns = previous
-            .iter()
-            .enumerate()
-            .rev()
-            .take(crate::protocol::MAX_TURNS - 1)
-            .rev()
-            .map(|(i, (q, a))| turn(format!("{id}-{i}"), q, a, Status::Completed))
-            .collect();
+    pub fn from_turns(id: &str, turns: Vec<Turn>) -> Self {
         Self {
             snapshot: Snapshot {
                 id: id.into(),
@@ -94,6 +87,19 @@ impl View {
             task: None,
             started_at_ms: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn history(id: &str, previous: &[(String, String)]) -> Self {
+        let turns = previous
+            .iter()
+            .enumerate()
+            .rev()
+            .take(crate::protocol::MAX_TURNS - 1)
+            .rev()
+            .map(|(i, (q, a))| turn(format!("{id}-{i}"), q, a, Status::Completed))
+            .collect();
+        Self::from_turns(id, turns)
     }
 }
 impl Feed {
@@ -217,29 +223,6 @@ impl Run {
             .filter(|turn| turn.id == self.id && turn.status == Status::Running)
             .map(|turn| turn.output.clone())
             .unwrap_or_default()
-    }
-    pub fn recorded_task(&self, initial: &str) -> String {
-        let state = self.feed.view.borrow();
-        let Some(view) = state.as_ref() else {
-            return initial.to_owned();
-        };
-        if self.feed.generation.load(Ordering::Acquire) != self.generation {
-            return initial.to_owned();
-        }
-        let Some(turn) = view
-            .snapshot
-            .turns
-            .last()
-            .filter(|turn| turn.id == self.id && !turn.guidance.is_empty())
-        else {
-            return initial.to_owned();
-        };
-        let mut out = initial.to_owned();
-        for item in &turn.guidance {
-            out.push_str("\n\n");
-            out.push_str(&item.prompt);
-        }
-        out
     }
     fn update(
         &self,

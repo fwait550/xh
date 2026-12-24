@@ -74,7 +74,9 @@ export function renderMarkdown(value: unknown): string {
 }
 
 export function renderPrompt(turn: any): string {
-  const source = typeof turn?.prompt === "string" ? turn.prompt : "";
+  const raw = typeof turn?.prompt === "string" ? turn.prompt : "";
+  const agent = typeof turn?.agent === "string" && turn.agent ? turn.agent : "";
+  const source = agent ? `@${agent} · ${raw}` : raw;
   if (source.length <= 20000) {
     const cached = promptCache.get(source);
     if (cached !== undefined) return cached;

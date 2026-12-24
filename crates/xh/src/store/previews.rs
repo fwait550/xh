@@ -9,9 +9,7 @@ use crate::{
     protocol::{Boundary, MAX_TURNS, ToolStep, Turn},
 };
 use anyhow::{Result, ensure};
-#[cfg(test)]
-use rusqlite::OptionalExtension;
-use rusqlite::{Connection, OpenFlags, Transaction, params, types::Value};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params, types::Value};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -470,6 +468,33 @@ fn prepare_db(db: &mut Connection, archive_dir: Option<&Path>) -> Result<()> {
         Some(dir) => initialize(db, &dir.join("sessions.sqlite3")),
         None => ensure_schema(db),
     }
+}
+
+pub(super) fn restore_agent_turn_tools(
+    db: &Connection,
+    session: &str,
+    agent: &str,
+    turn: &mut Turn,
+) -> Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
+    let agent = normalize_agent(agent);
+    let row: Option<(Vec<u8>, String)> = db
+        .query_row(
+            "SELECT fingerprint, tools FROM preview_turns
+             WHERE session=?1 AND agent=?2 AND turn=?3",
+            params![session, agent, turn.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((fp, tools_json)) = row
+        && fp.as_slice() == fingerprint(turn).as_slice()
+        && let Ok(tools) = serde_json::from_str::<Vec<ToolStep>>(&tools_json)
+    {
+        turn.tools = tools;
+    }
+    Ok(())
 }
 
 fn fingerprint(turn: &Turn) -> [u8; 32] {
@@ -939,6 +964,7 @@ mod tests {
             stats: None,
             boundary: None,
             id: id.into(),
+            agent: None,
             prompt: "prompt".into(),
             output: "output".into(),
             status: crate::protocol::Status::Completed,

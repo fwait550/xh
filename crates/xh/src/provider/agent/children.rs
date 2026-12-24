@@ -1204,7 +1204,7 @@ impl Job {
         if let Some(steer) = steer.as_mut() {
             steer.activate()?;
         }
-        let view = std::sync::Arc::new(ticket.start(&history, &task).await);
+        let view = std::sync::Arc::new(ticket.start(&task).await?);
         let runtime = super::ChildRuntime {
             meter,
             parent_notes,
@@ -1224,7 +1224,7 @@ impl Job {
         };
         match answer {
             Ok(result) => {
-                history.push((view.recorded_task(&task), result.clone()));
+                history.push((task, result.clone()));
                 ticket
                     .finish(
                         Some((history, notes.save())),

@@ -804,6 +804,7 @@ async fn send(
         &Request::Submit {
             route: None,
             session: session.to_owned(),
+            agent: None,
             id,
             prompt: prompt.to_owned(),
             images: Vec::new(),
@@ -826,6 +827,7 @@ async fn cancel(conn: &Connection, session: &str, turn: Option<String>) -> Resul
                 conn,
                 &Request::History {
                     session: session.to_owned(),
+                    agent: None,
                     before: None,
                 },
             )
@@ -1241,6 +1243,7 @@ mod tests {
             max_requests: None,
             stats: None,
             id: id.to_owned(),
+            agent: None,
             prompt: "prompt".to_owned(),
             output: output.to_owned(),
             status,

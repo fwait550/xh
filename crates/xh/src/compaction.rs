@@ -333,6 +333,7 @@ mod tests {
             boundary: None,
             choice: None,
             id: id.into(),
+            agent: None,
             prompt: prompt.into(),
             output: output.into(),
             status: Status::Completed,

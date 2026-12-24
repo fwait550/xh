@@ -917,7 +917,7 @@ describe("rpc and pagination", () => {
     expect(fetchMock.mock.calls.length).toBe(callsBefore);
   });
 
-  it("older() reports errors without throwing and is disabled while observing", async () => {
+  it("older() reports errors without throwing while watching and observing", async () => {
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/api/v1/me")) return jsonResponse(200, {});
@@ -939,13 +939,23 @@ describe("rpc and pagination", () => {
     observe.open();
     observe.frame({
       type: "preview",
-      snapshot: snapshot("s1", 4, [turn("a"), turn("b")]),
+      snapshot: snapshot("aid-1", 4, [turn("a"), turn("b")]),
       rows: [],
     });
     sync.error = null;
     const calls = fetchMock.mock.calls.length;
     await sync.older();
-    expect(fetchMock.mock.calls.length).toBe(calls);
-    expect(sync.error).toBeNull();
+    expect(fetchMock.mock.calls.length).toBe(calls + 1);
+    const body = JSON.parse(
+      String(fetchMock.mock.calls[calls]?.[1]?.body ?? "{}"),
+    );
+    expect(body).toEqual({
+      op: "history",
+      session: "s1",
+      agent: "agent",
+      before: "a",
+    });
+    expect(sync.error).toBe("history failed");
+    expect(sync.loadingOlder).toBe(false);
   });
 });
