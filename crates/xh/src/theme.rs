@@ -238,10 +238,11 @@ impl TryFrom<String> for Accent {
 #[derive(Clone, Copy)]
 struct Catppuccin {
     mantle: u32,
-    surface0: u32,
-    surface1: u32,
-    overlay1: u32,
-    overlay2: u32,
+    prompt_bg: u32,
+    highlight_bg: u32,
+    border: u32,
+    muted: u32,
+    footer: u32,
     subtext0: u32,
     subtext1: u32,
     text: u32,
@@ -267,15 +268,16 @@ impl Catppuccin {
         use Slot as S;
         match slot {
             S::Accent | S::Working | S::ToolTitle | S::SelectedFg | S::ScrollHintFg => accent,
-            S::SelectedBg | S::PromptBg | S::ScrollHintBg | S::ToolPendingBg => Rgb(self.surface0),
+            S::PromptBg => Rgb(self.prompt_bg),
+            S::SelectedBg | S::ScrollHintBg | S::ToolPendingBg => Rgb(self.highlight_bg),
             S::SelectedText | S::Text | S::PromptFg => Rgb(self.text),
             S::ToolArgument => Rgb(self.subtext1),
             S::ToolOutput => Rgb(self.subtext0),
             S::ToolBg => Rgb(self.mantle),
             S::ToolErrorBg => Rgb(self.tool_error_bg),
-            S::Muted => Rgb(self.overlay1),
-            S::Footer | S::Thinking => Rgb(self.overlay2),
-            S::Border => Rgb(self.surface1),
+            S::Muted => Rgb(self.muted),
+            S::Footer | S::Thinking => Rgb(self.footer),
+            S::Border => Rgb(self.border),
             S::InlineCode => Rgb(self.sapphire),
             S::Code => Rgb(self.lavender),
             S::Success => Rgb(self.green),
@@ -319,10 +321,11 @@ impl Catppuccin {
 
 const CATPPUCCIN_MOCHA: Catppuccin = Catppuccin {
     mantle: 0x181825,
-    surface0: 0x313244,
-    surface1: 0x45475a,
-    overlay1: 0x7f849c,
-    overlay2: 0x9399b2,
+    prompt_bg: 0x313244,
+    highlight_bg: 0x313244,
+    border: 0x45475a,
+    muted: 0x7f849c,
+    footer: 0x9399b2,
     subtext0: 0xa6adc8,
     subtext1: 0xbac2de,
     text: 0xcdd6f4,
@@ -345,10 +348,11 @@ const CATPPUCCIN_MOCHA: Catppuccin = Catppuccin {
 
 const CATPPUCCIN_MACCHIATO: Catppuccin = Catppuccin {
     mantle: 0x1e2030,
-    surface0: 0x363a4f,
-    surface1: 0x494d64,
-    overlay1: 0x8087a2,
-    overlay2: 0x939ab7,
+    prompt_bg: 0x363a4f,
+    highlight_bg: 0x363a4f,
+    border: 0x494d64,
+    muted: 0x8087a2,
+    footer: 0x939ab7,
     subtext0: 0xa5adcb,
     subtext1: 0xb8c0e0,
     text: 0xcad3f5,
@@ -371,10 +375,11 @@ const CATPPUCCIN_MACCHIATO: Catppuccin = Catppuccin {
 
 const CATPPUCCIN_FRAPPE: Catppuccin = Catppuccin {
     mantle: 0x292c3c,
-    surface0: 0x414559,
-    surface1: 0x51576d,
-    overlay1: 0x838ba7,
-    overlay2: 0x949cbb,
+    prompt_bg: 0x414559,
+    highlight_bg: 0x414559,
+    border: 0x51576d,
+    muted: 0x838ba7,
+    footer: 0x949cbb,
     subtext0: 0xa5adce,
     subtext1: 0xb5bfe2,
     text: 0xc6d0f5,
@@ -397,10 +402,11 @@ const CATPPUCCIN_FRAPPE: Catppuccin = Catppuccin {
 
 const CATPPUCCIN_LATTE: Catppuccin = Catppuccin {
     mantle: 0xe6e9ef,
-    surface0: 0xccd0da,
-    surface1: 0xbcc0cc,
-    overlay1: 0x8c8fa1,
-    overlay2: 0x7c7f93,
+    prompt_bg: 0xe6e9ef,
+    highlight_bg: 0xdce0e8,
+    border: 0x9ca0b0,
+    muted: 0x6c6f85,
+    footer: 0x5c5f77,
     subtext0: 0x6c6f85,
     subtext1: 0x5c5f77,
     text: 0x4c4f69,
@@ -547,7 +553,129 @@ impl TryFrom<String> for Rgb {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DetectedTerminal {
+    pub light: Option<bool>,
+    pub bg: Option<Rgb>,
+}
+
+pub(crate) fn parse_terminal_probe(bytes: &[u8]) -> (DetectedTerminal, bool) {
+    let mut osc_rgb = None;
+    let mut osc_light = None;
+    let mut scheme_light = None;
+    let mut fence_complete = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        let rest = &bytes[i..];
+        if let Some((rgb, light, len)) = parse_osc11(rest) {
+            osc_rgb = Some(rgb);
+            osc_light = Some(light);
+            i += len;
+            continue;
+        }
+        if rest.starts_with(b"\x1b[?997;1n") {
+            scheme_light = Some(false);
+            i += b"\x1b[?997;1n".len();
+            continue;
+        }
+        if rest.starts_with(b"\x1b[?997;2n") {
+            scheme_light = Some(true);
+            i += b"\x1b[?997;2n".len();
+            continue;
+        }
+        if let Some(len) = parse_da1(rest) {
+            fence_complete = true;
+            i += len;
+            continue;
+        }
+        i += 1;
+    }
+    (
+        DetectedTerminal {
+            light: scheme_light.or(osc_light),
+            bg: osc_rgb,
+        },
+        fence_complete,
+    )
+}
+
+fn parse_osc11(bytes: &[u8]) -> Option<(Rgb, bool, usize)> {
+    const PREFIX: &[u8] = b"\x1b]11;rgb:";
+    let rest = bytes.strip_prefix(PREFIX)?;
+    let body_len = rest
+        .iter()
+        .position(|&b| !(b.is_ascii_hexdigit() || b == b'/'))?;
+    let after = &rest[body_len..];
+    let term_len = if after.starts_with(b"\x1b\\") {
+        2
+    } else if after.starts_with(b"\x07") {
+        1
+    } else {
+        return None;
+    };
+    let mut parts = rest[..body_len].split(|&b| b == b'/');
+    let r = parse_osc_channel(parts.next()?)?;
+    let g = parse_osc_channel(parts.next()?)?;
+    let b = parse_osc_channel(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let luminance = (r * 299 + g * 587 + b * 114) / 1000;
+    let rgb = Rgb::from_channels((r >> 8) as u8, (g >> 8) as u8, (b >> 8) as u8);
+    Some((rgb, luminance > 32768, PREFIX.len() + body_len + term_len))
+}
+
+fn parse_osc_channel(part: &[u8]) -> Option<u32> {
+    if part.is_empty() || part.len() > 4 || !part.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let text = std::str::from_utf8(part).ok()?;
+    let val = u32::from_str_radix(text, 16).ok()?;
+    let max = (1u32 << (part.len() * 4)) - 1;
+    Some((val * 0xffff) / max)
+}
+
+fn parse_da1(bytes: &[u8]) -> Option<usize> {
+    const PREFIX: &[u8] = b"\x1b[?";
+    let rest = bytes.strip_prefix(PREFIX)?;
+    let mut idx = 0;
+    let mut run = 0;
+    while idx < rest.len() {
+        match rest[idx] {
+            b'0'..=b'9' => {
+                run += 1;
+                idx += 1;
+            }
+            b';' if run > 0 => {
+                run = 0;
+                idx += 1;
+            }
+            b'c' if run > 0 => return Some(PREFIX.len() + idx + 1),
+            _ => return None,
+        }
+    }
+    None
+}
+
 impl Rgb {
+    pub(crate) const fn from_channels(r: u8, g: u8, b: u8) -> Self {
+        Self(u32::from_be_bytes([0, r, g, b]))
+    }
+    pub(crate) fn is_light(self) -> bool {
+        let [r, g, b] = self.channels();
+        (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000 > 128
+    }
+    pub(crate) fn tint(self, target: u8, percent: u16) -> Self {
+        let percent = percent.min(100);
+        let [r, g, b] = self.channels().map(|c| {
+            ((u16::from(c) * (100 - percent) + u16::from(target) * percent + 50) / 100) as u8
+        });
+        Self::from_channels(r, g, b)
+    }
     fn hex(self) -> String {
         format!("#{:06x}", self.0)
     }
@@ -705,30 +833,64 @@ impl Palette {
     pub fn style(&self, tone: Tone) -> &str {
         self.0.get(&tone).map_or("", String::as_str)
     }
-    pub fn detect(theme: &Theme) -> Self {
+    pub(crate) fn should_probe() -> bool {
+        env::var("NO_COLOR").unwrap_or_default().is_empty()
+            && !env::var("TERM")
+                .unwrap_or_default()
+                .eq_ignore_ascii_case("dumb")
+    }
+    pub(crate) fn detect_with(theme: &Theme, detected: DetectedTerminal) -> Self {
         let var = |name| env::var(name).unwrap_or_default();
-        Self::choose(
+        Self::choose_with(
             theme,
             &var("TERM"),
             &var("COLORTERM"),
             &var("COLORFGBG"),
+            &var("TERM_PROGRAM"),
             !var("NO_COLOR").is_empty(),
+            detected,
         )
     }
+    #[cfg(test)]
     pub fn choose(theme: &Theme, term: &str, colorterm: &str, fg_bg: &str, no_color: bool) -> Self {
+        Self::choose_with(
+            theme,
+            term,
+            colorterm,
+            fg_bg,
+            "",
+            no_color,
+            DetectedTerminal::default(),
+        )
+    }
+    pub(crate) fn choose_with(
+        theme: &Theme,
+        term: &str,
+        colorterm: &str,
+        fg_bg: &str,
+        term_program: &str,
+        no_color: bool,
+        detected: DetectedTerminal,
+    ) -> Self {
         let term = term.to_ascii_lowercase();
         if no_color || term == "dumb" {
             return Self::default();
         }
         let colorterm = colorterm.to_ascii_lowercase();
+        let program = term_program.trim().to_ascii_lowercase();
         let truecolor = ["direct", "24bit", "truecolor"]
             .iter()
-            .any(|s| term.contains(s) || colorterm.contains(s));
+            .any(|s| term.contains(s) || colorterm.contains(s))
+            || (term != "xterm"
+                && (matches!(program.as_str(), "xt" | "kitty" | "ghostty" | "wezterm")
+                    || (detected.bg.is_some() && program != "apple_terminal")));
         let basic = !truecolor && !term.contains("256color");
         let light = match theme.mode {
             Mode::Dark => false,
             Mode::Light => true,
-            Mode::Auto => matches!(fg_bg.rsplit(';').next(), Some("7" | "15")),
+            Mode::Auto => detected
+                .light
+                .unwrap_or_else(|| matches!(fg_bg.rsplit(';').next(), Some("7" | "15"))),
         };
         let preset = if light {
             theme.light_theme.for_light()
@@ -789,13 +951,32 @@ impl Palette {
         set(Bold, "1", "1", text, None);
         set(Italic, "3", "3", text, None);
         set(Strike, "9", "9", text, None);
-        set(
-            Prompt,
-            "1",
-            "",
-            get(S::PromptFg).or(text),
-            Some(color(S::PromptBg, 0x475363, 0xe2eaf3)),
-        );
+        let prompt_bg = get(S::PromptBg).unwrap_or_else(|| {
+            if is_light && let Some(bg) = detected.bg.filter(|bg| bg.is_light() == is_light) {
+                bg.tint(0x00, 5)
+            } else {
+                color(S::PromptBg, 0x475363, 0xe2eaf3)
+            }
+        });
+        let prompt_fg = get(S::PromptFg).or(text).unwrap_or_else(|| {
+            let bg_light = prompt_bg.is_light();
+            if bg_light == is_light {
+                color(S::PromptFg, 0xe5edf9, 0x20354a)
+            } else if bg_light {
+                Rgb(if catppuccin.is_some() {
+                    CATPPUCCIN_LATTE.text
+                } else {
+                    0x20354a
+                })
+            } else {
+                Rgb(if catppuccin.is_some() {
+                    CATPPUCCIN_MOCHA.text
+                } else {
+                    0xe5edf9
+                })
+            }
+        });
+        set(Prompt, "1", "", Some(prompt_fg), Some(prompt_bg));
         set(Accent, "1;36", "1", Some(accent), None);
         set(
             Selected,
@@ -958,13 +1139,14 @@ mod tests {
         assert_eq!(palette("xterm", "", "", false).style(Tone::Accent), "1;36");
         for term in ["tmux-256color", "xterm-256color"] {
             let p = palette(term, "", "15;0", false);
-            assert!(p.style(Tone::Prompt).starts_with("48;5;"));
+            assert!(p.style(Tone::Prompt).starts_with("38;5;"));
+            assert!(p.style(Tone::Prompt).contains(";48;5;"));
             assert_eq!(p.style(Tone::Text), "");
         }
         let dark = palette("screen", "TrueColor", "15;0", false);
         let light = palette("xterm-direct", "", "0;15", false);
-        assert_eq!(dark.style(Tone::Prompt), "48;2;49;50;68");
-        assert_eq!(light.style(Tone::Prompt), "48;2;204;208;218");
+        assert_eq!(dark.style(Tone::Prompt), "38;2;205;214;244;48;2;49;50;68");
+        assert_eq!(light.style(Tone::Prompt), "38;2;76;79;105;48;2;230;233;239");
         assert_eq!(dark.style(Tone::Accent), "1;38;2;137;180;250");
         assert_eq!(light.style(Tone::Accent), "1;38;2;30;102;245");
         assert_eq!(dark.style(Tone::Text), "");
@@ -977,15 +1159,31 @@ mod tests {
     #[test]
     fn supports_catppuccin_presets_classic_and_accents() {
         for (preset, prompt, accent) in [
-            ("catppuccin-mocha", "48;2;49;50;68", "1;38;2;137;180;250"),
+            (
+                "catppuccin-mocha",
+                "38;2;205;214;244;48;2;49;50;68",
+                "1;38;2;137;180;250",
+            ),
             (
                 "catppuccin-macchiato",
-                "48;2;54;58;79",
+                "38;2;202;211;245;48;2;54;58;79",
                 "1;38;2;138;173;244",
             ),
-            ("catppuccin-frappe", "48;2;65;69;89", "1;38;2;140;170;238"),
-            ("catppuccin-latte", "48;2;204;208;218", "1;38;2;30;102;245"),
-            ("classic", "48;2;71;83;99", "1;38;2;151;182;227"),
+            (
+                "catppuccin-frappe",
+                "38;2;198;208;245;48;2;65;69;89",
+                "1;38;2;140;170;238",
+            ),
+            (
+                "catppuccin-latte",
+                "38;2;76;79;105;48;2;230;233;239",
+                "1;38;2;30;102;245",
+            ),
+            (
+                "classic",
+                "38;2;229;237;249;48;2;71;83;99",
+                "1;38;2;151;182;227",
+            ),
         ] {
             let theme: Theme = serde_json::from_str(&format!(r#""{preset}""#)).unwrap();
             let p = Palette::choose(&theme, "xterm", "truecolor", "15;0", false);
@@ -996,8 +1194,8 @@ mod tests {
         let generic: Theme = serde_json::from_str(r#""Catppuccin""#).unwrap();
         let dark = Palette::choose(&generic, "xterm", "truecolor", "15;0", false);
         let light = Palette::choose(&generic, "xterm", "truecolor", "0;15", false);
-        assert_eq!(dark.style(Tone::Prompt), "48;2;49;50;68");
-        assert_eq!(light.style(Tone::Prompt), "48;2;204;208;218");
+        assert_eq!(dark.style(Tone::Prompt), "38;2;205;214;244;48;2;49;50;68");
+        assert_eq!(light.style(Tone::Prompt), "38;2;76;79;105;48;2;230;233;239");
 
         let resolved = Theme::resolve(
             Some(Mode::Dark),
@@ -1012,7 +1210,7 @@ mod tests {
             ),
         );
         let p = Palette::choose(&resolved, "xterm", "truecolor", "0;15", false);
-        assert_eq!(p.style(Tone::Prompt), "48;2;54;58;79");
+        assert_eq!(p.style(Tone::Prompt), "38;2;202;211;245;48;2;54;58;79");
         assert_eq!(p.style(Tone::Accent), "1;38;2;198;160;246");
         assert_eq!(p.style(Tone::Tool), "1;38;2;198;160;246");
         assert_eq!(p.style(Tone::Working), "38;2;170;187;204");
@@ -1092,5 +1290,124 @@ mod tests {
         let custom: Theme = serde_json::from_str(r##"{"colors":{"agent_3":"#123456"}}"##).unwrap();
         let p = Palette::choose(&custom, "xterm", "truecolor", "", false);
         assert_eq!(p.style(Tone::Agent(2)), "38;2;18;52;86");
+    }
+
+    #[test]
+    fn parses_terminal_probe_replies_and_da1_fence() {
+        let (detected, done) =
+            parse_terminal_probe(b"\x1b]11;rgb:efef/f1f1/f5f5\x1b\\\x1b[?997;2n\x1b[?62;22c");
+        assert!(done);
+        assert_eq!(detected.light, Some(true));
+        assert_eq!(detected.bg, Some(Rgb::from_channels(0xef, 0xf1, 0xf5)));
+
+        // 1, 2, 3, and 4 hex digit channels with BEL and ST terminators.
+        let (d1, done1) = parse_terminal_probe(b"\x1b]11;rgb:f/f/f\x07\x1b[?6c");
+        assert!(done1);
+        assert_eq!(d1.light, Some(true));
+        assert_eq!(d1.bg, Some(Rgb::from_channels(0xff, 0xff, 0xff)));
+
+        let (d2, done2) = parse_terminal_probe(b"\x1b]11;rgb:1e/1e/2e\x07\x1b[?1;2c");
+        assert!(done2);
+        assert_eq!(d2.light, Some(false));
+        assert_eq!(d2.bg, Some(Rgb::from_channels(0x1e, 0x1e, 0x2e)));
+
+        let (d3, done3) = parse_terminal_probe(b"\x1b]11;rgb:eff/f1f/f5f\x1b\\");
+        assert!(!done3);
+        assert_eq!(d3.light, Some(true));
+        assert_eq!(d3.bg, Some(Rgb::from_channels(0xef, 0xf1, 0xf5)));
+
+        // DEC 997 takes precedence over OSC 11 luminance.
+        let (override_dark, done_dark) =
+            parse_terminal_probe(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?997;1n\x1b[?62;22c");
+        assert!(done_dark);
+        assert_eq!(override_dark.light, Some(false));
+        assert_eq!(override_dark.bg, Some(Rgb::from_channels(0xff, 0xff, 0xff)));
+
+        let (override_light, done_light) =
+            parse_terminal_probe(b"\x1b]11;rgb:0000/0000/0000\x07\x1b[?997;2n\x1b[?62;22c");
+        assert!(done_light);
+        assert_eq!(override_light.light, Some(true));
+        assert_eq!(
+            override_light.bg,
+            Some(Rgb::from_channels(0x00, 0x00, 0x00))
+        );
+
+        // Partial and malformed sequences do not complete the fence or fabricate colors.
+        for partial in [
+            &b"\x1b]11;rgb:efef/f1f1/f5f5"[..],
+            b"\x1b[?62;22",
+            b"\x1b[?c",
+            b"\x1b[?62;c",
+            b"\x1b[?;62c",
+            b"\x1b[?62;;22c",
+            b"\x1b[?62;22n",
+            b"\x1b]11;rgb:12345/00/00\x07",
+            b"\x1b]11;rgb:zz/00/00\x07",
+            b"\x1b]11;rgb:ff/ff\x07",
+            b"\x1b]11;rgb:ff/ff/ff/ff\x07",
+        ] {
+            let (detected, done) = parse_terminal_probe(partial);
+            assert!(!done, "{partial:?}");
+            assert_eq!(detected, DetectedTerminal::default(), "{partial:?}");
+        }
+
+        let latte_bg = Rgb::from_channels(0xef, 0xf1, 0xf5);
+        assert!(latte_bg.is_light());
+        assert!(!Rgb::from_channels(0x1e, 0x1e, 0x2e).is_light());
+        assert_eq!(latte_bg.tint(0x00, 5), Rgb::from_channels(0xe3, 0xe5, 0xe9));
+        assert_eq!(
+            Rgb::from_channels(0xff, 0xff, 0xff).tint(0x00, 5),
+            Rgb::from_channels(0xf2, 0xf2, 0xf2)
+        );
+    }
+
+    #[test]
+    fn choose_with_detected_light_terminal_switches_to_latte_truecolor_and_tinted_prompt() {
+        let theme = Theme::default();
+        let detected = DetectedTerminal {
+            light: Some(true),
+            bg: Some(Rgb::from_channels(0xef, 0xf1, 0xf5)),
+        };
+        let p = Palette::choose_with(&theme, "xterm-256color", "", "", "xt", false, detected);
+        assert_eq!(p.style(Tone::Prompt), "38;2;76;79;105;48;2;227;229;233");
+        assert_eq!(p.style(Tone::Accent), "1;38;2;30;102;245");
+        assert_eq!(p.style(Tone::Thinking), "3;38;2;92;95;119");
+        assert_eq!(p.style(Tone::Footer), "38;2;92;95;119");
+        assert_eq!(p.style(Tone::Muted), "38;2;108;111;133");
+        assert_eq!(p.style(Tone::Rule), "38;2;156;160;176");
+
+        // Apple_Terminal and plain TERM=xterm do not infer 24-bit truecolor from OSC 11.
+        let apple = Palette::choose_with(
+            &theme,
+            "xterm-256color",
+            "",
+            "",
+            "Apple_Terminal",
+            false,
+            detected,
+        );
+        assert!(apple.style(Tone::Prompt).starts_with("38;5;"));
+        assert!(apple.style(Tone::Prompt).contains(";48;5;"));
+        let xterm = Palette::choose_with(&theme, "xterm", "", "", "", false, detected);
+        assert_eq!(xterm.style(Tone::Prompt), "1");
+
+        // Forced dark mode always emits explicit prompt foreground even without overrides.
+        let forced_dark = Theme::resolve(Some(Mode::Dark), None, None, None, None);
+        let dark_true = Palette::choose_with(
+            &forced_dark,
+            "xterm-256color",
+            "",
+            "",
+            "xt",
+            false,
+            detected,
+        );
+        assert_eq!(
+            dark_true.style(Tone::Prompt),
+            "38;2;205;214;244;48;2;49;50;68"
+        );
+        let dark_256 = Palette::choose(&forced_dark, "xterm-256color", "", "", false);
+        assert!(dark_256.style(Tone::Prompt).starts_with("38;5;"));
+        assert!(dark_256.style(Tone::Prompt).contains(";48;5;"));
     }
 }

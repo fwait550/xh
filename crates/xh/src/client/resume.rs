@@ -80,65 +80,90 @@ pub(super) enum Selection {
     Open(Attached),
 }
 
+pub(super) struct Browser {
+    updates: mpsc::Receiver<Result<Reply>>,
+    sessions: Vec<crate::protocol::Summary>,
+}
+
+impl Browser {
+    pub async fn open(profile: &Profile) -> Result<Self> {
+        let mut updates = subscribe(profile, Request::Browse, true);
+        let rows = updates.recv().await.context("session browser closed")??;
+        let Reply::Sessions { sessions } = rows else {
+            return Err(browser_error(rows));
+        };
+        Ok(Self { updates, sessions })
+    }
+
+    pub async fn choose(
+        mut self,
+        profile: &Profile,
+        terminal: &mut Terminal,
+        current: Option<&str>,
+    ) -> Result<Selection> {
+        // A new session has a project but no entry in history yet.
+        let cwd = terminal
+            .workspace()
+            .map(|ws| ws.root.clone())
+            .or_else(|| terminal.directory().map(ToOwned::to_owned))
+            .or_else(|| std::env::current_dir().ok());
+        let mut picker = Picker::new(self.sessions, current, cwd);
+        loop {
+            terminal.draw_picker(&picker)?;
+            let pick = tokio::select! {
+                update = self.updates.recv() => {
+                    match update.context("session browser closed")?? {
+                        Reply::Sessions { sessions } => picker.refresh(sessions),
+                        other => return Err(browser_error(other)),
+                    }
+                    continue;
+                }
+                action = terminal.picker_event(&mut picker) => action?,
+            };
+            match pick {
+                Pick::Ignore | Pick::Redraw => (),
+                Pick::Cancel => return Ok(Selection::Cancel),
+                Pick::Exit => return Ok(Selection::Exit),
+                Pick::Open(id) if current == Some(id.as_str()) => return Ok(Selection::Cancel),
+                Pick::Open(id) => match Attached::open(profile, &id, None).await {
+                    Ok(next) => return Ok(Selection::Open(next)),
+                    Err(e) => picker.notice = e.to_string(),
+                },
+                Pick::Delete(session, seq) => {
+                    let result = rpc(
+                        profile,
+                        Request::Delete {
+                            session: session.clone(),
+                            seq,
+                        },
+                        false,
+                    )
+                    .await;
+                    match result {
+                        Ok(Reply::Deleted { session: id }) if id == session => {
+                            terminal.forget(&id);
+                            picker.removed(&id);
+                        }
+                        Err(e) => picker.notice = e.to_string(),
+                        _ => {
+                            picker.notice = "Deletion not confirmed. Check the session list.".into()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) async fn choose(
     profile: &Profile,
     terminal: &mut Terminal,
     current: Option<&str>,
 ) -> Result<Selection> {
-    let mut updates = subscribe(profile, Request::Browse, true);
-    let rows = updates.recv().await.context("session browser closed")??;
-    // A new session has a project but no entry in history yet.
-    let cwd = terminal
-        .workspace()
-        .map(|ws| ws.root.clone())
-        .or_else(|| terminal.directory().map(ToOwned::to_owned))
-        .or_else(|| std::env::current_dir().ok());
-    let Reply::Sessions { sessions } = rows else {
-        return Err(browser_error(rows));
-    };
-    let mut picker = Picker::new(sessions, current, cwd);
-    loop {
-        terminal.draw_picker(&picker)?;
-        let pick = tokio::select! {
-            update=updates.recv()=>{
-                match update.context("session browser closed")?? {
-                    Reply::Sessions{sessions}=>picker.refresh(sessions),
-                    other=>return Err(browser_error(other)),
-                }
-                continue;
-            }
-            action=terminal.picker_event(&mut picker)=>action?,
-        };
-        match pick {
-            Pick::Ignore | Pick::Redraw => (),
-            Pick::Cancel => return Ok(Selection::Cancel),
-            Pick::Exit => return Ok(Selection::Exit),
-            Pick::Open(id) if current == Some(id.as_str()) => return Ok(Selection::Cancel),
-            Pick::Open(id) => match Attached::open(profile, &id, None).await {
-                Ok(next) => return Ok(Selection::Open(next)),
-                Err(e) => picker.notice = e.to_string(),
-            },
-            Pick::Delete(session, seq) => {
-                let result = rpc(
-                    profile,
-                    Request::Delete {
-                        session: session.clone(),
-                        seq,
-                    },
-                    false,
-                )
-                .await;
-                match result {
-                    Ok(Reply::Deleted { session: id }) if id == session => {
-                        terminal.forget(&id);
-                        picker.removed(&id);
-                    }
-                    Err(e) => picker.notice = e.to_string(),
-                    _ => picker.notice = "Deletion not confirmed. Check the session list.".into(),
-                }
-            }
-        }
-    }
+    Browser::open(profile)
+        .await?
+        .choose(profile, terminal, current)
+        .await
 }
 fn browser_error(reply: Reply) -> anyhow::Error {
     match reply {

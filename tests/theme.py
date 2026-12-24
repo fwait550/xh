@@ -1,10 +1,17 @@
 """Inspect the final SGR stream from multiple viewers of a single saved turn."""
+import fcntl
 import json
+import os
+import pty
 import re
+import select
 import subprocess
 import tempfile
+import termios
+import time
 
 from markdown import styled_runs
+from screen import Screen
 from terminal import BINARY, Terminal
 from tools import Harness
 
@@ -29,6 +36,73 @@ def render(h, sid, **overrides):
         v.close()
 
 
+def render_probed(h, sid):
+    fd, slave = pty.openpty()
+    size = (42, 100)
+    termios.tcsetwinsize(slave, size)
+    env = dict(h.env, TERM='xterm-256color')
+    env.pop('COLORFGBG', None)
+    env.pop('COLORTERM', None)
+    env.pop('TERM_PROGRAM', None)
+
+    def attach_ctty():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    process = subprocess.Popen(
+        [BINARY, 'attach', sid],
+        env=env,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        preexec_fn=attach_ctty,
+    )
+    screen = Screen(*size)
+    seen = b''
+    answered = False
+    probe = b'\x1b]11;?\x1b\\\x1b[?996n\x1b[c'
+    reply = b'\x1b]11;rgb:efef/f1f1/f5f5\x1b\\\x1b[?997;2n\x1b[?62;22c'
+    markers = ('sample-code', 'Thinking…', 'persistent', 'read item', 'failed', 'check-prompt')
+    try:
+        deadline = time.monotonic() + 6
+        while True:
+            visible = screen.text()
+            if answered and all(m in visible for m in markers):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise AssertionError(
+                    f'probed terminal did not render (answered={answered}), screen:\n{visible}'
+                )
+            chunk = os.read(fd, 65536)
+            screen.feed(chunk)
+            seen += chunk
+            if not answered and probe in seen:
+                os.write(fd, reply)
+                answered = True
+        styles = {
+            token: next(style for style, body in reversed(list(styled_runs(seen))) if token in body)
+            for token in ['sample-code', 'Thinking…', 'persistent', 'check-prompt', '────', 'failed']
+        }
+        os.write(fd, b'\x04')
+        detach_deadline = time.monotonic() + 3
+        while 'Detached.' not in screen.text():
+            remaining = detach_deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise AssertionError(f'probed terminal did not detach, screen:\n{screen.text()}')
+            chunk = os.read(fd, 65536)
+            screen.feed(chunk)
+            seen += chunk
+        assert process.wait(timeout=3) == 0
+        return styles
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=3)
+        os.close(fd)
+        os.close(slave)
+
+
 def check(h):
     h.config['effort'] = 'persistent'
     h.save()
@@ -37,21 +111,24 @@ def check(h):
     sid = h.run('new', '--tools', 'read')['session']
     h.run('ask', '--session', sid, 'check-prompt')
     text, dark, raw = render(h, sid, COLORTERM='truecolor')
-    assert dark['check-prompt'] == '48;2;49;50;68', dark
+    assert dark['check-prompt'] == '38;2;205;214;244;48;2;49;50;68', dark
     assert '38;2;116;199;236' in dark['sample-code'] and '38;2;147;153;178' in dark['Thinking…']
     assert b'48;2;24;24;37m' in raw and b'38;2;137;180;250m' in raw
     assert dark['persistent'] != dark['────'] and '38;2;243;139;168' in dark['failed']
     light = render(h, sid, TERM='xterm-direct', COLORFGBG='0;15')[1]
-    assert light['check-prompt'] == '48;2;204;208;218', light
-    assert '38;2;32;159;181' in light['sample-code'] and '38;2;124;127;147' in light['Thinking…']
+    assert light['check-prompt'] == '38;2;76;79;105;48;2;230;233;239', light
+    assert '38;2;32;159;181' in light['sample-code'] and '38;2;92;95;119' in light['Thinking…']
     assert light['check-prompt'] != dark['check-prompt']
+    probed = render_probed(h, sid)
+    assert probed['check-prompt'] == '38;2;76;79;105;48;2;227;229;233', probed
+    assert '38;2;32;159;181' in probed['sample-code'] and '38;2;92;95;119' in probed['Thinking…']
     h.config['theme_mode'] = 'dark'
     h.config['dark_theme'] = 'catppuccin-macchiato'
     h.config['light_theme'] = 'catppuccin-latte'
     h.config['theme_accent'] = 'mauve'
     h.save()
     macchiato_text, macchiato, macchiato_raw = render(h, sid, COLORTERM='truecolor', COLORFGBG='0;15')
-    assert macchiato_text == text and macchiato['check-prompt'] == '48;2;54;58;79', macchiato
+    assert macchiato_text == text and macchiato['check-prompt'] == '38;2;202;211;245;48;2;54;58;79', macchiato
     assert b'38;2;198;160;246m' in macchiato_raw
     for key in ('theme_mode', 'dark_theme', 'light_theme', 'theme_accent'):
         h.config.pop(key, None)
@@ -59,7 +136,7 @@ def check(h):
         'tool_bg': '#0110ff', 'effort_persistent': '#e6a280', 'tool_error_bg': '#330000'}}
     h.save()
     custom, styles, raw = render(h, sid, COLORTERM='24bit', COLORFGBG='15;0')
-    assert custom == text and styles['check-prompt'] == '48;2;18;52;86'
+    assert custom == text and styles['check-prompt'] == '38;2;205;214;244;48;2;18;52;86'
     assert '38;2;16;32;171' in styles['Thinking…'] and '48;2;51;0;0' in styles['failed']
     assert b'48;2;1;16;255m' in raw and styles['sample-code'] == light['sample-code']
     assert styles['────'] == '38;2;230;162;128' and styles['persistent'] != dark['persistent']

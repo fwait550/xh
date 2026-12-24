@@ -2,7 +2,7 @@
 #[cfg(windows)]
 use super::windows;
 use super::{ACTIVITY_DOT, Line, Tone, input, kitty, selection};
-use crate::theme::Palette;
+use crate::theme::{DetectedTerminal, Palette, Theme};
 use anyhow::{Context, Result};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
@@ -76,34 +76,131 @@ pub(super) struct Screen {
     signals: Signals,
 }
 
-impl Screen {
-    pub(super) fn enter(palette: Palette) -> Result<Self> {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            anyhow::bail!("xh requires an interactive terminal");
+pub(crate) fn ensure_interactive() -> Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        anyhow::bail!("xh requires an interactive terminal");
+    }
+    Ok(())
+}
+
+struct RawModeGuard {
+    active: bool,
+}
+
+impl RawModeGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = terminal::disable_raw_mode();
         }
+    }
+}
+
+#[cfg(unix)]
+fn probe_terminal_theme() -> DetectedTerminal {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::fs::{Mode, OFlags, open};
+    use std::fs::File;
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    if !Palette::should_probe() {
+        return DetectedTerminal::default();
+    }
+    let Ok(fd) = open(
+        "/dev/tty",
+        OFlags::RDWR | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return DetectedTerminal::default();
+    };
+    let mut tty = File::from(fd);
+    let query = b"\x1b]11;?\x1b\\\x1b[?996n\x1b[c";
+    let deadline = Instant::now() + Duration::from_millis(80);
+    let mut written = 0;
+    while written < query.len() {
+        match tty.write(&query[written..]) {
+            Ok(0) => return DetectedTerminal::default(),
+            Ok(n) => written += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return DetectedTerminal::default();
+                };
+                let ts = Timespec {
+                    tv_sec: remaining.as_secs() as _,
+                    tv_nsec: remaining.subsec_nanos() as _,
+                };
+                match poll(&mut [PollFd::new(&tty, PollFlags::OUT)], Some(&ts)) {
+                    Ok(0) => return DetectedTerminal::default(),
+                    Ok(_) => continue,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => return DetectedTerminal::default(),
+                }
+            }
+            Err(_) => return DetectedTerminal::default(),
+        }
+    }
+    let mut buf = Vec::with_capacity(128);
+    let mut chunk = [0u8; 512];
+    while buf.len() < 4096 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let ts = Timespec {
+            tv_sec: remaining.as_secs() as _,
+            tv_nsec: remaining.subsec_nanos() as _,
+        };
+        match poll(&mut [PollFd::new(&tty, PollFlags::IN)], Some(&ts)) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => break,
+        }
+        match tty.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(4096 - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+                let (detected, done) = crate::theme::parse_terminal_probe(&buf);
+                if done {
+                    return detected;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
+        }
+    }
+    crate::theme::parse_terminal_probe(&buf).0
+}
+
+#[cfg(not(unix))]
+fn probe_terminal_theme() -> DetectedTerminal {
+    DetectedTerminal::default()
+}
+
+impl Screen {
+    pub(super) fn enter(theme: &Theme) -> Result<Self> {
+        ensure_interactive()?;
         let signals = Signals::new()?;
         let mut animation = tokio::time::interval(BLINK_INTERVAL);
         animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let input = input::Input::open().context("open terminal input")?;
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
+        let mut raw_guard = RawModeGuard { active: true };
+        let detected = probe_terminal_theme();
+        let palette = Palette::detect_with(theme, detected);
+        let input = input::Input::open().context("open terminal input")?;
         let kitty = kitty::detect().then(kitty::Kitty::new);
-        let mut screen = Self {
-            stdout: io::stdout(),
-            input,
-            previous: Frame::default(),
-            selection: selection::Selection::default(),
-            deferred: None,
-            copies: tokio::task::JoinSet::new(),
-            paste: None,
-            animation,
-            dot_visible: true,
-            palette,
-            kitty,
-            signals,
-        };
+        let mut stdout = io::stdout();
         #[cfg(unix)]
         crossterm::execute!(
-            screen.stdout,
+            stdout,
             EnterAlternateScreen,
             DisableLineWrap,
             EnableMouseCapture,
@@ -119,15 +216,30 @@ impl Screen {
         #[cfg(windows)]
         {
             crossterm::execute!(
-                screen.stdout,
+                stdout,
                 EnterAlternateScreen,
                 DisableLineWrap,
                 EnableMouseCapture,
                 Hide
             )
             .context("enter terminal screen")?;
-            windows::enable_bracketed_paste(&mut screen.stdout)?;
+            windows::enable_bracketed_paste(&mut stdout)?;
         }
+        let screen = Self {
+            stdout,
+            input,
+            previous: Frame::default(),
+            selection: selection::Selection::default(),
+            deferred: None,
+            copies: tokio::task::JoinSet::new(),
+            paste: None,
+            animation,
+            dot_visible: true,
+            palette,
+            kitty,
+            signals,
+        };
+        raw_guard.disarm();
         Ok(screen)
     }
 

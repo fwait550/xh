@@ -27,10 +27,11 @@ mod windows;
 
 pub(crate) use loads::Load;
 pub(crate) use picker::{Pick, Picker};
+pub(crate) use screen::ensure_interactive;
 
 use crate::protocol::{ImageData, MAX_PROMPT_BYTES, Snapshot, Status};
 use crate::provider::{DisplaySettings, ThinkingDisplay};
-use crate::theme::{Palette, Tone};
+use crate::theme::Tone;
 use crate::tools::DEFAULT_AGENT_PROFILE;
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseEventKind};
@@ -97,7 +98,7 @@ pub(crate) struct Terminal {
 
 impl Terminal {
     pub(crate) fn enter(display: DisplaySettings) -> Result<Self> {
-        let screen = Screen::enter(Palette::detect(&display.theme))?;
+        let screen = Screen::enter(&display.theme)?;
         Ok(Self {
             screen,
             state: State::new(display.padding, display.thinking_display),

@@ -439,17 +439,26 @@ pub(crate) enum Entry {
 }
 
 pub(crate) async fn interactive(profile: &Profile, entry: Entry) -> Result<()> {
-    let mut terminal = Terminal::enter(crate::provider::display_settings(&profile.dir)?)?;
-    let mut attached = match entry {
-        Entry::Open(id) => resume::Attached::open(profile, &id, None).await?,
+    crate::ui::ensure_interactive()?;
+    let display = crate::provider::display_settings(&profile.dir)?;
+    let (mut terminal, mut attached) = match entry {
+        Entry::Open(id) => {
+            let attached = resume::Attached::open(profile, &id, None).await?;
+            (Terminal::enter(display)?, attached)
+        }
         Entry::New(init) => {
             let id = init.session.clone();
-            resume::Attached::open(profile, &id, Some(*init)).await?
+            let attached = resume::Attached::open(profile, &id, Some(*init)).await?;
+            (Terminal::enter(display)?, attached)
         }
-        Entry::Browse => match resume::choose(profile, &mut terminal, None).await? {
-            Selection::Open(next) => next,
-            _ => return Ok(()),
-        },
+        Entry::Browse => {
+            let browser = resume::Browser::open(profile).await?;
+            let mut terminal = Terminal::enter(display)?;
+            match browser.choose(profile, &mut terminal, None).await? {
+                Selection::Open(next) => (terminal, next),
+                _ => return Ok(()),
+            }
+        }
     };
     // Keep the request ID with its own session if a submission loses its acknowledgement.
     let mut retries = std::collections::HashMap::new();

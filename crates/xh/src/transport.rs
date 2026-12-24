@@ -164,6 +164,7 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<ClientSocket>
     }
     drop(stdin);
     let until = Instant::now() + Duration::from_secs(5);
+    let mut child_exited_ok_at: Option<Instant> = None;
     loop {
         if let Some(stream) = try_connect(profile).await? {
             // A long-lived terminal may outlive its service, including the
@@ -173,16 +174,30 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<ClientSocket>
             });
             return Ok(Some(stream));
         }
-        if let Some(status) = child.try_wait()?
-            && !status.success()
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!(
+                    "xh service failed to start ({status}). Run 'xh server start --foreground' for details"
+                );
+            }
+            child_exited_ok_at.get_or_insert_with(Instant::now);
+        }
+        if child_exited_ok_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(400))
+            && server_lock_held(profile)
         {
-            bail!(
-                "xh service failed to start ({status}). Run 'xh server start --foreground' for details"
-            );
+            bail!(crate::protocol::RESTART_SERVER);
         }
         ensure!(Instant::now() < until, "timed out starting xh service");
         sleep(Duration::from_millis(15)).await;
     }
+}
+
+fn server_lock_held(profile: &Profile) -> bool {
+    fs::File::options()
+        .read(true)
+        .write(true)
+        .open(profile.dir.join("server.lock"))
+        .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
 }
 
 /// Read the next `Reply` from a tungstenite WebSocket stream. Shared by the

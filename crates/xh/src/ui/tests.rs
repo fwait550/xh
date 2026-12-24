@@ -6,6 +6,7 @@ use super::editor::{Editor, LARGE_PASTE_CHARS, LARGE_PASTE_LINES, sanitize_input
 use super::text::{draft_rows, layout_draft, truncate_line, wrap_plain};
 use super::*;
 use crate::protocol::{MAX_IMAGES, Turn, image_label};
+use crate::theme::Palette;
 use crossterm::event::{KeyEvent, KeyModifiers, MouseEvent};
 
 impl State {
@@ -1274,7 +1275,7 @@ fn short_chats_end_one_row_above_the_composer_and_keep_the_version_first() {
             assert!(
                 String::from_utf8(bytes)
                     .unwrap()
-                    .contains("[48;2;49;50;68m")
+                    .contains("[38;2;205;214;244;48;2;49;50;68m")
             );
         }
     }

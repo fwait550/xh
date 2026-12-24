@@ -149,7 +149,7 @@ def check(home):
             view.wait_status('Generating', '  first-task-streaming\n\n\n  first-held-reply')
         assert b'local-draft' not in a.seen
         assert '  local-draft' in b.screen.text()
-        assert b'\x1b[48;5;' in b.seen
+        assert re.search(rb'\x1b\[[0-9;]*48;5;[0-9]+m', b.seen)
         second_delta, second_release, second_done = hold(['second-reply'])
         b.send('\x15second-task\x1b\r')
         a.wait('  second-task', '○ Queued', '1 queued')
