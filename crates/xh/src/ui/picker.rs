@@ -17,13 +17,18 @@ impl Terminal {
     }
     pub(crate) async fn picker_event(&mut self, picker: &mut Picker) -> Result<Pick> {
         loop {
-            let Some(next) = self.screen.next_event(picker.confirm.is_none()).await? else {
+            let Some(next) = self
+                .screen
+                .next_event(!matches!(picker.delete, Some(DeletePrompt::Confirm(_))))
+                .await?
+            else {
                 return Ok(Pick::Exit);
             };
             let event = match next {
                 super::input::InputEvent::Event(event) => event,
                 super::input::InputEvent::Clipboard(Ok(Some(text))) => Event::Paste(text),
                 super::input::InputEvent::Clipboard(_) => {
+                    picker.delete = None;
                     picker.notice = "Clipboard text unavailable".into();
                     return Ok(Pick::Redraw);
                 }
@@ -52,6 +57,11 @@ pub(crate) enum Pick {
     Delete(String, u64),
 }
 
+enum DeletePrompt {
+    Confirm(Summary),
+    Blocked(String),
+}
+
 pub(crate) struct Picker {
     all: Vec<Summary>,
     matches: Vec<usize>,
@@ -60,7 +70,7 @@ pub(crate) struct Picker {
     folder: Option<PathBuf>,
     global: bool,
     query: Editor,
-    confirm: Option<Summary>,
+    delete: Option<DeletePrompt>,
     pub notice: String,
 }
 
@@ -79,7 +89,7 @@ impl Picker {
             matches: vec![],
             selected: 0,
             query: Editor::default(),
-            confirm: None,
+            delete: None,
             notice: String::new(),
         };
         picker.filter(None);
@@ -92,11 +102,19 @@ impl Picker {
         let id = self.focused().map(|s| s.id.clone());
         self.all = sessions;
         self.filter(id.as_deref());
-        if let Some(target) = &self.confirm
-            && self.focused() != Some(target)
-        {
-            self.confirm = None;
-            self.notice = "Session changed. Deletion cancelled.".into();
+        match &self.delete {
+            Some(DeletePrompt::Confirm(target)) if self.focused() != Some(target) => {
+                self.delete = Some(DeletePrompt::Blocked(
+                    "Session changed. Deletion cancelled.".into(),
+                ));
+                self.notice.clear();
+            }
+            Some(DeletePrompt::Blocked(_))
+                if self.focused().map(|s| s.id.as_str()) != id.as_deref() =>
+            {
+                self.delete = None;
+            }
+            _ => {}
         }
     }
     pub fn removed(&mut self, id: &str) {
@@ -104,7 +122,12 @@ impl Picker {
         self.all.retain(|row| row.id != id);
         self.filter(None);
         self.selected = pos.min(self.matches.len().saturating_sub(1));
+        self.delete = None;
         self.notice = "Session deleted".into();
+    }
+    pub fn fail_delete(&mut self, message: impl Into<String>) {
+        self.notice.clear();
+        self.delete = Some(DeletePrompt::Blocked(message.into()));
     }
     fn filter(&mut self, keep: Option<&str>) {
         let query = self.query.text.trim().to_lowercase();
@@ -137,33 +160,34 @@ impl Picker {
         let Some(row) = self.focused() else {
             return Pick::Ignore;
         };
-        self.notice = if Some(&row.id) == self.current.as_ref() {
-            "Cannot delete the current session".into()
+        let prompt = if Some(&row.id) == self.current.as_ref() {
+            DeletePrompt::Blocked("Cannot delete the current session".into())
         } else if row.running.is_some() || row.queued != 0 {
-            "Session has running or queued work".into()
+            DeletePrompt::Blocked("Session has running or queued work".into())
         } else if row.connected != 0 {
-            "Session has connected clients".into()
+            DeletePrompt::Blocked("Session has connected clients".into())
         } else {
-            self.confirm = Some(row.clone());
-            String::new()
+            DeletePrompt::Confirm(row.clone())
         };
+        self.notice.clear();
+        self.delete = Some(prompt);
         Pick::Redraw
     }
     fn handle(&mut self, event: Event) -> Pick {
-        if let Some(target) = &self.confirm {
+        if let Some(DeletePrompt::Confirm(target)) = &self.delete {
             return match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                     KeyCode::Esc if plain_key(key) => {
-                        self.confirm = None;
+                        self.delete = None;
                         Pick::Redraw
                     }
                     KeyCode::Char(_) if ctrl_char(key, 'c') => {
-                        self.confirm = None;
+                        self.delete = None;
                         Pick::Redraw
                     }
                     KeyCode::Enter if plain_key(key) => {
                         let action = Pick::Delete(target.id.clone(), target.seq);
-                        self.confirm = None;
+                        self.delete = None;
                         action
                     }
                     _ => Pick::Ignore,
@@ -172,12 +196,57 @@ impl Picker {
                 _ => Pick::Ignore,
             };
         }
+        if matches!(event, Event::Resize(..)) {
+            return Pick::Redraw;
+        }
+        if matches!(self.delete, Some(DeletePrompt::Blocked(_)))
+            && let Event::Key(key) = event
+        {
+            if key.kind == KeyEventKind::Release {
+                return Pick::Ignore;
+            }
+            if (key.code == KeyCode::Esc && plain_key(key))
+                || matches!(key.code, KeyCode::Char(_) if ctrl_char(key, 'c'))
+            {
+                if key.kind == KeyEventKind::Press {
+                    self.delete = None;
+                    return Pick::Redraw;
+                }
+                return Pick::Ignore;
+            }
+            if matches!(key.code, KeyCode::Char(_) if ctrl_char(key, 'd')) {
+                return Pick::Ignore;
+            }
+        }
+        let blocked = self.delete.take();
+        let action = self.handle_browse(event);
+        if action == Pick::Ignore {
+            self.delete = blocked;
+        }
+        action
+    }
+    fn handle_browse(&mut self, event: Event) -> Pick {
         let changed = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let plain = plain_key(key);
                 match key.code {
-                    KeyCode::Esc if plain => return Pick::Cancel,
+                    KeyCode::Esc if plain => {
+                        if key.kind != KeyEventKind::Press {
+                            return Pick::Ignore;
+                        }
+                        if !self.query.text.is_empty() {
+                            let keep = self.focused().map(|s| s.id.clone());
+                            self.query.clear();
+                            self.notice.clear();
+                            self.filter(keep.as_deref());
+                            return Pick::Redraw;
+                        }
+                        return Pick::Cancel;
+                    }
                     KeyCode::Char(_) if ctrl_char(key, 'c') || ctrl_char(key, 'd') => {
+                        if key.kind != KeyEventKind::Press {
+                            return Pick::Ignore;
+                        }
                         return Pick::Cancel;
                     }
                     KeyCode::Enter if plain && key.kind == KeyEventKind::Press => {
@@ -224,7 +293,6 @@ impl Picker {
                     _ => Pick::Ignore,
                 };
             }
-            Event::Resize(..) => return Pick::Redraw,
             _ => false,
         };
         if !changed {
@@ -317,32 +385,41 @@ impl Picker {
         if rules {
             lines.push(Line::new(Tone::Rule, "─".repeat(width)));
         }
-        let (tone, hint) = if let Some(target) = &self.confirm {
-            (
+        let (tone, hint) = match &self.delete {
+            Some(DeletePrompt::Confirm(target)) => (
                 Tone::Warning,
                 format!(
                     "  Delete session?  Enter confirm   Esc cancel   {}  {}",
                     short_id(target),
                     sanitize_inline(&target.title)
                 ),
-            )
-        } else if !self.notice.is_empty() {
-            (
+            ),
+            Some(DeletePrompt::Blocked(reason)) => (
+                Tone::Warning,
+                format!("  {}   Esc cancel", sanitize_inline(reason)),
+            ),
+            None if !self.notice.is_empty() => (
                 Tone::Warning,
                 format!("  {}", sanitize_inline(&self.notice)),
-            )
-        } else if width >= 72 {
-            (
+            ),
+            None if width >= 72 => (
                 Tone::Muted,
-                "  ↑↓ move   Enter open   Tab scope   Backspace delete   Esc close".into(),
-            )
-        } else {
-            (
+                if self.query.text.is_empty() {
+                    "  ↑↓ move   Enter open   Tab scope   Backspace delete   Esc close".into()
+                } else {
+                    "  ↑↓ move   Enter open   Tab scope   Backspace delete   Esc clear".into()
+                },
+            ),
+            None => (
                 Tone::Muted,
-                "  Enter open   Tab scope   ⌫ delete   Esc close".into(),
-            )
+                if self.query.text.is_empty() {
+                    "  Enter open   Tab scope   ⌫ delete   Esc close".into()
+                } else {
+                    "  Enter open   Tab scope   ⌫ delete   Esc clear".into()
+                },
+            ),
         };
-        if footer || self.confirm.is_some() || !self.notice.is_empty() {
+        if footer || self.delete.is_some() || !self.notice.is_empty() {
             lines.truncate(height - 1);
             lines.push(Line::new(tone, truncate_line(&hint, width)));
         }
@@ -489,6 +566,9 @@ mod tests {
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
+    fn key_kind(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent::new_with_kind(code, modifiers, kind))
+    }
     fn ctrl(c: char) -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
     }
@@ -617,7 +697,16 @@ mod tests {
         picker.handle(key(KeyCode::Backspace));
         all[1].seq += 1;
         picker.refresh(all.to_vec());
-        assert!(picker.confirm.is_none());
+        assert!(matches!(
+            picker.delete,
+            Some(DeletePrompt::Blocked(ref msg)) if msg == "Session changed. Deletion cancelled."
+        ));
+        let text = picker.frame(96, 10).text();
+        assert!(text.contains("Session changed. Deletion cancelled."));
+        assert!(text.contains("Esc cancel"));
+        assert!(!text.contains("Delete session?"));
+        assert_eq!(picker.handle(key(KeyCode::Esc)), Pick::Redraw);
+        assert!(picker.delete.is_none());
         assert_eq!(picker.focused().unwrap().id, all[1].id);
         picker.handle(key(KeyCode::Backspace));
         picker.handle(key(KeyCode::Esc));
@@ -625,5 +714,172 @@ mod tests {
             picker.handle(key(KeyCode::Enter)),
             Pick::Open(all[1].id.clone())
         );
+    }
+
+    #[test]
+    fn esc_dismisses_blocked_delete_on_first_row_without_exiting() {
+        for (current, connected, running, reason) in [
+            (
+                Some("0123456789abcdef"),
+                0,
+                None,
+                "Cannot delete the current session",
+            ),
+            (None, 1, None, "Session has connected clients"),
+            (
+                None,
+                0,
+                Some("turn".to_string()),
+                "Session has running or queued work",
+            ),
+        ] {
+            for delete_key in [KeyCode::Backspace, KeyCode::Delete] {
+                let mut sessions = fixture();
+                sessions[0].connected = connected;
+                sessions[0].running = running.clone();
+                let mut picker = Picker::new(sessions.to_vec(), current, None);
+                assert_eq!(picker.selected, 0);
+                assert_eq!(picker.handle(key(delete_key)), Pick::Redraw);
+                let text = picker.frame(96, 10).text();
+                assert!(text.contains(reason), "{reason}: {text}");
+                assert!(text.contains("Esc cancel"), "{text}");
+                assert!(!text.contains("Delete session?"), "{text}");
+                // Release and unhandled chords do not clear the warning.
+                assert_eq!(
+                    picker.handle(key_kind(
+                        KeyCode::Esc,
+                        KeyModifiers::NONE,
+                        KeyEventKind::Release
+                    )),
+                    Pick::Ignore
+                );
+                assert!(picker.delete.is_some());
+                assert_eq!(
+                    picker.handle(key_kind(
+                        KeyCode::Char('c'),
+                        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                        KeyEventKind::Press
+                    )),
+                    Pick::Ignore
+                );
+                assert!(picker.delete.is_some());
+                assert_eq!(picker.handle(ctrl('d')), Pick::Ignore);
+                assert!(picker.delete.is_some());
+                // First Esc dismisses the blocked warning and stays in resume.
+                assert_eq!(picker.handle(key(KeyCode::Esc)), Pick::Redraw);
+                assert!(picker.delete.is_none());
+                assert!(!picker.frame(96, 10).text().contains(reason));
+                // Second Esc exits resume.
+                assert_eq!(picker.handle(key(KeyCode::Esc)), Pick::Cancel);
+            }
+        }
+        // Failed RPC deletion also enters dismissible Blocked state.
+        let mut sessions = fixture();
+        sessions[0].connected = 0;
+        let mut picker = Picker::new(sessions.to_vec(), None, None);
+        picker.fail_delete("backend refused deletion");
+        let text = picker.frame(96, 10).text();
+        assert!(text.contains("backend refused deletion"));
+        assert!(text.contains("Esc cancel"));
+        assert_eq!(picker.handle(key(KeyCode::Esc)), Pick::Redraw);
+        assert!(picker.delete.is_none());
+        assert_eq!(picker.handle(key(KeyCode::Esc)), Pick::Cancel);
+        // Active typing clears Blocked while filtering.
+        picker.fail_delete("temporary error");
+        assert_eq!(picker.handle(key(KeyCode::Char('d'))), Pick::Redraw);
+        assert!(picker.delete.is_none());
+        assert_eq!(picker.query.text, "d");
+        // Refresh keeping the focused session preserves Blocked; losing focus clears it.
+        picker.handle(ctrl('u'));
+        picker.fail_delete("still blocked");
+        picker.refresh(sessions.to_vec());
+        assert!(picker.delete.is_some());
+        picker.refresh(vec![sessions[1].clone()]);
+        assert!(picker.delete.is_none());
+    }
+
+    #[test]
+    fn repeated_esc_or_ctrl_keys_never_close_picker() {
+        let mut sessions = fixture();
+        sessions[0].connected = 0;
+        let mut picker = Picker::new(sessions.to_vec(), None, None);
+        // Cancel Confirm with Press, then immediately receive Repeat: must not exit.
+        assert_eq!(picker.handle(key(KeyCode::Backspace)), Pick::Redraw);
+        assert_eq!(
+            picker.handle(key_kind(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat
+            )),
+            Pick::Ignore
+        );
+        assert!(matches!(picker.delete, Some(DeletePrompt::Confirm(_))));
+        assert_eq!(picker.handle(key(KeyCode::Esc)), Pick::Redraw);
+        assert!(picker.delete.is_none());
+        assert_eq!(
+            picker.handle(key_kind(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat
+            )),
+            Pick::Ignore
+        );
+        // Cancel Blocked with Press, then immediately receive Repeat: must not exit.
+        picker.fail_delete("Cannot delete the current session");
+        assert_eq!(
+            picker.handle(key_kind(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat
+            )),
+            Pick::Ignore
+        );
+        assert!(matches!(picker.delete, Some(DeletePrompt::Blocked(_))));
+        assert_eq!(picker.handle(key(KeyCode::Esc)), Pick::Redraw);
+        assert!(picker.delete.is_none());
+        for repeat in [
+            key_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat),
+            key_kind(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Repeat,
+            ),
+            key_kind(
+                KeyCode::Char('d'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Repeat,
+            ),
+        ] {
+            assert_eq!(picker.handle(repeat), Pick::Ignore);
+        }
+        assert_eq!(picker.handle(key(KeyCode::Esc)), Pick::Cancel);
+    }
+
+    #[test]
+    fn esc_clears_search_query_before_closing_and_allows_exit_after_delete() {
+        let mut sessions = fixture();
+        sessions[0].connected = 0;
+        let mut picker = Picker::new(sessions.to_vec(), None, None);
+        picker.handle(Event::Paste("第二".into()));
+        assert_eq!(picker.focused().unwrap().id, sessions[1].id);
+        assert!(picker.frame(96, 10).text().contains("Esc clear"));
+        assert!(picker.frame(60, 10).text().contains("Esc clear"));
+        assert_eq!(picker.handle(key(KeyCode::Esc)), Pick::Redraw);
+        assert!(picker.query.text.is_empty());
+        assert_eq!(picker.focused().unwrap().id, sessions[1].id);
+        assert!(picker.frame(96, 10).text().contains("Esc close"));
+        assert_eq!(
+            picker.handle(key_kind(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat
+            )),
+            Pick::Ignore
+        );
+        assert_eq!(picker.handle(key(KeyCode::Esc)), Pick::Cancel);
+        // Completed deletion leaves notice "Session deleted", where a single Esc closes resume.
+        picker.removed(&sessions[0].id);
+        assert!(picker.frame(96, 10).text().contains("Session deleted"));
+        assert_eq!(picker.handle(key(KeyCode::Esc)), Pick::Cancel);
     }
 }

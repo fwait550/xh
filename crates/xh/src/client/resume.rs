@@ -144,10 +144,8 @@ impl Browser {
                             terminal.forget(&id);
                             picker.removed(&id);
                         }
-                        Err(e) => picker.notice = e.to_string(),
-                        _ => {
-                            picker.notice = "Deletion not confirmed. Check the session list.".into()
-                        }
+                        Err(e) => picker.fail_delete(e.to_string()),
+                        _ => picker.fail_delete("Deletion not confirmed. Check the session list."),
                     }
                 }
             }

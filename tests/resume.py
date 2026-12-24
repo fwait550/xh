@@ -44,17 +44,14 @@ def ids(h):
     return {s['id'] for s in h.run('sessions')['sessions']}
 
 
-def deny_delete(view, h, sid, title):
+def deny_delete(view, h, sid, title, reason):
     pick(view, title)
-    before = view.screen.text()
     view.send('\x7f')
-    shown = wait_for(view, lambda s: s != before)
-    if 'Delete session?' in shown:
-        view.send('\r')
-        shown = wait_for(view, lambda s: s != shown)
-        if 'Delete session?' in shown:
-            view.send('\x1b')
-            wait_for(view, lambda s: 'Delete session?' not in s)
+    shown = wait_for(view, lambda s: reason in s and 'Esc cancel' in s)
+    assert 'Delete session?' not in shown, shown
+    view.send('\x1b')
+    dismissed = wait_for(view, lambda s: reason not in s and 'Esc cancel' not in s)
+    assert 'Resume session' in dismissed, dismissed
     assert sid in ids(h)
 
 
@@ -104,14 +101,18 @@ def check(h):
         b = terminal(h.env, 'attach', beta, cwd=h.root)
         b.wait('hold-task')
         wait_for(p, lambda s: '1 connected' in line(s, 'Beta running'))
-        deny_delete(p, h, beta, 'Beta running')
+        deny_delete(p, h, beta, 'Beta running', 'Session has running or queued work')
         release.set()
         wait_for(p, lambda s: '1 connected' in line(s, 'Beta running') and 'Idle' in line(s, 'Beta running'))
-        deny_delete(p, h, beta, 'Beta running')
+        deny_delete(p, h, beta, 'Beta running', 'Session has connected clients')
+        p.send('DeltaZ')
+        wait_for(p, lambda s: 'DeltaZ' in s and 'Delta delete' not in s and 'Esc clear' in s)
+        p.send('\x7f')
+        wait_for(p, lambda s: 'DeltaZ' not in s and 'Delta delete' in s and 'Esc clear' in s)
+        p.send('\x1b')
+        wait_for(p, lambda s: 'Resume session' in s and 'Alpha idle' in s and 'Beta running' in s and 'Esc close' in s)
         p.send('DeltaZ')
         wait_for(p, lambda s: 'DeltaZ' in s and 'Delta delete' not in s)
-        p.send('\x7f')
-        wait_for(p, lambda s: 'DeltaZ' not in s and 'Delta delete' in s)
         p.send('\x15')
         wait_for(p, lambda s: 'Alpha idle' in s and 'Beta running' in s)
         pick(p, 'Delta delete')
@@ -152,7 +153,9 @@ def check(h):
         a.send('/resume\r')
         a.wait('Current folder', '[current] Omega other', absent=('Alpha idle',))
         a.send('\x7f')
-        a.wait('Cannot delete the current session', absent=('Delete session?',))
+        a.wait('Cannot delete the current session', 'Esc cancel', absent=('Delete session?',))
+        a.send('\x1b')
+        a.wait('Resume session', '[current] Omega other', absent=('Cannot delete the current session', 'Esc cancel'))
         assert omega in ids(h)
         a.process.send_signal(signal.SIGTERM)
         a.wait('Detached.', omega)
