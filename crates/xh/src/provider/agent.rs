@@ -6,7 +6,7 @@ mod mail;
 mod projection;
 mod steer;
 use super::{
-    Output, Remote,
+    Output, Remote, SteeredInput,
     message::{Call, Message, Part},
     transport::Destination,
 };
@@ -31,6 +31,15 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 const ANSWER_FIRST: &str = "The user sent a message. Answer the user in text first, then continue the original task or wait again if needed. The child is still running.";
 const MAX_OUTPUT: usize = 64 * 1024;
+
+fn parse_skill_command(prompt: &str) -> Option<&str> {
+    let trimmed = crate::protocol::strip_leading_image_labels(prompt).trim_start();
+    let rest = trimmed.strip_prefix("/skill")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.split_whitespace().next().unwrap_or(""))
+}
 
 fn fallback_turn_messages(
     turn: &Turn,
@@ -276,7 +285,9 @@ impl Remote {
     ) -> Result<TurnExecution, String> {
         let mut execution = TurnExecution::new(self.producer(), raw_prompt);
         let prompt = history.last().map(Message::text).unwrap_or_default();
-        let mut words = prompt.trim().splitn(2, char::is_whitespace);
+        let mut words = crate::protocol::strip_leading_image_labels(prompt)
+            .trim()
+            .splitn(2, char::is_whitespace);
         let command = words.next().unwrap_or_default();
         let mut rest = words
             .next()
@@ -423,9 +434,56 @@ impl Remote {
                         history.push(Message::assistant(partial));
                     }
                     written = output.len();
-                    for input in inputs {
+                    for SteeredInput {
+                        guidance: input,
+                        images,
+                    } in inputs
+                    {
                         execution.push_user(input.prompt.clone(), input.at.offset, Some(input.id));
-                        history.push(Message::user(input.prompt));
+                        let mut message_text = input.prompt;
+                        if let Some(skill_name) =
+                            parse_skill_command(&message_text).map(str::to_owned)
+                        {
+                            let step = progress.begin("skill", None).await?;
+                            progress
+                                .call_detail(step.index(), &json!({"name": skill_name}).to_string())
+                                .await?;
+                            if !skill_name.is_empty()
+                                && let Some(doc) = tools.catalog.skills.get(&skill_name)
+                            {
+                                let body = progress
+                                    .finish(
+                                        step,
+                                        Ok(doc.body.clone()),
+                                        Some(Preview::Skill {
+                                            description: doc.description.clone(),
+                                        }),
+                                    )
+                                    .await?;
+                                message_text
+                                    .push_str(&format!("\n\nRequested skill {skill_name}\n{body}"));
+                            } else {
+                                let err = if skill_name.is_empty() {
+                                    anyhow::anyhow!("usage: /skill NAME [TASK]")
+                                } else {
+                                    anyhow::anyhow!(
+                                        "unknown skill, run 'xh skills' and enable tools"
+                                    )
+                                };
+                                let note = progress.finish(step, Err(err), None).await?;
+                                message_text.push_str(&format!("\n\n{note}"));
+                            }
+                        }
+                        if images.is_empty() {
+                            history.push(Message::user(message_text));
+                        } else {
+                            let mut content = vec![Part::Text(message_text)];
+                            content.extend(images.into_iter().map(|image| Part::Image {
+                                mime: image.mime,
+                                data: image.data,
+                            }));
+                            history.push(Message::User(content));
+                        }
                     }
                     answer_first = true;
                     continue;

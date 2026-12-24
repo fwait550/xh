@@ -416,12 +416,13 @@ impl Hub {
                 session,
                 id,
                 prompt,
+                images,
                 route,
             } => {
                 self.provider.check(route.as_ref())?;
                 let target = self.session(&session).await?.session.clone();
                 self.shells.bind(&session, env);
-                target.steer(id.clone(), prompt).await?;
+                target.steer(id.clone(), prompt, images).await?;
                 Reply::Accepted { id }
             }
             Request::Submit {

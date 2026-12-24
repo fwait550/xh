@@ -272,6 +272,21 @@ pub(crate) fn image_label(index: usize) -> String {
     format!("[Image #{}]", index + 1)
 }
 
+pub(crate) fn strip_leading_image_labels(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("[Image #")
+            && let Some(end) = rest.find(']')
+            && end > 0
+            && rest[..end].bytes().all(|b| b.is_ascii_digit())
+        {
+            s = &rest[end + 1..];
+            continue;
+        }
+        return s;
+    }
+}
+
 pub(crate) fn validate_prompt_with_images(prompt: &str, count: usize) -> Result<String> {
     ensure!(count <= MAX_IMAGES, "Too many images (limit {MAX_IMAGES})");
     if count == 0 {
@@ -985,10 +1000,13 @@ pub(crate) enum Request {
         id: String,
     },
     Steer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         route: Option<Route>,
         session: String,
         id: String,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageData>,
     },
     Submit {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1182,9 +1200,14 @@ impl Request {
                 session,
                 id,
                 prompt,
+                images,
                 ..
             } => {
-                validate_prompt(prompt)?;
+                validate_prompt_with_images(prompt, images.len())?;
+                ensure!(
+                    images.iter().all(|i| i.data.len() <= MAX_ENCODED_BYTES),
+                    "Encoded image exceeds 5 MiB"
+                );
                 validate_id(session)?;
                 validate_id(id)
             }
@@ -1493,6 +1516,46 @@ mod tests {
         assert!(validate_prompt_with_images("", 0).is_err());
         let huge = format!("[Image #1] {}", "x".repeat(MAX_PROMPT_BYTES));
         assert!(validate_prompt_with_images(&huge, 1).is_err());
+    }
+
+    #[test]
+    fn steer_request_validates_images_and_strips_leading_labels() {
+        let png = &crate::raster::test_png();
+        let image = ImageData::from_bytes(png).unwrap();
+        let empty_prompt = Request::Steer {
+            route: None,
+            session: "s".into(),
+            id: "g1".into(),
+            prompt: String::new(),
+            images: vec![image.clone()],
+        };
+        empty_prompt.validate().unwrap();
+        assert_eq!(validate_prompt_with_images("", 1).unwrap(), "[Image #1]");
+
+        let mut oversize = image;
+        oversize.data = "A".repeat(MAX_ENCODED_BYTES + 1);
+        let too_big = Request::Steer {
+            route: None,
+            session: "s".into(),
+            id: "g2".into(),
+            prompt: "look".into(),
+            images: vec![oversize],
+        };
+        assert!(too_big.validate().is_err());
+
+        assert_eq!(
+            strip_leading_image_labels("[Image #1]/skill demo"),
+            "/skill demo"
+        );
+        assert_eq!(
+            strip_leading_image_labels("[Image #1] [Image #2]  /agent a b"),
+            "/agent a b"
+        );
+        assert_eq!(strip_leading_image_labels("  [Image #12]"), "");
+        assert_eq!(
+            strip_leading_image_labels("[Image #] /skill"),
+            "[Image #] /skill"
+        );
     }
 
     #[test]

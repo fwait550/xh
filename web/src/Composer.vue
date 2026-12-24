@@ -198,10 +198,7 @@ async function send(queue = false) {
     prompt: text.value,
     ...(images.value.length ? { images: images.value } : {}),
     op:
-      !queue &&
-      running.value &&
-      props.sync.ready?.steering &&
-      !images.value.length
+      !queue && running.value && props.sync.ready?.steering
         ? "steer"
         : "submit",
   };

@@ -357,6 +357,55 @@ struct Pending {
     images: Vec<ImageData>,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn send_prompt(
+    profile: &Profile,
+    terminal: &mut Terminal,
+    session: &str,
+    pending: &mut Option<Pending>,
+    live: bool,
+    prompt: String,
+    images: Vec<ImageData>,
+    notice: &mut String,
+) {
+    let id = pending
+        .take()
+        .filter(|previous| previous.prompt == prompt && previous.images == images)
+        .map_or_else(new_id, |previous| previous.id);
+    let result = if live {
+        async {
+            let req = Request::Steer {
+                session: session.to_owned(),
+                id: id.clone(),
+                prompt: prompt.clone(),
+                images: images.clone(),
+                route: Some(crate::provider::configured_route(&profile.dir)?),
+            };
+            let ack = rpc(profile, req, true).await?;
+            ensure!(
+                matches!(ack, Reply::Accepted { id: actual } if actual == id),
+                "Missing input acknowledgement"
+            );
+            Ok(())
+        }
+        .await
+    } else {
+        submit_images(profile, session, &id, prompt.clone(), images.clone(), None)
+            .await
+            .map(|_| ())
+    };
+    match result {
+        Ok(_) => notice.clear(),
+        Err(error) => {
+            terminal.restore_draft(prompt.clone(), images.clone());
+            *pending = Some(Pending { id, prompt, images });
+            // The CLI needs the request ID for manual retries. The
+            // editor keeps it with the draft, so lead with the cause.
+            *notice = error.root_cause().to_string();
+        }
+    }
+}
+
 pub(crate) enum Entry {
     New(Box<NewSession>),
     Open(String),
@@ -526,7 +575,8 @@ async fn conversation(
             }
             action = terminal.next_action(state, &mut notice) => action?,
         };
-        let live = peer.steering && matches!(action, Action::Submit(_));
+        let live =
+            peer.steering && matches!(action, Action::Submit(_) | Action::SubmitWithImages { .. });
         match action {
             Action::Detach => break,
             Action::Redraw => (),
@@ -689,45 +739,17 @@ async fn conversation(
                 }
             }
             Action::Submit(prompt) | Action::Enqueue(prompt) => {
-                let id = pending
-                    .take()
-                    .filter(|previous| previous.prompt == prompt && previous.images.is_empty())
-                    .map_or_else(new_id, |previous| previous.id);
-                let result = if live {
-                    async {
-                        let req = Request::Steer {
-                            session: session.clone(),
-                            id: id.clone(),
-                            prompt: prompt.clone(),
-                            route: Some(crate::provider::configured_route(&profile.dir)?),
-                        };
-                        let ack = rpc(profile, req, true).await?;
-                        ensure!(
-                            matches!(ack,Reply::Accepted{id:actual} if actual==id),
-                            "Missing input acknowledgement"
-                        );
-                        Ok(())
-                    }
-                    .await
-                } else {
-                    submit_images(profile, &session, &id, prompt.clone(), Vec::new(), None)
-                        .await
-                        .map(|_| ())
-                };
-                match result {
-                    Ok(_) => notice.clear(),
-                    Err(error) => {
-                        terminal.restore_draft(prompt.clone(), Vec::new());
-                        *pending = Some(Pending {
-                            id,
-                            prompt,
-                            images: Vec::new(),
-                        });
-                        // The CLI needs the request ID for manual retries. The
-                        // editor keeps it with the draft, so lead with the cause.
-                        notice = error.root_cause().to_string();
-                    }
-                }
+                send_prompt(
+                    profile,
+                    terminal,
+                    &session,
+                    pending,
+                    live,
+                    prompt,
+                    Vec::new(),
+                    &mut notice,
+                )
+                .await;
             }
             Action::PasteImage(source) => {
                 let file = matches!(source, crate::clipboard::Source::File(_));
@@ -769,21 +791,19 @@ async fn conversation(
                     Err(error) => notice = error.to_string(),
                 }
             }
-            Action::SubmitWithImages { prompt, images } => {
-                let id = pending
-                    .take()
-                    .filter(|previous| previous.prompt == prompt && previous.images == images)
-                    .map_or_else(new_id, |previous| previous.id);
-                match submit_images(profile, &session, &id, prompt.clone(), images.clone(), None)
-                    .await
-                {
-                    Ok(_) => notice.clear(),
-                    Err(error) => {
-                        terminal.restore_draft(prompt.clone(), images.clone());
-                        *pending = Some(Pending { id, prompt, images });
-                        notice = error.root_cause().to_string();
-                    }
-                }
+            Action::SubmitWithImages { prompt, images }
+            | Action::EnqueueWithImages { prompt, images } => {
+                send_prompt(
+                    profile,
+                    terminal,
+                    &session,
+                    pending,
+                    live,
+                    prompt,
+                    images,
+                    &mut notice,
+                )
+                .await;
             }
             Action::Stats => {
                 let result = async {

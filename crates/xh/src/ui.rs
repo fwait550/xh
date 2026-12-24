@@ -73,6 +73,10 @@ pub(crate) enum Action {
         images: Vec<ImageData>,
     },
     Enqueue(String),
+    EnqueueWithImages {
+        prompt: String,
+        images: Vec<ImageData>,
+    },
     Recall(String),
     New,
     Resume,
@@ -1396,6 +1400,9 @@ impl State {
                 KeyCode::Enter | KeyCode::Char('\r' | '\n') => {
                     return self.submit().map(|action| match action {
                         Action::Submit(text) => Action::Enqueue(text),
+                        Action::SubmitWithImages { prompt, images } => {
+                            Action::EnqueueWithImages { prompt, images }
+                        }
                         other => other,
                     });
                 }
@@ -4149,6 +4156,41 @@ mod tests {
                 assert_eq!(images.len(), 2);
             }
             other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(state.images.is_empty());
+        assert!(state.editor.text.is_empty());
+    }
+
+    #[test]
+    fn enter_and_alt_enter_with_attached_images_produce_submit_and_enqueue() {
+        let png = &crate::raster::test_png();
+        let snap = snapshot(vec![turn("t", "question", "", Status::Running)]);
+        let mut state = State::new(0, ThinkingDisplay::default());
+        state
+            .add_image(ImageData::from_bytes(png).unwrap(), None)
+            .unwrap();
+        state.editor.insert_text("look");
+        match state.input(key(KeyCode::Enter), &snap).unwrap() {
+            Action::SubmitWithImages { prompt, images } => {
+                assert_eq!(prompt, "[Image #1]look");
+                assert_eq!(images.len(), 1);
+            }
+            other => panic!("unexpected Enter action: {other:?}"),
+        }
+        assert!(state.images.is_empty());
+        assert!(state.editor.text.is_empty());
+
+        state
+            .add_image(ImageData::from_bytes(png).unwrap(), None)
+            .unwrap();
+        state.editor.insert_text("later");
+        let alt_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        match state.input(alt_enter, &snap).unwrap() {
+            Action::EnqueueWithImages { prompt, images } => {
+                assert_eq!(prompt, "[Image #1]later");
+                assert_eq!(images.len(), 1);
+            }
+            other => panic!("unexpected Alt+Enter action: {other:?}"),
         }
         assert!(state.images.is_empty());
         assert!(state.editor.text.is_empty());

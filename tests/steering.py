@@ -1,10 +1,14 @@
 """PTY regression: Enter steers a running wait, Alt+Enter queues, Alt+Up withdraws."""
+import base64
 import json
 import os
 import select
+import sqlite3
+import struct
 import tempfile
 import threading
 import time
+import zlib
 
 from models import configure, request
 from terminal import Terminal
@@ -210,6 +214,114 @@ def concurrent_output(h):
     print('PASS: background delegation, active generation, waiting, late join and focused view')
 
 
+def image_and_skill_steering(h):
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack('>I', len(data)) + body + struct.pack('>I', zlib.crc32(body) & 0xffffffff)
+
+    header = struct.pack('>IIBBBBB', 1, 1, 8, 6, 0, 0, 0)
+    pixels = zlib.compress(bytes((0, 255, 0, 0, 255)))
+    png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', pixels) + chunk(b'IEND', b'')
+    pic_b64 = base64.b64encode(png).decode()
+    pic_uri = f'data:image/png;base64,{pic_b64}'
+
+    configure(h)
+    (h.root / 'pic.png').write_bytes(png)
+    skill_dir = h.root / '.xh' / 'skills' / 'demo'
+    skill_dir.mkdir(parents=True)
+    (skill_dir / 'SKILL.md').write_text(
+        '---\nname: demo\ndescription: demo-skill\n---\nSKILL-BODY-SECRET-42\n'
+    )
+
+    started, release = threading.Event(), threading.Event()
+    steered_bodies, queued_bodies = [], []
+
+    def respond(body):
+        last = body['messages'][-1]
+        content = last['content']
+        if content == 'hold-start':
+            started.set()
+            assert release.wait(12)
+            return 'stale-hold'
+        if isinstance(content, list):
+            steered_bodies.append(body)
+            return 'STEERED-IMAGE-SKILL-OK'
+        if content == 'queued-later':
+            queued_bodies.append(body)
+            return 'QUEUED-AFTER-OK'
+        raise AssertionError(f'unexpected message: {last!r}')
+
+    h.script = respond
+    sid = h.run('new', '--tools', 'read')['session']
+    view = Terminal(h.env, 'attach', sid, size=(45, 120))
+    try:
+        view.wait('demo/solver')
+        view.send('hold-start\r')
+        assert started.wait(5)
+        view.wait_status('Working')
+
+        # Alt+Enter queues a follow-up turn.
+        view.send('queued-later\x1b\r')
+        view.wait_status('Working', 'queued-later', '1 queued')
+        pump(view, lambda _: draft(view) == '', 'clear draft after Alt+Enter')
+
+        # Attach an image and type /skill demo, then press plain Enter to steer mid-turn.
+        view.send('/image pic.png\r')
+        pump(view, lambda _: '[Image #1]' in draft(view), 'attach pic.png into composer')
+        view.send('/skill demo check-image\r')
+        view.wait_status(
+            None,
+            'STEERED-IMAGE-SKILL-OK',
+            'QUEUED-AFTER-OK',
+            absent=('1 queued', 'stale-hold'),
+        )
+        view.detach()
+    finally:
+        release.set()
+        view.close()
+
+    assert len(steered_bodies) == 1, steered_bodies
+    steered_msg = steered_bodies[0]['messages'][-1]['content']
+    texts = [p['text'] for p in steered_msg if p.get('type') == 'text']
+    urls = [p['image_url']['url'] for p in steered_msg if p.get('type') == 'image_url']
+    assert urls == [pic_uri], urls
+    assert any(
+        '/skill demo check-image' in t
+        and 'Requested skill demo' in t
+        and 'SKILL-BODY-SECRET-42' in t
+        for t in texts
+    ), texts
+    assert 'queued-later' not in json.dumps(steered_bodies[0], ensure_ascii=False)
+
+    assert len(queued_bodies) == 1, queued_bodies
+    queued_dump = json.dumps(queued_bodies[0], ensure_ascii=False)
+    assert 'image_url' not in queued_dump and pic_b64 not in queued_dump
+    assert 'SKILL-BODY-SECRET-42' not in queued_dump
+
+    turns = h.run('history', sid)['turns']
+    assert len(turns) == 2, turns
+    assert turns[0]['output'] == 'STEERED-IMAGE-SKILL-OK'
+    assert [g['prompt'] for g in turns[0]['guidance']] == ['[Image #1]/skill demo check-image']
+    assert any(s['name'] == 'skill' and s['status'] == 'done' for s in turns[0]['tools'])
+    assert turns[1]['prompt'] == 'queued-later'
+    assert turns[1]['output'] == 'QUEUED-AFTER-OK'
+
+    with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
+        for table in ('pending_images', 'turn_images', 'turn_image_digests'):
+            assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0, table
+        leaked_events = db.execute(
+            'SELECT count(*) FROM events WHERE payload LIKE ?',
+            (f'%{pic_b64[:24]}%',),
+        ).fetchone()[0]
+        assert leaked_events == 0
+        leaked_exec = db.execute(
+            'SELECT count(*) FROM turn_executions WHERE payload LIKE ? OR payload LIKE ?',
+            (f'%{pic_b64[:24]}%', '%SKILL-BODY-SECRET-42%'),
+        ).fetchone()[0]
+        assert leaked_exec == 0
+    print('PASS: mid-turn Enter steers image + /skill bypassing Alt+Enter queue with zero stored image bytes')
+
+
 if __name__ == '__main__':
     for explicit in (True, False):
         with tempfile.TemporaryDirectory(prefix='xh-steer-') as tmp, Harness(tmp) as harness:
@@ -218,5 +330,7 @@ if __name__ == '__main__':
         check(harness, False, direct=True)
     with tempfile.TemporaryDirectory(prefix='xh-stream-') as tmp, Harness(tmp) as harness:
         generation(harness)
+    with tempfile.TemporaryDirectory(prefix='xh-img-skill-') as tmp, Harness(tmp) as harness:
+        image_and_skill_steering(harness)
     with tempfile.TemporaryDirectory(prefix='xh-parallel-') as tmp, Harness(tmp) as harness:
         concurrent_output(harness)

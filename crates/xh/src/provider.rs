@@ -287,6 +287,9 @@ impl Remote {
     fn metadata(&self) -> &Metadata {
         &self.connection().definition.model_metadata[&self.route.model]
     }
+    pub(crate) fn supports_vision(&self) -> bool {
+        self.metadata().supports_vision
+    }
     pub(crate) fn producer(&self) -> crate::store::execution::Producer {
         crate::store::execution::Producer {
             provider: self.route.provider.clone(),
@@ -602,7 +605,13 @@ impl Remote {
     }
 }
 
-type Handoff = Result<(Vec<crate::protocol::Guidance>, String), String>;
+#[derive(Clone, Debug)]
+pub(crate) struct SteeredInput {
+    pub guidance: crate::protocol::Guidance,
+    pub images: Vec<ImageData>,
+}
+
+type Handoff = Result<(Vec<SteeredInput>, String), String>;
 pub(crate) enum Output {
     TakeInput(tokio::sync::oneshot::Sender<Handoff>),
     Usage(Option<u64>),

@@ -886,6 +886,10 @@ fn persist(
         }
         Change::Guided{id,input}=>{
             remove_queued(db,session,&input.id,&format!("steer:{id}"))?;
+            db.execute(
+                "DELETE FROM turn_images WHERE session=? AND turn=?",
+                params![session, &input.id],
+            )?;
             db.execute("UPDATE turns SET guidance=json_insert(guidance,'$[#]',json(?3)) WHERE session=?1 AND id=?2 AND status='running' AND length(CAST(output AS BLOB))=?4",params![session,id,serde_json::to_string(input)?,input.at.offset])?
         }
         Change::Withdrawn{id,operation}=>{
@@ -1730,6 +1734,74 @@ mod tests {
         assert_eq!(db.turn_image_digest("s", "w").await?, None);
         assert_eq!(db.turn_image_count("s", "w").await?, 1);
         assert!(db.pending_images("s", "w").await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn guided_clears_pending_images_count_and_digest() -> Result<()> {
+        let db = Store::open(":memory:".into()).await?;
+        db.create("s", "test", None, None, None).await?;
+        let image = ImageData::from_bytes(&crate::raster::test_png())?;
+        let (mime, bytes) = image.decode()?;
+        db.append(
+            "s",
+            &Event {
+                seq: 1,
+                change: Change::Queued {
+                    id: "run".into(),
+                    prompt: "first".into(),
+                    max_requests: None,
+                    steering: false,
+                },
+            },
+        )
+        .await?;
+        db.append(
+            "s",
+            &Event {
+                seq: 2,
+                change: Change::Started { id: "run".into() },
+            },
+        )
+        .await?;
+        db.append_images(
+            "s",
+            &Event {
+                seq: 3,
+                change: Change::Queued {
+                    id: "steer-img".into(),
+                    prompt: "[Image #1] look".into(),
+                    max_requests: None,
+                    steering: true,
+                },
+            },
+            vec![(mime, bytes)],
+        )
+        .await?;
+        assert_eq!(db.pending_images("s", "steer-img").await?.len(), 1);
+        assert_eq!(db.turn_image_count("s", "steer-img").await?, 1);
+        assert!(db.turn_image_digest("s", "steer-img").await?.is_some());
+
+        db.append(
+            "s",
+            &Event {
+                seq: 4,
+                change: Change::Guided {
+                    id: "run".into(),
+                    input: crate::protocol::Guidance {
+                        id: "steer-img".into(),
+                        prompt: "[Image #1] look".into(),
+                        at: crate::protocol::Anchor { offset: 0, seq: 3 },
+                    },
+                },
+            },
+        )
+        .await?;
+        assert!(db.pending_images("s", "steer-img").await?.is_empty());
+        assert_eq!(db.turn_image_count("s", "steer-img").await?, 0);
+        assert_eq!(db.turn_image_digest("s", "steer-img").await?, None);
+        assert!(db.turn("s", "steer-img").await?.is_none());
+        assert!(db.guided("s", "steer-img", "[Image #1] look").await?);
         Ok(())
     }
 }

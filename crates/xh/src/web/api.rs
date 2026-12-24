@@ -83,6 +83,22 @@ struct SteerInput {
     session: String,
     id: String,
     prompt: String,
+    #[serde(default)]
+    images: Vec<ImageInput>,
+}
+
+fn parse_images(images: Vec<ImageInput>) -> Result<Vec<ImageData>> {
+    images
+        .into_iter()
+        .map(|image| {
+            ensure!(!image.mime.is_empty(), "image mime cannot be empty");
+            ensure!(!image.data.is_empty(), "image data cannot be empty");
+            Ok(ImageData {
+                mime: image.mime,
+                data: image.data,
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -233,24 +249,12 @@ pub(super) async fn request(profile: &Profile, input: Value, view: bool) -> Resu
         "submit" => {
             deny_view(view, &op)?;
             let input: SubmitInput = parse(body)?;
-            let images = input
-                .images
-                .into_iter()
-                .map(|image| {
-                    ensure!(!image.mime.is_empty(), "image mime cannot be empty");
-                    ensure!(!image.data.is_empty(), "image data cannot be empty");
-                    Ok(ImageData {
-                        mime: image.mime,
-                        data: image.data,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
             Request::Submit {
                 route: trusted_route(profile)?,
                 session: input.session,
                 id: input.id,
                 prompt: input.prompt,
-                images,
+                images: parse_images(input.images)?,
                 max_requests: input.max_requests,
             }
         }
@@ -262,6 +266,7 @@ pub(super) async fn request(profile: &Profile, input: Value, view: bool) -> Resu
                 session: input.session,
                 id: input.id,
                 prompt: input.prompt,
+                images: parse_images(input.images)?,
             }
         }
         "withdraw" => {
@@ -873,8 +878,51 @@ mod tests {
                 route: Some(route.clone()),
                 session: "s1".into(),
                 id: "m1".into(),
-                prompt: "go".into()
+                prompt: "go".into(),
+                images: vec![],
             }
+        );
+
+        let steer_with_image = request(
+            &profile,
+            json!({
+                "op": "steer",
+                "session": "s1",
+                "id": "m2",
+                "prompt": "",
+                "images": [{"mime": "image/png", "data": "AAAA"}]
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            steer_with_image,
+            Request::Steer {
+                route: Some(route.clone()),
+                session: "s1".into(),
+                id: "m2".into(),
+                prompt: "".into(),
+                images: vec![ImageData {
+                    mime: "image/png".into(),
+                    data: "AAAA".into(),
+                }],
+            }
+        );
+        assert!(
+            request(
+                &profile,
+                json!({
+                    "op": "steer",
+                    "session": "s1",
+                    "id": "m3",
+                    "prompt": "",
+                    "images": [{"mime": "", "data": "AAAA"}]
+                }),
+                false,
+            )
+            .await
+            .is_err()
         );
 
         let tools = request(

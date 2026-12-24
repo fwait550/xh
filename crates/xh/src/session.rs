@@ -4,9 +4,10 @@ use crate::{
     detail::{Detail, Details},
     protocol::{
         Change, Choice, CompactionPhase, CompactionState, Event, ImageData, MAX_TURNS, Model,
-        Route, Snapshot, Status, ToolMode, Turn, Workspace, validate_prompt_with_images,
+        Route, Snapshot, Status, ToolMode, Turn, Workspace, strip_leading_image_labels,
+        validate_prompt_with_images,
     },
-    provider::{CompactOutput, CompactStream, Output, Provider, Stream, TurnInput},
+    provider::{CompactOutput, CompactStream, Output, Provider, SteeredInput, Stream, TurnInput},
     store::{Store, roster::Roster},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -43,7 +44,7 @@ enum Command {
     RefreshModels(Provider, Answer<()>),
     SetTools(u64, ToolMode, Answer<Workspace>),
     Submit(String, String, Vec<ImageData>, Option<u32>, Answer<Turn>),
-    Steer(String, String, Answer<()>),
+    Steer(String, String, Vec<ImageData>, Answer<()>),
     Withdraw(String, String, Answer<Vec<ImageData>>),
     Cancel(String, Answer<Turn>),
     Compact(Answer<CompactionState>),
@@ -153,8 +154,9 @@ impl Session {
         self.call(|reply| Command::Select(choice, reply)).await
     }
 
-    pub async fn steer(&self, id: String, prompt: String) -> Result<()> {
-        self.call(|reply| Command::Steer(id, prompt, reply)).await
+    pub async fn steer(&self, id: String, prompt: String, images: Vec<ImageData>) -> Result<()> {
+        self.call(|reply| Command::Steer(id, prompt, images, reply))
+            .await
     }
     #[cfg(test)]
     pub async fn submit(&self, id: String, prompt: String) -> Result<Turn> {
@@ -261,6 +263,10 @@ async fn next_compaction(job: &mut Option<CompactionJob>) -> (u64, CompactOutput
 
 fn has_work(state: &Snapshot) -> bool {
     state.turns.iter().any(|turn| !turn.status.is_finished())
+}
+
+fn first_command(prompt: &str) -> Option<&str> {
+    strip_leading_image_labels(prompt).split_whitespace().next()
 }
 
 impl Actor {
@@ -446,6 +452,27 @@ impl Actor {
             .await
     }
 
+    async fn same_turn_images(&self, id: &str, decoded: &[(String, Vec<u8>)]) -> Result<bool> {
+        Ok(
+            match self.store.turn_image_digest(&self.state.id, id).await? {
+                Some(stored) => stored == crate::store::image_digest(decoded),
+                // Legacy records may still hold queued payloads but no digest.
+                None => {
+                    let pending = self.store.pending_images(&self.state.id, id).await?;
+                    let count = self.store.turn_image_count(&self.state.id, id).await?;
+                    count == pending.len()
+                        && pending.len() == decoded.len()
+                        && pending.iter().zip(decoded).all(|(image, (mime, bytes))| {
+                            image.mime == *mime
+                                && image.decode().is_ok_and(|(detected, data)| {
+                                    detected == *mime && data == *bytes
+                                })
+                        })
+                }
+            },
+        )
+    }
+
     async fn submit_with_mode(
         &mut self,
         id: String,
@@ -473,23 +500,10 @@ impl Actor {
                 requested.is_none() || existing.max_requests == max_requests,
                 "request ID already used with another request budget"
             );
-            let same = match self.store.turn_image_digest(&self.state.id, &id).await? {
-                Some(stored) => stored == crate::store::image_digest(&decoded),
-                // Legacy records may still hold queued payloads but no digest.
-                None => {
-                    let pending = self.store.pending_images(&self.state.id, &id).await?;
-                    let count = self.store.turn_image_count(&self.state.id, &id).await?;
-                    count == pending.len()
-                        && pending.len() == decoded.len()
-                        && pending.iter().zip(&decoded).all(|(image, (mime, bytes))| {
-                            image.mime == *mime
-                                && image.decode().is_ok_and(|(detected, data)| {
-                                    detected == *mime && data == *bytes
-                                })
-                        })
-                }
-            };
-            ensure!(same, "request ID already used with another prompt");
+            ensure!(
+                self.same_turn_images(&id, &decoded).await?,
+                "request ID already used with another prompt"
+            );
             return Ok(existing);
         }
         if let Some(workspace) = &self.workspace {
@@ -528,20 +542,38 @@ impl Actor {
         active: Option<&mut Stream>,
         id: String,
         prompt: String,
+        images: Vec<ImageData>,
     ) -> Result<()> {
         self.provider.bound(self.route.as_ref())?;
-        if self.store.guided(&self.state.id, &id, &prompt).await? {
+        let normalized = validate_prompt_with_images(&prompt, images.len())?;
+        let decoded = images
+            .iter()
+            .map(ImageData::decode)
+            .collect::<Result<Vec<_>>>()?;
+        if self.store.guided(&self.state.id, &id, &normalized).await? {
             return Ok(());
         }
         if let Some(turn) = self.state.turns.iter().find(|t| t.id == id) {
             ensure!(
-                turn.prompt == prompt,
+                turn.prompt == normalized && self.same_turn_images(&id, &decoded).await?,
                 "request ID already used with another prompt"
             );
             return Ok(());
         }
-        let direct = |s: &str| matches!(s.split_whitespace().next(), Some("/agent" | "/skill"));
-        let stream = active.filter(|_| !direct(&prompt));
+        if !images.is_empty() {
+            let choice = self
+                .state
+                .running()
+                .and_then(|t| t.choice.as_ref())
+                .or(self.state.choice.as_ref());
+            let target = self.provider.target(self.route.as_ref(), choice)?;
+            ensure!(
+                target.supports_vision(),
+                "Selected model does not support images"
+            );
+        }
+        let direct = |s: &str| matches!(first_command(s), Some("/agent"));
+        let stream = active.filter(|_| !direct(&normalized));
         if let (Some(current), Some(st)) = (self.state.running(), stream.as_ref()) {
             ensure!(
                 current.guidance.len() + st.pending.len() < 64
@@ -557,14 +589,14 @@ impl Actor {
                             .filter(|t| st.pending.contains(&t.id))
                             .map(|t| t.prompt.len())
                             .sum::<usize>()
-                        + prompt.len()
+                        + normalized.len()
                         <= 64 * 1024,
                 "Current turn has too many updates. Use Alt+Enter to queue a new turn"
             );
         }
         let steering = stream.is_some() && self.state.running().is_some();
         let accepted = self
-            .submit_with_mode(id.clone(), prompt, Vec::new(), None, steering)
+            .submit_with_mode(id.clone(), normalized, images, None, steering)
             .await?;
         if accepted.status == Status::Queued
             && let Some(stream) = stream
@@ -576,10 +608,7 @@ impl Actor {
     // Until the model takes an update, it is an ordinary durable queue entry.
     // A crash before the handoff leaves it runnable. The transaction that
     // moves it into the running turn also prevents a second submission.
-    async fn take_input(
-        &mut self,
-        stream: &mut Stream,
-    ) -> Result<(Vec<crate::protocol::Guidance>, String)> {
+    async fn take_input(&mut self, stream: &mut Stream) -> Result<(Vec<SteeredInput>, String)> {
         let mut messages = vec![];
         for id in stream.drain() {
             let Some(queued) = self
@@ -591,7 +620,13 @@ impl Actor {
                 continue;
             };
             let current = self.state.running().context("turn ended")?;
-            let input = crate::protocol::Guidance {
+            let expected = self.store.turn_image_count(&self.state.id, &id).await?;
+            let images = self.store.pending_images(&self.state.id, &id).await?;
+            ensure!(
+                images.len() == expected,
+                "Images for this message are no longer available"
+            );
+            let guidance = crate::protocol::Guidance {
                 id,
                 prompt: queued.prompt.clone(),
                 at: crate::protocol::Anchor {
@@ -601,10 +636,10 @@ impl Actor {
             };
             self.publish(Change::Guided {
                 id: current.id.clone(),
-                input: input.clone(),
+                input: guidance.clone(),
             })
             .await?;
-            messages.push(input);
+            messages.push(SteeredInput { guidance, images });
         }
         Ok((
             messages,
@@ -1105,7 +1140,9 @@ impl Actor {
                     Some(Command::Navigate(seq,target,reply))=>{let _=reply.send(self.navigate(seq,target).await);}
                     Some(Command::SetTools(seq,mode,reply))=>{let _=reply.send(self.set_tools(seq,mode).await);}
                     Some(Command::Select(choice,reply))=>{let _=reply.send(self.select(choice).await);}
-                    Some(Command::Steer(id,prompt,reply))=>{let _=reply.send(self.steer(active.as_mut(),id,prompt).await);}
+                    Some(Command::Steer(id, prompt, images, reply)) => {
+                        let _ = reply.send(self.steer(active.as_mut(), id, prompt, images).await);
+                    }
                     Some(Command::Submit(id, prompt, images, max_requests, reply)) => { let _ = reply.send(self.submit(id, prompt, images, max_requests).await); }
                     Some(Command::Withdraw(id,operation,reply))=> {
                         let result=self.withdraw(id.clone(),operation).await;
