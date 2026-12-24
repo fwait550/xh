@@ -33,7 +33,7 @@ fn ns_to_ms(ns: u128) -> u64 {
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct Stats {
+pub struct Stats {
     pub max_requests: Option<u32>,
     pub requests: u64,
     pub worker_requests: u64,
@@ -126,7 +126,7 @@ impl Active {
 }
 
 #[derive(Clone)]
-pub(crate) struct Meter {
+pub struct Meter {
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -282,7 +282,7 @@ impl Meter {
     }
 }
 
-pub(crate) struct RequestGuard {
+pub struct RequestGuard {
     meter: Meter,
     offset_ns: u128,
     done: bool,
@@ -322,7 +322,7 @@ impl Drop for RequestGuard {
     }
 }
 
-pub(crate) struct ToolGuard {
+pub struct ToolGuard {
     meter: Meter,
     offset_ns: u128,
     done: bool,

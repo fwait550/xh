@@ -1,6 +1,5 @@
 //! Shared by the service, the terminal and the line-oriented CLI.
-use crate::raster::{MAX_ENCODED_BYTES, MAX_SOURCE_BYTES};
-use crate::tools::image_mime;
+use crate::raster::{MAX_ENCODED_BYTES, MAX_SOURCE_BYTES, image_mime};
 use anyhow::{Context, Result, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -10,13 +9,13 @@ use std::{fmt, path::PathBuf};
 
 /// Bump when clients can no longer use the server's message or tool contract.
 /// Binary versions can be identical across local development builds.
-pub(crate) const SERVICE_PROTOCOL: u32 = 5;
-pub(crate) const RESTART_SERVER: &str = "Incompatible xh server. Let tasks finish, save drafts, detach, run xh server stop, then reopen xh";
+pub const SERVICE_PROTOCOL: u32 = 5;
+pub const RESTART_SERVER: &str = "Incompatible xh server. Let tasks finish, save drafts, detach, run xh server stop, then reopen xh";
 
 /// A session is bound to a destination, never to credentials.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Route {
+pub struct Route {
     pub provider: String,
     /// Only an explicit /provider session is allowed to use a non-default connection.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -28,14 +27,14 @@ pub(crate) struct Route {
 /// Only an explicit session choice overrides the profile's bound default.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Choice {
+pub struct Choice {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct Model {
+pub struct Model {
     pub id: String,
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,7 +43,7 @@ pub(crate) struct Model {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum ToolMode {
+pub enum ToolMode {
     #[value(hide = true)]
     Off,
     #[default]
@@ -76,7 +75,7 @@ impl ToolMode {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Workspace {
+pub struct Workspace {
     pub root: PathBuf,
     pub mode: ToolMode,
     device: u64,
@@ -149,14 +148,14 @@ impl Workspace {
     }
 }
 
-pub(crate) const DEFAULT_TITLE: &str = "New session";
-pub(crate) const MAX_PROMPT_BYTES: usize = 256 * 1024;
+pub const DEFAULT_TITLE: &str = "New session";
+pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
 // Large enough to always include the running turn and the entire queue.
-pub(crate) const MAX_TURNS: usize = 64;
+pub const MAX_TURNS: usize = 64;
 
 /// A validated image payload. Debug output is redacted so base64 never reaches logs.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ImageData {
+pub struct ImageData {
     pub mime: String,
     pub data: String,
 }
@@ -171,7 +170,6 @@ impl fmt::Debug for ImageData {
 }
 
 impl ImageData {
-    #[cfg(test)]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         Self::with_preview(bytes).map(|(image, _)| image)
     }
@@ -189,7 +187,6 @@ impl ImageData {
         }
     }
 
-    #[cfg(test)]
     pub fn from_data_url(text: &str) -> Result<Self> {
         Self::url_with_preview(text).map(|(image, _)| image)
     }
@@ -255,7 +252,6 @@ impl ImageData {
         (self.data.len() / 4 * 3).saturating_sub(padding)
     }
 
-    #[cfg(test)]
     pub fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.mime, self.data)
     }
@@ -266,13 +262,13 @@ fn mime_matches(declared: &str, detected: &str) -> bool {
         || (detected == "image/jpeg" && declared.eq_ignore_ascii_case("image/jpg"))
 }
 
-pub(crate) const MAX_IMAGES: usize = 8;
+pub const MAX_IMAGES: usize = 8;
 
-pub(crate) fn image_label(index: usize) -> String {
+pub fn image_label(index: usize) -> String {
     format!("[Image #{}]", index + 1)
 }
 
-pub(crate) fn strip_leading_image_labels(mut s: &str) -> &str {
+pub fn strip_leading_image_labels(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if let Some(rest) = s.strip_prefix("[Image #")
@@ -287,7 +283,7 @@ pub(crate) fn strip_leading_image_labels(mut s: &str) -> &str {
     }
 }
 
-pub(crate) fn validate_prompt_with_images(prompt: &str, count: usize) -> Result<String> {
+pub fn validate_prompt_with_images(prompt: &str, count: usize) -> Result<String> {
     ensure!(count <= MAX_IMAGES, "Too many images (limit {MAX_IMAGES})");
     if count == 0 {
         validate_prompt(prompt)?;
@@ -315,7 +311,7 @@ pub(crate) fn validate_prompt_with_images(prompt: &str, count: usize) -> Result<
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Status {
+pub enum Status {
     Queued,
     Running,
     Completed,
@@ -346,7 +342,7 @@ const MAX_COMPLETED_STEPS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum AgentOp {
+pub enum AgentOp {
     Status,
     Stop(String),
     Close(String),
@@ -356,7 +352,7 @@ pub(crate) enum AgentOp {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ReportPolicy {
+pub enum ReportPolicy {
     #[default]
     Final,
     EveryTurn,
@@ -366,7 +362,7 @@ pub(crate) enum ReportPolicy {
 /// Ordered by strictness. A project profile may require more confirmation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ApprovalPolicy {
+pub enum ApprovalPolicy {
     #[default]
     Auto,
     Parent,
@@ -374,7 +370,7 @@ pub(crate) enum ApprovalPolicy {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct AgentApproval {
+pub struct AgentApproval {
     pub id: String,
     pub tool: String,
     pub summary: String,
@@ -382,7 +378,7 @@ pub(crate) struct AgentApproval {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct AgentInfo {
+pub struct AgentInfo {
     pub name: String,
     pub profile: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -413,7 +409,7 @@ pub(crate) struct AgentInfo {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum AgentPhase {
+pub enum AgentPhase {
     #[default]
     CallingModel,
     WaitingForReply,
@@ -424,7 +420,7 @@ pub(crate) enum AgentPhase {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct AgentToolProgress {
+pub struct AgentToolProgress {
     pub name: String,
     pub status: ToolStatus,
 }
@@ -433,7 +429,7 @@ pub(crate) struct AgentToolProgress {
 /// tool arguments, paths, result bodies or assistant text.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct AgentProgress {
+pub struct AgentProgress {
     pub phase: AgentPhase,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -460,7 +456,7 @@ pub(crate) struct AgentProgress {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ToolStatus {
+pub enum ToolStatus {
     Running,
     Done,
     Failed,
@@ -470,21 +466,21 @@ pub(crate) enum ToolStatus {
 /// Byte position within the assistant text and stream revision break ties
 /// between calls and ephemeral details without saving the details themselves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct Anchor {
+pub struct Anchor {
     pub offset: usize,
     pub seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum AgentStep {
+pub enum AgentStep {
     Delegate,
     Worker(String),
 }
 
 /// Raw tool inputs and results are not saved with a step.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ToolStep {
+pub struct ToolStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentStep>,
     #[serde(default)]
@@ -564,7 +560,7 @@ impl fmt::Display for ToolStep {
 /// A projection of an immutable historical turn, reconstructed from its
 /// branch cursor. This metadata never contains a tool input or result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Boundary {
+pub enum Boundary {
     Before(Anchor),
     Through(Anchor),
 }
@@ -572,7 +568,7 @@ pub(crate) enum Boundary {
 /// An additional user message accepted at a model/tool boundary. The parent
 /// output remains byte-for-byte model text; offsets preserve its chronology.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Guidance {
+pub struct Guidance {
     pub id: String,
     pub prompt: String,
     pub at: Anchor,
@@ -583,7 +579,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Turn {
+pub struct Turn {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guidance: Vec<Guidance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -649,7 +645,7 @@ pub fn format_outcome(status: Status, error: Option<&str>) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Summary {
+pub struct Summary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<PathBuf>,
     pub id: String,
@@ -662,7 +658,7 @@ pub(crate) struct Summary {
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum CompactionPhase {
+pub enum CompactionPhase {
     #[default]
     Idle,
     Preparing,
@@ -689,7 +685,7 @@ impl CompactionPhase {
 
 /// Volatile progress shared by every terminal attached to the session.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct CompactionState {
+pub struct CompactionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<u64>,
     #[serde(default)]
@@ -719,7 +715,7 @@ impl CompactionState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Snapshot {
+pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<Choice>,
     pub id: String,
@@ -729,7 +725,7 @@ pub(crate) struct Snapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Event {
+pub struct Event {
     pub seq: u64,
     #[serde(flatten)]
     pub change: Change,
@@ -737,7 +733,7 @@ pub(crate) struct Event {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum Change {
+pub enum Change {
     ToolsChanged {
         workspace: Workspace,
     },
@@ -921,7 +917,7 @@ impl Snapshot {
 /// reservations use the same settings but have no initial viewer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NewSession {
+pub struct NewSession {
     pub session: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -937,7 +933,7 @@ pub(crate) struct NewSession {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum Request {
+pub enum Request {
     Export {
         session: String,
     },
@@ -1050,7 +1046,7 @@ pub(crate) enum Request {
     },
 }
 
-pub(crate) fn validate_id(id: &str) -> Result<()> {
+pub fn validate_id(id: &str) -> Result<()> {
     ensure!(
         (1..=64).contains(&id.len())
             && id
@@ -1061,7 +1057,7 @@ pub(crate) fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_prompt(prompt: &str) -> Result<()> {
+pub fn validate_prompt(prompt: &str) -> Result<()> {
     ensure!(!prompt.trim().is_empty(), "prompt cannot be empty");
     ensure!(
         prompt.len() <= MAX_PROMPT_BYTES,
@@ -1233,7 +1229,7 @@ impl Request {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct Node {
+pub struct Node {
     pub id: String,
     pub parent: Option<String>,
     pub kind: String,
@@ -1242,7 +1238,7 @@ pub(crate) struct Node {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum Reply {
+pub enum Reply {
     Exported {
         data: serde_json::Value,
     },
@@ -1378,7 +1374,7 @@ impl Reply {
 }
 
 /// Preserve data on the wire. Never write user or model escape sequences to a terminal.
-pub(crate) fn safe_text(text: &str) -> String {
+pub fn safe_text(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '\n' | '\t' => c,
@@ -1437,7 +1433,10 @@ mod tests {
 
     #[test]
     fn display_replaces_terminal_controls() {
-        assert_eq!(safe_text("a\x1b[2J\r\u{9b}\n中"), "a�[2J��\n中");
+        assert_eq!(
+            safe_text("a\x1b[2J\r\u{9b}\n中"),
+            "a\u{fffd}[2J\u{fffd}\u{fffd}\n中"
+        );
     }
     #[test]
     fn tools_default_to_read_and_old_write_workspaces_restore_as_edit() {

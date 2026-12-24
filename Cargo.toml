@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/xh"]
+members = ["crates/xh", "crates/xh-protocol"]
 resolver = "3"
 
 [workspace.package]

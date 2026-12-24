@@ -12,16 +12,16 @@ const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const SHARE_READ_WRITE: u32 = 3;
 
-pub(crate) fn id(file: &File) -> Result<(u64, u64)> {
+pub fn id(file: &File) -> Result<(u64, u64)> {
     let info = information(file)?;
     Ok((info.volume_serial_number(), info.file_index()))
 }
 
-pub(crate) fn path(file: &File) -> Result<PathBuf> {
+pub fn path(file: &File) -> Result<PathBuf> {
     Ok(winx::file::get_file_path(file)?)
 }
 
-pub(crate) fn drive_root(path: &Path) -> Result<PathBuf> {
+pub fn drive_root(path: &Path) -> Result<PathBuf> {
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
         anyhow::bail!("expected an absolute local drive path")
@@ -36,7 +36,7 @@ pub(crate) fn drive_root(path: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
-pub(crate) fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     if name.is_empty()
         || name.ends_with([' ', '.'])
         || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
@@ -86,7 +86,7 @@ fn handle(p: &Path, directory: bool) -> Result<File> {
     Ok(file)
 }
 
-pub(crate) fn open_child(parent: &File, name: &str, directory: bool) -> Result<File> {
+pub fn open_child(parent: &File, name: &str, directory: bool) -> Result<File> {
     ensure!(valid_name(name), "invalid Windows path component");
     let p = path(parent)?.join(name);
     let file = handle(&p, directory)?;
@@ -102,7 +102,7 @@ pub(crate) fn open_child(parent: &File, name: &str, directory: bool) -> Result<F
     Ok(file)
 }
 
-pub(crate) fn missing(error: &anyhow::Error) -> bool {
+pub fn missing(error: &anyhow::Error) -> bool {
     error.downcast_ref::<std::io::Error>().is_some_and(|err| {
         matches!(
             err.kind(),
@@ -111,11 +111,11 @@ pub(crate) fn missing(error: &anyhow::Error) -> bool {
     })
 }
 
-pub(crate) fn open_dir(path: &Path) -> Result<File> {
+pub fn open_dir(path: &Path) -> Result<File> {
     handle(path, true)
 }
 
-pub(crate) fn open_file(input: &Path) -> Result<File> {
+pub fn open_file(input: &Path) -> Result<File> {
     let absolute = std::path::absolute(input)?;
     let mut current = open_dir(&drive_root(&absolute)?)?;
     let mut rest = absolute.components().skip(2).peekable();

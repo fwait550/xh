@@ -3434,6 +3434,22 @@ dependencies = [
  "win32job",
  "winwrap",
  "winx",
+ "xh-protocol",
+]
+
+[[package]]
+name = "xh-protocol"
+version = "0.0.5-rc.1"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "image",
+ "rustix",
+ "serde",
+ "serde_json",
+ "winwrap",
+ "winx",
 ]
 
 [[package]]

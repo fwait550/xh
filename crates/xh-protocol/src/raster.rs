@@ -2,7 +2,7 @@
 mod prepare;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
-pub(crate) use prepare::{MAX_ENCODED_BYTES, check_prepared, prepare_preview};
+pub use prepare::{MAX_ENCODED_BYTES, check_prepared, prepare_preview};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, Visitor},
@@ -17,14 +17,28 @@ const MAX_B64_LEN: usize = MAX_RGB_BYTES.div_ceil(3) * 4;
 const MAX_SOURCE_WIDTH: usize = 8192;
 const MAX_SOURCE_HEIGHT: usize = 8192;
 const MAX_SOURCE_PIXELS: usize = 32 * 1024 * 1024;
-pub(crate) const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
 const CHECKER_SIZE: usize = 8;
 const CHECKER: [u8; 2] = [204, 153];
 
+pub fn image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RasterWire", into = "RasterWire")]
-pub(crate) struct Raster {
+pub struct Raster {
     width: u32,
     height: u32,
     thumb_width: u16,
@@ -309,8 +323,8 @@ impl Raster {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_png() -> Vec<u8> {
+#[doc(hidden)]
+pub fn test_png() -> Vec<u8> {
     let mut cursor = Cursor::new(Vec::new());
     DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
         2,

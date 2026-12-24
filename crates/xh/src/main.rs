@@ -1,11 +1,7 @@
 mod client;
 mod clipboard;
 mod compaction;
-mod detail;
-mod metrics;
-mod protocol;
 mod provider;
-mod raster;
 mod remote;
 mod server;
 mod session;
@@ -18,8 +14,10 @@ mod tools;
 mod transport;
 mod ui;
 mod web;
+
 #[cfg(windows)]
-mod winfs;
+pub(crate) use xh_protocol::winfs;
+pub(crate) use xh_protocol::{detail, metrics, protocol, raster};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};

@@ -15,7 +15,7 @@ use std::{
     io::{self, Cursor, Write},
 };
 
-pub(crate) const MAX_ENCODED_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_ENCODED_BYTES: usize = 5 * 1024 * 1024;
 const MAX_RAW_BYTES: usize = MAX_ENCODED_BYTES / 4 * 3;
 const MAX_SIDE: u32 = 8000;
 const MAX_DECODE_SIDE: u32 = 16_384;
@@ -51,7 +51,7 @@ fn decoder(bytes: &[u8]) -> Result<(ImageFormat, impl ImageDecoder + '_)> {
 }
 
 /// Validate a wire payload without allocating another pixel buffer.
-pub(crate) fn check_prepared(bytes: &[u8]) -> Result<()> {
+pub fn check_prepared(bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() <= MAX_RAW_BYTES, "Encoded image exceeds 5 MiB");
     let (_, decoder) = decoder(bytes)?;
     let (w, h) = decoder.dimensions();
@@ -107,7 +107,7 @@ fn prepare(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
     prepare_preview(bytes).map(|(data, _)| data)
 }
 
-pub(crate) fn prepare_preview(bytes: &[u8]) -> Result<(Cow<'_, [u8]>, Option<super::Raster>)> {
+pub fn prepare_preview(bytes: &[u8]) -> Result<(Cow<'_, [u8]>, Option<super::Raster>)> {
     let (format, mut decoder) = decoder(bytes)?;
     let (w, h) = decoder.dimensions();
     if bytes.len() <= MAX_RAW_BYTES && w.max(h) <= MAX_SIDE {

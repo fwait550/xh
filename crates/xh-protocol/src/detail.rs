@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) enum Kind {
+pub enum Kind {
     Thinking,
     Call(usize),
     Result(usize),
@@ -11,7 +11,7 @@ pub(crate) enum Kind {
 /// One line in a bounded edit preview. Debug redacts file text so accidental
 /// logging cannot expose it.
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct EditLine {
+pub struct EditLine {
     pub kind: EditLineKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_line: Option<usize>,
@@ -33,14 +33,14 @@ impl std::fmt::Debug for EditLine {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum EditLineKind {
+pub enum EditLineKind {
     Context,
     Added,
     Removed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct EditHunk {
+pub struct EditHunk {
     /// First old line shown, 1-based; 0 when this hunk has no old lines.
     pub old_start: usize,
     /// First new line shown, 1-based; 0 when this hunk has no new lines.
@@ -49,7 +49,7 @@ pub(crate) struct EditHunk {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct EditDiff {
+pub struct EditDiff {
     pub added: usize,
     pub removed: usize,
     pub truncated: bool,
@@ -58,7 +58,7 @@ pub(crate) struct EditDiff {
 
 impl EditDiff {
     /// Conservative in-memory size charged against [`Details`]' byte budget.
-    pub(crate) fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         let lines = self
             .hunks
             .iter()
@@ -78,7 +78,7 @@ impl EditDiff {
 /// bytes. Never infer a preview from a path suffix or by opening the file again.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Preview {
+pub enum Preview {
     Background,
     Directory,
     Search {
@@ -109,7 +109,7 @@ pub(crate) enum Preview {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct Detail {
+pub struct Detail {
     #[serde(default)]
     pub at: crate::protocol::Anchor,
     pub turn: String,
@@ -126,7 +126,7 @@ pub(crate) struct Detail {
 impl Preview {
     /// Keep every path and line total even if 32 large diffs would together
     /// evict their own result from the 512 KiB conversation detail buffer.
-    pub(crate) fn batch(mut files: Vec<Self>) -> Self {
+    pub fn batch(mut files: Vec<Self>) -> Self {
         let mut remaining = 192 * 1024usize;
         for file in &mut files {
             if let Self::Write {
@@ -158,7 +158,7 @@ impl Preview {
         }
     }
 
-    pub(crate) fn strip_raster(&mut self) -> usize {
+    pub fn strip_raster(&mut self) -> usize {
         match self {
             Self::Image { raster, .. } => raster.take().map_or(0, |pic| pic.bytes()),
             Self::Batch { files } => files.iter_mut().map(Self::strip_raster).sum(),
@@ -172,7 +172,7 @@ impl Detail {
         self.text.len() + self.preview.as_ref().map_or(0, Preview::bytes)
     }
 
-    pub(crate) fn strip_raster(&mut self) -> usize {
+    pub fn strip_raster(&mut self) -> usize {
         self.preview.as_mut().map_or(0, Preview::strip_raster)
     }
 }
@@ -184,7 +184,7 @@ const MAX_TURN_TEXT_BYTES: usize = 64 * 1024;
 const MAX_TURN_ROWS: usize = 4096;
 
 #[derive(Debug, Default)]
-pub(crate) struct Details {
+pub struct Details {
     pub rows: VecDeque<Detail>,
     bytes: usize,
     thinking_open: bool,

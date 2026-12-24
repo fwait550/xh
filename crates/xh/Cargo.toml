@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+xh-protocol = { path = "../xh-protocol" }
 anyhow = "1.0.105"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 aws-lc-rs = { version = "1.20.0", default-features = false }

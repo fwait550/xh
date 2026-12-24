@@ -267,19 +267,7 @@ fn bytes(mut file: &File) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-pub(crate) fn image_mime(data: &[u8]) -> Option<&'static str> {
-    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
-}
+pub(crate) use xh_protocol::raster::image_mime;
 
 fn range(start: Option<usize>, end: Option<usize>) -> Result<(usize, usize)> {
     let start = start.unwrap_or(1);
