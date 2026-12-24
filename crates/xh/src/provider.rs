@@ -580,6 +580,7 @@ impl Remote {
         );
         let meter = crate::metrics::Meter::new(self.request_limit(current.turn.max_requests));
         let progress = agent::Progress::parent(tx.clone(), meter.clone());
+        let (direct_tx, direct_rx) = mpsc::channel(32);
         let task = tokio::spawn(async move {
             let result = self
                 .complete(
@@ -590,6 +591,7 @@ impl Remote {
                     roster,
                     progress,
                     updates,
+                    direct_rx,
                 )
                 .await;
             let _ = tx.send(Output::Finished(result)).await;
@@ -601,8 +603,21 @@ impl Remote {
             task,
             wake,
             pending: vec![],
+            direct_tx,
         }
     }
+}
+
+pub(crate) enum DirectOutcome {
+    Delivered,
+    TurnEnded,
+}
+
+pub(crate) struct DirectAgent {
+    pub id: String,
+    pub name: String,
+    pub task: String,
+    pub reply: tokio::sync::oneshot::Sender<Result<DirectOutcome, String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -631,9 +646,32 @@ pub(crate) struct Stream {
     id: String,
     rx: mpsc::Receiver<Output>,
     task: tokio::task::JoinHandle<()>,
+    direct_tx: mpsc::Sender<DirectAgent>,
 }
 
 impl Stream {
+    pub async fn direct_agent(
+        &self,
+        id: String,
+        name: String,
+        task: String,
+    ) -> Result<DirectOutcome> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let message = DirectAgent {
+            id,
+            name,
+            task,
+            reply,
+        };
+        if self.direct_tx.send(message).await.is_err() {
+            return Ok(DirectOutcome::TurnEnded);
+        }
+        match rx.await {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(error)) => bail!("{error}"),
+            Err(_) => Ok(DirectOutcome::TurnEnded),
+        }
+    }
     pub(crate) fn live_stats(&self) -> Box<crate::metrics::Stats> {
         Box::new(self.meter.snapshot())
     }

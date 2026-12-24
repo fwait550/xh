@@ -1,9 +1,11 @@
 """A terminal can follow a named worker without switching another viewer."""
+import json
 import re
 import signal
 import tempfile
 import termios
 import threading
+import time
 from terminal import Terminal
 from models import configure
 from tools import Harness, MODEL, OTHER, delegate, can_delegate
@@ -173,8 +175,141 @@ def check_escape(h):
     print('PASS: focused agent Esc cancels only worker, keeps draft, main continues, list closes first')
 
 
+def check_direct_targeting_without_main_blocking(h):
+    configure(h)
+    gate = h.root / 'main-gate'
+    shell_started = h.root / 'shell-started'
+    worker_started = threading.Event()
+    worker_release = threading.Event()
+    followup_started = threading.Event()
+    helper_started = threading.Event()
+    queued_started = threading.Event()
+    parent_requests = []
+
+    def respond(body):
+        if can_delegate(body):
+            parent_requests.append(body)
+            text = json.dumps(body['messages'], ensure_ascii=False)
+            if len(parent_requests) == 1:
+                return [
+                    delegate(action='message', name='reader', message='initial-worker-task'),
+                    ('shell', {'command': f'touch "{shell_started}"; while [ ! -f "{gate}" ]; do sleep 0.05; done; echo MAIN_SHELL_DONE'}),
+                ]
+            assert 'MAIN_SHELL_DONE' in text, text
+            assert 'updated-worker-answer' in text, text
+            assert 'followup-worker-answer' in text, text
+            assert 'helper-worker-answer' in text, text
+            assert 'queued-after-main' not in text, text
+            return 'MAIN_FINAL_ANSWER'
+        last = body['messages'][-1]['content']
+        if last == 'initial-worker-task':
+            worker_started.set()
+            assert worker_release.wait(12)
+            return 'stale-worker-answer'
+        if last == 'new-worker-direction':
+            return 'updated-worker-answer'
+        if last == 'follow-up-while-main-blocked':
+            followup_started.set()
+            return 'followup-worker-answer'
+        if last == 'wake-now':
+            helper_started.set()
+            return 'helper-worker-answer'
+        if last == 'queued-after-main':
+            queued_started.set()
+            return 'queued-worker-answer'
+        raise AssertionError(f'unexpected worker prompt: {last!r}')
+
+    h.script = respond
+    sid = h.run('new', '--tools', 'full')['session']
+    view = Terminal(h.env, 'attach', sid, size=(44, 120))
+    try:
+        view.wait('────', MODEL)
+        view.send('start-blocked-main\r')
+        assert worker_started.wait(5), 'worker did not start'
+        deadline = time.monotonic() + 5
+        while not shell_started.exists():
+            assert time.monotonic() < deadline, 'main shell did not start'
+            time.sleep(0.02)
+
+        # 1. Steer running subagent via Ctrl+X focused view while main is blocked in shell.
+        view.send('\x18')
+        view.wait('Agents 2', 'reader', 'Enter switch')
+        view.send('\x1b[B\r')
+        view.wait('@reader', 'initial-worker-task', 'Working')
+        view.send('new-worker-direction\r')
+        view.wait(
+            '@reader',
+            'new-worker-direction',
+            'updated-worker-answer',
+            absent=('Queued', 'stale-worker-answer'),
+        )
+        assert not gate.exists()
+
+        # 2. Wake now-idle subagent from focused view while main is still blocked in shell.
+        view.send('follow-up-while-main-blocked\r')
+        assert followup_started.wait(5), 'idle worker did not wake while main blocked'
+        view.wait(
+            '@reader',
+            'follow-up-while-main-blocked',
+            'followup-worker-answer',
+            absent=('Queued',),
+        )
+        assert not gate.exists()
+
+        # 3. Wake new subagent via /agent in main composer while main is still blocked,
+        #    and verify Alt+Enter still explicitly queues for the next main turn.
+        view.send('\x18\x1b[A\r')
+        view.wait('Running', absent=('@reader', 'MAIN_FINAL_ANSWER'))
+        view.send('/agent helper wake-now\r')
+        assert helper_started.wait(5), '/agent helper did not start while main blocked'
+        assert not gate.exists()
+
+        view.send('/agent helper queued-after-main\x1b\r')
+        view.wait_status('Running', '1 queued', absent=('MAIN_FINAL_ANSWER',))
+        assert not queued_started.is_set()
+
+        # Unblock main's shell and verify reports + queued turn complete cleanly.
+        gate.write_text('go')
+        assert queued_started.wait(5), 'Alt+Enter queued /agent did not run after main turn'
+        view.wait_status(
+            None,
+            'MAIN_FINAL_ANSWER',
+            'queued-worker-answer',
+            absent=('1 queued', 'stale-worker-answer'),
+        )
+        turns = h.run('history', sid)['turns']
+        assert len(turns) == 2, turns
+        assert turns[0]['output'].endswith('MAIN_FINAL_ANSWER'), turns[0]
+        assert turns[1]['prompt'] == '/agent helper queued-after-main', turns[1]
+        assert turns[1]['output'] == 'queued-worker-answer', turns[1]
+        view.detach()
+    finally:
+        worker_release.set()
+        gate.write_text('go')
+        view.close()
+    h.run('server', 'stop')
+    reopened = Terminal(h.env, 'attach', sid, size=(44, 120))
+    try:
+        reopened.wait('MAIN_FINAL_ANSWER', 'queued-worker-answer')
+        reopened.send('/agents\r\x1b[B\x1b[B\r')
+        reopened.wait(
+            '@reader',
+            'initial-worker-task',
+            'new-worker-direction',
+            'updated-worker-answer',
+            'follow-up-while-main-blocked',
+            'followup-worker-answer',
+        )
+        reopened.detach()
+    finally:
+        reopened.close()
+    print('PASS: direct subagent steering and waking bypass main-turn blocking while Alt+Enter still queues')
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xh-view-') as tmp, Harness(tmp) as harness:
         check(harness)
     with tempfile.TemporaryDirectory(prefix='xh-escape-') as tmp, Harness(tmp) as harness:
         check_escape(harness)
+    with tempfile.TemporaryDirectory(prefix='xh-direct-subagent-') as tmp, Harness(tmp) as harness:
+        check_direct_targeting_without_main_blocking(harness)

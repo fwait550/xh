@@ -156,6 +156,45 @@ impl Feed {
             generation,
         }
     }
+    pub fn guide(&self, id: String, prompt: String) -> bool {
+        let now = now_ms();
+        let changed = self.view.send_if_modified(|state| {
+            let Some(view) = state else { return false };
+            let View {
+                snapshot,
+                details,
+                progress,
+                ..
+            } = view;
+            let seq = snapshot.seq;
+            let Some(current) = snapshot.turns.last_mut() else {
+                return false;
+            };
+            if current.status != Status::Running {
+                return false;
+            }
+            if current.guidance.iter().any(|g| g.id == id) {
+                return false;
+            }
+            details.close_activity(&current.id, false, now);
+            let at = Anchor {
+                seq,
+                offset: current.output.len(),
+            };
+            current
+                .guidance
+                .push(crate::protocol::Guidance { id, prompt, at });
+            snapshot.seq += 1;
+            if let Some(progress) = progress {
+                progress.last_activity_ms = now;
+            }
+            true
+        });
+        if changed {
+            self.notify.send_modify(|_| {});
+        }
+        changed
+    }
 }
 
 pub(crate) struct Run {
@@ -164,6 +203,44 @@ pub(crate) struct Run {
     generation: u64,
 }
 impl Run {
+    pub fn output(&self) -> String {
+        let state = self.feed.view.borrow();
+        let Some(view) = state.as_ref() else {
+            return String::new();
+        };
+        if self.feed.generation.load(Ordering::Acquire) != self.generation {
+            return String::new();
+        }
+        view.snapshot
+            .turns
+            .last()
+            .filter(|turn| turn.id == self.id && turn.status == Status::Running)
+            .map(|turn| turn.output.clone())
+            .unwrap_or_default()
+    }
+    pub fn recorded_task(&self, initial: &str) -> String {
+        let state = self.feed.view.borrow();
+        let Some(view) = state.as_ref() else {
+            return initial.to_owned();
+        };
+        if self.feed.generation.load(Ordering::Acquire) != self.generation {
+            return initial.to_owned();
+        }
+        let Some(turn) = view
+            .snapshot
+            .turns
+            .last()
+            .filter(|turn| turn.id == self.id && !turn.guidance.is_empty())
+        else {
+            return initial.to_owned();
+        };
+        let mut out = initial.to_owned();
+        for item in &turn.guidance {
+            out.push_str("\n\n");
+            out.push_str(&item.prompt);
+        }
+        out
+    }
     fn update(
         &self,
         update: impl FnOnce(&mut Turn, Anchor, &mut Details, &mut Option<AgentProgress>),
@@ -593,5 +670,34 @@ mod tests {
         assert_eq!(summary.chars().count(), 160);
         assert!(!summary.contains("second-secret"));
         assert!(summarize_task("   \nsecond").is_none());
+    }
+
+    #[test]
+    fn guide_records_live_guidance_and_run_output_tracks_streamed_text() {
+        let (feed, mut notify) = feed();
+        let run = feed.start("key", &[], "initial task");
+        notify.borrow_and_update();
+
+        assert_eq!(run.output(), "");
+        run.text("partial ");
+        assert_eq!(run.output(), "partial ");
+
+        assert!(feed.guide("g1".into(), "new direction".into()));
+        assert!(!feed.guide("g1".into(), "new direction".into()));
+        assert!(notify.has_changed().unwrap());
+        notify.borrow_and_update();
+
+        let sub = feed.subscribe();
+        let view = sub.borrow();
+        let turn = view.as_ref().unwrap().snapshot.turns.last().unwrap();
+        assert_eq!(turn.guidance.len(), 1);
+        assert_eq!(turn.guidance[0].id, "g1");
+        assert_eq!(turn.guidance[0].prompt, "new direction");
+        assert_eq!(turn.guidance[0].at.offset, "partial ".len());
+        drop(view);
+
+        run.finish(Status::Completed);
+        assert_eq!(run.output(), "");
+        assert!(!feed.guide("g2".into(), "too late".into()));
     }
 }

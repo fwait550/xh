@@ -10,12 +10,17 @@ const props = defineProps<{
   session: string;
   agent?: AgentInfo;
   view: boolean;
+  steering?: boolean;
 }>();
 defineEmits<{ back: [] }>();
 const preview = useSync();
 const drafts = new Map<
   string,
-  { text: string; retry?: { prompt: string; id: string }; sending: boolean }
+  {
+    text: string;
+    retry?: { prompt: string; id: string; op: "steer" | "submit" };
+    sending: boolean;
+  }
 >();
 const draft = computed(() => {
   const key = props.agent?.name || "";
@@ -31,7 +36,7 @@ watch(
   { immediate: true },
 );
 onUnmounted(() => preview.stop());
-async function send() {
+async function send(queue = false) {
   const entry = draft.value;
   if (
     !props.agent ||
@@ -43,11 +48,12 @@ async function send() {
   )
     return;
   const prompt = `/agent ${props.agent.name} ${entry.text}`;
-  if (entry.retry?.prompt !== prompt)
-    entry.retry = { prompt, id: crypto.randomUUID() };
+  const op = !queue && props.steering !== false ? "steer" : "submit";
+  if (entry.retry?.prompt !== prompt || entry.retry?.op !== op)
+    entry.retry = { prompt, id: crypto.randomUUID(), op };
   entry.sending = true;
   try {
-    await rpc({ op: "submit", session: props.session, ...entry.retry });
+    await rpc({ ...entry.retry, session: props.session });
     entry.retry = undefined;
     entry.text = "";
   } catch (e) {
@@ -81,7 +87,7 @@ async function send() {
     </div>
     <div class="view" v-if="view">{{ t("Read-only device") }}</div>
     <div class="agent-compose-wrap" v-else>
-      <form class="agent-compose" @submit.prevent="send">
+      <form class="agent-compose" @submit.prevent="send()">
         <textarea
           class="x-textarea"
           v-model="draft.text"
@@ -89,11 +95,11 @@ async function send() {
           rows="2"
           :placeholder="t('Message {name}…', { name: agent.name })"
           :aria-label="t('Message {name}…', { name: agent.name })"
-          @keydown.enter.exact="
+          @keydown.enter="
             (e) => {
-              if (!e.isComposing) {
+              if (!e.isComposing && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
                 e.preventDefault();
-                send();
+                send(e.altKey);
               }
             }
           "

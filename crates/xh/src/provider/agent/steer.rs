@@ -7,14 +7,22 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
 };
+use tokio::sync::watch;
 
 pub(super) const MAX_PENDING: usize = 64;
 pub(super) const MAX_BYTES: usize = 64 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SteerMessage {
+    Parent(String),
+    User(String),
+}
+
 struct Active {
     attempt: u64,
-    pending: VecDeque<String>,
+    pending: VecDeque<SteerMessage>,
     bytes: usize,
+    wake: watch::Sender<bool>,
 }
 
 struct State {
@@ -33,41 +41,59 @@ impl Hub {
     }
 }
 
+struct SteerOwner(Arc<Hub>);
+
+impl Drop for SteerOwner {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.closed = true;
+        state.active.clear();
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct ParentSteer {
-    hub: Arc<Hub>,
+    owner: Arc<SteerOwner>,
 }
 
 impl ParentSteer {
     pub fn new() -> Self {
         Self {
-            hub: Arc::new(Hub {
+            owner: Arc::new(SteerOwner(Arc::new(Hub {
                 state: Mutex::new(State {
                     closed: false,
                     epochs: BTreeMap::new(),
                     active: BTreeMap::new(),
                 }),
-            }),
+            }))),
         }
+    }
+    pub fn close(&self) {
+        let mut state = self.owner.0.lock();
+        state.closed = true;
+        state.active.clear();
     }
     pub fn child(&self, name: &str, attempt: u64) -> ChildSteer {
         let epoch = self
-            .hub
+            .owner
+            .0
             .lock()
             .epochs
             .get(name)
             .copied()
             .unwrap_or_default();
         ChildSteer {
-            hub: self.hub.clone(),
+            hub: self.owner.0.clone(),
             name: name.into(),
             attempt,
             epoch,
             active: false,
+            rx: None,
         }
     }
     pub fn steer(&self, name: &str, message: &str) -> Result<()> {
         validate_prompt(message)?;
-        let mut state = self.hub.lock();
+        let mut state = self.owner.0.lock();
         ensure!(!state.closed, "parent is no longer available");
         let active = state.active.get_mut(name).with_context(|| {
             format!(
@@ -82,12 +108,39 @@ impl ParentSteer {
             active.bytes.saturating_add(message.len()) <= MAX_BYTES,
             "agent {name} has too much pending steering input"
         );
-        active.pending.push_back(message.to_owned());
+        active
+            .pending
+            .push_back(SteerMessage::Parent(message.to_owned()));
         active.bytes += message.len();
+        active.wake.send_replace(true);
         Ok(())
     }
+    pub fn steer_user(&self, name: &str, message: &str) -> Result<bool> {
+        validate_prompt(message)?;
+        let mut state = self.owner.0.lock();
+        if state.closed {
+            return Ok(false);
+        }
+        let Some(active) = state.active.get_mut(name) else {
+            return Ok(false);
+        };
+        ensure!(
+            active.pending.len() < MAX_PENDING,
+            "agent {name} has too many pending steering messages"
+        );
+        ensure!(
+            active.bytes.saturating_add(message.len()) <= MAX_BYTES,
+            "agent {name} has too much pending steering input"
+        );
+        active
+            .pending
+            .push_back(SteerMessage::User(message.to_owned()));
+        active.bytes += message.len();
+        active.wake.send_replace(true);
+        Ok(true)
+    }
     pub fn discard(&self, name: &str) {
-        let mut state = self.hub.lock();
+        let mut state = self.owner.0.lock();
         let next = state
             .epochs
             .get(name)
@@ -99,20 +152,13 @@ impl ParentSteer {
     }
 }
 
-impl Drop for ParentSteer {
-    fn drop(&mut self) {
-        let mut state = self.hub.lock();
-        state.closed = true;
-        state.active.clear();
-    }
-}
-
 pub(super) struct ChildSteer {
     hub: Arc<Hub>,
     name: String,
     attempt: u64,
     epoch: u64,
     active: bool,
+    rx: Option<watch::Receiver<bool>>,
 }
 
 impl ChildSteer {
@@ -129,55 +175,76 @@ impl ChildSteer {
             "agent {} already has an active task",
             self.name
         );
+        let (wake, rx) = watch::channel(false);
         state.active.insert(
             self.name.clone(),
             Active {
                 attempt: self.attempt,
                 pending: VecDeque::new(),
                 bytes: 0,
+                wake,
             },
         );
         self.active = true;
+        self.rx = Some(rx);
         Ok(())
     }
-    pub fn take(&mut self) -> Vec<String> {
+    pub fn has_pending(&self) -> bool {
+        self.active && self.rx.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+    pub async fn wait(&mut self) {
+        if let Some(rx) = &mut self.rx
+            && rx.wait_for(|ready| *ready).await.is_ok()
+        {
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
+    pub fn take(&mut self) -> Vec<SteerMessage> {
         if !self.active {
             return Vec::new();
         }
         let mut state = self.hub.lock();
         let Some(active) = state.active.get_mut(&self.name) else {
             self.active = false;
+            self.rx = None;
             return Vec::new();
         };
         if active.attempt != self.attempt {
             self.active = false;
+            self.rx = None;
             return Vec::new();
         }
         if active.pending.is_empty() {
             return Vec::new();
         }
         active.bytes = 0;
+        active.wake.send_replace(false);
         active.pending.drain(..).collect()
     }
-    pub fn finish_or_take(&mut self) -> Option<Vec<String>> {
+    pub fn finish_or_take(&mut self) -> Option<Vec<SteerMessage>> {
         if !self.active {
             return None;
         }
         let mut state = self.hub.lock();
         let Some(active) = state.active.get_mut(&self.name) else {
             self.active = false;
+            self.rx = None;
             return None;
         };
         if active.attempt != self.attempt {
             self.active = false;
+            self.rx = None;
             return None;
         }
         if !active.pending.is_empty() {
             active.bytes = 0;
+            active.wake.send_replace(false);
             return Some(active.pending.drain(..).collect());
         }
         state.active.remove(&self.name);
         self.active = false;
+        self.rx = None;
         None
     }
 }
@@ -213,11 +280,25 @@ mod tests {
         first.activate()?;
         parent.steer("worker", "first")?;
         parent.steer("worker", "second")?;
-        assert_eq!(first.take(), ["first", "second"]);
+        assert!(first.has_pending());
+        assert_eq!(
+            first.take(),
+            [
+                SteerMessage::Parent("first".into()),
+                SteerMessage::Parent("second".into()),
+            ]
+        );
+        assert!(!first.has_pending());
         parent.steer("worker", "third")?;
-        assert_eq!(first.finish_or_take(), Some(vec!["third".into()]));
+        assert_eq!(
+            first.finish_or_take(),
+            Some(vec![SteerMessage::Parent("third".into())])
+        );
         parent.steer("worker", "fourth")?;
-        assert_eq!(first.finish_or_take(), Some(vec!["fourth".into()]));
+        assert_eq!(
+            first.finish_or_take(),
+            Some(vec![SteerMessage::Parent("fourth".into())])
+        );
         assert_eq!(first.finish_or_take(), None);
         let error = parent.steer("worker", "late").unwrap_err().to_string();
         assert!(
@@ -241,7 +322,10 @@ mod tests {
         next.activate()?;
         drop(old);
         parent.steer("worker", "next-input")?;
-        assert_eq!(next.finish_or_take(), Some(vec!["next-input".into()]));
+        assert_eq!(
+            next.finish_or_take(),
+            Some(vec![SteerMessage::Parent("next-input".into())])
+        );
         Ok(())
     }
 
@@ -265,6 +349,42 @@ mod tests {
         }
         assert!(fresh.steer("worker", "overflow").is_err());
         assert_eq!(active.take().len(), MAX_PENDING);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steer_user_wakes_child_and_distinguishes_parent_vs_user_messages() -> Result<()> {
+        let parent = ParentSteer::new();
+        assert!(!parent.steer_user("worker", "early")?);
+        let mut child = parent.child("worker", 1);
+        child.activate()?;
+        assert!(!child.has_pending());
+
+        let waker = tokio::spawn({
+            let parent = parent.clone();
+            async move {
+                tokio::task::yield_now().await;
+                parent.steer_user("worker", "user-guidance")
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+            .await
+            .expect("child.wait() should wake");
+        assert!(waker.await??);
+        assert!(child.has_pending());
+
+        parent.steer("worker", "parent-guidance")?;
+        assert_eq!(
+            child.take(),
+            vec![
+                SteerMessage::User("user-guidance".into()),
+                SteerMessage::Parent("parent-guidance".into()),
+            ]
+        );
+        assert!(!child.has_pending());
+
+        parent.close();
+        assert!(!parent.steer_user("worker", "after-close")?);
         Ok(())
     }
 }

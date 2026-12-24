@@ -560,6 +560,52 @@ impl Actor {
             );
             return Ok(());
         }
+        if first_command(&normalized) == Some("/agent") {
+            ensure!(images.is_empty(), "Images are not supported in agent view");
+            let operation = format!("agent:{normalized}");
+            if let Some(existing) = self.store.input_receipt(&self.state.id, &id).await? {
+                ensure!(
+                    existing == operation,
+                    "request ID already used with another prompt"
+                );
+                return Ok(());
+            }
+            let mut words = strip_leading_image_labels(&normalized)
+                .trim()
+                .splitn(2, char::is_whitespace);
+            let _command = words.next().unwrap_or_default();
+            let mut rest = words
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .splitn(2, char::is_whitespace);
+            let name = rest.next().unwrap_or_default();
+            let task = rest.next().unwrap_or_default().trim();
+            ensure!(
+                !name.is_empty() && !task.is_empty(),
+                "usage: /agent NAME TASK"
+            );
+            crate::protocol::validate_id(name)?;
+            if let Some(stream) = active
+                && self.state.running().is_some()
+            {
+                match stream
+                    .direct_agent(id.clone(), name.to_owned(), task.to_owned())
+                    .await?
+                {
+                    crate::provider::DirectOutcome::Delivered => {
+                        self.store
+                            .record_input_receipt(&self.state.id, &id, &operation)
+                            .await?;
+                        return Ok(());
+                    }
+                    crate::provider::DirectOutcome::TurnEnded => (),
+                }
+            }
+            self.submit_with_mode(id, normalized, images, None, false)
+                .await?;
+            return Ok(());
+        }
         if !images.is_empty() {
             let choice = self
                 .state
@@ -572,8 +618,7 @@ impl Actor {
                 "Selected model does not support images"
             );
         }
-        let direct = |s: &str| matches!(first_command(s), Some("/agent"));
-        let stream = active.filter(|_| !direct(&normalized));
+        let stream = active;
         if let (Some(current), Some(st)) = (self.state.running(), stream.as_ref()) {
             ensure!(
                 current.guidance.len() + st.pending.len() < 64

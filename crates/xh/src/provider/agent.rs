@@ -6,7 +6,7 @@ mod mail;
 mod projection;
 mod steer;
 use super::{
-    Output, Remote, SteeredInput,
+    DirectAgent, DirectOutcome, Output, Remote, SteeredInput,
     message::{Call, Message, Part},
     transport::Destination,
 };
@@ -282,6 +282,7 @@ impl Remote {
         roster: crate::store::roster::Roster,
         progress: Progress,
         mut updates: tokio::sync::watch::Receiver<bool>,
+        direct_rx: mpsc::Receiver<DirectAgent>,
     ) -> Result<TurnExecution, String> {
         let mut execution = TurnExecution::new(self.producer(), raw_prompt);
         let prompt = history.last().map(Message::text).unwrap_or_default();
@@ -307,8 +308,18 @@ impl Remote {
         let Sink::Main(tx) = &progress.sink else {
             return Err("Missing session output".into());
         };
-        let mut children = children::Children::new(roster, self, &progress, updates.clone());
+        let child_scope = tools.child_scope().map_err(|e| e.to_string());
+        let mut children = children::Children::new(
+            roster,
+            self,
+            &progress,
+            updates.clone(),
+            child_scope,
+            direct_rx,
+        );
         let mut requested_skill = None;
+        let mut direct_pending = false;
+        let mut direct_written = 0usize;
         match command {
             "/skill" => {
                 let doc = tools
@@ -363,10 +374,15 @@ impl Remote {
                         }
                         let offset_end = content.len();
                         execution.push_assistant_text(content.clone(), offset_end);
-                        tx.send(Output::Text(content))
+                        tx.send(Output::Text(content.clone()))
                             .await
                             .map_err(|_| "Session closed")?;
-                        return Ok(execution);
+                        if children.try_finish_idle() {
+                            return Ok(execution);
+                        }
+                        history.push(Message::assistant(content));
+                        direct_pending = true;
+                        direct_written = offset_end;
                     }
                 }
             }
@@ -391,8 +407,26 @@ impl Remote {
         let mut remaining = MAX_OUTPUT;
         let mut seen = HashSet::new();
         let mut projection = projection::Projection::default();
-        let mut written = 0;
+        let mut written = direct_written;
         let mut answer_first = false;
+        if direct_pending {
+            let (reports, arrived) = children.reports(true, &mut history).await?;
+            for text in arrived {
+                execution.push_user(text, written, None);
+            }
+            if !reports {
+                return Ok(execution);
+            }
+            if !*updates.borrow() {
+                written += 1;
+                remaining = remaining
+                    .checked_sub(2)
+                    .ok_or("Model output limit reached")?;
+                tx.send(Output::Text("\n".into()))
+                    .await
+                    .map_err(|_| "Session closed")?;
+            }
+        }
         loop {
             // A model request can be interrupted safely before any of its
             // proposed tools are admitted. An executing tool always finishes.
@@ -806,21 +840,69 @@ impl Remote {
         let mut projection = projection::Projection::default();
         let mut budget = MAX_OUTPUT / 2;
         let mut seen = HashSet::new();
+        let mut written = 0usize;
         loop {
             if let Some(steer) = steer.as_mut() {
                 append_steer(&mut history, steer.take());
             }
             progress.prepare_request(&mut history, system_len, &mut projection);
-            let response = self
-                .request(
+            let reply = {
+                let request = self.request(
                     &history,
                     &tools.definitions,
                     Destination::Child(view.as_deref()),
                     &mut budget,
                     Some(&progress.meter),
-                )
-                .await
-                .map_err(anyhow::Error::msg)?;
+                );
+                tokio::pin!(request);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = async {
+                            match steer.as_mut() {
+                                Some(steer) => steer.wait().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if let Some(s) = steer.as_mut() {
+                                let messages = s.take();
+                                if !messages.is_empty() {
+                                    break Err(messages);
+                                }
+                            }
+                        }
+                        response = &mut request => break Ok(response.map_err(anyhow::Error::msg)?),
+                    }
+                }
+            };
+            let response = match reply {
+                Ok(response) => response,
+                Err(messages) => {
+                    if let Some(run) = &view {
+                        let output = run.output();
+                        if let Some(partial) = output.get(written..)
+                            && !partial.is_empty()
+                        {
+                            let used = serde_json::to_vec(partial)
+                                .map_err(|_| anyhow::anyhow!("invalid output"))?
+                                .len()
+                                - 2;
+                            budget = budget
+                                .checked_sub(used)
+                                .context("Model output limit reached")?;
+                            history.push(Message::assistant(partial));
+                        }
+                        written = output.len();
+                    }
+                    append_steer(&mut history, messages);
+                    continue;
+                }
+            };
+            written = view
+                .as_ref()
+                .map_or(written + response.assistant.text().len(), |v| {
+                    v.output().len()
+                });
             if let Some(run) = &view {
                 run.usage(response.context_tokens);
             }
@@ -844,6 +926,15 @@ impl Remote {
             history.push(response.assistant);
             let mut images = vec![];
             for call in response.calls {
+                if steer.as_ref().is_some_and(steer::ChildSteer::has_pending) {
+                    history.push(tool_message(
+                        &call,
+                        "Not started. Received a steering update. Reconsider after reading it."
+                            .into(),
+                        true,
+                    ));
+                    continue;
+                }
                 let msg = if tools.enabled("subagent") && is_agent_call(&call) {
                     progress
                         .mail(&runtime, call)
@@ -863,9 +954,12 @@ impl Remote {
     }
 }
 
-fn append_steer(history: &mut Vec<Message>, messages: Vec<String>) {
+fn append_steer(history: &mut Vec<Message>, messages: Vec<steer::SteerMessage>) {
     for message in messages {
-        history.push(Message::user(steer::text(&message)));
+        match message {
+            steer::SteerMessage::Parent(m) => history.push(Message::user(steer::text(&m))),
+            steer::SteerMessage::User(m) => history.push(Message::user(m)),
+        }
     }
 }
 

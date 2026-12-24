@@ -514,6 +514,7 @@ onUnmounted(() => {
             :key="session + '-agent'"
             :agent="agent"
             :view="user.view"
+            :steering="Boolean(sync.ready?.steering)"
             @back="showAgent('')"
           />
           <Timeline

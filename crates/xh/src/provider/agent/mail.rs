@@ -76,26 +76,29 @@ impl Hub {
     }
 }
 
-pub(super) struct ParentMail {
-    hub: Arc<Hub>,
-    changed: watch::Receiver<u64>,
-}
+struct MailOwner(Arc<Hub>);
 
-impl Drop for ParentMail {
+impl Drop for MailOwner {
     fn drop(&mut self) {
-        let mut state = self.hub.lock();
+        let mut state = self.0.lock();
         state.closed = true;
         state.waiters.clear();
         state.inbox.clear();
-        self.hub.bump();
+        self.0.bump();
     }
+}
+
+#[derive(Clone)]
+pub(super) struct ParentMail {
+    owner: Arc<MailOwner>,
+    changed: watch::Receiver<u64>,
 }
 
 impl ParentMail {
     pub fn new() -> Self {
         let (changed, receiver) = watch::channel(0u64);
         Self {
-            hub: Arc::new(Hub {
+            owner: Arc::new(MailOwner(Arc::new(Hub {
                 state: Mutex::new(State {
                     closed: false,
                     questions_open: true,
@@ -103,13 +106,20 @@ impl ParentMail {
                     inbox: VecDeque::new(),
                 }),
                 changed,
-            }),
+            }))),
             changed: receiver,
         }
     }
+    pub fn close(&self) {
+        let mut state = self.owner.0.lock();
+        state.closed = true;
+        state.waiters.clear();
+        state.inbox.clear();
+        self.owner.0.bump();
+    }
     pub fn child(&self, from: &str, attempt: u64, generation: u64, can_wait: bool) -> ChildMail {
         ChildMail {
-            hub: self.hub.clone(),
+            hub: self.owner.0.clone(),
             from: from.into(),
             attempt,
             generation,
@@ -123,7 +133,7 @@ impl ParentMail {
             .map_err(|_| anyhow!("parent mailbox closed"))
     }
     pub fn pop(&self, name: Option<&str>) -> Option<Notice> {
-        let mut state = self.hub.lock();
+        let mut state = self.owner.0.lock();
         let index = match name {
             Some(name) => state.inbox.iter().position(|notice| notice.from == name)?,
             None => {
@@ -136,7 +146,7 @@ impl ParentMail {
         state.inbox.remove(index)
     }
     pub fn waiting(&self, name: Option<&str>) -> Option<String> {
-        let state = self.hub.lock();
+        let state = self.owner.0.lock();
         match name {
             Some(name) => state.waiters.contains_key(name).then(|| name.to_owned()),
             None => state.waiters.keys().next().cloned(),
@@ -145,7 +155,7 @@ impl ParentMail {
     pub fn reply(&self, name: &str, message: &str) -> Result<()> {
         validate_message(message)?;
         let waiter = {
-            let mut state = self.hub.lock();
+            let mut state = self.owner.0.lock();
             ensure!(!state.closed, "parent mailbox closed");
             let waiter = state
                 .waiters
@@ -163,12 +173,12 @@ impl ParentMail {
         Ok(())
     }
     pub fn discard(&self, name: &str) {
-        let mut state = self.hub.lock();
+        let mut state = self.owner.0.lock();
         state.waiters.remove(name);
         state.inbox.retain(|notice| notice.from != name);
     }
     pub fn begin_sync(&self) -> Result<SyncGuard> {
-        let mut state = self.hub.lock();
+        let mut state = self.owner.0.lock();
         ensure!(!state.closed, "parent mailbox closed");
         if let Some(name) = state.waiters.keys().next() {
             bail!("agent {name} is waiting for a reply; reply before synchronous work");
@@ -176,7 +186,7 @@ impl ParentMail {
         ensure!(state.questions_open, "synchronous work is already active");
         state.questions_open = false;
         Ok(SyncGuard {
-            hub: self.hub.clone(),
+            hub: self.owner.0.clone(),
         })
     }
 }

@@ -28,6 +28,31 @@ pub(crate) struct Toolbox {
     tools_disabled: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct ChildScope {
+    workspace: Workspace,
+    shell: Option<Arc<shell::Shell>>,
+    catalog: Arc<Catalog>,
+    servers: Arc<mcp::Servers>,
+    tools_disabled: bool,
+}
+
+impl ChildScope {
+    pub fn open(&self) -> Result<Toolbox> {
+        self.workspace.verify()?;
+        Ok(Toolbox {
+            workspace: Some(self.workspace.clone()),
+            shell: self.shell.clone(),
+            delegate: false,
+            catalog: self.catalog.clone(),
+            servers: self.servers.clone(),
+            mcp: mcp::Pool::default(),
+            definitions: Vec::new(),
+            tools_disabled: self.tools_disabled,
+        })
+    }
+}
+
 fn function(name: &str, description: &str, properties: Value, required: &[&str]) -> Tool {
     Tool {
         name: name.to_owned(),
@@ -181,20 +206,21 @@ impl Toolbox {
         Ok(access.ceiling(ws.mode, &self.servers))
     }
 
-    pub fn child(&self) -> Result<Self> {
+    pub fn child_scope(&self) -> Result<ChildScope> {
         ensure!(self.delegate, "subagent tool not enabled");
-        let scope = self.workspace.clone().context("tools disabled")?;
-        scope.verify()?;
-        Ok(Self {
-            workspace: Some(scope),
+        let workspace = self.workspace.clone().context("tools disabled")?;
+        workspace.verify()?;
+        Ok(ChildScope {
+            workspace,
             shell: self.shell.clone(),
-            delegate: false,
             catalog: self.catalog.clone(),
             servers: self.servers.clone(),
-            mcp: mcp::Pool::default(),
-            definitions: Vec::new(),
             tools_disabled: self.tools_disabled,
         })
+    }
+
+    pub fn child(&self) -> Result<Self> {
+        self.child_scope()?.open()
     }
 
     pub fn workspace_root(&self) -> Option<&std::path::Path> {

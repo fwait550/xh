@@ -118,6 +118,15 @@ impl Roster {
             .get(name)
             .map(|m| (m.profile.clone(), m.settings.clone()))
     }
+    pub async fn guide_live(&self, name: &str, id: String, prompt: String) {
+        let feed = {
+            let members = self.members.lock().await;
+            members.get(name).map(|member| member.feed.clone())
+        };
+        if let Some(feed) = feed {
+            feed.guide(id, prompt);
+        }
+    }
     pub async fn refresh_after_interrupt(&self, parent: &str) -> Result<()> {
         let (session, parent) = (self.session.clone(), parent.to_owned());
         let changes = self

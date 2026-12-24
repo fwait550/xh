@@ -349,6 +349,37 @@ impl Store {
         self.run(move |db|Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM input_receipts WHERE session=? AND id=? AND operation=?)",args,|r|r.get(0))?)).await
     }
 
+    pub async fn input_receipt(&self, session: &str, id: &str) -> Result<Option<String>> {
+        let (session, id) = (session.to_owned(), id.to_owned());
+        self.run(move |db| {
+            Ok(db
+                .query_row(
+                    "SELECT operation FROM input_receipts WHERE session=? AND id=?",
+                    params![session, id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    pub async fn record_input_receipt(
+        &self,
+        session: &str,
+        id: &str,
+        operation: &str,
+    ) -> Result<()> {
+        let (session, id, operation) = (session.to_owned(), id.to_owned(), operation.to_owned());
+        self.run(move |db| {
+            db.execute(
+                "INSERT OR IGNORE INTO input_receipts(session,id,operation) VALUES (?,?,?)",
+                params![session, id, operation],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn load(&self, session: &str) -> Result<Snapshot> {
         let id = session.to_owned();
         self.run(move |db| snapshot(db, id)).await
