@@ -5,7 +5,7 @@
 //! stats, compactions and subagent state are deliberately not transferable.
 //! Importing never replays an action: it creates a new saved session from the
 //! caller's already validated settings and inserts completed text turns.
-use super::{Store, save_draft, stage, tree};
+use super::{StagedDraft, Store, insert_session, tree};
 use crate::protocol::{NewSession, Request, Status, validate_id, validate_prompt};
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
@@ -61,19 +61,16 @@ impl Store {
     pub(crate) async fn export_session(&self, session: &str) -> Result<Value> {
         validate_id(session)?;
         let session = session.to_owned();
-        self.run(move |db| {
-            let tx = db.transaction()?;
+        let drafts = self.drafts.clone();
+        self.read(move |db| {
+            let tx = db.unchecked_transaction()?;
             let saved: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
                 [&session],
                 |row| row.get(0),
             )?;
             ensure!(saved, "session not found");
-            let draft: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM temp.drafts WHERE id=?1)",
-                [&session],
-                |row| row.get(0),
-            )?;
+            let draft = drafts.read().unwrap().contains_key(&session);
             ensure!(!draft, "cannot export a session with an unsaved draft");
             let busy: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM turns
@@ -181,22 +178,21 @@ impl Store {
         }
 
         let session = init.session.clone();
+        let drafts = self.drafts.clone();
         self.run(move |db| {
+            ensure!(
+                !drafts.read().unwrap().contains_key(&session),
+                "session ID already exists"
+            );
             let tx = db.transaction()?;
             let exists: bool = tx.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM sessions WHERE id=?1
-                    UNION ALL
-                    SELECT 1 FROM temp.drafts WHERE id=?1
-                 )",
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
                 [&session],
                 |row| row.get(0),
             )?;
             ensure!(!exists, "session ID already exists");
-            // `stage` and `save_draft` use the exact same setup path as a new
-            // interactive session, including the local settings tables.
-            ensure!(stage(&tx, &init)?, "session ID already exists");
-            save_draft(&tx, &session)?;
+            let staged = StagedDraft::from_init(init);
+            insert_session(&tx, &session, &staged)?;
             let turn_count = archive.turns.len() as i64;
             for (ordinal, turn) in archive.turns.into_iter().enumerate() {
                 tx.execute(

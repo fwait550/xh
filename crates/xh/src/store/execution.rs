@@ -343,7 +343,7 @@ impl super::Store {
             return Ok(HashMap::new());
         }
         let session = session.to_owned();
-        self.run(move |db| load_turn_executions(db, &session, &ids))
+        self.read(move |db| load_turn_executions(db, &session, &ids))
             .await
     }
 }

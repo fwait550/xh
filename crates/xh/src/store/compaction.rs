@@ -21,7 +21,7 @@ impl Store {
     /// longest stored summary whose exact cutoff node is still on that branch.
     pub(crate) async fn branch_context(&self, session: &str) -> Result<BranchContext> {
         let session = session.to_owned();
-        self.run(move |db| branch_context(db, &session)).await
+        self.read(move |db| branch_context(db, &session)).await
     }
 
     /// Main-model context for `current`: the effective summary plus the
@@ -35,7 +35,7 @@ impl Store {
         include_current: bool,
     ) -> Result<ModelContext> {
         let (session, current) = (session.to_owned(), current.to_owned());
-        self.run(move |db| model_context(db, &session, &current, include_current))
+        self.read(move |db| model_context(db, &session, &current, include_current))
             .await
     }
 

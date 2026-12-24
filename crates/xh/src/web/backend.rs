@@ -355,7 +355,7 @@ async fn get_drafts(
     if d.view {
         return error(StatusCode::FORBIDDEN, "Read only");
     }
-    match drafts::access(&web.profile.dir, d, q.session, None).await {
+    match drafts::access(web.service.store(), d, q.session, None).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => failed(e),
     }
@@ -368,7 +368,7 @@ async fn save_draft(
     if d.view {
         return error(StatusCode::FORBIDDEN, "Read only");
     }
-    match drafts::access(&web.profile.dir, d, body.session.clone(), Some(body)).await {
+    match drafts::access(web.service.store(), d, body.session.clone(), Some(body)).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => failed(e),
     }

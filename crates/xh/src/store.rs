@@ -14,15 +14,20 @@ use crate::protocol::{
     Change, Choice, Event, ImageData, MAX_TURNS, NewSession, Route, Snapshot, Status, Summary,
     Turn, Workspace,
 };
-use anyhow::{Context, Result, anyhow, ensure};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 const RETAIN_EVENTS: u64 = 512;
+const SCHEMA_VERSION: u32 = 1;
+const READER_POOL_SIZE: usize = 4;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEMA: &str = "
 PRAGMA journal_mode=WAL;
 PRAGMA wal_autocheckpoint=64;
@@ -30,11 +35,6 @@ PRAGMA journal_size_limit=262144;
 PRAGMA synchronous=FULL;
 PRAGMA foreign_keys=ON;
 PRAGMA temp_store=MEMORY;
--- Interactive sessions exist only on this service's connection until admission.
-CREATE TEMP TABLE drafts (
-    id TEXT PRIMARY KEY, title TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
-    route TEXT, workspace TEXT, directory TEXT, choice TEXT
-);
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
     activity INTEGER NOT NULL UNIQUE
@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS turns (
     ordinal INTEGER NOT NULL, prompt TEXT NOT NULL, output TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK(status IN ('queued','running','completed','cancelled','interrupted')),
     error TEXT, choice TEXT, tools TEXT NOT NULL DEFAULT '[]',
+    guidance TEXT NOT NULL DEFAULT '[]', context_tokens INTEGER,
     max_requests INTEGER, stats TEXT,
     PRIMARY KEY(session,id), UNIQUE(session,ordinal)
 );
@@ -87,11 +88,104 @@ CREATE TABLE IF NOT EXISTS turn_image_digests (
 CREATE TABLE IF NOT EXISTS events (
     session TEXT NOT NULL REFERENCES sessions(id), seq INTEGER NOT NULL,
     payload TEXT NOT NULL, PRIMARY KEY(session,seq)
+);
+CREATE TABLE IF NOT EXISTS web_drafts (
+    session TEXT NOT NULL, device TEXT NOT NULL, name TEXT NOT NULL,
+    body TEXT NOT NULL, revision INTEGER NOT NULL, updated INTEGER NOT NULL,
+    PRIMARY KEY(session, device)
 );";
 
 #[derive(Clone)]
+pub(super) struct StagedDraft {
+    pub title: String,
+    pub seq: u64,
+    pub route: Option<Route>,
+    pub workspace: Option<Workspace>,
+    pub directory: Option<PathBuf>,
+    pub choice: Option<Choice>,
+}
+
+impl StagedDraft {
+    pub(super) fn from_init(init: NewSession) -> Self {
+        Self {
+            title: init.title,
+            seq: 0,
+            route: init.route,
+            workspace: init.workspace,
+            directory: init.directory,
+            choice: init.choice,
+        }
+    }
+}
+
+pub(super) type DraftMap = RwLock<HashMap<String, StagedDraft>>;
+
+struct ReaderPool {
+    path: PathBuf,
+    permits: Arc<Semaphore>,
+    idle: Mutex<Vec<Connection>>,
+}
+
+impl ReaderPool {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            permits: Arc::new(Semaphore::new(READER_POOL_SIZE)),
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn open_connection(path: &Path) -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .context("cannot open read-only session database")?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA query_only=ON;")?;
+        Ok(conn)
+    }
+
+    async fn read<T: Send + 'static>(
+        self: &Arc<Self>,
+        op: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow!("database reader pool closed"))?;
+        let pool = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let conn = {
+                let mut idle = pool
+                    .idle
+                    .lock()
+                    .map_err(|_| anyhow!("database reader pool failed"))?;
+                idle.pop()
+            };
+            let conn = match conn {
+                Some(conn) => conn,
+                None => Self::open_connection(&pool.path)?,
+            };
+            let result = op(&conn);
+            if let Ok(mut idle) = pool.idle.lock() {
+                idle.push(conn);
+            }
+            drop(_permit);
+            result
+        })
+        .await?
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Store {
-    conn: Arc<Mutex<Connection>>,
+    pub(super) conn: Arc<Mutex<Connection>>,
+    readers: Option<Arc<ReaderPool>>,
+    pub(super) drafts: Arc<DraftMap>,
     pub list_changes: watch::Sender<()>,
     archive_dir: Option<PathBuf>,
 }
@@ -103,7 +197,8 @@ impl Store {
 
     pub async fn open(path: PathBuf) -> Result<Self> {
         tokio::task::spawn_blocking(move || {
-            let archive_dir = (path != Path::new(":memory:"))
+            let is_memory = path == Path::new(":memory:");
+            let archive_dir = (!is_memory)
                 .then(|| {
                     path.parent().map(|parent| {
                         if parent.as_os_str().is_empty() {
@@ -115,43 +210,55 @@ impl Store {
                 })
                 .flatten();
             let mut conn = Connection::open(&path).context("cannot open session database")?;
+            conn.busy_timeout(BUSY_TIMEOUT)?;
             conn.execute_batch(SCHEMA)?;
-            // Legacy session_models rows are pre-provider route bindings and must
-            // not pin old sessions; current route bindings live in session_routes.
-            conn.execute_batch("DROP TABLE IF EXISTS session_models")?;
-            for (table, name, definition) in [
-                ("turns", "guidance", "TEXT NOT NULL DEFAULT '[]'"),
-                ("turns", "error", "TEXT"),
-                ("turns", "context_tokens", "INTEGER"),
-                ("turns", "choice", "TEXT"),
-                ("turns", "tools", "TEXT NOT NULL DEFAULT '[]'"),
-                ("turns", "max_requests", "INTEGER"),
-                ("turns", "stats", "TEXT"),
-                ("agents", "handoff", "TEXT"),
-            ] {
-                if !conn.query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"
-                    ),
-                    [name],
-                    |row| row.get::<_, bool>(0),
-                )? {
-                    conn.execute(
-                        &format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"),
-                        [],
-                    )?;
-                }
-            }
             conn.execute_batch(tree::SCHEMA)?;
             conn.execute_batch(compaction::SCHEMA)?;
             conn.execute_batch(work::SCHEMA)?;
             conn.execute_batch(execution::SCHEMA)?;
-            previews::initialize(&mut conn, &path)?;
-            if path != Path::new(":memory:") {
+            previews::ensure_schema(&conn)?;
+            let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version < SCHEMA_VERSION {
+                // Legacy session_models rows are pre-provider route bindings and must
+                // not pin old sessions; current route bindings live in session_routes.
+                conn.execute_batch("DROP TABLE IF EXISTS session_models")?;
+                for (table, name, definition) in [
+                    ("turns", "guidance", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("turns", "error", "TEXT"),
+                    ("turns", "context_tokens", "INTEGER"),
+                    ("turns", "choice", "TEXT"),
+                    ("turns", "tools", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("turns", "max_requests", "INTEGER"),
+                    ("turns", "stats", "TEXT"),
+                    ("agents", "handoff", "TEXT"),
+                ] {
+                    if !conn.query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"
+                        ),
+                        [name],
+                        |row| row.get::<_, bool>(0),
+                    )? {
+                        conn.execute(
+                            &format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"),
+                            [],
+                        )?;
+                    }
+                }
+                previews::initialize(&mut conn, &path)?;
+                if let Some(dir) = archive_dir.as_deref() {
+                    import_legacy_web_drafts(&mut conn, dir)?;
+                }
+                conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            }
+            if !is_memory {
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             }
+            let readers = (!is_memory).then(|| Arc::new(ReaderPool::new(path)));
             Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
+                readers,
+                drafts: Arc::new(RwLock::new(HashMap::new())),
                 list_changes: watch::channel(()).0,
                 archive_dir,
             })
@@ -161,7 +268,7 @@ impl Store {
 
     /// Both halves use partial indexes, regardless of how much history is saved.
     pub async fn unfinished(&self) -> Result<Vec<String>> {
-        self.run(|db| {
+        self.read(|db| {
             let mut stmt = db.prepare(
                 "SELECT session FROM turns WHERE status='running'
                  UNION SELECT session FROM turns WHERE status='queued'",
@@ -173,7 +280,7 @@ impl Store {
         .await
     }
 
-    async fn run<T: Send + 'static>(
+    pub(crate) async fn run<T: Send + 'static>(
         &self,
         op: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -185,9 +292,40 @@ impl Store {
         .await?
     }
 
+    pub(crate) async fn read<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        if let Some(readers) = &self.readers {
+            readers.read(op).await
+        } else {
+            let conn = self.conn.clone();
+            tokio::task::spawn_blocking(move || {
+                let db = conn.lock().map_err(|_| anyhow!("database worker failed"))?;
+                op(&db)
+            })
+            .await?
+        }
+    }
+
     pub async fn start(&self, init: NewSession) -> Result<()> {
+        let drafts = self.drafts.clone();
         self.run(move |db| {
-            ensure!(stage(db, &init)?, "session ID already in use");
+            if let Some(dir) = &init.directory {
+                dir.to_str().context("invalid directory")?;
+            }
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                [&init.session],
+                |row| row.get(0),
+            )?;
+            let mut map = drafts.write().unwrap();
+            ensure!(
+                !exists && !map.contains_key(&init.session),
+                "session ID already in use"
+            );
+            let id = init.session.clone();
+            map.insert(id, StagedDraft::from_init(init));
             Ok(())
         })
         .await
@@ -195,26 +333,38 @@ impl Store {
 
     /// Only the last viewer may release an unsubmitted chat. Saved rows are untouched.
     pub async fn discard_draft(&self, session: String) -> Result<bool> {
-        self.run(move |db| Ok(db.execute("DELETE FROM temp.drafts WHERE id=?", [session])? == 1))
+        let drafts = self.drafts.clone();
+        self.run(move |_db| Ok(drafts.write().unwrap().remove(&session).is_some()))
             .await
     }
 
     /// A caller that explicitly asks for a detached ID can reuse it after restart.
     pub async fn reserve(&self, init: NewSession) -> Result<()> {
+        let drafts = self.drafts.clone();
         self.run(move |db| {
+            if drafts.read().unwrap().contains_key(&init.session) {
+                bail!("session already exists with different settings");
+            }
             let tx = db.transaction()?;
             let id = &init.session;
-            if !stage(&tx, &init)? {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                [id],
+                |row| row.get(0),
+            )?;
+            if exists {
                 ensure!(
-                    header(&tx, id)?.0 == init.title
-                        && read_route(&tx, id)? == init.route
-                        && read_workspace(&tx, id)? == init.workspace
-                        && read_directory(&tx, id)? == init.directory,
+                    header(&tx, &drafts, id)?.0 == init.title
+                        && read_route(&tx, &drafts, id)? == init.route
+                        && read_workspace(&tx, &drafts, id)? == init.workspace
+                        && read_directory(&tx, &drafts, id)? == init.directory,
                     "session already exists with different settings"
                 );
                 return Ok(());
             }
-            save_draft(&tx, id)?;
+            let id = init.session.clone();
+            let staged = StagedDraft::from_init(init);
+            insert_session(&tx, &id, &staged)?;
             tx.commit()?;
             Ok(())
         })
@@ -246,14 +396,15 @@ impl Store {
         id: &str,
     ) -> Result<(Option<Route>, Option<Workspace>, Option<PathBuf>)> {
         let id = id.to_owned();
-        self.run(move |db| {
-            let workspace = read_workspace(db, &id)?;
+        let drafts = self.drafts.clone();
+        self.read(move |db| {
+            let workspace = read_workspace(db, &drafts, &id)?;
             let directory = if workspace.is_none() {
-                read_directory(db, &id)?
+                read_directory(db, &drafts, &id)?
             } else {
                 None
             };
-            Ok((read_route(db, &id)?, workspace, directory))
+            Ok((read_route(db, &drafts, &id)?, workspace, directory))
         })
         .await
     }
@@ -261,7 +412,7 @@ impl Store {
     pub async fn list(&self, preview: bool) -> Result<Vec<Summary>> {
         // Project identity comes from the creating client, never the daemon's cwd.
         // Old tool sessions already recorded their directory in the workspace.
-        self.run(move |db| {
+        self.read(move |db| {
             let mut stmt = db.prepare_cached(
                 "SELECT s.id,
                  CASE WHEN ?1 AND s.title=?2 THEN coalesce(
@@ -293,10 +444,11 @@ impl Store {
 
     pub async fn delete(&self, session: String, seq: u64) -> Result<()> {
         let archive_session = session.clone();
+        let drafts = self.drafts.clone();
         self.run(move |db| {
             let tx = db.transaction()?;
             ensure!(
-                header(&tx, &session)?.1 == seq,
+                header(&tx, &drafts, &session)?.1 == seq,
                 "Session changed. Select it again to delete."
             );
             let busy: bool = tx.query_row(
@@ -324,6 +476,7 @@ impl Store {
                 "session_choices",
                 "session_routes",
                 "session_workspaces",
+                "web_drafts",
             ] {
                 tx.execute(&format!("DELETE FROM {table} WHERE session=?"), [&session])?;
             }
@@ -335,23 +488,22 @@ impl Store {
         .await?;
         if let Some(dir) = self.archive_dir() {
             archive::delete_session(dir, &archive_session).await;
-            crate::web::drafts::clear(dir, &archive_session).await;
         }
         Ok(())
     }
 
     pub async fn guided(&self, session: &str, id: &str, prompt: &str) -> Result<bool> {
         let args = [session.to_owned(), id.to_owned(), prompt.to_owned()];
-        self.run(move|db|Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM input_receipts r JOIN turns t ON t.session=r.session AND t.id=substr(r.operation,7), json_each(t.guidance) g WHERE r.session=?1 AND r.id=?2 AND r.operation LIKE 'steer:%' AND json_extract(g.value,'$.id')=?2 AND json_extract(g.value,'$.prompt')=?3)",args,|r|r.get(0))?)).await
+        self.read(move|db|Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM input_receipts r JOIN turns t ON t.session=r.session AND t.id=substr(r.operation,7), json_each(t.guidance) g WHERE r.session=?1 AND r.id=?2 AND r.operation LIKE 'steer:%' AND json_extract(g.value,'$.id')=?2 AND json_extract(g.value,'$.prompt')=?3)",args,|r|r.get(0))?)).await
     }
     pub async fn withdrawn(&self, session: &str, id: &str, operation: &str) -> Result<bool> {
         let args = [session.to_owned(), id.to_owned(), operation.to_owned()];
-        self.run(move |db|Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM input_receipts WHERE session=? AND id=? AND operation=?)",args,|r|r.get(0))?)).await
+        self.read(move |db|Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM input_receipts WHERE session=? AND id=? AND operation=?)",args,|r|r.get(0))?)).await
     }
 
     pub async fn input_receipt(&self, session: &str, id: &str) -> Result<Option<String>> {
         let (session, id) = (session.to_owned(), id.to_owned());
-        self.run(move |db| {
+        self.read(move |db| {
             Ok(db
                 .query_row(
                     "SELECT operation FROM input_receipts WHERE session=? AND id=?",
@@ -382,12 +534,13 @@ impl Store {
 
     pub async fn load(&self, session: &str) -> Result<Snapshot> {
         let id = session.to_owned();
-        self.run(move |db| snapshot(db, id)).await
+        let drafts = self.drafts.clone();
+        self.read(move |db| snapshot(db, &drafts, id)).await
     }
 
     pub async fn turn(&self, session: &str, id: &str) -> Result<Option<Turn>> {
         let (session, id) = (session.to_owned(), id.to_owned());
-        self.run(move |db| {
+        self.read(move |db| {
             Ok(db
                 .query_row(
                     "SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats FROM turns WHERE session=?1 AND id=?2",
@@ -401,8 +554,9 @@ impl Store {
 
     pub async fn history(&self, session: &str, before: Option<&str>) -> Result<Vec<Turn>> {
         let (session, before) = (session.to_owned(), before.map(str::to_owned));
-        self.run(move |db| {
-            header(db, &session)?;
+        let drafts = self.drafts.clone();
+        self.read(move |db| {
+            header(db, &drafts, &session)?;
             page(db, &session, before.as_deref())
         })
         .await
@@ -432,9 +586,39 @@ impl Store {
     ) -> Result<()> {
         let archive_session = session.to_owned();
         let (session, event) = (session.to_owned(), event.clone());
+        let drafts = self.drafts.clone();
         let (change, images) = self
             .run(move |db| {
+                {
+                    let mut map = drafts.write().unwrap();
+                    if let Some(draft) = map.get_mut(&session) {
+                        match &event.change {
+                            Change::ToolsChanged { workspace } => {
+                                ensure!(draft.seq + 1 == event.seq, "invalid event sequence");
+                                draft.seq = event.seq;
+                                draft.workspace = Some(workspace.clone());
+                                draft.directory = None;
+                                return Ok((event.change, images));
+                            }
+                            Change::Selected { choice } => {
+                                ensure!(draft.seq + 1 == event.seq, "invalid event sequence");
+                                draft.seq = event.seq;
+                                draft.choice = Some(choice.clone());
+                                return Ok((event.change, images));
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                let staged = if matches!(event.change, Change::Queued { .. }) {
+                    drafts.read().unwrap().get(&session).cloned()
+                } else {
+                    None
+                };
                 let tx = db.transaction()?;
+                if let Some(draft) = &staged {
+                    insert_session(&tx, &session, draft)?;
+                }
                 persist(&tx, &session, &event, &images)?;
                 if let (
                     Some(execution),
@@ -448,6 +632,9 @@ impl Store {
                     execution::save(&tx, &session, id, execution)?;
                 }
                 tx.commit()?;
+                if staged.is_some() {
+                    drafts.write().unwrap().remove(&session);
+                }
                 Ok((event.change, images))
             })
             .await?;
@@ -461,7 +648,7 @@ impl Store {
 
     pub async fn turn_image_digest(&self, session: &str, turn: &str) -> Result<Option<[u8; 32]>> {
         let (session, turn) = (session.to_owned(), turn.to_owned());
-        self.run(move |db| {
+        self.read(move |db| {
             let digest: Option<Vec<u8>> = db
                 .query_row(
                     "SELECT digest FROM turn_image_digests WHERE session=? AND turn=?",
@@ -483,7 +670,7 @@ impl Store {
     pub async fn pending_images(&self, session: &str, turn: &str) -> Result<Vec<ImageData>> {
         let (session, turn) = (session.to_owned(), turn.to_owned());
         let rows = self
-            .run(move |db| {
+            .read(move |db| {
                 let mut stmt = db.prepare(
                     "SELECT mime,bytes FROM pending_images WHERE session=? AND turn=? ORDER BY ordinal",
                 )?;
@@ -503,7 +690,7 @@ impl Store {
 
     pub async fn turn_image_count(&self, session: &str, turn: &str) -> Result<usize> {
         let (session, turn) = (session.to_owned(), turn.to_owned());
-        self.run(move |db| {
+        self.read(move |db| {
             let count: Option<i64> = db
                 .query_row(
                     "SELECT count FROM turn_images WHERE session=? AND turn=?",
@@ -518,8 +705,9 @@ impl Store {
 
     pub async fn replay(&self, session: &str, after: u64) -> Result<Option<Vec<Event>>> {
         let session = session.to_owned();
-        self.run(move |db| {
-            let (_, seq) = header(db, &session)?;
+        let drafts = self.drafts.clone();
+        self.read(move |db| {
+            let (_, seq) = header(db, &drafts, &session)?;
             if after > seq || seq - after > RETAIN_EVENTS {
                 return Ok(None);
             }
@@ -544,20 +732,26 @@ impl Store {
     }
 }
 
-fn snapshot(db: &Connection, id: String) -> Result<Snapshot> {
-    let (title, seq) = header(db, &id)?;
+fn snapshot(db: &Connection, drafts: &DraftMap, id: String) -> Result<Snapshot> {
+    let (title, seq) = header(db, drafts, &id)?;
     let turns = page(db, &id, None)?;
     let saved: Option<String> = db
         .query_row(
-            "SELECT choice FROM session_choices WHERE session=?1 UNION ALL SELECT choice FROM temp.drafts WHERE id=?1 AND choice IS NOT NULL",
+            "SELECT choice FROM session_choices WHERE session=?1",
             [&id],
             |r| r.get(0),
         )
         .optional()?;
+    let choice = match saved {
+        Some(s) => Some(serde_json::from_str::<Choice>(&s)?),
+        None => drafts
+            .read()
+            .unwrap()
+            .get(&id)
+            .and_then(|d| d.choice.clone()),
+    };
     Ok(Snapshot {
-        choice: saved
-            .map(|s| serde_json::from_str::<Choice>(&s))
-            .transpose()?,
+        choice,
         id,
         title,
         seq,
@@ -565,54 +759,81 @@ fn snapshot(db: &Connection, id: String) -> Result<Snapshot> {
     })
 }
 
-fn read_directory(db: &Connection, session: &str) -> Result<Option<PathBuf>> {
+fn read_directory(db: &Connection, drafts: &DraftMap, session: &str) -> Result<Option<PathBuf>> {
     let dir: Option<String> = db
         .query_row(
-            "SELECT directory FROM session_directories WHERE session=?1 UNION ALL SELECT directory FROM temp.drafts WHERE id=?1 AND directory IS NOT NULL",
+            "SELECT directory FROM session_directories WHERE session=?1",
             [session],
             |row| row.get(0),
         )
         .optional()?;
-    Ok(dir.map(PathBuf::from))
+    match dir {
+        Some(dir) => Ok(Some(PathBuf::from(dir))),
+        None => Ok(drafts
+            .read()
+            .unwrap()
+            .get(session)
+            .and_then(|d| d.directory.clone())),
+    }
 }
 
-fn read_workspace(db: &Connection, session: &str) -> Result<Option<Workspace>> {
+fn read_workspace(db: &Connection, drafts: &DraftMap, session: &str) -> Result<Option<Workspace>> {
     let row: Option<String> = db
         .query_row(
-            "SELECT workspace FROM session_workspaces WHERE session=?1 UNION ALL SELECT workspace FROM temp.drafts WHERE id=?1 AND workspace IS NOT NULL",
+            "SELECT workspace FROM session_workspaces WHERE session=?1",
             [session],
             |r| r.get(0),
         )
         .optional()?;
-    row.map(|json| serde_json::from_str(&json))
-        .transpose()
-        .context("invalid stored workspace")
+    match row {
+        Some(json) => Ok(Some(
+            serde_json::from_str(&json).context("invalid stored workspace")?,
+        )),
+        None => Ok(drafts
+            .read()
+            .unwrap()
+            .get(session)
+            .and_then(|d| d.workspace.clone())),
+    }
 }
 
-fn read_route(db: &Connection, session: &str) -> Result<Option<Route>> {
+fn read_route(db: &Connection, drafts: &DraftMap, session: &str) -> Result<Option<Route>> {
     let value: Option<String> = db
         .query_row(
-            "SELECT route FROM session_routes WHERE session=?1
-             UNION ALL SELECT route FROM temp.drafts WHERE id=?1 AND route IS NOT NULL",
+            "SELECT route FROM session_routes WHERE session=?1",
             [session],
             |row| row.get(0),
         )
         .optional()?;
-    value
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .context("invalid session route")
+    match value {
+        Some(json) => Ok(Some(
+            serde_json::from_str(&json).context("invalid session route")?,
+        )),
+        None => Ok(drafts
+            .read()
+            .unwrap()
+            .get(session)
+            .and_then(|d| d.route.clone())),
+    }
 }
 
-fn header(db: &Connection, session: &str) -> Result<(String, u64)> {
-    db.query_row(
-        "SELECT title,seq FROM sessions WHERE id=?1 UNION ALL SELECT title,seq FROM temp.drafts WHERE id=?1",
-        [session],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()?
-    .context("session not found")
+fn header(db: &Connection, drafts: &DraftMap, session: &str) -> Result<(String, u64)> {
+    if let Some(row) = db
+        .query_row(
+            "SELECT title,seq FROM sessions WHERE id=?1",
+            [session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    {
+        return Ok(row);
+    }
+    drafts
+        .read()
+        .unwrap()
+        .get(session)
+        .map(|d| (d.title.clone(), d.seq))
+        .context("session not found")
 }
 
 fn page(db: &Connection, session: &str, before: Option<&str>) -> Result<Vec<Turn>> {
@@ -690,58 +911,106 @@ fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
     Ok(turn)
 }
 
-// Temp rows and saved sessions share the same namespace. A repeated reservation
-// may refer to a saved ID, but never take over a connected draft.
-fn stage(db: &Connection, init: &NewSession) -> Result<bool> {
-    let inserted = db.execute(
-        "INSERT INTO temp.drafts(id,title,route,workspace,directory,choice)
-         SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
-        params![
-            init.session,
-            init.title,
-            init.route.as_ref().map(serde_json::to_string).transpose()?,
-            init.workspace
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?,
-            init.directory
-                .as_ref()
-                .map(|p| p.to_str().context("invalid directory"))
-                .transpose()?,
-            init.choice
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?,
-        ],
+// Persist a session header and its latest local settings into SQLite.
+// A subscriber missing any pre-message events falls back to a full snapshot.
+pub(super) fn insert_session(
+    tx: &rusqlite::Transaction<'_>,
+    session: &str,
+    draft: &StagedDraft,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO sessions(id,title,seq,activity)
+         VALUES (?1,?2,?3,(SELECT coalesce(max(activity),0)+1 FROM sessions))",
+        params![session, draft.title, draft.seq],
     )?;
-    Ok(inserted == 1)
+    if let Some(route) = &draft.route {
+        tx.execute(
+            "INSERT INTO session_routes(session,route) VALUES (?1,?2)",
+            params![session, serde_json::to_string(route)?],
+        )?;
+    }
+    if let Some(workspace) = &draft.workspace {
+        tx.execute(
+            "INSERT INTO session_workspaces(session,workspace) VALUES (?1,?2)",
+            params![session, serde_json::to_string(workspace)?],
+        )?;
+    }
+    if let Some(directory) = &draft.directory {
+        tx.execute(
+            "INSERT INTO session_directories(session,directory) VALUES (?1,?2)",
+            params![session, directory.to_str().context("invalid directory")?],
+        )?;
+    }
+    if let Some(choice) = &draft.choice {
+        tx.execute(
+            "INSERT INTO session_choices(session,choice) VALUES (?1,?2)",
+            params![session, serde_json::to_string(choice)?],
+        )?;
+    }
+    Ok(())
 }
 
-// Copy only the latest settings, not a history of local setup. A subscriber
-// missing any pre-message events falls back to the normal full snapshot.
-fn save_draft(db: &rusqlite::Transaction<'_>, session: &str) -> Result<()> {
-    let inserted = db.execute(
-        "INSERT INTO sessions(id,title,seq,activity)
-         SELECT id,title,seq,(SELECT coalesce(max(activity),0)+1 FROM sessions)
-         FROM temp.drafts WHERE id=?",
-        [session],
-    )?;
-    if inserted == 0 {
+fn import_legacy_web_drafts(conn: &mut Connection, dir: &Path) -> Result<()> {
+    let legacy_path = dir.join("web-drafts.sqlite3");
+    if !legacy_path.is_file() {
         return Ok(());
     }
-    for sql in [
-        "INSERT INTO session_routes(session,route)
-         SELECT id,route FROM temp.drafts WHERE id=? AND route IS NOT NULL",
-        "INSERT INTO session_workspaces(session,workspace)
-         SELECT id,workspace FROM temp.drafts WHERE id=? AND workspace IS NOT NULL",
-        "INSERT INTO session_directories(session,directory)
-         SELECT id,directory FROM temp.drafts WHERE id=? AND directory IS NOT NULL",
-        "INSERT INTO session_choices(session,choice)
-         SELECT id,choice FROM temp.drafts WHERE id=? AND choice IS NOT NULL",
-    ] {
-        db.execute(sql, [session])?;
+    let rows: Vec<(String, String, String, String, i64, i64)> = {
+        let Ok(legacy) =
+            Connection::open_with_flags(&legacy_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            return Ok(());
+        };
+        let _ = legacy.busy_timeout(Duration::from_millis(750));
+        let has_table: bool = match legacy.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='drafts')",
+            [],
+            |row| row.get(0),
+        ) {
+            Ok(value) => value,
+            Err(_) => return Ok(()),
+        };
+        if !has_table {
+            Vec::new()
+        } else {
+            let Ok(mut stmt) =
+                legacy.prepare("SELECT session, device, name, body, revision, updated FROM drafts")
+            else {
+                return Ok(());
+            };
+            let Ok(mapped) = stmt.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            }) else {
+                return Ok(());
+            };
+            mapped.filter_map(rusqlite::Result::ok).collect()
+        }
+    };
+    if !rows.is_empty() {
+        let tx = conn.transaction()?;
+        for (session, device, name, body, revision, updated) in rows {
+            tx.execute(
+                "INSERT OR IGNORE INTO web_drafts(session, device, name, body, revision, updated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![session, device, name, body, revision, updated],
+            )?;
+        }
+        tx.commit()?;
     }
-    db.execute("DELETE FROM temp.drafts WHERE id=?", [session])?;
+    for name in [
+        "web-drafts.sqlite3",
+        "web-drafts.sqlite3-wal",
+        "web-drafts.sqlite3-shm",
+    ] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
     Ok(())
 }
 
@@ -840,34 +1109,13 @@ fn persist(
     images: &[(String, Vec<u8>)],
 ) -> Result<()> {
     let seq = event.seq;
-    match &event.change {
-        Change::ToolsChanged { workspace } => {
-            if db.execute(
-                "UPDATE temp.drafts SET seq=?2,workspace=?3,directory=NULL WHERE id=?1 AND seq+1=?2",
-                params![session, seq, serde_json::to_string(workspace)?],
-            )? == 1 {
-                return Ok(());
-            }
-        }
-        Change::Selected { choice } => {
-            if db.execute(
-                "UPDATE temp.drafts SET seq=?2,choice=?3 WHERE id=?1 AND seq+1=?2",
-                params![session, seq, serde_json::to_string(choice)?],
-            )? == 1
-            {
-                return Ok(());
-            }
-        }
-        Change::Queued { id, .. } => {
-            save_draft(db, session)?;
-            let used: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM input_receipts WHERE session=? AND id=?)",
-                [session, id],
-                |r| r.get(0),
-            )?;
-            ensure!(!used, "request ID already consumed");
-        }
-        _ => (),
+    if let Change::Queued { id, .. } = &event.change {
+        let used: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM input_receipts WHERE session=? AND id=?)",
+            [session, id],
+            |r| r.get(0),
+        )?;
+        ensure!(!used, "request ID already consumed");
     }
     let updated = db.execute(
         "UPDATE sessions SET seq=?2, activity=(SELECT max(activity)+1 FROM sessions)
@@ -1833,6 +2081,208 @@ mod tests {
         assert_eq!(db.turn_image_digest("s", "steer-img").await?, None);
         assert!(db.turn("s", "steer-img").await?.is_none());
         assert!(db.guided("s", "steer-img", "[Image #1] look").await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_wal_reads_succeed_while_writer_mutex_is_held() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("sessions.sqlite3")).await?;
+        store.create("s", "concurrent", None, None, None).await?;
+        store
+            .append(
+                "s",
+                &Event {
+                    seq: 1,
+                    change: Change::Queued {
+                        id: "t1".into(),
+                        prompt: "hello".into(),
+                        max_requests: None,
+                        steering: false,
+                    },
+                },
+            )
+            .await?;
+        store
+            .append(
+                "s",
+                &Event {
+                    seq: 2,
+                    change: Change::Started { id: "t1".into() },
+                },
+            )
+            .await?;
+        store
+            .append(
+                "s",
+                &Event {
+                    seq: 3,
+                    change: Change::Delta {
+                        id: "t1".into(),
+                        text: "world".into(),
+                    },
+                },
+            )
+            .await?;
+        store
+            .append(
+                "s",
+                &Event {
+                    seq: 4,
+                    change: Change::Finished {
+                        id: "t1".into(),
+                        status: Status::Completed,
+                        error: None,
+                        stats: None,
+                    },
+                },
+            )
+            .await?;
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let conn = store.conn.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = conn.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let read_result = tokio::time::timeout(Duration::from_secs(3), async {
+            let (snap, list, turn, exported) = tokio::try_join!(
+                store.load("s"),
+                store.list(false),
+                store.turn("s", "t1"),
+                store.export_session("s"),
+            )?;
+            assert_eq!(snap.title, "concurrent");
+            assert_eq!(snap.seq, 4);
+            assert_eq!(list.len(), 1);
+            assert_eq!(turn.unwrap().output, "world");
+            assert_eq!(exported["turns"][0]["output"], "world");
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        read_result??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn staged_draft_visible_to_readers_without_writing_to_disk() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("sessions.sqlite3")).await?;
+        let draft_id = "unsaved-draft-zero-disk-xyz";
+        let route = Route {
+            provider: "lab".into(),
+            selected_from: None,
+            endpoint: "https://example.org".into(),
+            model: "demo".into(),
+        };
+        let directory = PathBuf::from("/example/project");
+        store
+            .start(NewSession {
+                session: draft_id.into(),
+                title: "Staged".into(),
+                route: Some(route.clone()),
+                workspace: None,
+                directory: Some(directory.clone()),
+                choice: None,
+            })
+            .await?;
+        let choice = Choice {
+            model: "demo".into(),
+            effort: Some("high".into()),
+        };
+        store
+            .append(
+                draft_id,
+                &Event {
+                    seq: 1,
+                    change: Change::Selected {
+                        choice: choice.clone(),
+                    },
+                },
+            )
+            .await?;
+
+        let snap = store.load(draft_id).await?;
+        assert_eq!(snap.title, "Staged");
+        assert_eq!(snap.seq, 1);
+        assert_eq!(snap.choice, Some(choice));
+        assert!(snap.turns.is_empty());
+        assert_eq!(
+            store.binding(draft_id).await?,
+            (Some(route), None, Some(directory))
+        );
+        assert!(store.history(draft_id, None).await?.is_empty());
+        assert!(store.replay(draft_id, 0).await?.is_none());
+        let (tree_seq, nodes, active) = store.tree(draft_id.into()).await?;
+        assert_eq!(tree_seq, 1);
+        assert!(nodes.is_empty());
+        assert!(active.is_none());
+        assert!(store.list(true).await?.is_empty());
+        assert!(store.export_session(draft_id).await.is_err());
+
+        let needle = draft_id.as_bytes();
+        for entry in std::fs::read_dir(dir.path())? {
+            let path = entry?.path();
+            if path.is_file() {
+                let bytes = std::fs::read(&path)?;
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == needle),
+                    "draft session ID leaked into {}",
+                    path.display()
+                );
+            }
+        }
+
+        assert!(store.discard_draft(draft_id.into()).await?);
+        assert!(store.load(draft_id).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_web_drafts_imported_cleaned_up_and_user_version_set() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let legacy_path = dir.path().join("web-drafts.sqlite3");
+        {
+            let legacy = Connection::open(&legacy_path)?;
+            legacy.execute_batch(
+                "CREATE TABLE drafts(
+                    session TEXT, device TEXT, name TEXT, body TEXT,
+                    revision INTEGER, updated INTEGER, PRIMARY KEY(session,device)
+                );
+                INSERT INTO drafts VALUES('s','phone','Phone','draft body',3,unixepoch());
+                INSERT INTO drafts VALUES('other','laptop','Laptop','keep me',1,unixepoch());",
+            )?;
+        }
+        std::fs::write(dir.path().join("web-drafts.sqlite3-wal"), b"wal")?;
+        std::fs::write(dir.path().join("web-drafts.sqlite3-shm"), b"shm")?;
+
+        let store = Store::open(dir.path().join("sessions.sqlite3")).await?;
+        let version: u32 = store
+            .read(|db| Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+            .await?;
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(!dir.path().join("web-drafts.sqlite3").exists());
+        assert!(!dir.path().join("web-drafts.sqlite3-wal").exists());
+        assert!(!dir.path().join("web-drafts.sqlite3-shm").exists());
+
+        let loaded = crate::web::drafts::terminal(&store, "s".into(), None).await?;
+        assert_eq!(loaded["drafts"][0]["device"], "phone");
+        assert_eq!(loaded["drafts"][0]["text"], "draft body");
+        assert_eq!(loaded["drafts"][0]["revision"], 3);
+
+        store.create("s", "test", None, None, None).await?;
+        store.delete("s".into(), 0).await?;
+        let after_delete = crate::web::drafts::terminal(&store, "s".into(), None).await?;
+        assert_eq!(after_delete["drafts"], serde_json::json!([]));
+        let other = crate::web::drafts::terminal(&store, "other".into(), None).await?;
+        assert_eq!(other["drafts"][0]["text"], "keep me");
         Ok(())
     }
 }

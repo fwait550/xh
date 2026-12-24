@@ -131,7 +131,7 @@ impl Roster {
         let (session, parent) = (self.session.clone(), parent.to_owned());
         let changes = self
             .store
-            .run(move |db| {
+            .read(move |db| {
                 let mut statement = db.prepare(
                     "SELECT a.name, w.work_id, w.state FROM agents a JOIN agent_work w USING(agent_id)
                      WHERE a.session=? AND w.parent_turn=? AND w.state IN ('cancelled','interrupted')",
@@ -172,7 +172,7 @@ impl Roster {
         let updates = watch::channel(false).0;
         let notify = updates.clone();
         let members = store
-            .run(move |db| {
+            .read(move |db| {
                 let mut query = db.prepare(
                     "SELECT a.name, a.agent_id, a.profile,
                             coalesce(substr(w.task,1,160), substr(json_extract(a.history,'$[#-1][0]'),1,160), ''),
@@ -465,7 +465,7 @@ type WorkerHistory = (Vec<(String, String)>, Option<String>);
 
 async fn history(store: &Store, key: String) -> Result<WorkerHistory> {
     store
-        .run(move |db| {
+        .read(move |db| {
             let (json, notes): (String, Option<String>) = db.query_row(
                 "SELECT history,handoff FROM agents WHERE agent_id=?",
                 [key],

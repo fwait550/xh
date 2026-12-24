@@ -557,9 +557,7 @@ impl Store {
             .cloned()
             .collect();
         let focus = focus.cloned();
-        let archive_dir = self.archive_dir().map(Path::to_path_buf);
-        self.run(move |db| {
-            prepare_db(db, archive_dir.as_deref())?;
+        self.read(move |db| {
             let main = agent.is_empty();
             let branch: HashMap<String, Turn> = if main {
                 tree::branch(db, &session)?
@@ -634,9 +632,7 @@ impl Store {
             return Ok(vec![]);
         }
         let session = session.to_owned();
-        let archive_dir = self.archive_dir().map(Path::to_path_buf);
-        self.run(move |db| {
-            prepare_db(db, archive_dir.as_deref())?;
+        self.read(move |db| {
             let mut stmt = db.prepare(
                 "SELECT payload FROM preview_details
                  WHERE session=?1 AND agent='' AND kind='thinking'
@@ -664,9 +660,7 @@ impl Store {
             return Ok(vec![]);
         }
         let session = session.to_owned();
-        let archive_dir = self.archive_dir().map(Path::to_path_buf);
-        self.run(move |db| {
-            prepare_db(db, archive_dir.as_deref())?;
+        self.read(move |db| {
             let branch = tree::branch(db, &session)?;
             let mut rows = vec![];
             for (_, turn) in branch {
@@ -693,10 +687,8 @@ impl Store {
             return Details::default();
         }
         let session = session.to_owned();
-        let archive_dir = self.archive_dir().map(Path::to_path_buf);
         let rows = self
-            .run(move |db| {
-                prepare_db(db, archive_dir.as_deref())?;
+            .read(move |db| {
                 let mut result = vec![];
                 for (_, payload) in rows_agent(db, &session, "").unwrap_or_default() {
                     if let Ok(detail) = serde_json::from_str::<Detail>(&payload) {
@@ -720,10 +712,8 @@ impl Store {
         }
         let session = session.to_owned();
         let agent = normalize_agent(agent).to_owned();
-        let archive_dir = self.archive_dir().map(Path::to_path_buf);
         let loaded: Vec<AgentBatch> = self
-            .run(move |db| {
-                prepare_db(db, archive_dir.as_deref())?;
+            .read(move |db| {
                 let batches = agent_batches(db, &session, &agent)?;
                 let mut result = vec![];
                 for (fingerprint, tools, turn) in batches {

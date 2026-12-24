@@ -321,9 +321,10 @@ impl Store {
         session: String,
         rows: Vec<Detail>,
     ) -> Result<(u64, Vec<Node>, Option<String>)> {
-        self.run(move |db| {
+        let drafts = self.drafts.clone();
+        self.read(move |db| {
             let details = thinking_by_turn(&rows);
-            let (_, seq) = header(db, &session)?;
+            let (_, seq) = header(db, &drafts, &session)?;
             let mut stmt = db.prepare(
                 "SELECT t.id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats,p.node
                  FROM turns t LEFT JOIN parents p ON p.session=t.session AND p.id=t.id
@@ -367,10 +368,11 @@ impl Store {
         seq: u64,
         target: String,
     ) -> Result<(Snapshot, Option<String>)> {
+        let drafts = self.drafts.clone();
         self.run(move |db| {
             let tx = db.transaction()?;
             ensure!(
-                header(&tx, &session)?.1 == seq,
+                header(&tx, &drafts, &session)?.1 == seq,
                 "session changed, reopen /tree"
             );
             if head(&tx, &session)?.is_none() {
@@ -418,7 +420,7 @@ impl Store {
             )?;
             // Force subscribers crossing the branch change to take a fresh snapshot.
             tx.execute("DELETE FROM events WHERE session=?", [&session])?;
-            let snapshot = super::snapshot(&tx, session)?;
+            let snapshot = super::snapshot(&tx, &drafts, session)?;
             tx.commit()?;
             Ok((snapshot, draft))
         })

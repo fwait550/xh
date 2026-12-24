@@ -316,7 +316,7 @@ impl Hub {
                 return result;
             }
             Request::Draft { session, text } => Reply::Drafts {
-                data: crate::web::drafts::terminal(&self.profile_dir, session, text).await?,
+                data: crate::web::drafts::terminal(&self.store, session, text).await?,
             },
             Request::Export { session } => {
                 ensure!(
@@ -581,6 +581,7 @@ impl Hub {
 #[derive(Clone)]
 pub(crate) struct Service {
     hub: Arc<Mutex<Hub>>,
+    store: Store,
     web: Arc<Mutex<crate::web::Gateway>>,
     closing: watch::Receiver<bool>,
 }
@@ -593,11 +594,17 @@ pub(crate) enum ServiceOutput {
 
 impl Service {
     fn new(hub: Hub, web: crate::web::Gateway, closing: watch::Receiver<bool>) -> Self {
+        let store = hub.store.clone();
         Self {
             hub: Arc::new(Mutex::new(hub)),
+            store,
             web: Arc::new(Mutex::new(web)),
             closing,
         }
+    }
+
+    pub(crate) fn store(&self) -> &Store {
+        &self.store
     }
 
     pub(crate) async fn environment_root(&self, req: &Request) -> Result<Option<PathBuf>> {
