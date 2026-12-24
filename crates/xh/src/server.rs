@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{self, File},
     path::PathBuf,
     sync::Arc,
@@ -91,7 +91,6 @@ struct Hub {
     shells: Shells,
     closing: watch::Sender<bool>,
     last_active: Instant,
-    web: crate::web::Gateway,
 }
 
 impl Hub {
@@ -110,7 +109,6 @@ impl Hub {
             shells: Shells::new(shell_path),
             closing,
             last_active: Instant::now(),
-            web: crate::web::Gateway::new(profile.clone()),
         };
         for id in hub.store.unfinished().await? {
             hub.session(&id).await?;
@@ -272,9 +270,7 @@ impl Hub {
                 }
                 Reply::ModelsRefreshed
             }
-            Request::Web { action, id } => Reply::Web {
-                data: self.web.manage(&action, id.as_deref()).await?,
-            },
+            Request::Web { .. } => unreachable!("web requests are dispatched by Service"),
             Request::Status => Reply::Server {
                 protocol: Some(crate::protocol::SERVICE_PROTOCOL),
                 model: self.provider.route().map(|r| r.model.clone()),
@@ -566,7 +562,119 @@ impl Hub {
         for id in idle {
             self.release(id, true).await;
         }
-        auto_stop && !self.web.pinned() && self.last_active.elapsed() >= IDLE
+        auto_stop && self.last_active.elapsed() >= IDLE
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Service {
+    hub: Arc<Mutex<Hub>>,
+    web: Arc<Mutex<crate::web::Gateway>>,
+    closing: watch::Receiver<bool>,
+}
+
+pub(crate) enum ServiceOutput {
+    Stop,
+    Single(Box<Reply>),
+    Stream(ReplyStream),
+}
+
+impl Service {
+    fn new(hub: Hub, web: crate::web::Gateway, closing: watch::Receiver<bool>) -> Self {
+        Self {
+            hub: Arc::new(Mutex::new(hub)),
+            web: Arc::new(Mutex::new(web)),
+            closing,
+        }
+    }
+
+    pub(crate) async fn environment_root(&self, req: &Request) -> Result<Option<PathBuf>> {
+        if req.shell_session().is_none() {
+            return Ok(None);
+        }
+        self.hub.lock().await.environment_root(req).await
+    }
+
+    pub(crate) async fn dispatch(
+        &self,
+        req: Request,
+        env: Option<(PathBuf, Environment)>,
+    ) -> Result<ServiceOutput> {
+        if let Request::Web { action, id } = req {
+            {
+                let mut hub = self.hub.lock().await;
+                ensure!(!*hub.closing.borrow(), "server is shutting down");
+                hub.last_active = Instant::now();
+            }
+            let data = self
+                .web
+                .lock()
+                .await
+                .manage(self, &action, id.as_deref())
+                .await?;
+            return Ok(ServiceOutput::Single(Box::new(Reply::Web { data })));
+        }
+        self.dispatch_hub(req, env).await
+    }
+
+    async fn dispatch_hub(
+        &self,
+        req: Request,
+        env: Option<(PathBuf, Environment)>,
+    ) -> Result<ServiceOutput> {
+        ensure!(
+            !matches!(req, Request::Web { .. }),
+            "operation not allowed: web"
+        );
+        let response = self.hub.lock().await.dispatch(req, env).await?;
+        Ok(match response {
+            Response::Stop => ServiceOutput::Stop,
+            Response::Single(reply) => ServiceOutput::Single(Box::new(reply)),
+            Response::Browse(changes) => ServiceOutput::Stream(ReplyStream::browse(
+                self.hub.clone(),
+                changes,
+                self.closing.clone(),
+            )),
+            Response::Observe(roster, name) => {
+                let (updates, saved) = roster.observe(&name).await?;
+                ServiceOutput::Stream(ReplyStream::observe(updates, saved, self.closing.clone()))
+            }
+            Response::Watch(viewer, sub) => ServiceOutput::Stream(ReplyStream::watch(
+                self.hub.clone(),
+                viewer,
+                sub,
+                self.closing.clone(),
+            )),
+        })
+    }
+
+    pub(crate) async fn rpc(
+        &self,
+        req: Request,
+        env: Option<(PathBuf, Environment)>,
+    ) -> Result<Reply> {
+        req.validate()?;
+        match self.dispatch_hub(req, env).await? {
+            ServiceOutput::Single(reply) => Ok(*reply),
+            _ => bail!("expected single reply"),
+        }
+    }
+
+    pub(crate) async fn stream(&self, req: Request) -> Result<ReplyStream> {
+        req.validate()?;
+        match self.dispatch_hub(req, None).await? {
+            ServiceOutput::Stream(stream) => Ok(stream),
+            _ => bail!("expected stream reply"),
+        }
+    }
+
+    async fn maintain(&self, detached: bool) -> bool {
+        let web_pinned = self.web.lock().await.pinned();
+        self.hub
+            .lock()
+            .await
+            .maintain(detached && !web_pinned)
+            .await
     }
 }
 
@@ -585,179 +693,358 @@ async fn agent_reply(roster: &Roster, action: &AgentOp) -> Result<Reply> {
     })
 }
 
-impl Viewer {
-    async fn stream(
-        mut self,
-        io: &mut BufReader<LocalStream>,
-        mut sub: Subscription,
-        mut closing: watch::Receiver<bool>,
-    ) -> Result<()> {
-        let mut probe = [0; 1];
-        let mut roster = self.session.roster.subscribe();
+pub(crate) struct ReplyStream(StreamKind);
+
+enum StreamKind {
+    Browse {
+        hub: Arc<Mutex<Hub>>,
+        changes: watch::Receiver<()>,
+        closing: watch::Receiver<bool>,
+        dirty: bool,
+    },
+    Observe {
+        updates: watch::Receiver<Option<crate::store::feed::View>>,
+        saved: Option<Box<crate::store::feed::View>>,
+        closing: watch::Receiver<bool>,
+        first: bool,
+    },
+    Watch(Box<WatchStream>),
+}
+
+enum WatchPhase {
+    Sync,
+    Live,
+    Resubscribe,
+    Closed,
+}
+
+struct WatchStream {
+    hub: Arc<Mutex<Hub>>,
+    id: String,
+    viewer: Option<Viewer>,
+    sub: Subscription,
+    roster: watch::Receiver<bool>,
+    closing: watch::Receiver<bool>,
+    pending: VecDeque<Reply>,
+    phase: WatchPhase,
+    roster_dirty: bool,
+    released: bool,
+}
+
+impl ReplyStream {
+    fn browse(
+        hub: Arc<Mutex<Hub>>,
+        changes: watch::Receiver<()>,
+        closing: watch::Receiver<bool>,
+    ) -> Self {
+        Self(StreamKind::Browse {
+            hub,
+            changes,
+            closing,
+            dirty: true,
+        })
+    }
+
+    fn observe(
+        updates: watch::Receiver<Option<crate::store::feed::View>>,
+        saved: Option<crate::store::feed::View>,
+        closing: watch::Receiver<bool>,
+    ) -> Self {
+        Self(StreamKind::Observe {
+            updates,
+            saved: saved.map(Box::new),
+            closing,
+            first: true,
+        })
+    }
+
+    fn watch(
+        hub: Arc<Mutex<Hub>>,
+        viewer: Viewer,
+        sub: Box<Subscription>,
+        closing: watch::Receiver<bool>,
+    ) -> Self {
+        let id = viewer.id.clone();
+        let roster = viewer.session.roster.subscribe();
+        Self(StreamKind::Watch(Box::new(WatchStream {
+            hub,
+            id,
+            viewer: Some(viewer),
+            sub: *sub,
+            roster,
+            closing,
+            pending: VecDeque::new(),
+            phase: WatchPhase::Sync,
+            roster_dirty: false,
+            released: false,
+        })))
+    }
+
+    pub(crate) async fn next(&mut self) -> Result<Option<Reply>> {
+        match &mut self.0 {
+            StreamKind::Browse {
+                hub,
+                changes,
+                closing,
+                dirty,
+            } => {
+                if !*dirty {
+                    if *closing.borrow() {
+                        return Ok(None);
+                    }
+                    tokio::select! {
+                        _ = closing.changed() => return Ok(None),
+                        result = changes.changed() => {
+                            if result.is_err() {
+                                return Ok(None);
+                            }
+                            *dirty = true;
+                        }
+                    }
+                }
+                changes.borrow_and_update();
+                let reply = hub.lock().await.sessions(true).await?;
+                *dirty = false;
+                Ok(Some(reply))
+            }
+            StreamKind::Observe {
+                updates,
+                saved,
+                closing,
+                first,
+            } => {
+                if !*first {
+                    if *closing.borrow() {
+                        return Ok(None);
+                    }
+                    tokio::select! {
+                        _ = closing.changed() => return Ok(None),
+                        result = updates.changed() => {
+                            if result.is_err() {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+                *first = false;
+                let current = updates.borrow_and_update();
+                let view = current
+                    .as_ref()
+                    .or(saved.as_deref())
+                    .context("agent unavailable")?;
+                Ok(Some(Reply::Preview {
+                    snapshot: view.snapshot.clone(),
+                    rows: view.details.rows.iter().cloned().collect(),
+                }))
+            }
+            StreamKind::Watch(watch) => watch.next().await,
+        }
+    }
+
+    pub(crate) async fn close(&mut self) {
+        if let StreamKind::Watch(watch) = &mut self.0 {
+            watch.close().await;
+        }
+    }
+}
+
+impl WatchStream {
+    async fn next(&mut self) -> Result<Option<Reply>> {
         loop {
-            if let Some(session) = sub.snapshot.take() {
-                send_reply(io.get_mut(), &Reply::Snapshot { session }).await?;
+            if let Some(reply) = self.pending.pop_front() {
+                return Ok(Some(reply));
             }
-            for event in sub.replay.drain(..) {
-                send_reply(
-                    io.get_mut(),
-                    &Reply::Event {
-                        session: self.id.clone(),
-                        event,
-                    },
-                )
-                .await?;
-            }
-            if self.interactive {
-                roster.borrow_and_update();
-                let agents = agent_reply(&self.session.roster, &AgentOp::Status).await?;
-                send_reply(io.get_mut(), &agents).await?;
-                send_reply(
-                    io.get_mut(),
-                    &Reply::Details {
-                        session: self.id.clone(),
-                        reset: true,
-                        rows: std::mem::take(&mut sub.details),
-                    },
-                )
-                .await?;
-            }
-            let connected = *self.updates.borrow_and_update();
-            // A saved choice is historical when the session has no usable provider.
-            let (model, effort) = if sub.models.is_empty() {
-                (None, None)
-            } else if let Some(choice) = sub.choice {
-                (Some(choice.model), choice.effort)
-            } else {
-                (self.session.model.clone(), sub.effort)
-            };
-            send_reply(
-                io.get_mut(),
-                &Reply::Ready {
-                    provider: self.session.provider_name.clone(),
-                    providers: self.session.providers.clone(),
-                    views: true,
-                    protocol: Some(crate::protocol::SERVICE_PROTOCOL),
-                    steering: true,
-                    compaction: sub.compaction.clone(),
-                    model,
-                    models: sub.models,
-                    effort,
-                    workspace: sub.workspace,
-                    directory: sub.directory,
-                    session: self.id.clone(),
-                    seq: sub.seq,
-                    connected,
-                },
-            )
-            .await?;
-            loop {
-                let reply = tokio::select! {
-                    biased;
-                    _ = closing.changed() => Reply::Closing,
-                    _ = io.read(&mut probe) => return Ok(()),
-                    reset=sub.reset.changed()=>{if reset.is_err(){bail!("session stopped");} break;},
-                    result = sub.events.recv() => match result {
-                        Ok(event) => Reply::Event { session: self.id.clone(), event },
-                        Err(broadcast::error::RecvError::Lagged(_)) => break,
-                        Err(broadcast::error::RecvError::Closed) => bail!("session stopped"),
-                    },
-                    _=roster.changed(), if self.interactive=>agent_reply(&self.session.roster, &AgentOp::Status).await?,
-                    update=sub.updates.recv(), if self.interactive=>match update{
-                        Ok(detail)=>Reply::Details{session:self.id.clone(),reset:false,rows:vec![detail]},
-                        Err(broadcast::error::RecvError::Lagged(_))=>break,
-                        Err(broadcast::error::RecvError::Closed)=>bail!("session stopped"),
-                    },
-                    update=sub.compaction_updates.recv()=>match update{
-                        Ok(state)=>Reply::Compaction{session:self.id.clone(),state},
-                        Err(broadcast::error::RecvError::Lagged(_))=>break,
-                        Err(broadcast::error::RecvError::Closed)=>bail!("session stopped"),
-                    },
-                    _ = self.updates.changed() => Reply::Presence {
-                        session: self.id.clone(), connected: *self.updates.borrow_and_update(),
-                    },
-                };
-                send_reply(io.get_mut(), &reply).await?;
-                if matches!(reply, Reply::Closing) {
-                    return Ok(());
+            match self.phase {
+                WatchPhase::Closed => return Ok(None),
+                WatchPhase::Resubscribe => {
+                    let viewer = self.viewer.as_ref().context("watch closed")?;
+                    // Our bounded broadcast ring wrapped. Never make a producer wait
+                    // for the viewer, or splice live deltas across the missing range.
+                    self.sub = viewer.session.subscribe(None, viewer.interactive).await?;
+                    self.roster_dirty = false;
+                    self.phase = WatchPhase::Sync;
+                }
+                WatchPhase::Sync => {
+                    let viewer = self.viewer.as_mut().context("watch closed")?;
+                    let agents = if viewer.interactive {
+                        self.roster.borrow_and_update();
+                        Some(agent_reply(&viewer.session.roster, &AgentOp::Status).await?)
+                    } else {
+                        None
+                    };
+                    if let Some(session) = self.sub.snapshot.take() {
+                        self.pending.push_back(Reply::Snapshot { session });
+                    }
+                    for event in self.sub.replay.drain(..) {
+                        self.pending.push_back(Reply::Event {
+                            session: viewer.id.clone(),
+                            event,
+                        });
+                    }
+                    if let Some(agents) = agents {
+                        self.pending.push_back(agents);
+                        self.pending.push_back(Reply::Details {
+                            session: viewer.id.clone(),
+                            reset: true,
+                            rows: std::mem::take(&mut self.sub.details),
+                        });
+                    }
+                    let connected = *viewer.updates.borrow_and_update();
+                    // A saved choice is historical when the session has no usable provider.
+                    let models = std::mem::take(&mut self.sub.models);
+                    let choice = self.sub.choice.take();
+                    let effort_default = self.sub.effort.take();
+                    let (model, effort) = if models.is_empty() {
+                        (None, None)
+                    } else if let Some(choice) = choice {
+                        (Some(choice.model), choice.effort)
+                    } else {
+                        (viewer.session.model.clone(), effort_default)
+                    };
+                    self.pending.push_back(Reply::Ready {
+                        provider: viewer.session.provider_name.clone(),
+                        providers: viewer.session.providers.clone(),
+                        views: true,
+                        protocol: Some(crate::protocol::SERVICE_PROTOCOL),
+                        steering: true,
+                        compaction: self.sub.compaction.clone(),
+                        model,
+                        models,
+                        effort,
+                        workspace: self.sub.workspace.take(),
+                        directory: self.sub.directory.take(),
+                        session: viewer.id.clone(),
+                        seq: self.sub.seq,
+                        connected,
+                    });
+                    self.phase = WatchPhase::Live;
+                }
+                WatchPhase::Live => {
+                    if *self.closing.borrow() {
+                        self.phase = WatchPhase::Closed;
+                        return Ok(Some(Reply::Closing));
+                    }
+                    let viewer = self.viewer.as_mut().context("watch closed")?;
+                    if self.roster_dirty {
+                        let reply = agent_reply(&viewer.session.roster, &AgentOp::Status).await?;
+                        self.roster_dirty = false;
+                        return Ok(Some(reply));
+                    }
+                    let interactive = viewer.interactive;
+                    let id = &viewer.id;
+                    tokio::select! {
+                        biased;
+                        _ = self.closing.changed() => {
+                            self.phase = WatchPhase::Closed;
+                            return Ok(Some(Reply::Closing));
+                        }
+                        reset = self.sub.reset.changed() => {
+                            if reset.is_err() {
+                                bail!("session stopped");
+                            }
+                            self.phase = WatchPhase::Resubscribe;
+                        }
+                        result = self.sub.events.recv() => match result {
+                            Ok(event) => return Ok(Some(Reply::Event { session: id.clone(), event })),
+                            Err(broadcast::error::RecvError::Lagged(_)) => self.phase = WatchPhase::Resubscribe,
+                            Err(broadcast::error::RecvError::Closed) => bail!("session stopped"),
+                        },
+                        _ = self.roster.changed(), if interactive => {
+                            self.roster_dirty = true;
+                        }
+                        update = self.sub.updates.recv(), if interactive => match update {
+                            Ok(detail) => return Ok(Some(Reply::Details { session: id.clone(), reset: false, rows: vec![detail] })),
+                            Err(broadcast::error::RecvError::Lagged(_)) => self.phase = WatchPhase::Resubscribe,
+                            Err(broadcast::error::RecvError::Closed) => bail!("session stopped"),
+                        },
+                        update = self.sub.compaction_updates.recv() => match update {
+                            Ok(state) => return Ok(Some(Reply::Compaction { session: id.clone(), state })),
+                            Err(broadcast::error::RecvError::Lagged(_)) => self.phase = WatchPhase::Resubscribe,
+                            Err(broadcast::error::RecvError::Closed) => bail!("session stopped"),
+                        },
+                        _ = viewer.updates.changed() => {
+                            return Ok(Some(Reply::Presence {
+                                session: id.clone(),
+                                connected: *viewer.updates.borrow_and_update(),
+                            }));
+                        }
+                    }
                 }
             }
-            // Our bounded broadcast ring wrapped. Never make a producer wait
-            // for the viewer, or splice live deltas across the missing range.
-            sub = self.session.subscribe(None, self.interactive).await?;
+        }
+    }
+
+    async fn close(&mut self) {
+        self.viewer.take();
+        if !self.released {
+            self.released = true;
+            self.hub.lock().await.release(self.id.clone(), false).await;
+        }
+    }
+}
+
+impl Drop for WatchStream {
+    fn drop(&mut self) {
+        // Drop Viewer first so connected count decrements before release() runs.
+        self.viewer.take();
+        if !self.released {
+            self.released = true;
+            let hub = self.hub.clone();
+            let id = std::mem::take(&mut self.id);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    hub.lock().await.release(id, false).await;
+                });
+            }
         }
     }
 }
 
 // A successful stop returns its stream for acknowledgement after all actors
 // and the profile lock are released.
-async fn serve_one(
-    stream: LocalStream,
-    hub: Arc<Mutex<Hub>>,
-    mut closing: watch::Receiver<bool>,
-) -> Result<Option<LocalStream>> {
+async fn serve_one(stream: LocalStream, service: Service) -> Result<Option<LocalStream>> {
     let mut io = BufReader::new(stream);
+    let mut closing = service.closing.clone();
     let request = tokio::select! {
         _ = closing.changed() => return Ok(None),
         request = read_request(&mut io) => request,
     };
     let response = async {
         let req = request?;
-        let mut state = hub.lock().await;
-        let env = if let Some(root) = state.environment_root(&req).await? {
-            drop(state);
+        let env = if let Some(root) = service.environment_root(&req).await? {
             let env = crate::transport::request_environment(&mut io).await?;
-            state = hub.lock().await;
             Some((root, env))
         } else {
             None
         };
-        state.dispatch(req, env).await
+        service.dispatch(req, env).await
     }
     .await;
     match response {
-        Ok(Response::Browse(mut changes)) => {
+        Ok(ServiceOutput::Stop) => return Ok(Some(io.into_inner())),
+        Ok(ServiceOutput::Single(reply)) => send_reply(io.get_mut(), &reply).await?,
+        Ok(ServiceOutput::Stream(mut replies)) => {
             let mut probe = [0; 1];
-            loop {
-                changes.borrow_and_update();
-                let reply = hub.lock().await.sessions(true).await?;
-                send_reply(io.get_mut(), &reply).await?;
-                tokio::select! {
-                    _=closing.changed()=>break,
-                    _=io.read(&mut probe)=>break,
-                    result=changes.changed()=>if result.is_err(){break;},
-                }
-            }
-        }
-        Ok(Response::Observe(roster, name)) => {
-            let (mut updates, saved) = roster.observe(&name).await?;
-            let mut probe = [0u8; 1];
-            loop {
-                let reply = {
-                    let current = updates.borrow_and_update();
-                    let view = current
-                        .as_ref()
-                        .or(saved.as_ref())
-                        .context("agent unavailable")?;
-                    Reply::Preview {
-                        snapshot: view.snapshot.clone(),
-                        rows: view.details.rows.iter().cloned().collect(),
+            let result: Result<()> = async {
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        _ = io.read(&mut probe) => break,
+                        next = replies.next() => next?,
+                    };
+                    let Some(reply) = next else {
+                        break;
+                    };
+                    let is_closing = matches!(reply, Reply::Closing);
+                    send_reply(io.get_mut(), &reply).await?;
+                    if is_closing {
+                        break;
                     }
-                };
-                send_reply(io.get_mut(), &reply).await?;
-                tokio::select! {
-                    _=closing.changed()=>break,
-                    _=io.read(&mut probe)=>break,
-                    result=updates.changed()=>if result.is_err(){break;},
                 }
+                Ok(())
             }
-        }
-        Ok(Response::Stop) => return Ok(Some(io.into_inner())),
-        Ok(Response::Single(reply)) => send_reply(io.get_mut(), &reply).await?,
-        Ok(Response::Watch(viewer, sub)) => {
-            let id = viewer.id.clone();
-            let result = viewer.stream(&mut io, *sub, closing).await;
-            hub.lock().await.release(id, false).await;
+            .await;
+            replies.close().await;
             result?;
         }
         Err(error) => {
@@ -784,14 +1071,17 @@ pub(crate) async fn serve(profile: Profile, detached: bool) -> Result<()> {
     let mut terminate = tokio::signal::windows::ctrl_break()?;
     let (stop, closing) = watch::channel(false);
     let provider = Provider::load(&profile.dir, detached)?;
-    let hub = Arc::new(Mutex::new(
-        Hub::open(&profile, stop.clone(), provider).await?,
-    ));
+    let hub = Hub::open(&profile, stop.clone(), provider).await?;
+    let service = Service::new(
+        hub,
+        crate::web::Gateway::new(profile.clone()),
+        closing.clone(),
+    );
     let listener = crate::transport::Listener::bind(&profile)
         .await
         .context("cannot bind local xh service")?;
     // Web setup errors must never make local sessions inaccessible.
-    hub.lock().await.web.autostart().await;
+    service.web.lock().await.autostart(service.clone()).await;
     let mut connections = JoinSet::new();
     let mut tick = interval(Duration::from_secs(1));
     let interrupt = tokio::signal::ctrl_c();
@@ -800,7 +1090,7 @@ pub(crate) async fn serve(profile: Profile, detached: bool) -> Result<()> {
         tokio::select! {
             _ = &mut interrupt => break None,
             _ = terminate.recv() => break None,
-            _ = tick.tick() => if hub.lock().await.maintain(detached).await { break None; },
+            _ = tick.tick() => if service.maintain(detached).await { break None; },
             Some(result) = connections.join_next() => {
                 // Client disconnects never cancel a turn.
                 if let Ok(Some(stream)) = result.context("client task failed")? {
@@ -809,26 +1099,26 @@ pub(crate) async fn serve(profile: Profile, detached: bool) -> Result<()> {
             }
             accepted = listener.incoming(), if connections.len() < MAX_CLIENTS => {
                 let accepted = accepted?;
-                let hub = hub.clone();
+                let service = service.clone();
                 let mut closing = closing.clone();
                 connections.spawn(async move {
                     let stream = tokio::select! {
                         _ = closing.changed() => return Ok(None),
                         stream = accepted => stream?,
                     };
-                    serve_one(stream, hub, closing).await
+                    serve_one(stream, service).await
                 });
             }
         }
     };
     stop.send_replace(true);
     drop(listener);
-    hub.lock().await.web.stop().await;
+    service.web.lock().await.stop().await;
     let _ = timeout(Duration::from_secs(1), connections.join_all()).await;
-    for (_, live) in hub.lock().await.live.drain() {
+    for (_, live) in service.hub.lock().await.live.drain() {
         live.session.shutdown().await;
     }
-    drop(hub);
+    drop(service);
     drop(owner);
     if let Some(mut stream) = stopped {
         send_reply(&mut stream, &Reply::stopped()).await?;
@@ -864,6 +1154,87 @@ mod tests {
         drop(old);
         assert_eq!(hub.connected(), 0);
         hub.live["s"].session.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_watch_stream_releases_draft_on_close_and_drop() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let profile = Profile {
+            dir: tmp.path().to_owned(),
+        };
+        let model = crate::support::Loopback::start([]);
+        model.configure(&profile.dir);
+        let provider = Provider::load(&profile.dir, false)?;
+        let route = provider.route().cloned();
+        let (stop, closing) = watch::channel(false);
+        let hub = Hub::open(&profile, stop.clone(), provider).await?;
+        let service = Service::new(hub, crate::web::Gateway::new(profile.clone()), closing);
+
+        let Reply::Sessions { sessions } = service.rpc(Request::List, None).await? else {
+            panic!("expected sessions reply");
+        };
+        assert!(sessions.is_empty());
+
+        let init = |id: &str| crate::protocol::NewSession {
+            session: id.into(),
+            title: "Draft".into(),
+            route: route.clone(),
+            workspace: None,
+            directory: None,
+            choice: None,
+        };
+
+        // Explicit close() drops Viewer before releasing unsubmitted draft.
+        let ServiceOutput::Stream(mut stream) = service
+            .dispatch(Request::Start(init("draft-close")), None)
+            .await?
+        else {
+            panic!("expected watch stream");
+        };
+        let mut saw_ready = false;
+        while let Some(reply) = stream.next().await? {
+            if let Reply::Ready { connected, .. } = reply {
+                assert_eq!(connected, 1);
+                saw_ready = true;
+                break;
+            }
+        }
+        assert!(saw_ready);
+        assert_eq!(service.hub.lock().await.connected(), 1);
+        stream.close().await;
+        assert_eq!(service.hub.lock().await.connected(), 0);
+        assert!(service.hub.lock().await.store.list(false).await?.is_empty());
+
+        // Implicit Drop also decrements connected synchronously and discards draft.
+        let ServiceOutput::Stream(mut stream) = service
+            .dispatch(Request::Start(init("draft-drop")), None)
+            .await?
+        else {
+            panic!("expected watch stream");
+        };
+        while let Some(reply) = stream.next().await? {
+            if matches!(reply, Reply::Ready { .. }) {
+                break;
+            }
+        }
+        assert_eq!(service.hub.lock().await.connected(), 1);
+        drop(stream);
+        assert_eq!(service.hub.lock().await.connected(), 0);
+        // Yield so the spawned release task runs to completion.
+        for _ in 0..20 {
+            if service.hub.lock().await.store.list(false).await?.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(service.hub.lock().await.store.list(false).await?.is_empty());
+
+        // Browse stream yields initial sessions and terminates cleanly on shutdown.
+        let mut browse = service.stream(Request::Browse).await?;
+        assert!(matches!(browse.next().await?, Some(Reply::Sessions { .. })));
+        stop.send_replace(true);
+        assert!(browse.next().await?.is_none());
         Ok(())
     }
 }

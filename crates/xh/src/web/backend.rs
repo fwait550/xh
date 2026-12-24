@@ -5,7 +5,8 @@ use super::{
 };
 use crate::{
     protocol::{Reply, Request},
-    transport::{self, Profile},
+    server::Service,
+    transport::Profile,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -32,6 +33,7 @@ use tokio::{
 type Shared = Arc<Web>;
 struct Web {
     profile: Profile,
+    service: Service,
     origin: String,
     auth: Mutex<Auth>,
     changes: watch::Sender<bool>,
@@ -57,14 +59,14 @@ impl Gateway {
     pub(crate) fn pinned(&self) -> bool {
         self.running.as_ref().is_some_and(|r| r.pinned)
     }
-    pub(crate) async fn autostart(&mut self) {
+    pub(crate) async fn autostart(&mut self, service: Service) {
         if env::var("XH_WEB_DISABLE").as_deref() != Ok("1")
-            && let Err(e) = self.start().await
+            && let Err(e) = self.start(service).await
         {
             self.failed = Some(e.to_string());
         }
     }
-    async fn start(&mut self) -> Result<()> {
+    async fn start(&mut self, service: Service) -> Result<()> {
         if self.running.is_some() {
             return Ok(());
         }
@@ -89,6 +91,7 @@ impl Gateway {
         };
         let web = Arc::new(Web {
             profile: self.profile.clone(),
+            service,
             origin,
             auth: Mutex::new(Auth::load(&self.profile.dir)?),
             changes: watch::channel(false).0,
@@ -132,11 +135,16 @@ impl Gateway {
             }
         }
     }
-    pub(crate) async fn manage(&mut self, action: &str, id: Option<&str>) -> Result<Value> {
+    pub(crate) async fn manage(
+        &mut self,
+        service: &Service,
+        action: &str,
+        id: Option<&str>,
+    ) -> Result<Value> {
         match action {
             "stop" => self.stop().await,
             "start" | "pair" | "pair_view" => {
-                self.start().await?;
+                self.start(service.clone()).await?;
                 if let Some(r) = &mut self.running {
                     r.pinned = true;
                 }
@@ -308,7 +316,17 @@ async fn rpc(
         Ok(r) => r,
         Err(e) => return failed(e),
     };
-    match transport::rpc(&web.profile, request, false).await {
+    let env = match web.service.environment_root(&request).await {
+        Ok(Some(root)) => match crate::tools::shell::Environment::decode(
+            &crate::tools::shell::Environment::current_bytes(),
+        ) {
+            Ok(env) => Some((root, env)),
+            Err(e) => return failed(e),
+        },
+        Ok(None) => None,
+        Err(e) => return failed(e),
+    };
+    match web.service.rpc(request, env).await {
         Ok(reply) => Json(reply).into_response(),
         Err(e) => failed(e),
     }
@@ -387,38 +405,57 @@ async fn ws(
         })
 }
 async fn stream(web: Shared, req: Request, key: String, mut socket: WebSocket) -> Result<()> {
+    req.validate()?;
     let mut changes = web.changes.subscribe();
-    let Some(mut conn) = transport::open(&web.profile, &req, false).await? else {
-        return Ok(());
+    let mut replies = match web.service.stream(req).await {
+        Ok(replies) => replies,
+        Err(e) => {
+            if !*changes.borrow() && web.auth.lock().await.verify(&key).is_some() {
+                let text = serde_json::to_string(&Reply::Error {
+                    message: e.to_string(),
+                })?;
+                let _ = timeout(
+                    Duration::from_secs(10),
+                    socket.send(Message::Text(text.into())),
+                )
+                .await;
+            }
+            return Ok(());
+        }
     };
     let mut check = interval(Duration::from_secs(20));
     let mut last_seen = tokio::time::Instant::now();
-    // Keep the same read future across heartbeats: cancelling a partial frame loses bytes.
-    loop {
-        let read = transport::read_reply(&mut conn);
-        tokio::pin!(read);
+    let result: Result<()> = async {
         loop {
             let msg = tokio::select! {
                 _ = check.tick() => {
-                    if last_seen.elapsed() > Duration::from_secs(60) { return Ok(()); }
+                    if last_seen.elapsed() > Duration::from_secs(60) {
+                        return Ok(());
+                    }
                     Some(Message::Ping(Default::default()))
-                },
+                }
                 _ = changes.changed() => None,
                 frame = socket.recv() => {
-                    last_seen=tokio::time::Instant::now();
+                    last_seen = tokio::time::Instant::now();
                     match frame {
-                        Some(Ok(Message::Text(s))) if s=="ping" => Some(Message::Text("pong".into())),
+                        Some(Ok(Message::Text(s))) if s == "ping" => Some(Message::Text("pong".into())),
                         Some(Ok(Message::Pong(_) | Message::Ping(_))) => None,
                         _ => return Ok(()),
                     }
-                },
-                reply = &mut read => {
-                    let reply=reply?;
-                    if *changes.borrow() || web.auth.lock().await.verify(&key).is_none() { return Ok(()); }
-                    let text=serde_json::to_string(&reply)?;
-                    timeout(Duration::from_secs(10),socket.send(Message::Text(text.into()))).await??;
-                    if matches!(reply,Reply::Error{..}|Reply::Closing) { return Ok(()); }
-                    break;
+                }
+                reply = replies.next() => {
+                    let Some(reply) = reply? else {
+                        return Ok(());
+                    };
+                    if *changes.borrow() || web.auth.lock().await.verify(&key).is_none() {
+                        return Ok(());
+                    }
+                    let text = serde_json::to_string(&reply)?;
+                    timeout(Duration::from_secs(10), socket.send(Message::Text(text.into()))).await??;
+                    if matches!(reply, Reply::Error { .. } | Reply::Closing) {
+                        return Ok(());
+                    }
+                    continue;
                 }
             };
             if *changes.borrow() {
@@ -438,4 +475,7 @@ async fn stream(web: Shared, req: Request, key: String, mut socket: WebSocket) -
             }
         }
     }
+    .await;
+    replies.close().await;
+    result
 }

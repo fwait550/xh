@@ -10,45 +10,11 @@ use crate::protocol::{
 };
 use crate::provider::{CONFIGURE_MODEL, session_settings};
 use crate::transport::Profile;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Empty {}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SessionInput {
-    session: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HistoryInput {
-    session: String,
-    before: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DetailsInput {
-    session: String,
-    agent: Option<String>,
-    turns: Vec<String>,
-    focus: Option<crate::detail::Kind>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GetInput {
-    session: String,
-    id: String,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,31 +26,145 @@ struct CreateInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SubmitInput {
-    session: String,
-    id: String,
-    prompt: String,
-    #[serde(default)]
-    images: Vec<ImageInput>,
-    #[serde(default)]
-    max_requests: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ImageInput {
     mime: String,
     data: String,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SteerInput {
-    session: String,
-    id: String,
-    prompt: String,
-    #[serde(default)]
-    images: Vec<ImageInput>,
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum ClientAgentOp {
+    Status,
+    Stop(String),
+    Close(String),
+    Approve { name: String, id: String },
+    Deny { name: String, id: String },
+}
+
+impl ClientAgentOp {
+    fn into_agent_op(self) -> Result<AgentOp> {
+        match self {
+            Self::Status => Ok(AgentOp::Status),
+            Self::Stop(name) => {
+                validate_id(&name)?;
+                Ok(AgentOp::Stop(name))
+            }
+            Self::Close(name) => {
+                validate_id(&name)?;
+                Ok(AgentOp::Close(name))
+            }
+            Self::Approve { name, id } => {
+                validate_id(&name)?;
+                validate_id(&id)?;
+                Ok(AgentOp::Approve { name, id })
+            }
+            Self::Deny { name, id } => {
+                validate_id(&name)?;
+                validate_id(&id)?;
+                Ok(AgentOp::Deny { name, id })
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum ClientOp {
+    // Empty struct variants ensure serde(deny_unknown_fields) rejects extra keys.
+    List {},
+    Status {},
+    History {
+        session: String,
+        before: Option<String>,
+    },
+    Details {
+        session: String,
+        agent: Option<String>,
+        turns: Vec<String>,
+        focus: Option<crate::detail::Kind>,
+    },
+    Get {
+        session: String,
+        id: String,
+    },
+    Tree {
+        session: String,
+    },
+    Agents {
+        session: String,
+        action: ClientAgentOp,
+    },
+    Create(CreateInput),
+    Export {
+        session: String,
+    },
+    Import {
+        data: Value,
+        target: CreateInput,
+    },
+    Submit {
+        session: String,
+        id: String,
+        prompt: String,
+        #[serde(default)]
+        images: Vec<ImageInput>,
+        #[serde(default)]
+        max_requests: Option<u32>,
+    },
+    Steer {
+        session: String,
+        id: String,
+        prompt: String,
+        #[serde(default)]
+        images: Vec<ImageInput>,
+    },
+    Withdraw {
+        session: String,
+        id: String,
+        operation: String,
+    },
+    Cancel {
+        session: String,
+        id: String,
+    },
+    Compact {
+        session: String,
+    },
+    CancelCompaction {
+        session: String,
+    },
+    Select {
+        session: String,
+        choice: Choice,
+    },
+    SetTools {
+        session: String,
+        seq: u64,
+        mode: ToolMode,
+    },
+    Navigate {
+        session: String,
+        seq: u64,
+        target: String,
+    },
+}
+
+impl ClientOp {
+    fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::List {}
+                | Self::Status {}
+                | Self::History { .. }
+                | Self::Details { .. }
+                | Self::Get { .. }
+                | Self::Tree { .. }
+                | Self::Agents {
+                    action: ClientAgentOp::Status,
+                    ..
+                }
+        )
+    }
 }
 
 fn parse_images(images: Vec<ImageInput>) -> Result<Vec<ImageData>> {
@@ -101,58 +181,6 @@ fn parse_images(images: Vec<ImageInput>) -> Result<Vec<ImageData>> {
         .collect()
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WithdrawInput {
-    session: String,
-    id: String,
-    operation: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CancelInput {
-    session: String,
-    id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SetToolsInput {
-    session: String,
-    seq: u64,
-    mode: ToolMode,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SelectInput {
-    session: String,
-    choice: Choice,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NavigateInput {
-    session: String,
-    seq: u64,
-    target: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AgentsInput {
-    session: String,
-    action: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AgentRefInput {
-    name: String,
-    id: String,
-}
-
 /// Map one authenticated browser operation to a protocol request.
 ///
 /// `view` is an explicit server-side authorization decision: a view-only
@@ -160,207 +188,142 @@ struct AgentRefInput {
 /// streaming subscriptions, administration, provider changes and deletion
 /// are always rejected.
 pub(super) async fn request(profile: &Profile, input: Value, view: bool) -> Result<Request> {
-    let Value::Object(mut fields) = input else {
-        bail!("request must be a JSON object");
-    };
-    let op = match fields.remove("op") {
-        Some(Value::String(op)) if !op.is_empty() => op,
-        Some(Value::String(_)) => bail!("op cannot be empty"),
-        Some(_) => bail!("op must be a string"),
-        None => bail!("missing op"),
-    };
-    let body = Value::Object(fields);
+    let op_name = input
+        .as_object()
+        .and_then(|fields| fields.get("op"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let op: ClientOp = serde_json::from_value(input).map_err(|err| {
+        if let Some(name) = op_name.as_deref()
+            && err
+                .to_string()
+                .starts_with(&format!("unknown variant `{name}`"))
+        {
+            anyhow!("operation not allowed: {name}")
+        } else {
+            anyhow::Error::new(err).context("invalid request fields")
+        }
+    })?;
+    let op_label = op_name.as_deref().unwrap_or("unknown");
+    if view {
+        ensure!(
+            op.is_read_only(),
+            "view-only devices cannot use operation: {op_label}"
+        );
+    }
 
-    let request = match op.as_str() {
-        // Non-streaming, read-only operations.
-        "list" => {
-            let _: Empty = parse(body)?;
-            Request::List
-        }
-        "status" => {
-            let _: Empty = parse(body)?;
-            Request::Status
-        }
-        "history" => {
-            let input: HistoryInput = parse(body)?;
-            Request::History {
-                session: input.session,
-                before: input.before,
-            }
-        }
-        "details" => {
-            let input: DetailsInput = parse(body)?;
-            Request::Details {
-                session: input.session,
-                agent: input.agent,
-                turns: input.turns,
-                focus: input.focus,
-            }
-        }
-        "get" => {
-            let input: GetInput = parse(body)?;
-            Request::Get {
-                session: input.session,
-                id: input.id,
-            }
-        }
-        "tree" => {
-            let input: SessionInput = parse(body)?;
-            Request::Tree {
-                session: input.session,
-            }
-        }
-        "agents" => {
-            let input: AgentsInput = parse(body)?;
-            let action = parse_agent_action(input.action)?;
-            Request::Agents {
-                session: input.session,
-                action,
-            }
-        }
-
-        // Control operations: never available to a view-only device.
-        "create" => {
-            deny_view(view, &op)?;
-            let input: CreateInput = parse(body)?;
-            Request::Create(create_init(profile, input)?)
-        }
-        "export" => {
-            deny_view(view, &op)?;
-            let input: SessionInput = parse(body)?;
-            Request::Export {
-                session: input.session,
-            }
-        }
-        "import" => {
-            deny_view(view, &op)?;
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Import {
-                data: Value,
-                target: CreateInput,
-            }
-            let input: Import = parse(body)?;
-            Request::Import {
-                init: create_init(profile, input.target)?,
-                data: input.data,
-            }
-        }
-        "submit" => {
-            deny_view(view, &op)?;
-            let input: SubmitInput = parse(body)?;
-            Request::Submit {
-                route: trusted_route(profile)?,
-                session: input.session,
-                id: input.id,
-                prompt: input.prompt,
-                images: parse_images(input.images)?,
-                max_requests: input.max_requests,
-            }
-        }
-        "steer" => {
-            deny_view(view, &op)?;
-            let input: SteerInput = parse(body)?;
-            Request::Steer {
-                route: trusted_route(profile)?,
-                session: input.session,
-                id: input.id,
-                prompt: input.prompt,
-                images: parse_images(input.images)?,
-            }
-        }
-        "withdraw" => {
-            deny_view(view, &op)?;
-            let input: WithdrawInput = parse(body)?;
-            Request::Withdraw {
-                session: input.session,
-                id: input.id,
-                operation: input.operation,
-            }
-        }
-        "cancel" => {
-            deny_view(view, &op)?;
-            let input: CancelInput = parse(body)?;
-            Request::Cancel {
-                session: input.session,
-                id: input.id,
-            }
-        }
-        "compact" => {
-            deny_view(view, &op)?;
-            let input: SessionInput = parse(body)?;
-            Request::Compact {
-                session: input.session,
-            }
-        }
-        "cancel_compaction" => {
-            deny_view(view, &op)?;
-            let input: SessionInput = parse(body)?;
-            Request::CancelCompaction {
-                session: input.session,
-            }
-        }
-        "select" => {
-            deny_view(view, &op)?;
-            let input: SelectInput = parse(body)?;
+    let request = match op {
+        ClientOp::List {} => Request::List,
+        ClientOp::Status {} => Request::Status,
+        ClientOp::History { session, before } => Request::History { session, before },
+        ClientOp::Details {
+            session,
+            agent,
+            turns,
+            focus,
+        } => Request::Details {
+            session,
+            agent,
+            turns,
+            focus,
+        },
+        ClientOp::Get { session, id } => Request::Get { session, id },
+        ClientOp::Tree { session } => Request::Tree { session },
+        ClientOp::Agents { session, action } => Request::Agents {
+            session,
+            action: action.into_agent_op()?,
+        },
+        ClientOp::Create(input) => Request::Create(create_init(profile, input)?),
+        ClientOp::Export { session } => Request::Export { session },
+        ClientOp::Import { data, target } => Request::Import {
+            init: create_init(profile, target)?,
+            data,
+        },
+        ClientOp::Submit {
+            session,
+            id,
+            prompt,
+            images,
+            max_requests,
+        } => Request::Submit {
+            route: trusted_route(profile)?,
+            session,
+            id,
+            prompt,
+            images: parse_images(images)?,
+            max_requests,
+        },
+        ClientOp::Steer {
+            session,
+            id,
+            prompt,
+            images,
+        } => Request::Steer {
+            route: trusted_route(profile)?,
+            session,
+            id,
+            prompt,
+            images: parse_images(images)?,
+        },
+        ClientOp::Withdraw {
+            session,
+            id,
+            operation,
+        } => Request::Withdraw {
+            session,
+            id,
+            operation,
+        },
+        ClientOp::Cancel { session, id } => Request::Cancel { session, id },
+        ClientOp::Compact { session } => Request::Compact { session },
+        ClientOp::CancelCompaction { session } => Request::CancelCompaction { session },
+        ClientOp::Select { session, choice } => {
             let profile_dir = profile.dir.clone();
-            let choice = input.choice.clone();
+            let resolved = choice.clone();
             let route = tokio::task::spawn_blocking(move || {
                 let provider = crate::provider::Provider::load(&profile_dir, false)?;
-                provider.resolve_choice(&choice)?;
+                provider.resolve_choice(&resolved)?;
                 provider.route().cloned().context(CONFIGURE_MODEL)
             })
             .await??;
             Request::Select {
-                session: input.session,
+                session,
                 route,
-                choice: input.choice,
+                choice,
             }
         }
-        "set_tools" => {
-            deny_view(view, &op)?;
-            let input: SetToolsInput = parse(body)?;
+        ClientOp::SetTools { session, seq, mode } => {
             ensure!(
-                ToolMode::CHOICES.contains(&input.mode),
+                ToolMode::CHOICES.contains(&mode),
                 "mode must be one of: read, edit, full"
             );
             let route = trusted_route(profile)?.context(CONFIGURE_MODEL)?;
             Request::SetTools {
-                session: input.session,
+                session,
                 route,
-                seq: input.seq,
-                mode: input.mode,
+                seq,
+                mode,
             }
         }
-        "navigate" => {
-            deny_view(view, &op)?;
-            let input: NavigateInput = parse(body)?;
-            Request::Navigate {
-                session: input.session,
-                seq: input.seq,
-                target: input.target,
-            }
-        }
-
-        // Everything else is deliberately closed. In particular this rejects
-        // server/admin mutations, deletion, streaming/subscription operations,
-        // client-provided start configuration, and the gateway's own RPCs.
-        _ => bail!("operation not allowed: {op}"),
+        ClientOp::Navigate {
+            session,
+            seq,
+            target,
+        } => Request::Navigate {
+            session,
+            seq,
+            target,
+        },
     };
 
     if view {
         ensure!(
             is_read_only(&request),
-            "view-only devices cannot use operation: {op}"
+            "view-only devices cannot use operation: {op_label}"
         );
     }
     request.validate().context("invalid request")?;
     Ok(request)
-}
-
-fn deny_view(view: bool, op: &str) -> Result<()> {
-    ensure!(!view, "view-only devices cannot use operation: {op}");
-    Ok(())
 }
 
 /// Check the read-only classification independently of the dispatch match.
@@ -377,55 +340,10 @@ fn is_read_only(request: &Request) -> bool {
     }
 }
 
-fn parse<T: DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value(value).context("invalid request fields")
-}
-
 /// Load the provider route from trusted profile configuration. Browser input
 /// never contributes a route, provider endpoint, environment or credentials.
 fn trusted_route(profile: &Profile) -> Result<Option<crate::protocol::Route>> {
     Ok(session_settings(&profile.dir)?.0)
-}
-
-fn parse_agent_action(value: Value) -> Result<AgentOp> {
-    match value {
-        Value::String(action) if action == "status" => Ok(AgentOp::Status),
-        Value::Object(fields) if fields.len() == 1 => {
-            let (action, value) = fields.into_iter().next().context("missing agent action")?;
-            match action.as_str() {
-                "stop" => {
-                    let name = parse::<String>(value)?;
-                    validate_id(&name)?;
-                    Ok(AgentOp::Stop(name))
-                }
-                "close" => {
-                    let name = parse::<String>(value)?;
-                    validate_id(&name)?;
-                    Ok(AgentOp::Close(name))
-                }
-                "approve" => {
-                    let input: AgentRefInput = parse(value)?;
-                    validate_id(&input.name)?;
-                    validate_id(&input.id)?;
-                    Ok(AgentOp::Approve {
-                        name: input.name,
-                        id: input.id,
-                    })
-                }
-                "deny" => {
-                    let input: AgentRefInput = parse(value)?;
-                    validate_id(&input.name)?;
-                    validate_id(&input.id)?;
-                    Ok(AgentOp::Deny {
-                        name: input.name,
-                        id: input.id,
-                    })
-                }
-                other => bail!("agent action not allowed: {other}"),
-            }
-        }
-        _ => bail!("invalid agent action"),
-    }
 }
 
 fn create_init(profile: &Profile, input: CreateInput) -> Result<NewSession> {
@@ -650,7 +568,12 @@ mod tests {
             let input = json!({"op": op, "session": "s1", "id": "x"});
             assert!(request(&profile, input, false).await.is_err(), "{op}");
             let input = json!({"op": op});
-            assert!(request(&profile, input, false).await.is_err(), "{op}");
+            let err = request(&profile, input, false).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("operation not allowed: {op}")),
+                "{op}: {err}"
+            );
         }
         assert!(request(&profile, json!([]), false).await.is_err());
         assert!(request(&profile, json!({}), false).await.is_err());
