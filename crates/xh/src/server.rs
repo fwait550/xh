@@ -6,9 +6,23 @@ use crate::{
     session::{Session, Subscription},
     store::{Store, roster::Roster},
     tools::shell::{Environment, Shells},
-    transport::{LocalStream, Profile, read_request, send_reply},
+    transport::{
+        MAX_IPC_FRAME, Profile, endpoint, read_ws_request, request_environment, send_ws_reply,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
+use aws_lc_rs::hmac;
+use axum::{
+    Router,
+    extract::{
+        State, WebSocketUpgrade,
+        ws::{Message as WsMessage, WebSocket},
+    },
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
+    response::{IntoResponse, Response as HttpResponse},
+    routing::get,
+};
+use futures_util::SinkExt;
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File},
@@ -17,9 +31,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, BufReader},
-    sync::{Mutex, broadcast, watch},
-    task::JoinSet,
+    sync::{Mutex, Semaphore, broadcast, mpsc, watch},
     time::{Instant, interval, timeout},
 };
 
@@ -1000,19 +1012,116 @@ impl Drop for WatchStream {
     }
 }
 
-// A successful stop returns its stream for acknowledgement after all actors
-// and the profile lock are released.
-async fn serve_one(stream: LocalStream, service: Service) -> Result<Option<LocalStream>> {
-    let mut io = BufReader::new(stream);
+#[derive(Clone)]
+struct IpcState {
+    key: hmac::Key,
+    service: Service,
+    permits: Arc<Semaphore>,
+    stop_tx: mpsc::Sender<WebSocket>,
+}
+
+fn ipc_router(state: IpcState) -> Router {
+    Router::new()
+        .route(endpoint::IPC_PATH, get(ipc_upgrade))
+        .with_state(state)
+}
+
+async fn ipc_upgrade(
+    State(state): State<IpcState>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> HttpResponse {
+    let Some(client_nonce) = headers
+        .get(endpoint::HEADER_NONCE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| endpoint::decode_hex32(text).ok())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if *state.service.closing.borrow() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let Ok(permit) = state.permits.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(server_nonce) = endpoint::random_nonce() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let server_proof = endpoint::sign_proof(&state.key, b"server", &client_nonce, &server_nonce);
+    let mut response = upgrade
+        .max_message_size(MAX_IPC_FRAME)
+        .max_frame_size(MAX_IPC_FRAME)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            let _ = serve_one(
+                socket,
+                state.service,
+                state.key,
+                client_nonce,
+                server_nonce,
+                state.stop_tx,
+            )
+            .await;
+        });
+    let response_headers = response.headers_mut();
+    response_headers.insert(
+        HeaderName::from_static(endpoint::HEADER_NONCE),
+        HeaderValue::from_str(&endpoint::encode_hex32(&server_nonce)).unwrap(),
+    );
+    response_headers.insert(
+        HeaderName::from_static(endpoint::HEADER_PROOF),
+        HeaderValue::from_str(&endpoint::encode_hex32(&server_proof)).unwrap(),
+    );
+    response
+}
+
+async fn verify_client_proof(
+    socket: &mut WebSocket,
+    key: &hmac::Key,
+    client_nonce: &endpoint::Nonce,
+    server_nonce: &endpoint::Nonce,
+) -> Result<()> {
+    let frame = timeout(endpoint::HANDSHAKE, socket.recv())
+        .await
+        .context("client handshake timed out")?
+        .context("client disconnected during handshake")?
+        .context("invalid client handshake frame")?;
+    let WsMessage::Binary(bytes) = frame else {
+        bail!("expected binary client proof");
+    };
+    ensure!(bytes.len() == 32, "invalid client proof length");
+    endpoint::verify_proof(key, b"client", client_nonce, server_nonce, &bytes)
+}
+
+// A successful stop hands its socket back for acknowledgement after all actors,
+// server.json and the profile lock are released.
+async fn serve_one(
+    mut socket: WebSocket,
+    service: Service,
+    key: hmac::Key,
+    client_nonce: endpoint::Nonce,
+    server_nonce: endpoint::Nonce,
+    stop_tx: mpsc::Sender<WebSocket>,
+) -> Result<()> {
     let mut closing = service.closing.clone();
+    let verified = tokio::select! {
+        _ = closing.wait_for(|closed| *closed) => return Ok(()),
+        result = verify_client_proof(&mut socket, &key, &client_nonce, &server_nonce) => result,
+    };
+    if verified.is_err() {
+        return Ok(());
+    }
     let request = tokio::select! {
-        _ = closing.changed() => return Ok(None),
-        request = read_request(&mut io) => request,
+        _ = closing.wait_for(|closed| *closed) => return Ok(()),
+        request = read_ws_request(&mut socket) => request,
     };
     let response = async {
         let req = request?;
         let env = if let Some(root) = service.environment_root(&req).await? {
-            let env = crate::transport::request_environment(&mut io).await?;
+            let env = tokio::select! {
+                _ = closing.wait_for(|closed| *closed) => bail!("server closing"),
+                env = request_environment(&mut socket) => env?,
+            };
             Some((root, env))
         } else {
             None
@@ -1021,23 +1130,40 @@ async fn serve_one(stream: LocalStream, service: Service) -> Result<Option<Local
     }
     .await;
     match response {
-        Ok(ServiceOutput::Stop) => return Ok(Some(io.into_inner())),
-        Ok(ServiceOutput::Single(reply)) => send_reply(io.get_mut(), &reply).await?,
+        Ok(ServiceOutput::Stop) => {
+            let _ = stop_tx.try_send(socket);
+            return Ok(());
+        }
+        Ok(ServiceOutput::Single(reply)) => {
+            send_ws_reply(&mut socket, &reply).await?;
+            let _ = timeout(
+                Duration::from_millis(200),
+                socket.send(WsMessage::Close(None)),
+            )
+            .await;
+        }
         Ok(ServiceOutput::Stream(mut replies)) => {
-            let mut probe = [0; 1];
             let result: Result<()> = async {
                 loop {
                     let next = tokio::select! {
                         biased;
-                        _ = io.read(&mut probe) => break,
+                        frame = socket.recv() => match frame {
+                            Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => continue,
+                            _ => break,
+                        },
                         next = replies.next() => next?,
                     };
                     let Some(reply) = next else {
                         break;
                     };
                     let is_closing = matches!(reply, Reply::Closing);
-                    send_reply(io.get_mut(), &reply).await?;
+                    send_ws_reply(&mut socket, &reply).await?;
                     if is_closing {
+                        let _ = timeout(
+                            Duration::from_millis(200),
+                            socket.send(WsMessage::Close(None)),
+                        )
+                        .await;
                         break;
                     }
                 }
@@ -1048,16 +1174,21 @@ async fn serve_one(stream: LocalStream, service: Service) -> Result<Option<Local
             result?;
         }
         Err(error) => {
-            send_reply(
-                io.get_mut(),
+            send_ws_reply(
+                &mut socket,
                 &Reply::Error {
                     message: error.to_string(),
                 },
             )
-            .await?
+            .await?;
+            let _ = timeout(
+                Duration::from_millis(200),
+                socket.send(WsMessage::Close(None)),
+            )
+            .await;
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 pub(crate) async fn serve(profile: Profile, detached: bool) -> Result<()> {
@@ -1080,9 +1211,25 @@ pub(crate) async fn serve(profile: Profile, detached: bool) -> Result<()> {
     let listener = crate::transport::Listener::bind(&profile)
         .await
         .context("cannot bind local xh service")?;
+    let (tcp, key, endpoint_guard) = listener.into_parts();
     // Web setup errors must never make local sessions inaccessible.
     service.web.lock().await.autostart(service.clone()).await;
-    let mut connections = JoinSet::new();
+    let (stop_tx, mut stop_rx) = mpsc::channel::<WebSocket>(1);
+    let permits = Arc::new(Semaphore::new(MAX_CLIENTS));
+    let app = ipc_router(IpcState {
+        key,
+        service: service.clone(),
+        permits: permits.clone(),
+        stop_tx,
+    });
+    let mut shutdown_rx = closing.clone();
+    let mut server_task = tokio::spawn(async move {
+        let _ = axum::serve(tcp, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.wait_for(|closed| *closed).await;
+            })
+            .await;
+    });
     let mut tick = interval(Duration::from_secs(1));
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
@@ -1091,37 +1238,31 @@ pub(crate) async fn serve(profile: Profile, detached: bool) -> Result<()> {
             _ = &mut interrupt => break None,
             _ = terminate.recv() => break None,
             _ = tick.tick() => if service.maintain(detached).await { break None; },
-            Some(result) = connections.join_next() => {
-                // Client disconnects never cancel a turn.
-                if let Ok(Some(stream)) = result.context("client task failed")? {
-                    break Some(stream);
-                }
-            }
-            accepted = listener.incoming(), if connections.len() < MAX_CLIENTS => {
-                let accepted = accepted?;
-                let service = service.clone();
-                let mut closing = closing.clone();
-                connections.spawn(async move {
-                    let stream = tokio::select! {
-                        _ = closing.changed() => return Ok(None),
-                        stream = accepted => stream?,
-                    };
-                    serve_one(stream, service).await
-                });
-            }
+            stopped = stop_rx.recv() => break stopped,
         }
     };
     stop.send_replace(true);
-    drop(listener);
+    drop(endpoint_guard);
+    if timeout(Duration::from_secs(1), &mut server_task)
+        .await
+        .is_err()
+    {
+        server_task.abort();
+    }
     service.web.lock().await.stop().await;
-    let _ = timeout(Duration::from_secs(1), connections.join_all()).await;
+    let _ = timeout(
+        Duration::from_secs(1),
+        permits.acquire_many(MAX_CLIENTS as u32),
+    )
+    .await;
     for (_, live) in service.hub.lock().await.live.drain() {
         live.session.shutdown().await;
     }
     drop(service);
     drop(owner);
-    if let Some(mut stream) = stopped {
-        send_reply(&mut stream, &Reply::stopped()).await?;
+    if let Some(mut socket) = stopped {
+        send_ws_reply(&mut socket, &Reply::stopped()).await?;
+        let _ = socket.close().await;
     }
     Ok(())
 }
@@ -1235,6 +1376,79 @@ mod tests {
         assert!(matches!(browse.next().await?, Some(Reply::Sessions { .. })));
         stop.send_replace(true);
         assert!(browse.next().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ipc_upgrade_validates_nonce_and_enforces_capacity() -> Result<()> {
+        use tokio_tungstenite::{
+            client_async,
+            tungstenite::{Error as WsError, client::IntoClientRequest},
+        };
+
+        let tmp = tempfile::tempdir()?;
+        let profile = Profile {
+            dir: tmp.path().to_owned(),
+        };
+        let model = crate::support::Loopback::start([]);
+        model.configure(&profile.dir);
+        let provider = Provider::load(&profile.dir, false)?;
+        let (stop, closing) = watch::channel(false);
+        let hub = Hub::open(&profile, stop.clone(), provider).await?;
+        let service = Service::new(hub, crate::web::Gateway::new(profile.clone()), closing);
+        let key_bytes = endpoint::random_nonce()?;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
+        let permits = Arc::new(Semaphore::new(1));
+        let (stop_tx, _stop_rx) = mpsc::channel(1);
+        let app = ipc_router(IpcState {
+            key,
+            service,
+            permits: permits.clone(),
+            stop_tx,
+        });
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("ws://{addr}{}", endpoint::IPC_PATH);
+
+        // Missing x-xh-nonce -> 400 Bad Request without upgrading.
+        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        let req = url.as_str().into_client_request()?;
+        let err = client_async(req, tcp).await.unwrap_err();
+        assert!(
+            matches!(err, WsError::Http(resp) if resp.status() == StatusCode::BAD_REQUEST),
+            "expected 400 for missing nonce"
+        );
+
+        // Malformed x-xh-nonce -> 400 Bad Request without upgrading.
+        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        let mut req = url.as_str().into_client_request()?;
+        req.headers_mut()
+            .insert(endpoint::HEADER_NONCE, HeaderValue::from_static("not-hex"));
+        let err = client_async(req, tcp).await.unwrap_err();
+        assert!(
+            matches!(err, WsError::Http(resp) if resp.status() == StatusCode::BAD_REQUEST),
+            "expected 400 for malformed nonce"
+        );
+
+        // Exhaust capacity -> 503 Service Unavailable without upgrading.
+        let held = permits.clone().acquire_owned().await?;
+        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        let mut req = url.as_str().into_client_request()?;
+        let nonce = endpoint::encode_hex32(&endpoint::random_nonce()?);
+        req.headers_mut()
+            .insert(endpoint::HEADER_NONCE, HeaderValue::from_str(&nonce)?);
+        let err = client_async(req, tcp).await.unwrap_err();
+        assert!(
+            matches!(err, WsError::Http(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE),
+            "expected 503 at capacity"
+        );
+        drop(held);
+
+        task.abort();
         Ok(())
     }
 }

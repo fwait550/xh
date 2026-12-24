@@ -4,7 +4,6 @@ Covers wrong server/client authentication without leaking request frames or
 executing operations, stale service credentials across a reused port, and
 multiple concurrent CLI clients synchronizing through two live watchers.
 """
-import hmac
 import json
 import os
 import secrets
@@ -45,7 +44,7 @@ def receive_rest(sock, timeout=1.0):
         sock.settimeout(max(0.01, deadline - time.monotonic()))
         try:
             chunk = sock.recv(4096)
-        except socket.timeout:
+        except (socket.timeout, ConnectionResetError, BrokenPipeError):
             break
         if not chunk:
             break
@@ -101,14 +100,25 @@ class FakeService:
             with conn:
                 conn.settimeout(3)
                 try:
-                    nonce = ipc.recv_exact(conn, 32)
+                    _, headers, leftover = ipc.read_http_head(conn)
+                    nonce = bytes.fromhex(headers['x-xh-nonce'])
                     record['nonce'] = nonce
                     server_nonce = os.urandom(32)
                     valid = ipc.proof(self.key, b'server', nonce, server_nonce)
                     forged = bytes([valid[0] ^ 0xFF]) + valid[1:]
-                    conn.sendall(server_nonce + forged)
-                    record['tail'] = receive_rest(conn, timeout=0.75)
-                except (OSError, EOFError) as error:
+                    accept = ipc.ws_accept_key(headers['sec-websocket-key'])
+                    response = (
+                        f'HTTP/1.1 101 Switching Protocols\r\n'
+                        f'Upgrade: websocket\r\n'
+                        f'Connection: Upgrade\r\n'
+                        f'Sec-WebSocket-Accept: {accept}\r\n'
+                        f'X-XH-Nonce: {server_nonce.hex()}\r\n'
+                        f'X-XH-Proof: {forged.hex()}\r\n'
+                        f'\r\n'
+                    )
+                    conn.sendall(response.encode('ascii'))
+                    record['tail'] = leftover + receive_rest(conn, timeout=0.75)
+                except (OSError, EOFError, KeyError, ValueError) as error:
                     record['error'] = str(error)
             with self._lock:
                 self.sessions.append(record)
@@ -182,16 +192,12 @@ def check_wrong_authentication(h):
 
     # Wrong client proof must not execute a dangerous request.
     with ipc.dial(endpoint) as sock:
-        client_nonce = os.urandom(32)
-        sock.sendall(client_nonce)
-        response = ipc.recv_exact(sock, 64)
-        server_nonce, received = response[:32], response[32:]
-        assert hmac.compare_digest(
-            received, ipc.proof(endpoint.key, b'server', client_nonce, server_nonce))
+        ws, client_nonce, server_nonce = ipc.client_handshake(
+            sock, endpoint.key, port=endpoint.port, send_client_proof=False)
         expected = ipc.proof(endpoint.key, b'client', client_nonce, server_nonce)
-        sock.sendall(bytes([expected[0] ^ 1]) + expected[1:])
+        ws.send_binary(bytes([expected[0] ^ 1]) + expected[1:])
         try:
-            ipc.send_json(sock, {'op': 'stop'})
+            ws.send_json({'op': 'stop'})
         except OSError:
             pass
         data = receive_rest(sock)
@@ -287,15 +293,11 @@ def check_port_reuse_no_leak(h):
     before_ids = [row['id'] for row in h.run('sessions')['sessions']]
     sock = ipc.dial(new)
     try:
-        client_nonce = os.urandom(32)
-        sock.sendall(client_nonce)
-        response = ipc.recv_exact(sock, 64)
-        server_nonce, received = response[:32], response[32:]
-        assert hmac.compare_digest(
-            received, ipc.proof(new.key, b'server', client_nonce, server_nonce))
-        sock.sendall(ipc.proof(old.key, b'client', client_nonce, server_nonce))
+        ws, client_nonce, server_nonce = ipc.client_handshake(
+            sock, new.key, port=new.port, send_client_proof=False)
+        ws.send_binary(ipc.proof(old.key, b'client', client_nonce, server_nonce))
         try:
-            ipc.send_json(sock, {'op': 'stop'})
+            ws.send_json({'op': 'stop'})
         except OSError:
             pass
         data = receive_rest(sock)

@@ -50,11 +50,11 @@ class StubService:
     def _serve(self, conn):
         conn.settimeout(None)
         try:
-            ipc.server_handshake(conn, self.endpoint.key)
+            ws = ipc.server_handshake(conn, self.endpoint.key)
         except (OSError, EOFError, ipc.AuthenticationError):
             conn.close()
             return
-        with conn, conn.makefile('rb') as reader:
+        with ws, ws.makefile('rb') as reader:
             while True:
                 line = reader.readline()
                 if not line:
@@ -85,9 +85,9 @@ class StubService:
                     # Never hand out a shell environment or accept work.
                     reply = {'type': 'error',
                              'message': 'stub received unexpected request'}
-                    conn.sendall(json.dumps(reply).encode() + b'\n')
+                    ws.send_json(reply)
                     return
-                conn.sendall(json.dumps(reply).encode() + b'\n')
+                ws.send_json(reply)
 
     def clear(self):
         with self._lock:

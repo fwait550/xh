@@ -924,7 +924,6 @@ fn apply_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::{io::BufReader, net::TcpStream};
 
     fn endpoint_exists(profile: &Profile) -> bool {
         profile.dir.join("server.json").exists()
@@ -948,8 +947,8 @@ mod tests {
         );
         let check = async {
             for seq in [1, 2] {
-                let mut io = BufReader::new(listener.accept().await?);
-                let request = transport::read_request(&mut io).await?;
+                let mut io = listener.accept().await?;
+                let request = io.read_request().await?;
                 assert!(
                     matches!(request, Request::Observe { session, name } if session == "s" && name == "worker")
                 );
@@ -963,17 +962,14 @@ mod tests {
                     },
                     rows: vec![],
                 };
-                transport::send_reply(io.get_mut(), &fresh).await?;
+                io.send_reply(&fresh).await?;
                 assert!(
                     matches!(rx.recv().await, Some(Ok(Reply::Preview { snapshot, .. })) if snapshot.seq == seq)
                 );
                 if seq == 2 {
-                    transport::send_reply(
-                        io.get_mut(),
-                        &Reply::Error {
-                            message: "agent is not open".into(),
-                        },
-                    )
+                    io.send_reply(&Reply::Error {
+                        message: "agent is not open".into(),
+                    })
                     .await?;
                 }
             }
@@ -1033,9 +1029,9 @@ mod tests {
         Ok((tmp, profile, listener))
     }
 
-    async fn accept(listener: &transport::Listener) -> Result<(BufReader<TcpStream>, Request)> {
-        let mut io = BufReader::new(listener.accept().await?);
-        let request = transport::read_request(&mut io).await?;
+    async fn accept(listener: &transport::Listener) -> Result<(transport::TestSocket, Request)> {
+        let mut io = listener.accept().await?;
+        let request = io.read_request().await?;
         Ok((io, request))
     }
 
@@ -1057,13 +1053,13 @@ mod tests {
             let (mut io, request) = accept(&listener).await?;
             assert!(matches!(request, Request::Watch { after: Some(5), .. }));
             for reply in [snapshot(5), ready(5), delta(6)] {
-                transport::send_reply(io.get_mut(), &reply).await?;
+                io.send_reply(&reply).await?;
             }
             drop((io, slow));
             let (mut io, request) = accept(&listener).await?;
             assert!(matches!(request, Request::Watch { after: Some(6), .. }));
             for reply in [snapshot(6), ready(6), delta(7), Reply::Closing] {
-                transport::send_reply(io.get_mut(), &reply).await?;
+                io.send_reply(&reply).await?;
             }
             let seqs = frames(rx)
                 .await?
@@ -1109,7 +1105,7 @@ mod tests {
             let (mut io, request) = accept(&listener).await?;
             assert!(matches!(request, Request::Watch { after: None, .. }));
             for reply in [snapshot(0), ready(0), Reply::Closing] {
-                transport::send_reply(io.get_mut(), &reply).await?;
+                io.send_reply(&reply).await?;
             }
             assert!(matches!(
                 frames(rx).await?.as_slice(),
@@ -1128,7 +1124,7 @@ mod tests {
         let check = async {
             let (mut io, _) = accept(&listener).await?;
             for reply in [snapshot(0), ready(0)] {
-                transport::send_reply(io.get_mut(), &reply).await?;
+                io.send_reply(&reply).await?;
             }
             drop((io, listener));
             assert!(
@@ -1144,7 +1140,7 @@ mod tests {
             let (mut io, request) = accept(&listener).await?;
             assert!(matches!(request, Request::Watch { after: Some(0), .. }));
             for reply in [snapshot(0), ready(0), Reply::Closing] {
-                transport::send_reply(io.get_mut(), &reply).await?;
+                io.send_reply(&reply).await?;
             }
             assert_eq!(frames(rx).await?.len(), 4);
             Ok::<(), anyhow::Error>(())
@@ -1160,7 +1156,7 @@ mod tests {
         let check = async {
             let (mut io, _) = accept(&listener).await?;
             for reply in [snapshot(0), ready(0)] {
-                transport::send_reply(io.get_mut(), &reply).await?;
+                io.send_reply(&reply).await?;
             }
             drop((io, listener));
             assert!(
@@ -1175,7 +1171,7 @@ mod tests {
             let (mut io, request) = accept(&listener).await?;
             assert!(matches!(request, Request::Watch { after: Some(0), .. }));
             for reply in [snapshot(0), ready(0), delta(1), Reply::Closing] {
-                transport::send_reply(io.get_mut(), &reply).await?;
+                io.send_reply(&reply).await?;
             }
             let seqs = frames(rx)
                 .await?
@@ -1216,12 +1212,9 @@ mod tests {
         let rx = watch(&profile, SESSION, None, false, None);
         let check = async {
             let (mut io, _) = accept(&listener).await?;
-            transport::send_reply(
-                io.get_mut(),
-                &Reply::Error {
-                    message: "denied".into(),
-                },
-            )
+            io.send_reply(&Reply::Error {
+                message: "denied".into(),
+            })
             .await?;
             let error = frames(rx).await.unwrap_err();
             assert_eq!(error.to_string(), "denied");

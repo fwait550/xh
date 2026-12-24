@@ -1,34 +1,50 @@
-//! One local endpoint per profile. Each RPC uses one connection, and a
-//! watch keeps its connection until the subscriber or the service leaves.
+//! One local endpoint per profile. Each RPC uses one authenticated WebSocket
+//! connection over loopback HTTP/1.1 Upgrade, and a watch keeps its connection
+//! until the subscriber or the service leaves.
 use crate::{
     protocol::{Reply, Request},
     tools::shell::Environment,
 };
 use anyhow::{Context, Result, bail, ensure};
-use base64::prelude::{BASE64_STANDARD, Engine as _};
-use serde::{Serialize, de::DeserializeOwned};
+use axum::extract::ws::{Message as ServerWsMessage, WebSocket};
+use futures_util::{SinkExt, StreamExt};
 use std::{env, fs, io, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
     process::Command,
     time::{Instant, sleep, timeout},
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Error as WsError, Message as ClientWsMessage, error::ProtocolError},
 };
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-mod endpoint;
+pub(crate) mod endpoint;
 pub(crate) use endpoint::Listener;
 use endpoint::try_connect;
-pub(crate) use tokio::net::TcpStream as LocalStream;
 #[cfg(windows)]
 mod windows;
 
-const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 // Both submit and withdrawal carry the prepared images. Source bytes never
 // cross the socket. Leave room for the envelope, escaped prompt and route.
-const IMAGE_FRAME: usize = crate::protocol::MAX_IMAGES * crate::raster::MAX_ENCODED_BYTES
+pub(crate) const IMAGE_FRAME: usize = crate::protocol::MAX_IMAGES
+    * crate::raster::MAX_ENCODED_BYTES
     + crate::protocol::MAX_PROMPT_BYTES * 6
     + 128 * 1024;
+// Keep client variables separate from the daemon's environment, protocol
+// records and SQLite. Unix values can contain newlines and non-UTF-8 bytes.
+pub(crate) const ENV_FRAME: usize = 12 * 1024 * 1024;
+pub(crate) const MAX_IPC_FRAME: usize = if IMAGE_FRAME > ENV_FRAME {
+    IMAGE_FRAME
+} else {
+    ENV_FRAME
+};
+
+pub(crate) type ClientSocket = WebSocketStream<TcpStream>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Profile {
@@ -85,44 +101,12 @@ impl Profile {
     }
 }
 
-trait ClientStream: tokio::io::AsyncRead + AsyncWrite + Send + Unpin {}
-impl ClientStream for LocalStream {}
-#[cfg(unix)]
-impl ClientStream for tokio::net::UnixStream {}
-
-async fn connect(profile: &Profile, launch: bool) -> Result<Option<Box<dyn ClientStream>>> {
+async fn connect(profile: &Profile, launch: bool) -> Result<Option<ClientSocket>> {
     if !profile.prepare(launch)? {
         return Ok(None);
     }
     if let Some(stream) = try_connect(profile).await? {
-        return Ok(Some(Box::new(stream)));
-    }
-    // A pre-TCP daemon can still own the profile during an in-place upgrade.
-    // Never fall back on an authentication failure against a published port.
-    #[cfg(unix)]
-    if !profile.record().try_exists()? {
-        use std::os::unix::fs::FileTypeExt;
-        let socket = profile.dir.join("xh.sock");
-        if socket
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_socket())
-        {
-            match tokio::net::UnixStream::connect(socket).await {
-                Ok(stream) => {
-                    ensure!(
-                        stream.peer_cred()?.uid() == rustix::process::geteuid().as_raw(),
-                        "different user on old xh socket"
-                    );
-                    return Ok(Some(Box::new(stream)));
-                }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                    ) => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
+        return Ok(Some(stream));
     }
     if !launch {
         return Ok(None);
@@ -187,7 +171,7 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<Box<dyn Clien
             tokio::spawn(async move {
                 let _ = child.wait().await;
             });
-            return Ok(Some(Box::new(stream)));
+            return Ok(Some(stream));
         }
         if let Some(status) = child.try_wait()?
             && !status.success()
@@ -201,73 +185,145 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<Box<dyn Clien
     }
 }
 
-// Bound the buffer before looking for a newline. An incomplete frame cannot
-// be mistaken for a successful request after a disconnect.
-async fn read_frame<T: DeserializeOwned>(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    limit: usize,
-) -> Result<T> {
-    let mut buf = Vec::new();
-    loop {
-        let bytes = reader.fill_buf().await?;
-        ensure!(!bytes.is_empty(), "xh connection closed");
-        let newline = bytes.iter().position(|&b| b == b'\n');
-        let n = newline.unwrap_or(bytes.len());
-        ensure!(n <= limit - buf.len(), "xh frame too large");
-        buf.extend_from_slice(&bytes[..n]);
-        reader.consume(n + usize::from(newline.is_some()));
-        if newline.is_some() {
-            return serde_json::from_slice(&buf).context("invalid xh message");
+/// Read the next `Reply` from a tungstenite WebSocket stream. Shared by the
+/// local loopback IPC client and the remote HTTPS gateway watcher.
+pub(crate) async fn next_ws_reply<S>(
+    socket: &mut WebSocketStream<S>,
+    limit: Option<usize>,
+    read_context: &'static str,
+    parse_context: &'static str,
+) -> Result<Option<Reply>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    while let Some(item) = socket.next().await {
+        match item.context(read_context)? {
+            ClientWsMessage::Text(text) => {
+                if let Some(limit) = limit {
+                    ensure!(text.len() <= limit, "xh frame too large");
+                }
+                let reply: Reply = serde_json::from_str(text.as_str()).context(parse_context)?;
+                return Ok(Some(reply));
+            }
+            ClientWsMessage::Ping(_) => {
+                // tungstenite queues the matching pong; flushing sends it.
+                socket.flush().await.context(read_context)?;
+            }
+            ClientWsMessage::Pong(_) | ClientWsMessage::Frame(_) => {}
+            ClientWsMessage::Close(_) => return Ok(None),
+            ClientWsMessage::Binary(_) => bail!("unexpected binary message"),
         }
     }
+    Ok(None)
 }
 
-async fn send_frame(
-    stream: &mut (impl AsyncWrite + Unpin),
-    message: &impl Serialize,
-    limit: usize,
-) -> Result<()> {
-    let mut bytes = serde_json::to_vec(message)?;
-    ensure!(bytes.len() <= limit, "xh frame too large");
-    bytes.push(b'\n');
-    timeout(RPC_TIMEOUT, stream.write_all(&bytes))
+fn is_ws_closed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(ws_err) = cause.downcast_ref::<WsError>() {
+            match ws_err {
+                WsError::ConnectionClosed
+                | WsError::AlreadyClosed
+                | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+                WsError::Io(io_err) => matches!(
+                    io_err.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                ),
+                _ => false,
+            }
+        } else {
+            false
+        }
+    })
+}
+
+async fn send_client_message(socket: &mut ClientSocket, message: ClientWsMessage) -> Result<()> {
+    timeout(RPC_TIMEOUT, socket.send(message))
         .await
         .context("xh write timed out")?
         .context("cannot write to xh socket")
 }
 
-pub(crate) async fn read_request(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Request> {
-    let request: Request = timeout(RPC_TIMEOUT, read_frame(reader, IMAGE_FRAME))
-        .await
-        .context("xh request timed out")??;
+async fn read_client_reply(socket: &mut ClientSocket) -> Result<Reply> {
+    match next_ws_reply(
+        socket,
+        Some(IMAGE_FRAME),
+        "xh connection closed",
+        "invalid xh message",
+    )
+    .await
+    {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => bail!("xh connection closed"),
+        Err(err) if is_ws_closed(&err) => bail!("xh connection closed"),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) async fn read_ws_request(socket: &mut WebSocket) -> Result<Request> {
+    let request = timeout(RPC_TIMEOUT, async {
+        loop {
+            let frame = socket
+                .recv()
+                .await
+                .context("xh connection closed")?
+                .context("xh connection closed")?;
+            match frame {
+                ServerWsMessage::Text(text) => {
+                    ensure!(text.len() <= IMAGE_FRAME, "xh frame too large");
+                    let request: Request =
+                        serde_json::from_str(text.as_str()).context("invalid xh message")?;
+                    return Ok(request);
+                }
+                ServerWsMessage::Ping(_) | ServerWsMessage::Pong(_) => continue,
+                ServerWsMessage::Close(_) => bail!("xh connection closed"),
+                ServerWsMessage::Binary(_) => bail!("invalid xh message"),
+            }
+        }
+    })
+    .await
+    .context("xh request timed out")??;
     request.validate()?;
     Ok(request)
 }
 
-pub(crate) async fn send_reply(
-    stream: &mut (impl AsyncWrite + Unpin),
-    reply: &Reply,
-) -> Result<()> {
-    send_frame(stream, reply, IMAGE_FRAME).await
+pub(crate) async fn send_ws_reply(socket: &mut WebSocket, reply: &Reply) -> Result<()> {
+    let text = serde_json::to_string(reply)?;
+    ensure!(text.len() <= IMAGE_FRAME, "xh frame too large");
+    timeout(RPC_TIMEOUT, socket.send(ServerWsMessage::Text(text.into())))
+        .await
+        .context("xh write timed out")?
+        .context("cannot write to xh socket")
 }
 
-// Keep client variables separate from the daemon's environment, protocol
-// records and SQLite. Unix values can contain newlines and non-UTF-8 bytes.
-const ENV_FRAME: usize = 12 * 1024 * 1024;
-
-pub(crate) async fn request_environment(io: &mut BufReader<LocalStream>) -> Result<Environment> {
-    send_reply(io.get_mut(), &Reply::ShellEnvironment).await?;
-    let encoded: String = timeout(RPC_TIMEOUT, read_frame(io, ENV_FRAME))
-        .await
-        .context("shell environment timed out")??;
-    let data = BASE64_STANDARD
-        .decode(encoded)
-        .context("invalid shell environment")?;
+pub(crate) async fn request_environment(socket: &mut WebSocket) -> Result<Environment> {
+    send_ws_reply(socket, &Reply::ShellEnvironment).await?;
+    let data = timeout(RPC_TIMEOUT, async {
+        loop {
+            let frame = socket
+                .recv()
+                .await
+                .context("xh connection closed")?
+                .context("xh connection closed")?;
+            match frame {
+                ServerWsMessage::Binary(bytes) => {
+                    ensure!(bytes.len() <= ENV_FRAME, "xh frame too large");
+                    return Ok(bytes);
+                }
+                ServerWsMessage::Ping(_) | ServerWsMessage::Pong(_) => continue,
+                ServerWsMessage::Close(_) => bail!("xh connection closed"),
+                ServerWsMessage::Text(_) => bail!("invalid shell environment"),
+            }
+        }
+    })
+    .await
+    .context("shell environment timed out")??;
     Environment::decode(&data)
 }
 
 pub(crate) struct Connection {
-    reader: BufReader<Box<dyn ClientStream>>,
+    socket: ClientSocket,
     may_send_environment: bool,
 }
 
@@ -277,27 +333,30 @@ pub(crate) async fn open(
     launch: bool,
 ) -> Result<Option<Connection>> {
     request.validate()?;
-    let Some(mut stream) = timeout(RPC_TIMEOUT, connect(profile, launch))
+    let json = serde_json::to_string(request)?;
+    ensure!(json.len() <= IMAGE_FRAME, "xh frame too large");
+    let Some(mut socket) = timeout(RPC_TIMEOUT, connect(profile, launch))
         .await
         .context("xh connect timed out")??
     else {
         return Ok(None);
     };
-    send_frame(&mut stream, request, IMAGE_FRAME).await?;
+    send_client_message(&mut socket, ClientWsMessage::Text(json.into())).await?;
     Ok(Some(Connection {
-        reader: BufReader::new(stream),
+        socket,
         may_send_environment: request.shell_session().is_some(),
     }))
 }
 
 pub(crate) async fn read_reply(conn: &mut Connection) -> Result<Reply> {
-    let reply = read_frame(&mut conn.reader, IMAGE_FRAME).await?;
+    let reply = read_client_reply(&mut conn.socket).await?;
     let allowed = std::mem::take(&mut conn.may_send_environment);
     if matches!(reply, Reply::ShellEnvironment) {
         ensure!(allowed, "unexpected shell environment request");
-        let encoded = BASE64_STANDARD.encode(Environment::current_bytes());
-        send_frame(conn.reader.get_mut(), &encoded, ENV_FRAME).await?;
-        return read_frame(&mut conn.reader, IMAGE_FRAME).await;
+        let raw = Environment::current_bytes();
+        ensure!(raw.len() <= ENV_FRAME, "xh frame too large");
+        send_client_message(&mut conn.socket, ClientWsMessage::Binary(raw.into())).await?;
+        return read_client_reply(&mut conn.socket).await;
     }
     Ok(reply)
 }
@@ -315,46 +374,121 @@ pub(crate) async fn rpc(profile: &Profile, request: Request, launch: bool) -> Re
     }
 }
 
+#[cfg(test)]
+pub(crate) struct TestSocket {
+    ws: ClientSocket,
+}
+
+#[cfg(test)]
+impl TestSocket {
+    pub(super) fn new(ws: ClientSocket) -> Self {
+        Self { ws }
+    }
+
+    pub(crate) async fn read_request(&mut self) -> Result<Request> {
+        let request = timeout(RPC_TIMEOUT, async {
+            loop {
+                let frame = self
+                    .ws
+                    .next()
+                    .await
+                    .context("xh connection closed")?
+                    .context("xh connection closed")?;
+                match frame {
+                    ClientWsMessage::Text(text) => {
+                        ensure!(text.len() <= IMAGE_FRAME, "xh frame too large");
+                        let request: Request =
+                            serde_json::from_str(text.as_str()).context("invalid xh message")?;
+                        return Ok(request);
+                    }
+                    ClientWsMessage::Ping(_) => {
+                        self.ws.flush().await.context("xh connection closed")?;
+                    }
+                    ClientWsMessage::Pong(_) | ClientWsMessage::Frame(_) => continue,
+                    ClientWsMessage::Close(_) => bail!("xh connection closed"),
+                    ClientWsMessage::Binary(_) => bail!("invalid xh message"),
+                }
+            }
+        })
+        .await
+        .context("xh request timed out")??;
+        request.validate()?;
+        Ok(request)
+    }
+
+    pub(crate) async fn send_reply(&mut self, reply: &Reply) -> Result<()> {
+        let text = serde_json::to_string(reply)?;
+        ensure!(text.len() <= IMAGE_FRAME, "xh frame too large");
+        send_client_message(&mut self.ws, ClientWsMessage::Text(text.into())).await
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use tokio::net::UnixStream;
+    use tokio::io::AsyncReadExt;
+    use tokio_tungstenite::{accept_async, client_async};
 
-    #[tokio::test]
-    async fn a_viewer_never_supplies_an_environment() {
+    async fn ws_pair() -> (ClientSocket, ClientSocket) {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
-        let client = LocalStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (mut server, _) = listener.accept().await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_fut = async {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let url = format!("ws://{addr}{}", endpoint::IPC_PATH);
+            client_async(url, tcp).await.unwrap().0
+        };
+        let server_fut = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            accept_async(tcp).await.unwrap()
+        };
+        tokio::join!(client_fut, server_fut)
+    }
+
+    #[tokio::test]
+    async fn a_viewer_never_supplies_an_environment() {
+        let (client, mut server) = ws_pair().await;
         let mut conn = Connection {
-            reader: BufReader::new(Box::new(client)),
+            socket: client,
             may_send_environment: false,
         };
-        send_reply(&mut server, &Reply::ShellEnvironment)
+        server
+            .send(ClientWsMessage::Text(
+                serde_json::to_string(&Reply::ShellEnvironment)
+                    .unwrap()
+                    .into(),
+            ))
             .await
             .unwrap();
         assert!(read_reply(&mut conn).await.is_err());
-        assert_eq!(
-            server.try_read(&mut [0]).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
+        assert!(
+            timeout(Duration::from_millis(50), server.next())
+                .await
+                .is_err(),
+            "viewer must not transmit any environment frame"
         );
     }
 
     #[tokio::test]
     async fn a_closed_service_socket_is_never_a_successful_output_pipe() {
-        let (mut writer, reader) = UnixStream::pair().unwrap();
-        // A parallel spawn may briefly inherit a duplicate before exec.
-        // Shut down the socket itself so a duplicate cannot keep it writable.
-        let reader = reader.into_std().unwrap();
-        let _duplicate = reader.try_clone().unwrap();
-        reader.shutdown(std::net::Shutdown::Both).unwrap();
-        drop(reader);
-        let error = send_frame(&mut writer, &Request::List, IMAGE_FRAME)
-            .await
-            .unwrap_err();
+        let (mut client, server) = ws_pair().await;
+        drop(server);
+        // Write frames until the closed peer triggers a transport write error.
+        let payload = "x".repeat(65536);
+        let mut error = None;
+        for _ in 0..32 {
+            match send_client_message(&mut client, ClientWsMessage::Text(payload.clone().into()))
+                .await
+            {
+                Ok(()) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
+            }
+        }
+        let error = error.expect("expected write failure on closed peer socket");
         assert!(!crate::closed_stdout(&error));
         assert!(crate::closed_stdout(
             &io::Error::from(io::ErrorKind::BrokenPipe).into()
@@ -362,10 +496,123 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frame_boundaries_and_partial_delivery() {
-        let mut exact = BufReader::with_capacity(1, &b"true\nfalse\n"[..]);
-        assert!(read_frame::<bool>(&mut exact, 4).await.unwrap());
-        assert!(read_frame::<bool>(&mut exact, 4).await.is_err());
-        assert!(read_frame::<bool>(&mut &b"true"[..], 4).await.is_err());
+    async fn frame_size_limit_and_close_semantics() {
+        let (mut client, mut server) = ws_pair().await;
+        let reply = Reply::Server {
+            running: true,
+            pid: Some(1),
+            connected: 0,
+            busy: 0,
+            model: None,
+            protocol: Some(crate::protocol::SERVICE_PROTOCOL),
+        };
+        let text = serde_json::to_string(&reply).unwrap();
+        server
+            .send(ClientWsMessage::Text(text.clone().into()))
+            .await
+            .unwrap();
+        // Exact limit succeeds.
+        assert!(matches!(
+            next_ws_reply(&mut client, Some(text.len()), "closed", "invalid")
+                .await
+                .unwrap(),
+            Some(Reply::Server {
+                running: true,
+                pid: Some(1),
+                ..
+            })
+        ));
+        // Oversized frame is rejected.
+        server
+            .send(ClientWsMessage::Text(text.clone().into()))
+            .await
+            .unwrap();
+        assert!(
+            next_ws_reply(&mut client, Some(text.len() - 1), "closed", "invalid")
+                .await
+                .is_err()
+        );
+        // Clean close yields None (which read_client_reply maps to "xh connection closed").
+        server.send(ClientWsMessage::Close(None)).await.unwrap();
+        let err = read_client_reply(&mut client).await.unwrap_err();
+        assert_eq!(err.to_string(), "xh connection closed");
+    }
+
+    #[tokio::test]
+    async fn forged_server_proof_drops_immediately_without_leaking_frames() {
+        use tokio_tungstenite::{
+            accept_hdr_async,
+            tungstenite::{
+                handshake::server::{Request as WsRequest, Response as WsResponse},
+                http::HeaderValue,
+            },
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            dir: tmp.path().join("private"),
+        };
+        profile.prepare(true).unwrap();
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key_bytes = endpoint::random_nonce().unwrap();
+        let token = endpoint::encode_hex32(&key_bytes);
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &key_bytes);
+        let record = serde_json::json!({
+            "port": port,
+            "pid": std::process::id(),
+            "token": token,
+        });
+        let path = profile.dir.join("server.json");
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = accept_hdr_async(tcp, |req: &WsRequest, mut res: WsResponse| {
+                let client_nonce = endpoint::decode_hex32(
+                    req.headers()
+                        .get(endpoint::HEADER_NONCE)
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                )
+                .unwrap();
+                let server_nonce = endpoint::random_nonce().unwrap();
+                let mut forged =
+                    endpoint::sign_proof(&key, b"server", &client_nonce, &server_nonce);
+                forged[0] ^= 0xFF;
+                res.headers_mut().insert(
+                    endpoint::HEADER_NONCE,
+                    HeaderValue::from_str(&endpoint::encode_hex32(&server_nonce)).unwrap(),
+                );
+                res.headers_mut().insert(
+                    endpoint::HEADER_PROOF,
+                    HeaderValue::from_str(&endpoint::encode_hex32(&forged)).unwrap(),
+                );
+                Ok(res)
+            })
+            .await
+            .unwrap();
+            let mut raw = ws.into_inner();
+            let mut leaked = Vec::new();
+            let _ = timeout(Duration::from_millis(250), raw.read_to_end(&mut leaked)).await;
+            leaked
+        });
+
+        assert!(try_connect(&profile).await.unwrap().is_none());
+        let leaked = server_task.await.unwrap();
+        assert!(
+            leaked.is_empty(),
+            "client leaked {} bytes after forged server proof",
+            leaked.len()
+        );
     }
 }

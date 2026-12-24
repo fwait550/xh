@@ -12,15 +12,11 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args as ClapArgs, Subcommand};
-use futures_util::{SinkExt, StreamExt};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::time::timeout;
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
-};
+use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
 use uuid::Uuid;
 
 use crate::{
@@ -912,26 +908,20 @@ async fn watch<W: Write>(
         Ok(Ok(pair)) => pair,
     };
     let mut line_start = true;
-    while let Some(message) = socket.next().await {
-        match message.context("remote watch failed")? {
-            Message::Text(text) => {
-                let reply: Reply = serde_json::from_str(text.as_str())
-                    .context("invalid reply from remote server")?;
-                if let Reply::Error { message } = &reply {
-                    bail!("{}", safe_text(message));
-                }
-                write_watch_reply(out, json, &reply, &mut line_start)?;
-                if matches!(reply, Reply::Closing) {
-                    break;
-                }
-            }
-            Message::Ping(_) => {
-                // tungstenite queues the matching pong; flushing sends it.
-                socket.flush().await.context("remote watch failed")?;
-            }
-            Message::Pong(_) | Message::Frame(_) => {}
-            Message::Close(_) => break,
-            Message::Binary(_) => bail!("unexpected binary message from remote watch"),
+    while let Some(reply) = crate::transport::next_ws_reply(
+        &mut socket,
+        None,
+        "remote watch failed",
+        "invalid reply from remote server",
+    )
+    .await?
+    {
+        if let Reply::Error { message } = &reply {
+            bail!("{}", safe_text(message));
+        }
+        write_watch_reply(out, json, &reply, &mut line_start)?;
+        if matches!(reply, Reply::Closing) {
+            break;
         }
     }
     Ok(())
@@ -1061,6 +1051,7 @@ fn write_change<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::SinkExt;
     use std::sync::{Arc, Mutex};
 
     use axum::{

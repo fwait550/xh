@@ -10,7 +10,7 @@ use std::{fmt, path::PathBuf};
 
 /// Bump when clients can no longer use the server's message or tool contract.
 /// Binary versions can be identical across local development builds.
-pub(crate) const SERVICE_PROTOCOL: u32 = 4;
+pub(crate) const SERVICE_PROTOCOL: u32 = 5;
 pub(crate) const RESTART_SERVER: &str = "Incompatible xh server. Let tasks finish, save drafts, detach, run xh server stop, then reopen xh";
 
 /// A session is bound to a destination, never to credentials.
