@@ -48,7 +48,12 @@ struct Settings {
     auto_compact: Option<bool>,
     max_requests: Option<u32>,
     thinking_display: Option<ThinkingDisplay>,
-    theme: Option<crate::theme::Theme>,
+    theme_mode: Option<crate::theme::Mode>,
+    dark_theme: Option<crate::theme::Preset>,
+    #[serde(alias = "light_name")]
+    light_theme: Option<crate::theme::Preset>,
+    theme_accent: Option<crate::theme::Accent>,
+    theme: Option<crate::theme::ThemeInput>,
     #[serde(default, alias = "tools")]
     mode: ToolMode,
     #[serde(default)]
@@ -70,7 +75,11 @@ fn settings(dir: &Path) -> Result<Option<Settings>> {
                 && settings.effort.is_none()
                 && (settings.padding.is_some()
                     || settings.thinking_display.is_some()
-                    || settings.theme.is_some())
+                    || settings.theme.is_some()
+                    || settings.theme_mode.is_some()
+                    || settings.dark_theme.is_some()
+                    || settings.light_theme.is_some()
+                    || settings.theme_accent.is_some())
                 && matches!(settings.mode, ToolMode::Read | ToolMode::Off)
                 && settings.mcp_servers.is_empty()),
         "invalid settings.json, expected a provider"
@@ -109,7 +118,17 @@ pub(crate) fn display_settings(dir: &Path) -> Result<DisplaySettings> {
             .as_ref()
             .and_then(|s| s.thinking_display)
             .unwrap_or_default(),
-        theme: settings.and_then(|s| s.theme).unwrap_or_default(),
+        theme: settings
+            .map(|s| {
+                crate::theme::Theme::resolve(
+                    s.theme_mode,
+                    s.dark_theme,
+                    s.light_theme,
+                    s.theme_accent,
+                    s.theme,
+                )
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -802,6 +821,44 @@ mod tests {
             )
             .unwrap();
             assert!(resolve(dir.path()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn display_settings_merges_top_level_and_nested_theme_options() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("settings.json"),
+            r##"{"theme_mode":"dark","dark_theme":"catppuccin-macchiato","light_name":"catppuccin-latte","theme_accent":"mauve"}"##,
+        )
+        .unwrap();
+        let display = display_settings(dir.path()).unwrap();
+        let web = display.theme.web_theme();
+        assert_eq!(web.mode, "dark");
+        assert_eq!(web.dark_theme, "catppuccin-macchiato");
+        assert_eq!(web.light_theme, "catppuccin-latte");
+        assert_eq!(web.dark_accent, "#c6a0f6");
+        assert_eq!(web.light_accent, "#8839ef");
+
+        fs::write(
+            dir.path().join("settings.json"),
+            r##"{"theme":"catppuccin-frappe","light_theme":"catppuccin-latte"}"##,
+        )
+        .unwrap();
+        let web = display_settings(dir.path()).unwrap().theme.web_theme();
+        assert_eq!(web.mode, "auto");
+        assert_eq!(web.dark_theme, "catppuccin-frappe");
+        assert_eq!(web.light_theme, "catppuccin-latte");
+
+        for bad in [
+            r#"{"theme_mode":"neon"}"#,
+            r#"{"dark_theme":"missing"}"#,
+            r#"{"light_theme":"missing"}"#,
+            r#"{"theme_accent":"invalid"}"#,
+            r#"{"theme":"missing"}"#,
+        ] {
+            fs::write(dir.path().join("settings.json"), bad).unwrap();
+            assert!(display_settings(dir.path()).is_err(), "{bad}");
         }
     }
 }

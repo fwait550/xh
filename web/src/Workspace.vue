@@ -27,6 +27,7 @@ import { push } from "./push";
 import { t, label } from "./i18n";
 import Language from "./Language.vue";
 import ThemeToggle from "./ThemeToggle.vue";
+import { applyServerTheme, type ServerTheme } from "./theme";
 import DirectoryField from "./DirectoryField.vue";
 import XInput from "./components/XInput.vue";
 import XSelect from "./components/XSelect.vue";
@@ -97,6 +98,7 @@ const mobile = matchMedia("(max-width: 900px)"),
     view: boolean;
     hosts: boolean;
     version: string;
+    theme?: ServerTheme;
   }>(),
   offline = ref(false),
   composer = ref<InstanceType<typeof Composer>>(),
@@ -218,6 +220,7 @@ async function connect() {
     if (r.status === 401) return window.dispatchEvent(new Event("xh-logout"));
     if (!r.ok) throw Error();
     user.value = await r.json();
+    applyServerTheme(user.value?.theme);
     offline.value = false;
     sync.start();
     if (session.value) sync.watch(session.value);

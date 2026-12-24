@@ -302,10 +302,19 @@ async fn hosts(State(web): State<Shared>, axum::Extension(d): axum::Extension<De
         Err(e) => failed(e),
     }
 }
-async fn me(axum::Extension(d): axum::Extension<Device>) -> Json<Value> {
-    Json(
-        json!({"id":d.id,"name":d.name,"view":d.view,"hosts":!d.view&&env::var("XH_WEB_HOSTS").as_deref()==Ok("1"),"version":env!("CARGO_PKG_VERSION")}),
-    )
+async fn me(State(web): State<Shared>, axum::Extension(d): axum::Extension<Device>) -> Json<Value> {
+    let theme = crate::provider::display_settings(&web.profile.dir)
+        .map(|s| s.theme)
+        .unwrap_or_default()
+        .web_theme();
+    Json(json!({
+        "id": d.id,
+        "name": d.name,
+        "view": d.view,
+        "hosts": !d.view && env::var("XH_WEB_HOSTS").as_deref() == Ok("1"),
+        "version": env!("CARGO_PKG_VERSION"),
+        "theme": theme,
+    }))
 }
 async fn rpc(
     State(web): State<Shared>,

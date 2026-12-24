@@ -1274,7 +1274,7 @@ fn short_chats_end_one_row_above_the_composer_and_keep_the_version_first() {
             assert!(
                 String::from_utf8(bytes)
                     .unwrap()
-                    .contains("[48;2;71;83;99m")
+                    .contains("[48;2;49;50;68m")
             );
         }
     }

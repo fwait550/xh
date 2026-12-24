@@ -1,27 +1,489 @@
 //! Terminal-local colors. Validate overrides before entering raw mode. Resolve
 //! color depth, background and all SGR parameters once per terminal.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, env};
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Theme {
     mode: Mode,
+    dark_theme: Preset,
+    light_theme: Preset,
+    accent: Option<Accent>,
     colors: BTreeMap<Slot, Rgb>,
 }
 
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Auto,
+            dark_theme: Preset::CatppuccinMocha,
+            light_theme: Preset::CatppuccinLatte,
+            accent: None,
+            colors: BTreeMap::new(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Theme {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let input = ThemeInput::deserialize(deserializer)?;
+        Ok(Self::resolve(None, None, None, None, Some(input)))
+    }
+}
+
 #[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ThemeTable {
+    pub mode: Option<Mode>,
+    pub dark_theme: Option<Preset>,
+    #[serde(alias = "light_name")]
+    pub light_theme: Option<Preset>,
+    pub accent: Option<Accent>,
+    pub colors: BTreeMap<Slot, Rgb>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ThemeInput {
+    Preset(Preset),
+    Table(ThemeTable),
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Mode {
+pub(crate) enum Mode {
     #[default]
     Auto,
     Dark,
     Light,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+impl Mode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub(crate) enum Preset {
+    Catppuccin,
+    CatppuccinMocha,
+    CatppuccinMacchiato,
+    CatppuccinFrappe,
+    CatppuccinLatte,
+    Classic,
+}
+
+impl TryFrom<String> for Preset {
+    type Error = &'static str;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        match s.to_ascii_lowercase().as_str() {
+            "catppuccin" => Ok(Self::Catppuccin),
+            "catppuccin-mocha" => Ok(Self::CatppuccinMocha),
+            "catppuccin-macchiato" => Ok(Self::CatppuccinMacchiato),
+            "catppuccin-frappe" => Ok(Self::CatppuccinFrappe),
+            "catppuccin-latte" => Ok(Self::CatppuccinLatte),
+            "classic" => Ok(Self::Classic),
+            _ => Err("unknown theme preset"),
+        }
+    }
+}
+
+impl Preset {
+    fn for_dark(self) -> Self {
+        match self {
+            Self::Catppuccin => Self::CatppuccinMocha,
+            other => other,
+        }
+    }
+
+    fn for_light(self) -> Self {
+        match self {
+            Self::Catppuccin => Self::CatppuccinLatte,
+            other => other,
+        }
+    }
+
+    fn is_light(self, fallback_light: bool) -> bool {
+        match self {
+            Self::CatppuccinLatte => true,
+            Self::CatppuccinMocha | Self::CatppuccinMacchiato | Self::CatppuccinFrappe => false,
+            Self::Catppuccin | Self::Classic => fallback_light,
+        }
+    }
+
+    fn web_name(self, light: bool) -> &'static str {
+        match self {
+            Self::CatppuccinMocha => "catppuccin-mocha",
+            Self::CatppuccinMacchiato => "catppuccin-macchiato",
+            Self::CatppuccinFrappe => "catppuccin-frappe",
+            Self::CatppuccinLatte => "catppuccin-latte",
+            Self::Catppuccin => {
+                if light {
+                    "catppuccin-latte"
+                } else {
+                    "catppuccin-mocha"
+                }
+            }
+            Self::Classic => {
+                if light {
+                    "classic-light"
+                } else {
+                    "classic-dark"
+                }
+            }
+        }
+    }
+
+    fn catppuccin(self) -> Option<Catppuccin> {
+        Some(match self {
+            Self::CatppuccinMocha => CATPPUCCIN_MOCHA,
+            Self::CatppuccinMacchiato => CATPPUCCIN_MACCHIATO,
+            Self::CatppuccinFrappe => CATPPUCCIN_FRAPPE,
+            Self::CatppuccinLatte => CATPPUCCIN_LATTE,
+            Self::Catppuccin | Self::Classic => return None,
+        })
+    }
+
+    fn accent(self, light: bool, accent: Option<Accent>) -> Rgb {
+        if let Some(c) = self.catppuccin() {
+            return match accent {
+                Some(Accent::Custom(rgb)) => rgb,
+                Some(Accent::Named(name)) => c.accent(name),
+                None => c.accent(AccentName::Blue),
+            };
+        }
+        match accent {
+            Some(Accent::Custom(rgb)) => rgb,
+            Some(Accent::Named(name)) => {
+                if light {
+                    CATPPUCCIN_LATTE.accent(name)
+                } else {
+                    CATPPUCCIN_MOCHA.accent(name)
+                }
+            }
+            None => Rgb(if light { 0x285886 } else { 0x97b6e3 }),
+        }
+    }
+
+    fn web_accent(self, light: bool, accent: Option<Accent>) -> Rgb {
+        if self == Self::Classic && accent.is_none() {
+            return Rgb(if light { 0x0f766e } else { 0x2dd4bf });
+        }
+        self.accent(light, accent)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AccentName {
+    Rosewater,
+    Flamingo,
+    Pink,
+    Mauve,
+    Red,
+    Maroon,
+    Peach,
+    Yellow,
+    Green,
+    Teal,
+    Sky,
+    Sapphire,
+    #[default]
+    Blue,
+    Lavender,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub(crate) enum Accent {
+    Named(AccentName),
+    Custom(Rgb),
+}
+
+impl TryFrom<String> for Accent {
+    type Error = &'static str;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        if s.starts_with('#') {
+            return Rgb::try_from(s).map(Self::Custom);
+        }
+        let name = match s.to_ascii_lowercase().as_str() {
+            "rosewater" => AccentName::Rosewater,
+            "flamingo" => AccentName::Flamingo,
+            "pink" => AccentName::Pink,
+            "mauve" => AccentName::Mauve,
+            "red" => AccentName::Red,
+            "maroon" => AccentName::Maroon,
+            "peach" => AccentName::Peach,
+            "yellow" => AccentName::Yellow,
+            "green" => AccentName::Green,
+            "teal" => AccentName::Teal,
+            "sky" => AccentName::Sky,
+            "sapphire" => AccentName::Sapphire,
+            "blue" => AccentName::Blue,
+            "lavender" => AccentName::Lavender,
+            _ => return Err("expected accent name or #RRGGBB"),
+        };
+        Ok(Self::Named(name))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Catppuccin {
+    mantle: u32,
+    surface0: u32,
+    surface1: u32,
+    overlay1: u32,
+    overlay2: u32,
+    subtext0: u32,
+    subtext1: u32,
+    text: u32,
+    rosewater: u32,
+    flamingo: u32,
+    pink: u32,
+    mauve: u32,
+    red: u32,
+    maroon: u32,
+    peach: u32,
+    yellow: u32,
+    green: u32,
+    teal: u32,
+    sky: u32,
+    sapphire: u32,
+    blue: u32,
+    lavender: u32,
+    tool_error_bg: u32,
+}
+
+impl Catppuccin {
+    fn slot(self, slot: Slot, accent: Rgb) -> Rgb {
+        use Slot as S;
+        match slot {
+            S::Accent | S::Working | S::ToolTitle | S::SelectedFg | S::ScrollHintFg => accent,
+            S::SelectedBg | S::PromptBg | S::ScrollHintBg | S::ToolPendingBg => Rgb(self.surface0),
+            S::SelectedText | S::Text | S::PromptFg => Rgb(self.text),
+            S::ToolArgument => Rgb(self.subtext1),
+            S::ToolOutput => Rgb(self.subtext0),
+            S::ToolBg => Rgb(self.mantle),
+            S::ToolErrorBg => Rgb(self.tool_error_bg),
+            S::Muted => Rgb(self.overlay1),
+            S::Footer | S::Thinking => Rgb(self.overlay2),
+            S::Border => Rgb(self.surface1),
+            S::InlineCode => Rgb(self.sapphire),
+            S::Code => Rgb(self.lavender),
+            S::Success => Rgb(self.green),
+            S::Warning => Rgb(self.yellow),
+            S::Error => Rgb(self.red),
+            S::EffortLow => Rgb(self.teal),
+            S::EffortMedium => Rgb(self.sapphire),
+            S::EffortHigh => Rgb(self.blue),
+            S::EffortXhigh => Rgb(self.lavender),
+            S::EffortMax => Rgb(self.mauve),
+            S::EffortUltra => Rgb(self.pink),
+            S::EffortPersistent => Rgb(self.peach),
+            S::Agent1 => Rgb(self.blue),
+            S::Agent2 => Rgb(self.mauve),
+            S::Agent3 => Rgb(self.teal),
+            S::Agent4 => Rgb(self.yellow),
+            S::Agent5 => Rgb(self.green),
+            S::Agent6 => Rgb(self.red),
+        }
+    }
+
+    fn accent(self, name: AccentName) -> Rgb {
+        Rgb(match name {
+            AccentName::Rosewater => self.rosewater,
+            AccentName::Flamingo => self.flamingo,
+            AccentName::Pink => self.pink,
+            AccentName::Mauve => self.mauve,
+            AccentName::Red => self.red,
+            AccentName::Maroon => self.maroon,
+            AccentName::Peach => self.peach,
+            AccentName::Yellow => self.yellow,
+            AccentName::Green => self.green,
+            AccentName::Teal => self.teal,
+            AccentName::Sky => self.sky,
+            AccentName::Sapphire => self.sapphire,
+            AccentName::Blue => self.blue,
+            AccentName::Lavender => self.lavender,
+        })
+    }
+}
+
+const CATPPUCCIN_MOCHA: Catppuccin = Catppuccin {
+    mantle: 0x181825,
+    surface0: 0x313244,
+    surface1: 0x45475a,
+    overlay1: 0x7f849c,
+    overlay2: 0x9399b2,
+    subtext0: 0xa6adc8,
+    subtext1: 0xbac2de,
+    text: 0xcdd6f4,
+    rosewater: 0xf5e0dc,
+    flamingo: 0xf2cdcd,
+    pink: 0xf5c2e7,
+    mauve: 0xcba6f7,
+    red: 0xf38ba8,
+    maroon: 0xeba0ac,
+    peach: 0xfab387,
+    yellow: 0xf9e2af,
+    green: 0xa6e3a1,
+    teal: 0x94e2d5,
+    sky: 0x89dceb,
+    sapphire: 0x74c7ec,
+    blue: 0x89b4fa,
+    lavender: 0xb4befe,
+    tool_error_bg: 0x3b222c,
+};
+
+const CATPPUCCIN_MACCHIATO: Catppuccin = Catppuccin {
+    mantle: 0x1e2030,
+    surface0: 0x363a4f,
+    surface1: 0x494d64,
+    overlay1: 0x8087a2,
+    overlay2: 0x939ab7,
+    subtext0: 0xa5adcb,
+    subtext1: 0xb8c0e0,
+    text: 0xcad3f5,
+    rosewater: 0xf4dbd6,
+    flamingo: 0xf0c6c6,
+    pink: 0xf5bde6,
+    mauve: 0xc6a0f6,
+    red: 0xed8796,
+    maroon: 0xee99a0,
+    peach: 0xf5a97f,
+    yellow: 0xeed49f,
+    green: 0xa6da95,
+    teal: 0x8bd5ca,
+    sky: 0x91d7e3,
+    sapphire: 0x7dc4e4,
+    blue: 0x8aadf4,
+    lavender: 0xb7bdf8,
+    tool_error_bg: 0x3d2633,
+};
+
+const CATPPUCCIN_FRAPPE: Catppuccin = Catppuccin {
+    mantle: 0x292c3c,
+    surface0: 0x414559,
+    surface1: 0x51576d,
+    overlay1: 0x838ba7,
+    overlay2: 0x949cbb,
+    subtext0: 0xa5adce,
+    subtext1: 0xb5bfe2,
+    text: 0xc6d0f5,
+    rosewater: 0xf2d5cf,
+    flamingo: 0xeebebe,
+    pink: 0xf4b8e4,
+    mauve: 0xca9ee6,
+    red: 0xe78284,
+    maroon: 0xea999c,
+    peach: 0xef9f76,
+    yellow: 0xe5c890,
+    green: 0xa6d189,
+    teal: 0x81c8be,
+    sky: 0x99d1db,
+    sapphire: 0x85c1dc,
+    blue: 0x8caaee,
+    lavender: 0xbabbf1,
+    tool_error_bg: 0x472e38,
+};
+
+const CATPPUCCIN_LATTE: Catppuccin = Catppuccin {
+    mantle: 0xe6e9ef,
+    surface0: 0xccd0da,
+    surface1: 0xbcc0cc,
+    overlay1: 0x8c8fa1,
+    overlay2: 0x7c7f93,
+    subtext0: 0x6c6f85,
+    subtext1: 0x5c5f77,
+    text: 0x4c4f69,
+    rosewater: 0xdc8a78,
+    flamingo: 0xdd7878,
+    pink: 0xea76cb,
+    mauve: 0x8839ef,
+    red: 0xd20f39,
+    maroon: 0xe64553,
+    peach: 0xfe640b,
+    yellow: 0xdf8e1d,
+    green: 0x40a02b,
+    teal: 0x179299,
+    sky: 0x04a5e5,
+    sapphire: 0x209fb5,
+    blue: 0x1e66f5,
+    lavender: 0x7287fd,
+    tool_error_bg: 0xf5dde3,
+};
+
+#[derive(Serialize)]
+pub(crate) struct WebTheme {
+    pub mode: &'static str,
+    pub dark_theme: &'static str,
+    pub light_theme: &'static str,
+    pub dark_accent: String,
+    pub light_accent: String,
+}
+
+impl Theme {
+    pub(crate) fn resolve(
+        theme_mode: Option<Mode>,
+        dark_theme: Option<Preset>,
+        light_theme: Option<Preset>,
+        theme_accent: Option<Accent>,
+        theme: Option<ThemeInput>,
+    ) -> Self {
+        let (shorthand, table) = match theme {
+            Some(ThemeInput::Preset(preset)) => (Some(preset), ThemeTable::default()),
+            Some(ThemeInput::Table(table)) => (None, table),
+            None => (None, ThemeTable::default()),
+        };
+        Self {
+            mode: theme_mode.or(table.mode).unwrap_or(Mode::Auto),
+            dark_theme: dark_theme
+                .or(table.dark_theme)
+                .or(shorthand)
+                .unwrap_or(Preset::CatppuccinMocha),
+            light_theme: light_theme
+                .or(table.light_theme)
+                .or(shorthand)
+                .unwrap_or(Preset::CatppuccinLatte),
+            accent: theme_accent.or(table.accent),
+            colors: table.colors,
+        }
+    }
+
+    pub(crate) fn web_theme(&self) -> WebTheme {
+        let dark = self.dark_theme.for_dark();
+        let light = self.light_theme.for_light();
+        let dark_accent = self
+            .colors
+            .get(&Slot::Accent)
+            .copied()
+            .unwrap_or_else(|| dark.web_accent(false, self.accent));
+        let light_accent = self
+            .colors
+            .get(&Slot::Accent)
+            .copied()
+            .unwrap_or_else(|| light.web_accent(true, self.accent));
+        WebTheme {
+            mode: self.mode.as_str(),
+            dark_theme: dark.web_name(false),
+            light_theme: light.web_name(true),
+            dark_accent: dark_accent.hex(),
+            light_accent: light_accent.hex(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Slot {
+pub(crate) enum Slot {
     Text,
     Muted,
     Accent,
@@ -68,9 +530,9 @@ enum Slot {
     Agent6,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
-struct Rgb(u32);
+pub(crate) struct Rgb(u32);
 
 impl TryFrom<String> for Rgb {
     type Error = &'static str;
@@ -86,6 +548,9 @@ impl TryFrom<String> for Rgb {
 }
 
 impl Rgb {
+    fn hex(self) -> String {
+        format!("#{:06x}", self.0)
+    }
     fn channels(self) -> [u8; 3] {
         let [_, r, g, b] = self.0.to_be_bytes();
         [r, g, b]
@@ -265,8 +730,34 @@ impl Palette {
             Mode::Light => true,
             Mode::Auto => matches!(fg_bg.rsplit(';').next(), Some("7" | "15")),
         };
+        let preset = if light {
+            theme.light_theme.for_light()
+        } else {
+            theme.dark_theme.for_dark()
+        };
+        let is_light = preset.is_light(light);
+        let catppuccin = preset.catppuccin();
+        let preset_accent = preset.accent(light, theme.accent);
+        let custom_accent = theme.accent.map(|_| preset_accent);
         let get = |key| theme.colors.get(&key).copied();
-        let color = |key, dark, bright| get(key).unwrap_or(Rgb(if light { bright } else { dark }));
+        let color = |key, dark, bright| {
+            get(key).unwrap_or_else(|| {
+                if let Some(c) = catppuccin {
+                    c.slot(key, preset_accent)
+                } else {
+                    Rgb(if light { bright } else { dark })
+                }
+            })
+        };
+        let accented = |key, dark, bright| {
+            get(key).unwrap_or_else(|| {
+                if let Some(c) = catppuccin {
+                    c.slot(key, preset_accent)
+                } else {
+                    custom_accent.unwrap_or(Rgb(if light { bright } else { dark }))
+                }
+            })
+        };
         let mut styles = BTreeMap::new();
         let mut set = |tone, ansi: &str, attr: &str, fg: Option<Rgb>, bg: Option<Rgb>| {
             let style = if basic {
@@ -289,10 +780,10 @@ impl Palette {
         use Slot as S;
         use Tone::*;
         let text = get(S::Text);
-        let accent = color(S::Accent, 0x97b6e3, 0x285886);
+        let accent = accented(S::Accent, 0x97b6e3, 0x285886);
         let selected = Some(color(S::SelectedBg, 0x293949, 0xdce9f7));
         let tool = Some(color(S::ToolBg, 0x0b1622, 0xeef3f8));
-        let title = color(S::ToolTitle, 0x9ab8e8, 0x25537e);
+        let title = accented(S::ToolTitle, 0x9ab8e8, 0x25537e);
         let error = color(S::Error, 0xe28d91, 0x9c2636);
         set(Text, "", "", text, None);
         set(Bold, "1", "1", text, None);
@@ -324,7 +815,7 @@ impl Palette {
             Jump,
             "1;36",
             "",
-            Some(color(S::ScrollHintFg, 0xb9cbe5, 0x1e507e)),
+            Some(accented(S::ScrollHintFg, 0xb9cbe5, 0x1e507e)),
             Some(color(S::ScrollHintBg, 0x2b384f, 0xe0ebf7)),
         );
         set(Tool, "1;36", "1", Some(title), None);
@@ -396,10 +887,16 @@ impl Palette {
             (Code, S::Code, "36", "", 0x9abece, 0x345976),
             (Success, S::Success, "32", "", 0x81bba8, 0x276454),
             (Warning, S::Warning, "33", "", 0xddb485, 0x8b521d),
-            (Working, S::Working, "36", "", 0x9ab8e8, 0x285886),
         ] {
             set(tone, ansi, attr, Some(color(key, dark, bright)), None);
         }
+        set(
+            Working,
+            "36",
+            "",
+            Some(accented(S::Working, 0x9ab8e8, 0x285886)),
+            None,
+        );
         for (level, key, ansi, dark, bright) in [
             (Level::Low, S::EffortLow, "36", 0x70bbb6, 0x216a68),
             (Level::Medium, S::EffortMedium, "34", 0x75abd7, 0x256194),
@@ -417,7 +914,7 @@ impl Palette {
         ] {
             let rgb = color(key, dark, bright);
             set(Border(level), ansi, "", Some(rgb), None);
-            set(Label(level), ansi, "", Some(rgb.subdued(light)), None);
+            set(Label(level), ansi, "", Some(rgb.subdued(is_light)), None);
         }
         for (index, key, ansi, dark, bright) in [
             (0, S::Agent1, "34", 0x8fb8e8, 0x2f5f96),
@@ -466,10 +963,93 @@ mod tests {
         }
         let dark = palette("screen", "TrueColor", "15;0", false);
         let light = palette("xterm-direct", "", "0;15", false);
-        assert_eq!(dark.style(Tone::Prompt), "48;2;71;83;99");
+        assert_eq!(dark.style(Tone::Prompt), "48;2;49;50;68");
+        assert_eq!(light.style(Tone::Prompt), "48;2;204;208;218");
+        assert_eq!(dark.style(Tone::Accent), "1;38;2;137;180;250");
+        assert_eq!(light.style(Tone::Accent), "1;38;2;30;102;245");
+        assert_eq!(dark.style(Tone::Text), "");
+        assert_eq!(light.style(Tone::Text), "");
         assert_ne!(dark.style(Tone::Prompt), light.style(Tone::Prompt));
         assert_eq!(Rgb(0x0087ff).index(), 33);
         assert_eq!(Rgb(0xeeeeee).index(), 255);
+    }
+
+    #[test]
+    fn supports_catppuccin_presets_classic_and_accents() {
+        for (preset, prompt, accent) in [
+            ("catppuccin-mocha", "48;2;49;50;68", "1;38;2;137;180;250"),
+            (
+                "catppuccin-macchiato",
+                "48;2;54;58;79",
+                "1;38;2;138;173;244",
+            ),
+            ("catppuccin-frappe", "48;2;65;69;89", "1;38;2;140;170;238"),
+            ("catppuccin-latte", "48;2;204;208;218", "1;38;2;30;102;245"),
+            ("classic", "48;2;71;83;99", "1;38;2;151;182;227"),
+        ] {
+            let theme: Theme = serde_json::from_str(&format!(r#""{preset}""#)).unwrap();
+            let p = Palette::choose(&theme, "xterm", "truecolor", "15;0", false);
+            assert_eq!(p.style(Tone::Prompt), prompt, "{preset}");
+            assert_eq!(p.style(Tone::Accent), accent, "{preset}");
+        }
+
+        let generic: Theme = serde_json::from_str(r#""Catppuccin""#).unwrap();
+        let dark = Palette::choose(&generic, "xterm", "truecolor", "15;0", false);
+        let light = Palette::choose(&generic, "xterm", "truecolor", "0;15", false);
+        assert_eq!(dark.style(Tone::Prompt), "48;2;49;50;68");
+        assert_eq!(light.style(Tone::Prompt), "48;2;204;208;218");
+
+        let resolved = Theme::resolve(
+            Some(Mode::Dark),
+            Some(Preset::CatppuccinMacchiato),
+            Some(Preset::CatppuccinLatte),
+            Some(Accent::Named(AccentName::Mauve)),
+            Some(
+                serde_json::from_str::<ThemeInput>(
+                    r##"{"mode":"light","dark_theme":"classic","colors":{"working":"#aabbcc"}}"##,
+                )
+                .unwrap(),
+            ),
+        );
+        let p = Palette::choose(&resolved, "xterm", "truecolor", "0;15", false);
+        assert_eq!(p.style(Tone::Prompt), "48;2;54;58;79");
+        assert_eq!(p.style(Tone::Accent), "1;38;2;198;160;246");
+        assert_eq!(p.style(Tone::Tool), "1;38;2;198;160;246");
+        assert_eq!(p.style(Tone::Working), "38;2;170;187;204");
+        let web = resolved.web_theme();
+        assert_eq!(web.mode, "dark");
+        assert_eq!(web.dark_theme, "catppuccin-macchiato");
+        assert_eq!(web.light_theme, "catppuccin-latte");
+        assert_eq!(web.dark_accent, "#c6a0f6");
+        assert_eq!(web.light_accent, "#8839ef");
+
+        let classic = Theme::resolve(
+            None,
+            Some(Preset::Classic),
+            Some(Preset::Classic),
+            None,
+            None,
+        );
+        let classic_web = classic.web_theme();
+        assert_eq!(classic_web.dark_theme, "classic-dark");
+        assert_eq!(classic_web.light_theme, "classic-light");
+        assert_eq!(classic_web.dark_accent, "#2dd4bf");
+        assert_eq!(classic_web.light_accent, "#0f766e");
+
+        let custom_accent = Theme::resolve(
+            Some(Mode::Light),
+            None,
+            None,
+            Some(Accent::Custom(Rgb(0x112233))),
+            None,
+        );
+        let p = Palette::choose(&custom_accent, "xterm", "truecolor", "15;0", false);
+        assert_eq!(p.style(Tone::Accent), "1;38;2;17;34;51");
+        assert_eq!(p.style(Tone::Working), "38;2;17;34;51");
+        assert!(p.style(Tone::Jump).starts_with("38;2;17;34;51;"));
+
+        assert!(Preset::try_from("unknown".to_owned()).is_err());
+        assert!(Accent::try_from("not-an-accent".to_owned()).is_err());
     }
 
     #[test]

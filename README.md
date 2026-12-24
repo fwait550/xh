@@ -185,27 +185,30 @@ Linux 本机优先用 `wl-copy`（Wayland）、`xclip` 或 `xsel`（X11）。Win
 
 ### 自定义主题
 
-把需要的字段合并到 `settings.json` 顶层，保留原来的 `provider` 和 `mode`。下例使用默认的折叠方式，并指定部分深色主题颜色。
+终端和 Web 界面默认使用 Catppuccin（深色 `catppuccin-mocha`、浅色 `catppuccin-latte`，默认强调色 `blue`）。把需要的字段合并到 `settings.json` 顶层，保留原来的 `provider` 和 `mode`。
 
 ```json
 {
   "thinking_display": "collapsed",
+  "theme_mode": "auto",
+  "dark_theme": "catppuccin-mocha",
+  "light_theme": "catppuccin-latte",
+  "theme_accent": "blue",
   "theme": {
-    "mode": "dark",
     "colors": {
-      "prompt_bg": "#475363",
-      "thinking": "#8999B5",
-      "tool_bg": "#0B1622",
-      "tool_title": "#9AB8E8",
-      "inline_code": "#8FCBC9"
+      "prompt_bg": "#313244",
+      "tool_bg": "#181825",
+      "inline_code": "#74C7EC"
     }
   }
 }
 ```
 
-`theme.mode` 默认为 `auto`。当 `COLORFGBG` 的背景编号为 7 或 15 时使用浅色，否则使用深色。可指定 `dark` 或 `light`。正文默认沿用终端前景色，终端背景不变。
+- `theme_mode` 默认为 `auto`（可设为 `dark` 或 `light`）。终端在 `auto` 模式下当 `COLORFGBG` 的背景编号为 7 或 15 时使用浅色，否则使用深色；Web 界面跟随系统明暗（也可在页面内手动切换）。正文默认沿用终端前景色，终端背景不变。
+- `dark_theme` 和 `light_theme` 支持 `catppuccin-mocha`、`catppuccin-macchiato`、`catppuccin-frappe`、`catppuccin-latte`、`catppuccin` 和 `classic`。也兼容旧的 `theme.mode` 写法，或直接写 `"theme": "catppuccin-mocha"` 简写；顶层字段优先。
+- `theme_accent` 支持 Catppuccin 14 种强调色名（默认 `blue`，可选 `sapphire`、`sky`、`teal`、`green`、`yellow`、`peach`、`maroon`、`red`、`mauve`、`pink`、`flamingo`、`rosewater`、`lavender`）或 `#RRGGBB`。
 
-`theme.colors` 的值使用 `#RRGGBB`。只需填写要覆盖的颜色。支持真彩的终端使用 24 位颜色，256 色终端取近似色，基础终端使用内置 ANSI 样式。`NO_COLOR=1` 或 `TERM=dumb` 关闭样式。通过 SSH 或 tmux 连接时，颜色能力取决于 xh 启动时看到的 `TERM` 和 `COLORTERM`。
+`theme.colors` 的值使用 `#RRGGBB`，只需填写要覆盖的终端颜色槽位。支持真彩的终端使用 24 位颜色，256 色终端取近似色，基础终端使用内置 ANSI 样式。`NO_COLOR=1` 或 `TERM=dumb` 关闭样式。通过 SSH 或 tmux 连接时，颜色能力取决于 xh 启动时看到的 `TERM` 和 `COLORTERM`。
 
 | 界面区域 | 可设置的字段 |
 | --- | --- |

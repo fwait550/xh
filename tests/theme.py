@@ -22,7 +22,7 @@ def render(h, sid, **overrides):
         raw = v.seen
         styles = {token: next(style for style, body in reversed(list(styled_runs(raw))) if token in body)
                   for token in ['sample-code', 'Thinking…', 'persistent', 'check-prompt', '────', 'failed']}
-        assert b'48;2;11;22;34m' not in compact
+        assert b'48;2;24;24;37m' not in compact and b'48;2;1;16;255m' not in compact
         v.detach()
         return text, styles, raw
     finally:
@@ -37,12 +37,24 @@ def check(h):
     sid = h.run('new', '--tools', 'read')['session']
     h.run('ask', '--session', sid, 'check-prompt')
     text, dark, raw = render(h, sid, COLORTERM='truecolor')
-    assert dark['check-prompt'] == '48;2;71;83;99', dark
-    assert '38;2;143;203;201' in dark['sample-code'] and '38;2;137;153;181' in dark['Thinking…']
-    assert b'48;2;11;22;34m' in raw and b'38;2;154;184;232m' in raw
-    assert dark['persistent'] != dark['────'] and '38;2;226;141;145' in dark['failed']
+    assert dark['check-prompt'] == '48;2;49;50;68', dark
+    assert '38;2;116;199;236' in dark['sample-code'] and '38;2;147;153;178' in dark['Thinking…']
+    assert b'48;2;24;24;37m' in raw and b'38;2;137;180;250m' in raw
+    assert dark['persistent'] != dark['────'] and '38;2;243;139;168' in dark['failed']
     light = render(h, sid, TERM='xterm-direct', COLORFGBG='0;15')[1]
-    assert light['check-prompt'].startswith('48;2;') and light['check-prompt'] != dark['check-prompt']
+    assert light['check-prompt'] == '48;2;204;208;218', light
+    assert '38;2;32;159;181' in light['sample-code'] and '38;2;124;127;147' in light['Thinking…']
+    assert light['check-prompt'] != dark['check-prompt']
+    h.config['theme_mode'] = 'dark'
+    h.config['dark_theme'] = 'catppuccin-macchiato'
+    h.config['light_theme'] = 'catppuccin-latte'
+    h.config['theme_accent'] = 'mauve'
+    h.save()
+    macchiato_text, macchiato, macchiato_raw = render(h, sid, COLORTERM='truecolor', COLORFGBG='0;15')
+    assert macchiato_text == text and macchiato['check-prompt'] == '48;2;54;58;79', macchiato
+    assert b'38;2;198;160;246m' in macchiato_raw
+    for key in ('theme_mode', 'dark_theme', 'light_theme', 'theme_accent'):
+        h.config.pop(key, None)
     h.config['theme'] = {'mode': 'light', 'colors': {'prompt_bg': '#123456', 'thinking': '#1020aB',
         'tool_bg': '#0110ff', 'effort_persistent': '#e6a280', 'tool_error_bg': '#330000'}}
     h.save()
@@ -61,13 +73,17 @@ def check(h):
         assert not any(b'38;2;' in c or b'48;2;' in c for c in codes)
         assert any(b'48;5;' in c for c in codes) == (depth == 256)
     h.run('server', 'stop')
-    h.config = {'theme': {'mode': 'dark'}}
-    h.save()
-    assert h.run('new')['session']
-    h.run('server', 'stop')
-    for bad in [{'mode': 'neon'}, {'colors': {'unknown': '#123456'}},
-                {'colors': {'text': '\x1b[2Jprivate'}}, {'colors': {'tool_bg': 'abcdef'}}]:
-        h.config = {'theme': bad}
+    for providerless in [{'theme': {'mode': 'dark'}},
+                         {'theme_mode': 'auto', 'dark_theme': 'catppuccin-mocha', 'light_theme': 'catppuccin-latte'}]:
+        h.config = providerless
+        h.save()
+        assert h.run('new')['session']
+        h.run('server', 'stop')
+    for bad in [{'theme': {'mode': 'neon'}}, {'theme': {'colors': {'unknown': '#123456'}}},
+                {'theme': {'colors': {'text': '\x1b[2Jprivate'}}}, {'theme': {'colors': {'tool_bg': 'abcdef'}}},
+                {'theme_mode': 'neon'}, {'dark_theme': 'missing'}, {'light_theme': 'missing'},
+                {'theme_accent': 'not-an-accent'}]:
+        h.config = bad
         h.save()
         r = subprocess.run([BINARY, 'new', '--json'], env=h.env, cwd=h.root, capture_output=True)
         assert r.returncode != 0 and b'private' not in r.stderr
