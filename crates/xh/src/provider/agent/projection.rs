@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 
 const OLD_RESULT_BUDGET: usize = 24 * 1024;
-const OLD_CALL_BUDGET: usize = MIN_BYTES;
+const OLD_CALL_BUDGET: usize = 16 * 1024;
 const MIN_BYTES: usize = 256;
 const EXCERPTS: usize = 6;
 
@@ -139,8 +139,61 @@ fn compact_calls(message: &mut Message) -> usize {
         .sum()
 }
 
+pub(crate) fn is_compacted_placeholder(text: &str) -> bool {
+    let s = text.trim();
+    if s.contains('\n') || s.contains('\r') {
+        return false;
+    }
+    let Some(inner) = s
+        .strip_prefix("[xh compacted ")
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let Some((key, detail)) = inner.split_once(": ") else {
+        return false;
+    };
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return false;
+    }
+    if matches!(detail, "older output" | "duplicate, see later result") {
+        return true;
+    }
+    let Some((bytes_part, lines_part)) = detail.split_once(", ") else {
+        return false;
+    };
+    let Some(bytes) = bytes_part
+        .strip_suffix(" bytes")
+        .or_else(|| bytes_part.strip_suffix(" byte"))
+    else {
+        return false;
+    };
+    let Some(lines) = lines_part
+        .strip_suffix(" lines")
+        .or_else(|| lines_part.strip_suffix(" line"))
+    else {
+        return false;
+    };
+    !bytes.is_empty()
+        && bytes.bytes().all(|b| b.is_ascii_digit())
+        && !lines.is_empty()
+        && lines.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn ensure_not_compacted_placeholder(field: &str, text: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !is_compacted_placeholder(text),
+        "refused compacted placeholder in {field}: '[xh compacted …]' only summarizes omitted historical payloads; provide the actual full {field} text"
+    );
+    Ok(())
+}
+
 pub(crate) fn compact_call(call: &mut Call, replay: &mut Option<Value>) -> usize {
-    if call.arguments.len() < OLD_CALL_BUDGET {
+    if !matches!(call.name.as_str(), "write" | "edit") || call.arguments.len() < OLD_CALL_BUDGET {
         return 0;
     }
     let Ok(mut value) = serde_json::from_str::<Value>(&call.arguments) else {
@@ -166,10 +219,7 @@ fn shrink_value(label: Option<&str>, value: &mut Value, changed: &mut bool) {
     match value {
         Value::Object(map) => {
             for (key, child) in map.iter_mut() {
-                let path = matches!(key.as_str(), "path" | "file" | "filename");
-                if !(path && child.is_string()) {
-                    shrink_value(Some(key), child, changed);
-                }
+                shrink_value(Some(key), child, changed);
             }
         }
         Value::Array(items) => {
@@ -177,20 +227,13 @@ fn shrink_value(label: Option<&str>, value: &mut Value, changed: &mut bool) {
                 shrink_value(label, item, changed);
             }
         }
-        Value::String(text) if text.len() >= MIN_BYTES => {
+        Value::String(text)
+            if matches!(label, Some("content" | "old_string" | "new_string"))
+                && text.len() >= OLD_CALL_BUDGET =>
+        {
             let bytes = text.len();
             let lines = text.lines().count().max(1);
-            let key: String = label
-                .unwrap_or("argument")
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-                .take(32)
-                .collect();
-            let key = if key.is_empty() {
-                "argument".to_string()
-            } else {
-                key
-            };
+            let key = label.unwrap_or("argument");
             *text = format!("[xh compacted {key}: {bytes} bytes, {lines} lines]");
             *changed = true;
         }
@@ -650,5 +693,116 @@ mod tests {
         let encoded = body.to_string();
         assert!(!encoded.contains("unique-full-content"));
         assert!(encoded.contains("[xh compacted content:"));
+    }
+
+    #[test]
+    fn never_compacts_non_file_calls_or_small_write_and_edit_arguments() {
+        let mut projection = Projection::default();
+        let mut h = vec![];
+        let cases = [
+            (
+                "shell",
+                json!({"command": "echo ".to_owned() + &"a".repeat(500)}).to_string(),
+            ),
+            (
+                "shell",
+                json!({"command": "echo ".to_owned() + &"b".repeat(20 * 1024)}).to_string(),
+            ),
+            (
+                "subagent",
+                json!({"action": "message", "name": "worker", "message": "m".repeat(2 * 1024)})
+                    .to_string(),
+            ),
+            (
+                "subagent",
+                json!({"action": "message", "name": "worker", "message": "n".repeat(25 * 1024)})
+                    .to_string(),
+            ),
+            (
+                "grep",
+                json!({"pattern": "p".repeat(1024), "path": "crates"}).to_string(),
+            ),
+            (
+                "write",
+                json!({"path": "src/small.rs", "content": "x".repeat(4 * 1024)}).to_string(),
+            ),
+            (
+                "edit",
+                json!({
+                    "path": "src/small.rs",
+                    "old_string": "y".repeat(4 * 1024),
+                    "new_string": "z".repeat(4 * 1024),
+                    "edit_range": "1:100:0123456789abcdef"
+                })
+                .to_string(),
+            ),
+        ];
+
+        for (name, args) in &cases {
+            let mut call = Call {
+                id: "direct".into(),
+                name: (*name).into(),
+                arguments: args.clone(),
+            };
+            let mut replay = Some(json!([
+                {"type": "function_call", "call_id": "direct", "name": name, "arguments": args}
+            ]));
+            assert_eq!(compact_call(&mut call, &mut replay), 0, "tool={name}");
+            assert_eq!(call.arguments, *args, "tool={name}");
+            append(&mut h, name, args, "ok", false);
+        }
+        // Push one more round so all earlier rounds become older than `self.latest`.
+        append(&mut h, "read", r#"{"path":"tail.rs"}"#, "ok", false);
+
+        assert_eq!(projection.compact(&mut h), (0, 0));
+        for (idx, (_, expected_args)) in cases.iter().enumerate() {
+            let Message::Assistant { calls, .. } = &h[idx * 2] else {
+                unreachable!();
+            };
+            assert_eq!(calls[0].arguments, *expected_args);
+        }
+    }
+
+    #[test]
+    fn detects_exact_compacted_placeholders_without_false_positives() {
+        for placeholder in [
+            "[xh compacted command: 272 bytes, 1 lines]",
+            "  [xh compacted message: 1561 bytes, 26 lines]\n",
+            "[xh compacted content: 40000 bytes, 1 lines]",
+            "[xh compacted old_string: 16384 bytes, 1 line]",
+            "[xh compacted read: older output]",
+            "[xh compacted shell: duplicate, see later result]",
+        ] {
+            assert!(is_compacted_placeholder(placeholder), "{placeholder:?}");
+            let err = ensure_not_compacted_placeholder("command", placeholder).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("refused compacted placeholder in command"),
+                "{msg}"
+            );
+            assert!(
+                msg.contains("provide the actual full command text"),
+                "{msg}"
+            );
+        }
+
+        for legitimate in [
+            r#"rg -n "xh compacted" crates/"#,
+            "grep '[xh compacted command: 272 bytes, 1 lines]' foo.txt",
+            "echo \"[xh compacted message: 100 bytes, 1 lines]\"",
+            "[xh compacted command: 272 bytes, 1 lines]\nlet x = 1;",
+            "[xh compacted command: 272 bytes, 1 lines] && echo ok",
+            "assert!(encoded.contains(\"[xh compacted content:\"));",
+            "[xh compacted : 10 bytes, 1 lines]",
+            "[xh compacted bad key: 10 bytes, 1 lines]",
+            "[xh compacted command: abc bytes, 1 lines]",
+            "",
+        ] {
+            assert!(!is_compacted_placeholder(legitimate), "{legitimate:?}");
+            assert!(
+                ensure_not_compacted_placeholder("command", legitimate).is_ok(),
+                "{legitimate:?}"
+            );
+        }
     }
 }

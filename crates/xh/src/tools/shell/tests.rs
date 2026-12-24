@@ -164,3 +164,27 @@ async fn preserves_user_profile_clean_and_reload() -> Result<()> {
     assert!(reloaded.contains("second") && !reloaded.contains("first"));
     Ok(())
 }
+
+#[tokio::test]
+async fn refuses_compacted_placeholder_commands_but_allows_literal_mentions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let err = execute(
+        root.path(),
+        json!({"command": "[xh compacted command: 272 bytes, 1 lines]"}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("refused compacted placeholder in command"),
+        "{err}"
+    );
+
+    let out = execute(
+        root.path(),
+        json!({"command": "printf '%s' '[xh compacted command: 272 bytes, 1 lines]'"}),
+    )
+    .await?;
+    assert!(out.contains("[xh compacted command: 272 bytes, 1 lines]"));
+    Ok(())
+}

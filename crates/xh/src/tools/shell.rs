@@ -189,6 +189,7 @@ impl Shell {
                 && !args.command.contains('\0'),
             "invalid command or timeout"
         );
+        crate::provider::ensure_not_compacted_placeholder("command", &args.command)?;
         ensure!(
             !(args.reload && args.profile == Profile::Clean),
             "reload requires the user profile"

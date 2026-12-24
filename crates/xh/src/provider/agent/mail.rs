@@ -319,6 +319,7 @@ impl ChildMail {
 
 fn validate_message(message: &str) -> Result<()> {
     ensure!(!message.trim().is_empty(), "message is required");
+    super::ensure_not_compacted_placeholder("message", message)?;
     ensure!(
         message.len() <= MAX_MESSAGE,
         "message exceeds {MAX_MESSAGE} bytes"
@@ -456,6 +457,28 @@ mod tests {
         assert!(parent.waiting(Some("beta")).is_some());
         parent.reply("beta", "only-beta")?;
         assert!(matches!(beta.await?, Ok(Sent::Reply(reply)) if reply == "only-beta"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refuses_compacted_placeholder_messages_in_child_and_parent_mail() -> Result<()> {
+        let parent = ParentMail::new();
+        let child = parent.child("worker", 1, 1, true);
+        let placeholder = "[xh compacted message: 1561 bytes, 26 lines]";
+        let Err(err) = child.send(Kind::Finding, placeholder).await else {
+            panic!("expected placeholder rejection");
+        };
+        let err = err.to_string();
+        assert!(
+            err.contains("refused compacted placeholder in message"),
+            "{err}"
+        );
+
+        let err = parent.reply("worker", placeholder).unwrap_err().to_string();
+        assert!(
+            err.contains("refused compacted placeholder in message"),
+            "{err}"
+        );
         Ok(())
     }
 }

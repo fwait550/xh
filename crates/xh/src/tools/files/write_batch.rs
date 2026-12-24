@@ -30,6 +30,7 @@ struct Target {
 
 impl Target {
     fn inspect(ws: &Workspace, request: WriteFile) -> Result<Self> {
+        crate::provider::ensure_not_compacted_placeholder("content", &request.content)?;
         ensure!(
             request.content.len() <= MAX_FILE as usize && !request.content.contains('\0'),
             "oversized or binary file"

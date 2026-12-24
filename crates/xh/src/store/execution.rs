@@ -128,12 +128,20 @@ impl TurnExecution {
                         tools,
                         ..
                     } => {
-                        let kept_replay = if same_producer && !tools.is_empty() {
+                        let mut modified = false;
+                        let calls: Vec<Call> = tools
+                            .iter()
+                            .map(|t| {
+                                let (call, changed) = sanitize_legacy_call(&t.call);
+                                modified |= changed;
+                                call
+                            })
+                            .collect();
+                        let kept_replay = if same_producer && !tools.is_empty() && !modified {
                             replay.clone()
                         } else {
                             None
                         };
-                        let calls: Vec<Call> = tools.iter().map(|t| t.call.clone()).collect();
                         if !text.is_empty() || !calls.is_empty() || kept_replay.is_some() {
                             out.push(Message::Assistant {
                                 text: text.clone(),
@@ -237,14 +245,24 @@ impl TurnExecution {
                         } else {
                             String::new()
                         };
-                        let kept_replay = if same_producer && all_kept && *offset_end <= limit {
-                            replay.clone()
-                        } else {
-                            None
-                        };
+                        let mut modified = false;
+                        let calls: Vec<Call> = kept_tools
+                            .iter()
+                            .map(|t| {
+                                let (call, changed) = sanitize_legacy_call(&t.call);
+                                modified |= changed;
+                                call
+                            })
+                            .collect();
+                        let kept_replay =
+                            if same_producer && all_kept && *offset_end <= limit && !modified {
+                                replay.clone()
+                            } else {
+                                None
+                            };
                         out.push(Message::Assistant {
                             text: kept_text,
-                            calls: kept_tools.iter().map(|t| t.call.clone()).collect(),
+                            calls,
                             replay: kept_replay,
                         });
                         for tool in &kept_tools {
@@ -275,6 +293,47 @@ impl TurnExecution {
         }
         out
     }
+}
+
+const LEGACY_OMITTED_TEXT: &str =
+    "(omitted in legacy log; always pass full literal text in new calls)";
+
+fn sanitize_legacy_value(value: &mut Value, modified: &mut bool) {
+    match value {
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                sanitize_legacy_value(child, modified);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_legacy_value(item, modified);
+            }
+        }
+        Value::String(text) if crate::provider::is_compacted_placeholder(text) => {
+            *text = LEGACY_OMITTED_TEXT.to_owned();
+            *modified = true;
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_legacy_call(call: &Call) -> (Call, bool) {
+    if matches!(call.name.as_str(), "write" | "edit") || !call.arguments.contains("[xh compacted ")
+    {
+        return (call.clone(), false);
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(&call.arguments) else {
+        return (call.clone(), false);
+    };
+    let mut modified = false;
+    sanitize_legacy_value(&mut value, &mut modified);
+    if !modified {
+        return (call.clone(), false);
+    }
+    let mut sanitized = call.clone();
+    sanitized.arguments = value.to_string();
+    (sanitized, true)
 }
 
 pub(super) fn save(
@@ -699,5 +758,156 @@ mod tests {
         assert!(calls[0].arguments.contains("original.bin"));
         assert!(calls[0].arguments.contains("[xh compacted content:"));
         assert_eq!(saved_replay[1]["input"]["path"], "original.bin");
+    }
+
+    #[test]
+    fn save_keeps_shell_and_subagent_arguments_intact() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions(id TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('s1');",
+        )
+        .unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+
+        let prod = producer("demo");
+        let long_cmd = format!("printf '{}'", "x".repeat(5 * 1024));
+        let long_msg = format!("investigate {}", "y".repeat(5 * 1024));
+        let shell_args = json!({"command": long_cmd});
+        let agent_args = json!({"action": "message", "name": "worker", "message": long_msg});
+        let replay = json!([
+            {"type": "tool_use", "id": "c-shell", "name": "shell", "input": shell_args.clone()},
+            {"type": "tool_use", "id": "c-agent", "name": "subagent", "input": agent_args.clone()}
+        ]);
+        let mut exec = TurnExecution::new(prod.clone(), "run".into());
+        exec.push_round(
+            String::new(),
+            Some(replay.clone()),
+            0,
+            vec![
+                RecordedTool {
+                    call: Call {
+                        id: "c-shell".into(),
+                        name: "shell".into(),
+                        arguments: shell_args.to_string(),
+                    },
+                    step_index: Some(0),
+                    content: "ok".into(),
+                    is_error: false,
+                },
+                RecordedTool {
+                    call: Call {
+                        id: "c-agent".into(),
+                        name: "subagent".into(),
+                        arguments: agent_args.to_string(),
+                    },
+                    step_index: Some(1),
+                    content: "sent".into(),
+                    is_error: false,
+                },
+            ],
+        );
+        save(&conn, "s1", "t-keep", &exec).unwrap();
+
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM turn_executions WHERE session='s1' AND turn='t-keep'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!raw.contains("[xh compacted "));
+        assert!(raw.contains(&long_cmd));
+        assert!(raw.contains(&long_msg));
+
+        let loaded = load_turn_executions(&conn, "s1", &["t-keep".into()]).unwrap();
+        let turn = completed_turn("t-keep", "run", "", vec![tool_step(0, 0), tool_step(1, 0)]);
+        let messages = loaded["t-keep"].messages(&turn, &prod);
+        let Message::Assistant {
+            calls,
+            replay: saved_replay,
+            ..
+        } = &messages[1]
+        else {
+            panic!("expected assistant tool round");
+        };
+        assert_eq!(calls[0].arguments, shell_args.to_string());
+        assert_eq!(calls[1].arguments, agent_args.to_string());
+        assert_eq!(saved_replay.as_ref(), Some(&replay));
+    }
+
+    #[test]
+    fn messages_sanitizes_legacy_compacted_shell_and_subagent_calls_and_drops_replay() {
+        let prod = producer("demo");
+        let shell_args = json!({"command": "[xh compacted command: 272 bytes, 1 lines]"});
+        let agent_args = json!({
+            "action": "message",
+            "name": "worker",
+            "message": "[xh compacted message: 1561 bytes, 26 lines]"
+        });
+        let replay = json!([
+            {"type": "thinking", "thinking": "t", "signature": "sig"},
+            {"type": "tool_use", "id": "c-shell", "name": "shell", "input": shell_args.clone()},
+            {"type": "tool_use", "id": "c-agent", "name": "subagent", "input": agent_args.clone()}
+        ]);
+        let mut exec = TurnExecution::new(prod.clone(), "legacy".into());
+        exec.push_round(
+            String::new(),
+            Some(replay),
+            0,
+            vec![
+                RecordedTool {
+                    call: Call {
+                        id: "c-shell".into(),
+                        name: "shell".into(),
+                        arguments: shell_args.to_string(),
+                    },
+                    step_index: Some(0),
+                    content: "ok".into(),
+                    is_error: false,
+                },
+                RecordedTool {
+                    call: Call {
+                        id: "c-agent".into(),
+                        name: "subagent".into(),
+                        arguments: agent_args.to_string(),
+                    },
+                    step_index: Some(1),
+                    content: "sent".into(),
+                    is_error: false,
+                },
+            ],
+        );
+
+        // Full replay path (boundary == None)
+        let turn = completed_turn(
+            "t-legacy",
+            "legacy",
+            "",
+            vec![tool_step(0, 0), tool_step(1, 0)],
+        );
+        let messages = exec.messages(&turn, &prod);
+        let Message::Assistant { calls, replay, .. } = &messages[1] else {
+            panic!("expected assistant tool round");
+        };
+        assert_eq!(replay, &None);
+        let shell_val: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        let agent_val: Value = serde_json::from_str(&calls[1].arguments).unwrap();
+        assert_eq!(shell_val["command"], LEGACY_OMITTED_TEXT);
+        assert_eq!(agent_val["message"], LEGACY_OMITTED_TEXT);
+        assert!(!calls[0].arguments.contains("[xh compacted "));
+        assert!(!calls[1].arguments.contains("[xh compacted "));
+
+        // Bounded replay path (boundary == Some(Boundary::Through(...)))
+        let mut bounded_turn = turn;
+        bounded_turn.boundary = Some(Boundary::Through(Anchor { offset: 0, seq: 2 }));
+        let bounded = exec.messages(&bounded_turn, &prod);
+        let Message::Assistant { calls, replay, .. } = &bounded[1] else {
+            panic!("expected assistant tool round");
+        };
+        assert_eq!(replay, &None);
+        let shell_val: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        let agent_val: Value = serde_json::from_str(&calls[1].arguments).unwrap();
+        assert_eq!(shell_val["command"], LEGACY_OMITTED_TEXT);
+        assert_eq!(agent_val["message"], LEGACY_OMITTED_TEXT);
     }
 }

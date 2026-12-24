@@ -12,7 +12,7 @@ pub(crate) mod sse;
 mod stream;
 mod transport;
 mod worker;
-pub(crate) use agent::compact_call;
+pub(crate) use agent::{compact_call, ensure_not_compacted_placeholder, is_compacted_placeholder};
 pub(crate) use compact::{CompactOutput, CompactStream};
 pub(crate) use registry::Protocol;
 

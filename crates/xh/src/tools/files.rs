@@ -566,6 +566,7 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output>
         Request::Stat { path } => ops::stat(ws, &path),
         Request::Write(WriteRequest::Batch { files }) => write_batch::batch(ws, files),
         Request::Write(WriteRequest::Single(WriteFile { path, content })) => {
+            crate::provider::ensure_not_compacted_placeholder("content", &content)?;
             ensure!(
                 content.len() <= MAX_FILE as usize && !content.contains('\0'),
                 "oversized or binary file"
@@ -1381,6 +1382,73 @@ mod tests {
             .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path)?, "重复\r\nchanged\r\n并发");
+        Ok(())
+    }
+
+    #[test]
+    fn write_and_edit_refuse_compacted_placeholders() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Edit)?;
+        let placeholder = "[xh compacted content: 40000 bytes, 1 lines]";
+        let err = run(
+            &ws,
+            "write",
+            json!({"path": "single.txt", "content": placeholder}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("refused compacted placeholder in content"),
+            "{err}"
+        );
+        assert!(!ws.root.join("single.txt").exists());
+
+        let batch_err = format!(
+            "{:#}",
+            run(
+                &ws,
+                "write",
+                json!({"files": [
+                    {"path": "ok.txt", "content": "real"},
+                    {"path": "bad.txt", "content": placeholder}
+                ]})
+            )
+            .unwrap_err()
+        );
+        assert!(
+            batch_err.contains("refused compacted placeholder in content"),
+            "{batch_err}"
+        );
+        assert!(!ws.root.join("ok.txt").exists());
+        assert!(!ws.root.join("bad.txt").exists());
+
+        let target = ws.root.join("edit.txt");
+        std::fs::write(&target, "before\n")?;
+        let err = run(
+            &ws,
+            "edit",
+            json!({
+                "path": "edit.txt",
+                "old_string": "before",
+                "new_string": "[xh compacted new_string: 20000 bytes, 10 lines]"
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("refused compacted placeholder in new_string"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&target)?, "before\n");
+
+        // Writing legitimate source code that mentions the marker must still succeed.
+        run(
+            &ws,
+            "write",
+            json!({"path": "test.rs", "content": "let s = \"[xh compacted content: 40000 bytes, 1 lines]\";\n"}),
+        )?;
+        assert!(
+            std::fs::read_to_string(ws.root.join("test.rs"))?.contains("[xh compacted content:")
+        );
         Ok(())
     }
 }

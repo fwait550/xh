@@ -50,6 +50,10 @@ pub(super) fn apply_in(
             !edit.old_string.is_empty(),
             "edit {number}: old_string is empty"
         );
+        crate::provider::ensure_not_compacted_placeholder("old_string", &edit.old_string)
+            .map_err(|err| anyhow::anyhow!("edit {number}: {err}"))?;
+        crate::provider::ensure_not_compacted_placeholder("new_string", &edit.new_string)
+            .map_err(|err| anyhow::anyhow!("edit {number}: {err}"))?;
         ensure!(
             !edit.old_string.contains('\0') && !edit.new_string.contains('\0'),
             "edit {number}: NUL is not allowed"
@@ -348,5 +352,34 @@ mod tests {
     fn rejects_a_combined_result_identical_to_the_original() {
         let err = error("ab", &[edit("a", ""), edit("b", "ab")]);
         assert!(err.contains("no change"), "{err}");
+    }
+
+    #[test]
+    fn rejects_compacted_placeholders_in_old_and_new_strings() {
+        let err = error(
+            "before",
+            &[edit(
+                "[xh compacted old_string: 20000 bytes, 10 lines]",
+                "after",
+            )],
+        );
+        assert!(err.contains("edit 1"), "{err}");
+        assert!(
+            err.contains("refused compacted placeholder in old_string"),
+            "{err}"
+        );
+
+        let err = error(
+            "before",
+            &[edit(
+                "before",
+                "[xh compacted new_string: 20000 bytes, 10 lines]",
+            )],
+        );
+        assert!(err.contains("edit 1"), "{err}");
+        assert!(
+            err.contains("refused compacted placeholder in new_string"),
+            "{err}"
+        );
     }
 }

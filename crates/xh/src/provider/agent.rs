@@ -20,7 +20,9 @@ use crate::{
 use anyhow::{Context, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use handoff::Handoff;
-pub(crate) use projection::compact_call;
+pub(crate) use projection::{
+    compact_call, ensure_not_compacted_placeholder, is_compacted_placeholder,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -1000,6 +1002,7 @@ impl Progress {
                 request.name == "parent",
                 "messages can only be sent to parent"
             );
+            ensure_not_compacted_placeholder("message", &request.message)?;
             if let Sink::Worker(Some(view)) = &self.sink
                 && !request.message.trim().is_empty()
                 && request.message.len() <= mail::MAX_MESSAGE

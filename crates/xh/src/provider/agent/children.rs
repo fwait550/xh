@@ -497,6 +497,7 @@ impl Children {
                 let name = name.context("missing agent name")?;
                 validate_id(name)?;
                 let message = req.message.context("missing message")?;
+                super::ensure_not_compacted_placeholder("message", &message)?;
                 self.shared.mail.reply(name, &message)?;
                 Ok(format!("Replied to {name}."))
             }
@@ -504,6 +505,7 @@ impl Children {
                 let name = name.context("missing agent name")?;
                 validate_id(name)?;
                 let message = req.message.context("missing message")?;
+                super::ensure_not_compacted_placeholder("message", &message)?;
                 ensure!(
                     self.shared.mail.waiting(Some(name)).is_none(),
                     "agent {name} is waiting for a reply; use action reply to answer its question instead of steer"
@@ -812,6 +814,16 @@ impl Children {
     }
 }
 
+fn validate_worker_text(task: &str, instructions: Option<&str>) -> Result<()> {
+    super::ensure_not_compacted_placeholder("message", task)?;
+    validate_prompt(task)?;
+    if let Some(text) = instructions {
+        super::ensure_not_compacted_placeholder("instructions", text)?;
+        validate_prompt(text)?;
+    }
+    Ok(())
+}
+
 async fn prepare_worker(
     shared: &Shared,
     scope: Toolbox,
@@ -826,10 +838,7 @@ async fn prepare_worker(
         "provide one task or message"
     );
     let task = req.message.or(req.task).context("missing message")?;
-    validate_prompt(&task)?;
-    if let Some(text) = &req.instructions {
-        validate_prompt(text)?;
-    }
+    validate_worker_text(&task, req.instructions.as_deref())?;
     let named = req.agent.is_some();
     ensure!(
         named || (synchronous && req.profile.is_none()),
@@ -1316,5 +1325,35 @@ mod tests {
         assert!(bounded.len() <= MAX_STATUS_BYTES);
         let decoded: Vec<AgentInfo> = serde_json::from_str(&bounded).unwrap();
         assert!(!decoded.is_empty() && decoded.len() < 200);
+    }
+
+    #[test]
+    fn refuses_compacted_placeholder_in_worker_message_and_instructions() {
+        let err = validate_worker_text("[xh compacted message: 1561 bytes, 26 lines]", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("refused compacted placeholder in message"),
+            "{err}"
+        );
+
+        let err = validate_worker_text(
+            "actual task",
+            Some("[xh compacted instructions: 512 bytes, 8 lines]"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("refused compacted placeholder in instructions"),
+            "{err}"
+        );
+
+        assert!(
+            validate_worker_text(
+                "search for '[xh compacted message: 1561 bytes, 26 lines]' in logs",
+                Some("normal instructions")
+            )
+            .is_ok()
+        );
     }
 }
