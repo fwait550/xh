@@ -113,6 +113,7 @@ export interface Turn {
   prompt: string;
   output: string;
   status: Status;
+  steering?: boolean;
   tools?: ToolStep[];
   error?: string;
 }
@@ -244,7 +245,13 @@ export interface Detail {
 export type Change =
   | { kind: "tools_changed"; workspace: Workspace }
   | { kind: "selected"; choice: Choice }
-  | { kind: "queued"; id: string; prompt: string; max_requests?: number }
+  | {
+      kind: "queued";
+      id: string;
+      prompt: string;
+      max_requests?: number;
+      steering?: boolean;
+    }
   | { kind: "guided"; id: string; input: Guidance }
   | { kind: "withdrawn"; id: string; operation: string }
   | { kind: "started"; id: string }
@@ -1138,7 +1145,7 @@ function applyToolStep(turn: Turn, step: ToolStep): boolean {
 }
 
 /** Apply one live event to the snapshot, matching Rust `Snapshot::apply`. */
-function applyEvent(snapshot: Snapshot, event: SessionEvent): boolean {
+export function applyEvent(snapshot: Snapshot, event: SessionEvent): boolean {
   switch (event.kind) {
     case "tools_changed":
       break;
@@ -1164,6 +1171,7 @@ function applyEvent(snapshot: Snapshot, event: SessionEvent): boolean {
         ...(event.max_requests !== undefined
           ? { max_requests: event.max_requests }
           : {}),
+        ...(event.steering ? { steering: true } : {}),
         id: event.id,
         prompt: event.prompt,
         output: "",
@@ -1204,6 +1212,7 @@ function applyEvent(snapshot: Snapshot, event: SessionEvent): boolean {
       const first = snapshot.turns.find((turn) => turn.status === "queued");
       if (!first || first.id !== event.id) return false;
       first.status = "running";
+      delete first.steering;
       break;
     }
     case "usage": {
@@ -1238,12 +1247,19 @@ function applyEvent(snapshot: Snapshot, event: SessionEvent): boolean {
       ) {
         return false;
       }
+      const wasRunning = turn.status === "running";
       turn.status = event.status;
+      delete turn.steering;
       closeRunningTools(turn);
       if (event.error !== undefined) turn.error = event.error;
       else delete turn.error;
       if (event.stats !== undefined) turn.stats = event.stats;
       else delete turn.stats;
+      if (wasRunning) {
+        for (const pending of snapshot.turns) {
+          if (pending.status === "queued") delete pending.steering;
+        }
+      }
       break;
     }
     default:

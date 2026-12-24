@@ -952,6 +952,7 @@ mod tests {
             prompt: "prompt".into(),
             output: "output".into(),
             status: crate::protocol::Status::Completed,
+            steering: false,
             choice: None,
             error: None,
             tools: vec![],

@@ -1667,7 +1667,10 @@ onBeforeUnmount(() => {
               :class="statusKey(turn.status)"
             >
               <template v-if="isQueued(turn)">
-                <div class="user-bubble is-queued">
+                <div
+                  class="user-bubble"
+                  :class="turn.steering ? 'is-steering' : 'is-queued'"
+                >
                   <div
                     v-if="turn.prompt"
                     class="markdown user-markdown"
@@ -1712,7 +1715,7 @@ onBeforeUnmount(() => {
                   <div class="queued-foot">
                     <span class="queued-label">
                       <Clock :size="12" aria-hidden="true" />
-                      {{ t("Queued") }}
+                      {{ t(turn.steering ? "Steering" : "Queued") }}
                     </span>
                     <button
                       v-if="!view"
@@ -2376,6 +2379,20 @@ onBeforeUnmount(() => {
   border-style: dashed;
   border-color: var(--line-strong);
   box-shadow: none;
+}
+
+.user-bubble.is-steering {
+  background: var(--soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  box-shadow: var(--shadow-xs);
+}
+
+.user-bubble.is-steering .queued-foot {
+  border-top-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+}
+
+.user-bubble.is-steering .queued-label {
+  color: var(--accent);
 }
 
 .assistant-area {

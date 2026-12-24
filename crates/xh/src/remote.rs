@@ -1253,6 +1253,7 @@ mod tests {
             prompt: "prompt".to_owned(),
             output: output.to_owned(),
             status,
+            steering: false,
             tools: Vec::new(),
             error: None,
         }

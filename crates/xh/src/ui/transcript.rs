@@ -353,6 +353,7 @@ impl Transcript {
                     || self.changed.contains(&turn.id)
                     || cached.id != turn.id
                     || cached.status != turn.status
+                    || cached.steering != turn.steering
                     || cached.guidance != turn.guidance.len()
                     || cached.bytes != turn.output.len()
                     || cached.tools != turn.tools
@@ -592,6 +593,7 @@ enum Row {
 struct Block {
     id: String,
     status: Status,
+    steering: bool,
     bytes: usize,
     tools: Vec<ToolStep>,
     guidance: usize,
@@ -615,6 +617,7 @@ impl Block {
         let mut block = Self {
             id: turn.id.clone(),
             status: turn.status,
+            steering: turn.steering,
             bytes: turn.output.len(),
             tools: turn.tools.clone(),
             guidance: turn.guidance.len(),
@@ -712,6 +715,7 @@ impl Block {
             block.rows.pop();
         }
         let label = match turn.status {
+            Status::Queued if turn.steering => Some((Tone::Working, " ↳ Steering")),
             Status::Queued => Some((Tone::Muted, " ○ Queued")),
             Status::Cancelled => Some((Tone::Muted, " × Cancelled")),
             Status::Interrupted => Some((Tone::Error, " ! Interrupted")),
@@ -909,6 +913,7 @@ mod tests {
                 prompt: "inspect".into(),
                 output: output.into(),
                 status: Status::Completed,
+                steering: false,
                 tools,
                 error: None,
             }],

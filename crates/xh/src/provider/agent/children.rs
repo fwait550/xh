@@ -124,12 +124,8 @@ impl Children {
         let mut job = Box::pin(tools.shell_job(args));
         let mut updates = self.updates.clone();
         let result = tokio::select! {biased;
-            result=&mut job=>Some(result),
-            _=async {
-                let _=updates.wait_for(|ready|*ready).await;
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                let _=updates.wait_for(|ready|*ready).await;
-            }=>None,
+            result = &mut job => Some(result),
+            _ = updates.wait_for(|ready| *ready) => None,
         };
         let Some(result) = result else {
             let index = step.index();

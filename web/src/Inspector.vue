@@ -160,15 +160,22 @@ const agents = computed<any[]>(
 const mainAgent = computed(() => {
   const list = turns.value;
   const running = list.find((turn: any) => turn?.status === "running");
-  const queued = list.filter((turn: any) => turn?.status === "queued");
+  const queued = list.filter(
+    (turn: any) => turn?.status === "queued" && !turn?.steering,
+  );
+  const steering = list.filter(
+    (turn: any) => turn?.status === "queued" && !!turn?.steering,
+  );
   const last = list.length ? list[list.length - 1] : null;
-  const active = running || queued[0] || last;
+  const active = running || steering[0] || queued[0] || last;
   const ready = props.sync?.ready ?? {};
   const state = running
     ? t("Working")
     : queued.length
       ? `${t("Queued")} ${queued.length}`
-      : t("Idle");
+      : steering.length
+        ? `${t("Steering")} ${steering.length}`
+        : t("Idle");
   return {
     running: !!running,
     queued: queued.length,

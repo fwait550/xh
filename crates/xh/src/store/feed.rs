@@ -64,6 +64,7 @@ fn turn(id: String, prompt: &str, output: &str, status: Status) -> Turn {
         prompt: prompt.into(),
         output: output.into(),
         status,
+        steering: false,
         choice: None,
         error: None,
         tools: vec![],

@@ -47,6 +47,7 @@ export const panels = {
   "Attached image": "附件图片",
   Unavailable: "不可用",
   Queued: "已排队",
+  Steering: "插话中",
   "Withdraw and restore as draft": "撤回并恢复为草稿",
   Withdraw: "撤回",
   Guidance: "追加指令",

@@ -83,10 +83,15 @@ impl State {
             .map(|ws| ws.root.as_path())
             .or(self.directory.as_deref())
             .filter(|_| available >= 10);
+        let steering = session
+            .turns
+            .iter()
+            .filter(|t| t.status == Status::Queued && t.steering)
+            .count();
         let queued = session
             .turns
             .iter()
-            .filter(|t| t.status == Status::Queued)
+            .filter(|t| t.status == Status::Queued && !t.steering)
             .count();
         let space = available
             - usize::from(has_footer)
@@ -112,7 +117,7 @@ impl State {
                 queued: main_session
                     .turns
                     .iter()
-                    .filter(|turn| turn.status == Status::Queued)
+                    .filter(|turn| turn.status == Status::Queued && !turn.steering)
                     .count(),
                 model: Some(self.model.as_deref().unwrap_or(crate::provider::NO_MODEL)),
                 effort: self.effort.as_deref(),
@@ -303,7 +308,8 @@ impl State {
                     transcript.activity_label(turn)
                 }
             });
-            let (rule, column) = top_rule(width, border, activity, queued, &self.compaction);
+            let (rule, column) =
+                top_rule(width, border, activity, steering, queued, &self.compaction);
             dot = column.map(|x| ((padding + x) as u16, lines.len() as u16));
             lines.push(rule);
         }
@@ -365,13 +371,14 @@ fn top_rule(
     width: usize,
     border: Tone,
     activity: Option<&str>,
+    steering: usize,
     queued: usize,
     compaction: &crate::protocol::CompactionState,
 ) -> (Line, Option<usize>) {
     if let Some(rule) = super::compaction::top_rule(width, border, compaction) {
         return rule;
     }
-    if activity.is_none() && queued == 0 {
+    if activity.is_none() && steering == 0 && queued == 0 {
         return (Line::new(border, "─".repeat(width)), None);
     }
     let mut line = Line::default();
@@ -386,13 +393,27 @@ fn top_rule(
         line.push(Tone::Working, " ");
         line.push(Tone::Working, label);
     }
+    if steering != 0 && width >= line.width() + 10 {
+        line.push(
+            border,
+            if line.text.is_empty() {
+                "── "
+            } else {
+                " · "
+            },
+        );
+        line.push(
+            Tone::Working,
+            &truncate_line(&format!("{steering} steering"), width - line.width() - 2),
+        );
+    }
     if queued != 0 && width >= line.width() + 10 {
         line.push(
             border,
-            if activity.is_some() {
-                " · "
-            } else {
+            if line.text.is_empty() {
                 "── "
+            } else {
+                " · "
             },
         );
         line.push(

@@ -442,6 +442,18 @@ impl Actor {
         images: Vec<ImageData>,
         requested: Option<u32>,
     ) -> Result<Turn> {
+        self.submit_with_mode(id, prompt, images, requested, false)
+            .await
+    }
+
+    async fn submit_with_mode(
+        &mut self,
+        id: String,
+        prompt: String,
+        images: Vec<ImageData>,
+        requested: Option<u32>,
+        steering: bool,
+    ) -> Result<Turn> {
         let max_requests = self
             .provider
             .bound(self.route.as_ref())?
@@ -499,6 +511,7 @@ impl Actor {
                 id,
                 prompt,
                 max_requests,
+                steering: steering && self.state.running().is_some(),
             },
             decoded,
         )
@@ -549,7 +562,10 @@ impl Actor {
                 "Current turn has too many updates. Use Alt+Enter to queue a new turn"
             );
         }
-        let accepted = self.submit(id.clone(), prompt, Vec::new(), None).await?;
+        let steering = stream.is_some() && self.state.running().is_some();
+        let accepted = self
+            .submit_with_mode(id.clone(), prompt, Vec::new(), None, steering)
+            .await?;
         if accepted.status == Status::Queued
             && let Some(stream) = stream
         {
@@ -1441,6 +1457,7 @@ mod tests {
                         id: "queued".into(),
                         max_requests: None,
                         prompt: "old prompt".into(),
+                        steering: false,
                     },
                 },
             )
@@ -1500,6 +1517,7 @@ mod tests {
                         id: "img".into(),
                         max_requests: None,
                         prompt: "[Image #1] hi".into(),
+                        steering: false,
                     },
                 },
                 vec![(mime, bytes)],

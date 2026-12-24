@@ -649,6 +649,7 @@ fn read_turn(r: &Row<'_>) -> rusqlite::Result<Turn> {
         prompt: r.get(1)?,
         output: r.get(2)?,
         status,
+        steering: false,
         error: r.get(4)?,
         tools: serde_json::from_str(&r.get::<_, String>(5)?).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
@@ -857,6 +858,7 @@ fn persist(
             id,
             prompt,
             max_requests,
+            ..
         } => {
             let inserted = db.execute(
                 "INSERT INTO turns(session,id,ordinal,prompt,status,choice,max_requests)
@@ -986,6 +988,7 @@ mod tests {
                     id: "a".into(),
                     prompt: "[Image #1] hi".into(),
                     max_requests: None,
+                    steering: false,
                 },
             },
             vec![(mime.clone(), bytes.clone())],
@@ -1026,6 +1029,7 @@ mod tests {
                     id: "b".into(),
                     prompt: "[Image #1] cancel".into(),
                     max_requests: None,
+                    steering: false,
                 },
             },
             vec![(mime.clone(), bytes.clone())],
@@ -1056,6 +1060,7 @@ mod tests {
                     id: "c".into(),
                     prompt: "[Image #1] recall".into(),
                     max_requests: None,
+                    steering: false,
                 },
             },
             vec![(mime, bytes)],
@@ -1120,6 +1125,7 @@ mod tests {
                 id: "first".into(),
                 prompt: "hello".into(),
                 max_requests: None,
+                steering: false,
             },
         };
         db.run(|db|{
@@ -1175,6 +1181,7 @@ mod tests {
                     id: "t".into(),
                     prompt: "original".into(),
                     max_requests: None,
+                    steering: false,
                 },
             },
         )
@@ -1229,6 +1236,7 @@ mod tests {
                 id: "a".into(),
                 prompt: "test".into(),
                 max_requests: None,
+                steering: false,
             },
             Change::Started { id: "a".into() },
             step(0, ToolStatus::Running),
@@ -1268,6 +1276,7 @@ mod tests {
             id: id.into(),
             prompt: "test".into(),
             max_requests: None,
+            steering: false,
         };
         let start = |id: &str| Change::Started { id: id.into() };
         db.append("s", &event(1, queue("a"))).await?;
@@ -1304,6 +1313,7 @@ mod tests {
                         id: id.clone(),
                         prompt: "hi".into(),
                         max_requests: None,
+                        steering: false,
                     },
                 },
             )
@@ -1369,6 +1379,7 @@ mod tests {
                 id: "a".into(),
                 prompt: "first".into(),
                 max_requests: Some(4),
+                steering: false,
             },
             Change::Started { id: "a".into() },
             step(ToolStatus::Running),
@@ -1387,6 +1398,7 @@ mod tests {
                 id: "b".into(),
                 prompt: "cancelled".into(),
                 max_requests: Some(2),
+                steering: false,
             },
             Change::Finished {
                 id: "b".into(),
@@ -1398,6 +1410,7 @@ mod tests {
                 id: "c".into(),
                 prompt: "interrupted".into(),
                 max_requests: Some(1),
+                steering: false,
             },
             Change::Started { id: "c".into() },
             Change::Finished {
@@ -1525,6 +1538,7 @@ mod tests {
                     id: "new".into(),
                     prompt: "new".into(),
                     max_requests: Some(3),
+                    steering: false,
                 },
             },
         )
@@ -1624,6 +1638,7 @@ mod tests {
                     id: "a".into(),
                     prompt: "[Image #1] hi".into(),
                     max_requests: None,
+                    steering: false,
                 },
             },
             images.clone(),
@@ -1694,6 +1709,7 @@ mod tests {
                     id: "w".into(),
                     prompt: "[Image #1] hi".into(),
                     max_requests: None,
+                    steering: false,
                 },
             },
             vec![(mime, bytes)],

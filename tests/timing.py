@@ -229,6 +229,7 @@ def background_reconnect(h):
         first.wait(lambda v: any(kind(r) == 'Call' and r.get('started_ms') is not None for r in v.rows),
                    'background call start')
         call_start = next(r['started_ms'] for r in first.rows if kind(r) == 'Call')
+        time.sleep(0.65)
         ack = ipc_request(h.profile, op='steer', session=sid, id='bg-update-1',
                           prompt='timing-update', route=route)
         assert ack == {'type': 'accepted', 'id': 'bg-update-1'}, ack
@@ -236,7 +237,7 @@ def background_reconnect(h):
                                  and r.get('elapsed_ms') is not None for r in v.rows),
                    'background notice timing')
         background = next(r for r in first.rows if kind(r) == 'Result' and r.get('preview') == 'background')
-        assert background['started_ms'] == call_start and background['elapsed_ms'] >= 600, background
+        assert background['started_ms'] == call_start and 600 <= background['elapsed_ms'] < 1150, background
         first.close()
 
         second = Viewer(h, sid)

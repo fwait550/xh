@@ -563,6 +563,10 @@ pub(crate) struct Guidance {
     pub at: Anchor,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Turn {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -581,6 +585,8 @@ pub(crate) struct Turn {
     pub prompt: String,
     pub output: String,
     pub status: Status,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub steering: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -728,6 +734,8 @@ pub(crate) enum Change {
         prompt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_requests: Option<u32>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        steering: bool,
     },
     Guided {
         id: String,
@@ -788,6 +796,7 @@ impl Snapshot {
                 id,
                 prompt,
                 max_requests,
+                steering,
             } => {
                 ensure!(!self.turns.iter().any(|t| &t.id == id), "duplicate turn");
                 if self.turns.len() == MAX_TURNS {
@@ -805,6 +814,7 @@ impl Snapshot {
                     prompt: prompt.clone(),
                     output: String::new(),
                     status: Status::Queued,
+                    steering: *steering,
                     tools: Vec::new(),
                     error: None,
                 });
@@ -842,6 +852,7 @@ impl Snapshot {
                     .context("no queued turn")?;
                 ensure!(&first.id == id, "turn is out of order");
                 first.status = Status::Running;
+                first.steering = false;
             }
             Change::Usage { id, context_tokens } => {
                 let turn = self.turn_mut(id)?;
@@ -871,10 +882,19 @@ impl Snapshot {
                             || (turn.status == Status::Queued && *status == Status::Cancelled)),
                     "invalid completion"
                 );
+                let was_running = turn.status == Status::Running;
                 turn.status = *status;
+                turn.steering = false;
                 turn.close_tools();
                 turn.error.clone_from(error);
                 turn.stats.clone_from(stats);
+                if was_running {
+                    for pending in &mut self.turns {
+                        if pending.status == Status::Queued {
+                            pending.steering = false;
+                        }
+                    }
+                }
             }
         }
         self.seq = event.seq;
@@ -1364,6 +1384,7 @@ mod tests {
                 id: "a".into(),
                 prompt: "你好".into(),
                 max_requests: None,
+                steering: false,
             },
         };
         model.apply(&first).unwrap();
@@ -1577,6 +1598,7 @@ mod tests {
             id: "a".into(),
             prompt: "hi".into(),
             max_requests: Some(4),
+            steering: false,
         };
         let encoded = serde_json::to_value(&with_budget).unwrap();
         assert_eq!(encoded["max_requests"], 4);
@@ -1625,6 +1647,7 @@ mod tests {
                     id: "a".into(),
                     prompt: "hi".into(),
                     max_requests: Some(5),
+                    steering: false,
                 },
             })
             .unwrap();
@@ -1894,5 +1917,183 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn snapshot_tracks_and_clears_steering_across_guided_started_and_finished() {
+        let mut model = Snapshot {
+            choice: None,
+            id: "s".into(),
+            title: "test".into(),
+            seq: 0,
+            turns: vec![],
+        };
+        let queued_plain = serde_json::to_value(Change::Queued {
+            id: "a".into(),
+            prompt: "hi".into(),
+            max_requests: None,
+            steering: false,
+        })
+        .unwrap();
+        assert!(queued_plain.get("steering").is_none());
+        let queued_steer = serde_json::to_value(Change::Queued {
+            id: "s1".into(),
+            prompt: "steer".into(),
+            max_requests: None,
+            steering: true,
+        })
+        .unwrap();
+        assert_eq!(queued_steer["steering"], true);
+
+        model
+            .apply(&Event {
+                seq: 1,
+                change: Change::Queued {
+                    id: "a".into(),
+                    prompt: "first".into(),
+                    max_requests: None,
+                    steering: false,
+                },
+            })
+            .unwrap();
+        assert!(!model.turns[0].steering);
+        model
+            .apply(&Event {
+                seq: 2,
+                change: Change::Started { id: "a".into() },
+            })
+            .unwrap();
+        model
+            .apply(&Event {
+                seq: 3,
+                change: Change::Queued {
+                    id: "s1".into(),
+                    prompt: "absorbed".into(),
+                    max_requests: None,
+                    steering: true,
+                },
+            })
+            .unwrap();
+        model
+            .apply(&Event {
+                seq: 4,
+                change: Change::Queued {
+                    id: "s2".into(),
+                    prompt: "unabsorbed".into(),
+                    max_requests: None,
+                    steering: true,
+                },
+            })
+            .unwrap();
+        model
+            .apply(&Event {
+                seq: 5,
+                change: Change::Queued {
+                    id: "q1".into(),
+                    prompt: "normal queue".into(),
+                    max_requests: None,
+                    steering: false,
+                },
+            })
+            .unwrap();
+        assert!(model.turns[1].steering);
+        assert!(model.turns[2].steering);
+        assert!(!model.turns[3].steering);
+
+        model
+            .apply(&Event {
+                seq: 6,
+                change: Change::Guided {
+                    id: "a".into(),
+                    input: Guidance {
+                        id: "s1".into(),
+                        prompt: "absorbed".into(),
+                        at: Anchor { offset: 0, seq: 5 },
+                    },
+                },
+            })
+            .unwrap();
+        assert_eq!(model.turns.len(), 3);
+        assert_eq!(model.turns[0].guidance.len(), 1);
+        assert_eq!(model.turns[1].id, "s2");
+        assert!(model.turns[1].steering);
+
+        model
+            .apply(&Event {
+                seq: 7,
+                change: Change::Finished {
+                    id: "a".into(),
+                    status: Status::Completed,
+                    error: None,
+                    stats: None,
+                },
+            })
+            .unwrap();
+        assert!(!model.turns[0].steering);
+        assert_eq!(model.turns[1].status, Status::Queued);
+        assert!(!model.turns[1].steering);
+        assert!(!model.turns[2].steering);
+
+        // Even if a steering turn starts directly without an intervening finish,
+        // Started clears steering.
+        model
+            .apply(&Event {
+                seq: 8,
+                change: Change::Queued {
+                    id: "s3".into(),
+                    prompt: "direct".into(),
+                    max_requests: None,
+                    steering: true,
+                },
+            })
+            .unwrap();
+        model
+            .apply(&Event {
+                seq: 9,
+                change: Change::Started { id: "s2".into() },
+            })
+            .unwrap();
+        model
+            .apply(&Event {
+                seq: 10,
+                change: Change::Finished {
+                    id: "s2".into(),
+                    status: Status::Completed,
+                    error: None,
+                    stats: None,
+                },
+            })
+            .unwrap();
+        model
+            .apply(&Event {
+                seq: 11,
+                change: Change::Finished {
+                    id: "q1".into(),
+                    status: Status::Cancelled,
+                    error: None,
+                    stats: None,
+                },
+            })
+            .unwrap();
+        model
+            .apply(&Event {
+                seq: 12,
+                change: Change::Queued {
+                    id: "s4".into(),
+                    prompt: "still true".into(),
+                    max_requests: None,
+                    steering: true,
+                },
+            })
+            .unwrap();
+        assert!(model.turns.last().unwrap().steering);
+        model
+            .apply(&Event {
+                seq: 13,
+                change: Change::Started { id: "s3".into() },
+            })
+            .unwrap();
+        assert_eq!(model.turns[model.turns.len() - 2].status, Status::Running);
+        assert!(!model.turns[model.turns.len() - 2].steering);
     }
 }

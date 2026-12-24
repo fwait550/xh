@@ -2343,6 +2343,7 @@ mod tests {
             prompt: prompt.to_string(),
             output: output.to_string(),
             status,
+            steering: false,
             tools: Vec::new(),
             error: None,
         }
@@ -3431,6 +3432,57 @@ mod tests {
         let (col, row) = frame.cursor.unwrap();
         assert_eq!(col, 5);
         assert_eq!(frame.lines[row as usize].text, "  abc");
+    }
+
+    #[test]
+    fn frame_distinguishes_pending_steering_from_queued() {
+        let mut steering_turn = turn("t2", "steer prompt", "", Status::Queued);
+        steering_turn.steering = true;
+        let only_steering = Snapshot {
+            choice: None,
+            id: "sess-1".to_string(),
+            title: "demo".to_string(),
+            seq: 10,
+            turns: vec![
+                turn("t1", "first prompt", "working...", Status::Running),
+                steering_turn.clone(),
+            ],
+        };
+        let mut state = State::default();
+        let frame = state.frame(&only_steering, 1, "", 80, 20);
+        assert_frame_safe(&frame, 80, 20);
+        let text = frame.text();
+        assert!(text.contains("── • Generating · 1 steering ─"));
+        assert!(!text.contains("queued"));
+        assert!(text.contains("↳ Steering"));
+        assert!(!text.contains("○ Queued"));
+
+        let mut both = Snapshot {
+            seq: 11,
+            turns: vec![
+                turn("t1", "first prompt", "working...", Status::Running),
+                steering_turn,
+                turn("t3", "queued prompt", "", Status::Queued),
+            ],
+            ..only_steering
+        };
+        let frame = state.frame(&both, 1, "", 80, 24);
+        assert_frame_safe(&frame, 80, 24);
+        let text = frame.text();
+        assert!(text.contains("── • Generating · 1 steering · 1 queued ─"));
+        assert!(text.contains("↳ Steering"));
+        assert!(text.contains("○ Queued"));
+
+        both.seq = 12;
+        both.turns[0].status = Status::Completed;
+        both.turns[1].steering = false;
+        let frame = state.frame(&both, 1, "", 80, 24);
+        assert_frame_safe(&frame, 80, 24);
+        let text = frame.text();
+        assert!(text.contains("── 2 queued ─"));
+        assert!(!text.contains("steering"));
+        assert!(!text.contains("↳ Steering"));
+        assert!(text.contains("○ Queued"));
     }
 
     #[test]

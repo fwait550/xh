@@ -336,6 +336,7 @@ mod tests {
             prompt: prompt.into(),
             output: output.into(),
             status: Status::Completed,
+            steering: false,
             tools: vec![],
             error: None,
         }

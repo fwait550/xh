@@ -425,6 +425,7 @@ mod tests {
                         id: "current".into(),
                         prompt: "next".into(),
                         max_requests: None,
+                        steering: false,
                     },
                 },
             )
@@ -518,6 +519,7 @@ mod tests {
                         id: "next".into(),
                         prompt: "next Q".into(),
                         max_requests: None,
+                        steering: false,
                     },
                 },
             )

@@ -463,6 +463,7 @@ mod tests {
             prompt: "question".into(),
             output: "0123456789abcdefghij".into(),
             status: Status::Completed,
+            steering: false,
             tools: vec![crate::protocol::ToolStep {
                 agent: None,
                 at: at(10, 2),

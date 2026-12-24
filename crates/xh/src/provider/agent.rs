@@ -897,6 +897,7 @@ mod tests {
             prompt: prompt.into(),
             output: output.into(),
             status,
+            steering: false,
             tools: vec![],
             error: None,
         }

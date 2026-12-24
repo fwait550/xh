@@ -221,6 +221,7 @@ mod tests {
             id: id.into(),
             prompt: format!("question {id}"),
             max_requests: None,
+            steering: false,
         });
         store.append(session, &queued).await.unwrap();
         let started = next(Change::Started { id: id.into() });
@@ -374,6 +375,7 @@ mod tests {
                         id: id.into(),
                         prompt: format!("question {id}"),
                         max_requests: None,
+                        steering: false,
                     },
                 },
             )
@@ -410,6 +412,7 @@ mod tests {
                     id: "q3".into(),
                     prompt: "question q3".into(),
                     max_requests: None,
+                    steering: false,
                 },
             },
         )
