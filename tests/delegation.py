@@ -143,11 +143,13 @@ def mode_changes(h):
             viewer.wait(f'Mode · {mode}')
             h.script = ['reply-' + mode]
             h.run('ask', '--session', sid, '/agent other next-' + mode)
+            viewer.wait_status(None, 'reply-' + mode)
             assert names(h.requests[-1]) == expected and not can_delegate(h.requests[-1])
             assert 'remember-this' in str(h.requests[-1]['messages'])
             if mode == 'read':
                 h.script = ['read-only']
                 h.run('ask', '--session', sid, '/agent restricted inspect')
+                viewer.wait_status(None, 'read-only')
         # A worker first created under read must keep that ceiling in full.
         h.script = [[('write', {'path': 'never', 'content': 'denied'}),
                      ('edit', {'path': 'never', 'old_string': 'a', 'new_string': 'b'}),

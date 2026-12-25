@@ -83,7 +83,7 @@ def multiple_tools(h):
         v.send('\x1b[A\x1b[A\r')
         v.wait('result-first', absent=('result-second', 'Session tree', 'old-answer'))
         v.send('continue\r')
-        v.wait('new-answer')
+        v.wait_status(None, 'new-answer')
         history = str(h.requests[-1])
         assert 'result-first' in history and 'result-second' not in history and 'old-answer' not in history
         v.send('/tree\rold-answer\r')

@@ -373,6 +373,7 @@ def check_modes(h):
                      ('shell', {'command': 'touch blocked'})], 'denied']
         turn = h.run('ask', '--session', sid, 'downgraded')['turn']
         assert names(h.requests[-1]) == READ_TOOLS
+        viewer.wait_status(None, 'denied')
         viewer.send('/tools edit\r')
         viewer.wait('Mode · edit')
         assert [s['status'] for s in turn['tools']] == ['failed', 'failed', 'failed']
