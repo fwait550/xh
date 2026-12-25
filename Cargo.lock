@@ -3404,7 +3404,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xh"
-version = "0.0.5-rc.1"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3439,7 +3439,7 @@ dependencies = [
 
 [[package]]
 name = "xh-protocol"
-version = "0.0.5-rc.1"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
