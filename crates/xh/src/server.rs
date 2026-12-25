@@ -1089,6 +1089,7 @@ impl WatchStream {
                         protocol: Some(crate::protocol::SERVICE_PROTOCOL),
                         steering: true,
                         compaction: self.sub.compaction.clone(),
+                        running_started_at_ms: self.sub.running_started_at_ms,
                         model,
                         models,
                         effort,
@@ -1098,6 +1099,12 @@ impl WatchStream {
                         seq: self.sub.seq,
                         connected,
                     });
+                    if let Some(state) = self.sub.retry.take() {
+                        self.pending.push_back(Reply::Retry {
+                            session: viewer.id.clone(),
+                            state: Some(state),
+                        });
+                    }
                     self.phase = WatchPhase::Live;
                 }
                 WatchPhase::Live => {
@@ -1140,6 +1147,11 @@ impl WatchStream {
                         },
                         update = self.sub.compaction_updates.recv() => match update {
                             Ok(state) => return Ok(Some(Reply::Compaction { session: id.clone(), state })),
+                            Err(broadcast::error::RecvError::Lagged(_)) => self.phase = WatchPhase::Resubscribe,
+                            Err(broadcast::error::RecvError::Closed) => bail!("session stopped"),
+                        },
+                        update = self.sub.retry_updates.recv() => match update {
+                            Ok(state) => return Ok(Some(Reply::Retry { session: id.clone(), state })),
                             Err(broadcast::error::RecvError::Lagged(_)) => self.phase = WatchPhase::Resubscribe,
                             Err(broadcast::error::RecvError::Closed) => bail!("session stopped"),
                         },

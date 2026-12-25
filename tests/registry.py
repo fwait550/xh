@@ -81,7 +81,7 @@ def delegate_script(parent, workers, task, final='done'):
 
 def check_example(h):
     configure(h, {'provider': LAB, 'model': MODEL, 'effort': 'high', 'mode': 'read',
-                  'subagent': {'model': MINI, 'effort': 'low'}},
+                  'subagent': {'provider': LAB, 'model': MINI, 'effort': 'low'}},
               {LAB: connection(h.url, {MODEL: SOLVER, MINI: MINI_META})}, {MODEL, MINI})
     parent, workers = [], []
     h.script = delegate_script(parent, workers, 'task')
@@ -110,8 +110,14 @@ def check_other_worker_default(h):
     remote = Gateway({MINI})
     try:
         alt = dict(connection(remote.url, {'aaa': {}, MINI: dict(MINI_META, default_effort='low')}), default_model=MINI)
+        # Incomplete subagent settings (provider without model/effort) must fail without fallback.
         configure(h, {'provider': LAB, 'model': MODEL, 'mode': 'read', 'effort': 'high',
                       'subagent': {'provider': OTHER}},
+                  {LAB: connection(h.url, {MODEL: SOLVER}), OTHER: alt}, {MODEL})
+        bad = h.run('doctor', 'models', success=False)
+        assert 'missing model' in json.dumps(bad).lower(), bad
+        configure(h, {'provider': LAB, 'model': MODEL, 'mode': 'read', 'effort': 'high',
+                      'subagent': {'provider': OTHER, 'model': MINI, 'effort': 'low'}},
                   {LAB: connection(h.url, {MODEL: SOLVER}), OTHER: alt}, {MODEL})
         assert h.run('doctor', 'models')['ok']
         remote.script = ['remote worker answer']
@@ -127,7 +133,7 @@ def check_discovered_efforts(h):
     h.catalog = [{'id': MODEL, 'reasoning_levels': ['careful', 'quick']},
                  {'id': MINI, 'supported_reasoning_levels': [{'effort': 'tiny'}]}]
     configure(h, {'provider': LAB, 'model': MODEL, 'effort': 'careful',
-                  'subagent': {'model': MINI, 'effort': 'tiny'}},
+                  'subagent': {'provider': LAB, 'model': MINI, 'effort': 'tiny'}},
               {LAB: dict(connection(h.url, {}), fetch_models=True)}, {MODEL, MINI})
     h.run('models', 'refresh', '--provider', LAB)
     parent, workers = [], []

@@ -44,6 +44,15 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/detach", "Leave this terminal"),
 ];
 
+#[derive(Debug, Clone)]
+pub(super) struct AuthProviderItem {
+    pub id: String,
+    pub desc: String,
+    pub signed_in: bool,
+    pub can_login: bool,
+    pub supports_usage: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct Menu {
     pub index: usize,
@@ -51,7 +60,7 @@ pub(super) struct Menu {
     pub models: Vec<Model>,
     pub model_labels: Vec<String>,
     pub providers: Vec<String>,
-    pub auth_providers: Vec<(String, String, bool, bool)>,
+    pub auth_providers: Vec<AuthProviderItem>,
     pub auth_status_loaded: bool,
     pub skills: Vec<(String, String)>,
     pub agents: Vec<(String, String)>,
@@ -70,7 +79,13 @@ impl Default for Menu {
             providers: Vec::new(),
             auth_providers: crate::auth::PROVIDERS
                 .iter()
-                .map(|spec| (spec.id.to_owned(), spec.name.to_owned(), false, true))
+                .map(|spec| AuthProviderItem {
+                    id: spec.id.to_owned(),
+                    desc: spec.name.to_owned(),
+                    signed_in: false,
+                    can_login: true,
+                    supports_usage: false,
+                })
                 .collect(),
             auth_status_loaded: false,
             skills: Vec::new(),
@@ -115,23 +130,38 @@ impl Menu {
                 } else {
                     p.name.clone()
                 };
-                (p.id.clone(), desc, p.signed_in, !p.methods.is_empty())
+                AuthProviderItem {
+                    id: p.id.clone(),
+                    desc,
+                    signed_in: p.signed_in,
+                    can_login: !p.methods.is_empty(),
+                    supports_usage: p.signed_in
+                        && crate::auth::usage::supports_remote_usage_kind(
+                            &p.id,
+                            p.credential_kind.as_deref(),
+                        ),
+                }
             })
             .collect();
         self.auth_providers
-            .sort_by_cached_key(|(id, _, _, _)| id.to_ascii_lowercase());
+            .sort_by_cached_key(|item| item.id.to_ascii_lowercase());
         self.auth_status_loaded = true;
     }
 
     pub fn mark_auth_signed_in(&mut self, id: &str, signed_in: bool) {
-        for (pid, desc, connected, _) in &mut self.auth_providers {
-            if pid == id {
-                *connected = signed_in;
-                let base = desc
-                    .strip_suffix(" · connected")
-                    .unwrap_or(desc.as_str())
+        for item in &mut self.auth_providers {
+            if item.id == id {
+                item.signed_in = signed_in;
+                if !signed_in {
+                    item.supports_usage = false;
+                }
+                let base = item
+                    .desc
+                    .split(" · connected")
+                    .next()
+                    .unwrap_or(item.desc.as_str())
                     .to_owned();
-                *desc = if signed_in {
+                item.desc = if signed_in {
                     format!("{base} · connected")
                 } else {
                     base
@@ -271,29 +301,25 @@ impl State {
                 self.menu
                     .auth_providers
                     .iter()
-                    .filter(|(id, _, _, can_login)| *can_login && matches(id))
-                    .map(|(id, desc, _, _)| (id.as_str(), desc.as_str())),
+                    .filter(|item| item.can_login && matches(&item.id))
+                    .map(|item| (item.id.as_str(), item.desc.as_str())),
             )
             .collect(),
             "/logout" => self
                 .menu
                 .auth_providers
                 .iter()
-                .filter(|(id, _, signed_in, _)| {
-                    (!self.menu.auth_status_loaded || *signed_in) && matches(id)
-                })
-                .map(|(id, desc, _, _)| (id.as_str(), desc.as_str()))
+                .filter(|item| self.menu.auth_status_loaded && item.signed_in && matches(&item.id))
+                .map(|item| (item.id.as_str(), item.desc.as_str()))
                 .collect(),
             "/usage" => self
                 .menu
                 .auth_providers
                 .iter()
-                .filter(|(id, _, signed_in, _)| {
-                    crate::auth::usage::QUOTA_PROVIDERS.contains(&id.as_str())
-                        && (!self.menu.auth_status_loaded || *signed_in)
-                        && matches(id)
+                .filter(|item| {
+                    self.menu.auth_status_loaded && item.supports_usage && matches(&item.id)
                 })
-                .map(|(id, desc, _, _)| (id.as_str(), desc.as_str()))
+                .map(|item| (item.id.as_str(), item.desc.as_str()))
                 .collect(),
             "/approve" | "/deny" => self
                 .menu

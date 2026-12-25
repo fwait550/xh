@@ -54,7 +54,7 @@ def check(h):
     agents = h.root / '.xh' / 'agents'
     agents.mkdir()
     (agents / 'reviewer.md').write_text(
-        '---\ndescription: review\nmodel: ' + MODEL + '\ntools: [read]\nmcp_servers: []\n---\nreviewer-marker')
+        '---\ndescription: review\nprovider: lab\nmodel: ' + MODEL + '\neffort: persistent\ntools: [read]\nmcp_servers: []\n---\nreviewer-marker')
     (h.root / 'notes.txt').write_text('note-marker')
     assert h.run('skills') == {'demo': {'description': 'skill-marker'}}
     assert h.run('agents') == {'reviewer': {'description': 'review'}}

@@ -466,14 +466,16 @@ description: 检查修改是否有遗漏的调用方或测试。
 
 ### 配置子代理
 
-在 `settings.json` 中将 `subagent` 与 `provider` 并列。以下配置使用上面的 `local` 连接，让 `demo/planner` 负责派工和验收，`demo/worker` 执行分配的任务。保存后重启服务，更换主模型时新建会话。
+在全局 `settings.json` 中将 `subagent` 与 `provider` 并列，或在项目目录 `.xh/settings.json` 中配置 `subagent` 覆盖项（项目优先级高于全局）。以下配置使用上面的 `local` 连接，让 `demo/planner` 负责派工和验收，`demo/worker` 执行分配的任务。保存后重启服务，更换主模型时新建会话。
 
 ```json
 {
   "provider": "local",
   "model": "demo/planner",
   "subagent": {
+    "provider": "local",
     "model": "demo/worker",
+    "effort": "high",
     "report": "final",
     "approval": "parent",
     "quiet_seconds": 120
@@ -481,7 +483,7 @@ description: 检查修改是否有遗漏的调用方或测试。
 }
 ```
 
-省略 `subagent` 时，子代理继承当前主模型和思考等级。指定不同模型时，可以设置 `subagent.effort`，或使用目标模型的默认等级。只有用户在 `settings.json` 中显式设置 `subagent.provider` 才会把子任务发往另一个连接，例如 `"subagent": {"provider":"remote","model":"example-model"}`。若指定了不同的连接并省略 `subagent.model`，默认使用该连接的 `default_model`，未配置时按连接的模型目录选取首个模型。该服务将收到任务、项目指令及允许的工具结果，请先确认它可以处理这些数据。角色文件和模型调用只能在指定连接内选择模型。委派需要启用工具，每次子代理请求都会产生额外用量。
+子代理模型解析严格按 **创建调用参数 > 角色文件头 > 项目 `.xh/settings.json` > 全局 `settings.json` > 继承当前主代理的 provider/model/effort** 顺序执行，**不做静默回退**。若在任意层级指定了 `provider`、`model`、`effort` 中的任意一项，必须同时写全 `provider`、`model` 和 `effort`（仅当目标模型本身没有思考等级时可省略 `effort`）；参数缺失、provider 不存在、模型不可用或思考等级不支持都会直接报错。项目 `.xh/settings.json` 允许只写需要覆盖的非模型字段（如 `report`、`approval`、`quiet_seconds`），其中 `approval` 仍与全局配置取更严格项。委派需要启用工具，每次子代理请求都会产生额外用量。
 
 直接输入 `/agent reader 读取 README.md 并总结测试步骤` 可以与子代理对话，通常会直接显示它的回复。后台意外退出后，如果第一条消息是 `/agent NAME`，会先按原顺序执行当前分支中该代理尚未开始的任务。已开始并中断的操作不会自动重跑。首次使用时优先选同名的 `reader.md`，没有该角色时使用内置 `default`。主模型通过独立的 `subagent` 工具异步委派，首次创建时可以附带长期指令和角色。例如下面的调用使用后文的 `inspector` 角色。
 
@@ -496,7 +498,7 @@ description: 检查修改是否有遗漏的调用方或测试。
 }
 ```
 
-`name` 标识子代理。异步创建时省略 `profile` 会使用 `default`。`model`、`effort`、`report` 优先采用创建参数，其次采用角色文件头，最后采用全局设置。`instructions` 追加到角色指令中。创建后沿用生效的设置和独立历史，后续只传 `action`、`name`、`message` 和可选的 `message_id`。同一代理用相同 ID 重发相同任务不会再次执行，换任务需换 ID。`/compact` 不改写子代理历史。技能加载和代理通信分别使用独立的 `skill` 和 `subagent` 工具。
+`name` 标识子代理。异步创建时省略 `profile` 会使用 `default`。`provider`、`model`、`effort` 按创建参数、角色文件头、项目 `.xh/settings.json`、全局 `settings.json`、当前主代理依次解析（指定模型覆盖时需提供完整参数且不回退）；`report` 按创建参数、角色文件头、项目配置、全局配置依次生效。`instructions` 追加到角色指令中。创建后沿用生效的设置和独立历史，后续只传 `action`、`name`、`message` 和可选的 `message_id`。同一代理用相同 ID 重发相同任务不会再次执行，换任务需换 ID。`/compact` 不改写子代理历史。技能加载和代理通信分别使用独立的 `skill` 和 `subagent` 工具。
 
 主代理委派时，可附上当前子任务明确提及的文件定位信息。命名子代理成功完成后会保存最近最多 16 条工作记录，包括相对路径、请求的阅读范围、修改类型和能识别的单条校验命令的成败。同名代理返修或服务重启后可以复用这些线索。每次提供给模型的摘要按当前工具权限筛选，最多 2 KiB。工作记录不保存文件正文、完整命令、工具返回值或模型思考。路径和校验结果描述的是当时的状态，继续修改之前仍需核对当前文件。关闭子代理后重建同名代理不会获得旧记录。
 

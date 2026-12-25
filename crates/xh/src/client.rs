@@ -175,6 +175,7 @@ async fn follow(
                 Reply::Presence { session: id, .. }
                 | Reply::Details { session: id, .. }
                 | Reply::Compaction { session: id, .. }
+                | Reply::Retry { session: id, .. }
                     if id == &session => {}
                 _ => bail!("unexpected session response"),
             }
@@ -322,6 +323,16 @@ pub(crate) async fn attach(
                         "[compaction {} {}%]",
                         state.phase.label().to_lowercase(),
                         state.percent
+                    )?
+                }
+                Reply::Retry {
+                    state: Some(retry), ..
+                } => {
+                    let delay = crate::provider::retry::format_delay(retry.delay_ms);
+                    writeln!(
+                        out,
+                        "[retry {}/{} in {delay}: {}]",
+                        retry.attempt, retry.max_attempts, retry.reason
                     )?
                 }
                 _ => (),
@@ -536,6 +547,9 @@ async fn conversation(
     let mut usage_fut: Option<
         std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + Send>>,
     > = None;
+    let mut auth_status_fut: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + Send>>,
+    > = Some(fetch_auth_status(profile));
     loop {
         // Previously disabled sessions may first acquire tools through /mode.
         if let Some(ws) = terminal.workspace()
@@ -642,6 +656,21 @@ async fn conversation(
                 }
                 continue;
             }
+            result = async { auth_status_fut.as_mut().unwrap().as_mut().await }, if auth_status_fut.is_some() => {
+                auth_status_fut = None;
+                if let Ok(Reply::Auth {
+                    data: AuthReply::Status {
+                        available_providers,
+                        providers,
+                        ..
+                    },
+                }) = result
+                {
+                    terminal.set_available_providers(available_providers);
+                    terminal.set_auth_providers(&providers);
+                }
+                continue;
+            }
             _ = async { tokio::time::sleep_until(next_auth_poll.unwrap()).await }, if next_auth_poll.is_some() => {
                 next_auth_poll = None;
                 if let Some(flow_id) = terminal.active_auth_poll_id() {
@@ -694,6 +723,9 @@ async fn conversation(
             Action::Usage(provider) => {
                 notice.clear();
                 terminal.open_usage(provider.clone());
+                if auth_status_fut.is_none() {
+                    auth_status_fut = Some(fetch_auth_status(profile));
+                }
                 let profile = profile.clone();
                 usage_fut = Some(Box::pin(async move {
                     rpc(&profile, Request::Usage { provider }, true).await
@@ -1190,6 +1222,44 @@ async fn conversation(
     Ok(None)
 }
 
+fn fetch_auth_status(
+    profile: &Profile,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + Send>> {
+    let profile = profile.clone();
+    Box::pin(async move {
+        rpc(
+            &profile,
+            Request::Auth {
+                action: AuthOp::Status,
+            },
+            false,
+        )
+        .await
+    })
+}
+
+async fn refresh_auth_status(profile: &Profile, terminal: &mut Terminal) {
+    if let Ok(Reply::Auth {
+        data:
+            AuthReply::Status {
+                available_providers,
+                providers,
+                ..
+            },
+    }) = rpc(
+        profile,
+        Request::Auth {
+            action: AuthOp::Status,
+        },
+        false,
+    )
+    .await
+    {
+        terminal.set_available_providers(available_providers);
+        terminal.set_auth_providers(&providers);
+    }
+}
+
 async fn perform_logout(
     profile: &Profile,
     terminal: &mut Terminal,
@@ -1217,6 +1287,7 @@ async fn perform_logout(
         }) => {
             terminal.set_available_providers(available_providers);
             terminal.mark_auth_signed_in(&provider, false);
+            refresh_auth_status(profile, terminal).await;
             *notice = if removed && revoked {
                 format!("Signed out of {provider} · token revoked")
             } else if removed {
@@ -1244,6 +1315,7 @@ async fn apply_auth_flow(
             terminal.set_available_providers(flow.available_providers.clone());
         }
         terminal.mark_auth_signed_in(&flow.provider, true);
+        refresh_auth_status(profile, terminal).await;
         let completed_msg = match flow.account.as_deref().filter(|a| !a.is_empty()) {
             Some(acc) => format!("Signed in to {} ({acc})", flow.provider_name),
             None => format!("Signed in to {}", flow.provider_name),
@@ -1312,6 +1384,12 @@ fn apply_frame(
                     terminal.select(&choice);
                 }
                 Change::ToolsChanged { workspace } => terminal.tools_changed(workspace),
+                Change::Started { .. } => {
+                    terminal.set_main_started_at(crate::store::feed::now_ms());
+                }
+                Change::Finished { .. } if state.running().is_none() => {
+                    terminal.set_main_started_at(None);
+                }
                 _ => (),
             }
         }
@@ -1326,6 +1404,7 @@ fn apply_frame(
             workspace,
             directory,
             compaction,
+            running_started_at_ms,
             views,
             ..
         } => {
@@ -1336,12 +1415,15 @@ fn apply_frame(
             };
             terminal.set_providers(providers, provider);
             terminal.compaction(compaction);
+            terminal.retry(None);
+            terminal.set_main_started_at(running_started_at_ms);
             terminal.set_session(model, effort, models, workspace, directory, views);
         }
         Reply::Presence {
             connected: count, ..
         } => peer.connected = count,
         Reply::Compaction { state, .. } => terminal.compaction(state),
+        Reply::Retry { state, .. } => terminal.retry(state),
         _ => bail!("unexpected live event"),
     }
     Ok(())

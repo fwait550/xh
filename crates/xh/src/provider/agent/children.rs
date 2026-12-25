@@ -2,7 +2,7 @@
 //! and non-progress messages enter the parent's next model request, including
 //! after a provisional answer.
 use super::{
-    Call, DirectAgent, DirectOutcome, Message, Progress, Remote, Toolbox,
+    Call, DirectAgent, DirectOutcome, Message, Progress, Remote, RunningTool, Toolbox,
     mail::{self, ChildMail, Notice, ParentMail, SyncGuard},
     steer::{ChildSteer, ParentSteer},
     tool_message,
@@ -26,7 +26,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::{AbortHandle, JoinSet},
 };
 
@@ -40,6 +40,7 @@ struct Request {
     profile: Option<String>,
     message: Option<String>,
     task: Option<String>,
+    provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     instructions: Option<String>,
@@ -169,6 +170,7 @@ impl Drop for InFlightDirectGuard {
 
 pub(super) struct Children {
     shared: Shared,
+    quiet_seconds: u64,
     pub updates: watch::Receiver<bool>,
     pub answer_first: bool,
     tasks: JoinSet<(u64, Option<Report>)>,
@@ -196,6 +198,62 @@ impl Drop for Children {
     }
 }
 
+struct AbortOnDrop(Option<AbortHandle>);
+
+impl AbortOnDrop {
+    fn new(handle: AbortHandle) -> Self {
+        Self(Some(handle))
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+    fn take(&mut self) -> Self {
+        Self(self.0.take())
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct PendingSync {
+    position: usize,
+    call: Call,
+    step: RunningTool,
+    name: String,
+    ids: Option<String>,
+    policy: ReportPolicy,
+    res_rx: oneshot::Receiver<Result<String>>,
+    abort: AbortOnDrop,
+}
+
+fn format_background_report(
+    name: String,
+    ids: Option<String>,
+    policy: ReportPolicy,
+    result: &Result<String>,
+) -> Option<Report> {
+    if policy == ReportPolicy::Never && result.is_ok() {
+        return None;
+    }
+    if result.as_ref().err().is_some_and(|e| e.is::<Stopped>()) {
+        return None;
+    }
+    let text = match result {
+        Ok(text) => text.clone(),
+        Err(e) => format!("Agent failed: {e}"),
+    };
+    let text = match ids {
+        Some(ids) => format!("{ids}\n{text}"),
+        None => text,
+    };
+    Some(Report { name, text })
+}
+
 impl Children {
     pub fn new(
         roster: Roster,
@@ -217,10 +275,16 @@ impl Children {
             direct_done_tx,
             direct_wakeup,
         };
+        let quiet_seconds = child_scope
+            .as_ref()
+            .ok()
+            .and_then(ChildScope::project_quiet_seconds)
+            .unwrap_or(remote.subagent.quiet_seconds);
         let companion = tokio::spawn(run_direct_companion(shared.clone(), child_scope, direct_rx))
             .abort_handle();
         Self {
             shared,
+            quiet_seconds,
             quiet: HashMap::new(),
             updates,
             answer_first: false,
@@ -465,6 +529,7 @@ impl Children {
         if action != "message" {
             ensure!(
                 req.profile.is_none()
+                    && req.provider.is_none()
                     && req.model.is_none()
                     && req.effort.is_none()
                     && req.instructions.is_none()
@@ -610,12 +675,7 @@ impl Children {
         let Some(now) = crate::store::feed::now_ms() else {
             return Ok(());
         };
-        let threshold = self
-            .shared
-            .remote
-            .subagent
-            .quiet_seconds
-            .saturating_mul(1000);
+        let threshold = self.quiet_seconds.saturating_mul(1000);
         for agent in self.shared.roster.control(&AgentOp::Status).await? {
             let (Some(progress), Some(id)) = (agent.progress, agent.work_id) else {
                 continue;
@@ -668,7 +728,7 @@ impl Children {
             changed = self.shared.mail.wait_change() => {
                 changed?;
             }
-            _=tokio::time::sleep(std::time::Duration::from_secs(1)), if self.shared.remote.subagent.quiet_seconds>0 && self.has_pending()=> self.check_quiet().await?,
+            _=tokio::time::sleep(std::time::Duration::from_secs(1)), if self.quiet_seconds>0 && self.has_pending()=> self.check_quiet().await?,
         }
         Ok(())
     }
@@ -735,7 +795,8 @@ impl Children {
         tools: &Toolbox,
         batch: Vec<Call>,
     ) -> Result<Vec<(Call, Option<usize>, Message)>, String> {
-        let mut synchronous = JoinSet::new();
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<u64>();
+        let mut pending: HashMap<u64, PendingSync> = HashMap::new();
         let mut responses = Vec::new();
         let mut sync_guard: Option<SyncGuard> = None;
         for (position, call) in batch.into_iter().enumerate() {
@@ -773,20 +834,45 @@ impl Children {
                             }
                         }
                     }
-                    let prepared = self.prepare(tools, req, false, false).await.map(|job| {
-                        let (_, mail, _) = self.shared.child_mail(&job.name, false);
-                        (job, mail)
-                    });
-                    let progress = self.shared.progress.clone();
-                    synchronous.spawn(async move {
-                        let result = match prepared {
-                            Ok((job, mail)) => job.run(mail, None).await,
-                            Err(e) => Err(e),
-                        };
-                        let (index, message) =
-                            progress.finish_call(&call, step, result, None).await?;
-                        Ok::<_, String>((position, call, Some(index), message))
-                    });
+                    match self.prepare(tools, req, false, false).await {
+                        Ok(job) => {
+                            let name = job.name.clone();
+                            let policy = job.settings.report;
+                            let ids = job.ticket.as_ref().map(|t| {
+                                format!("work_id={} report_id={}", t.work_id, t.report_id)
+                            });
+                            let (attempt, mail, steer) = self.shared.child_mail(&name, false);
+                            let child_steer = job.ticket.is_some().then_some(steer);
+                            let (res_tx, res_rx) = oneshot::channel();
+                            let notify = done_tx.clone();
+                            let handle = tokio::spawn(async move {
+                                let result = job.run(mail, child_steer).await;
+                                let _ = res_tx.send(result);
+                                let _ = notify.send(attempt);
+                            });
+                            pending.insert(
+                                attempt,
+                                PendingSync {
+                                    position,
+                                    call,
+                                    step,
+                                    name,
+                                    ids,
+                                    policy,
+                                    res_rx,
+                                    abort: AbortOnDrop::new(handle.abort_handle()),
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            let (index, message) = self
+                                .shared
+                                .progress
+                                .finish_call(&call, step, Err(e), None)
+                                .await?;
+                            responses.push((position, call, Some(index), message));
+                        }
+                    }
                     continue;
                 }
                 Ok(req) => self.action(tools, req).await,
@@ -799,10 +885,80 @@ impl Children {
                 .await?;
             responses.push((position, call, Some(index), message));
         }
-        if !synchronous.is_empty() {
+        if !pending.is_empty() {
             let _waiting = self.shared.roster.wait_for_agent();
-            while let Some(done) = synchronous.join_next().await {
-                responses.push(done.map_err(|_| "subagent stopped")??);
+            let mut updates = self.updates.clone();
+            while !pending.is_empty() {
+                let finished = tokio::select! {
+                    biased;
+                    Some(attempt) = done_rx.recv() => Some(attempt),
+                    _ = updates.wait_for(|ready| *ready) => None,
+                };
+                let Some(attempt) = finished else {
+                    // User steering yields the foreground without cancelling in-flight workers.
+                    let mut remaining: Vec<_> = pending.drain().collect();
+                    remaining.sort_by_key(|(_, item)| item.position);
+                    for (attempt, mut item) in remaining {
+                        if let Ok(result) = item.res_rx.try_recv() {
+                            item.abort.disarm();
+                            let (index, message) = self
+                                .shared
+                                .progress
+                                .finish_call(&item.call, item.step, result, None)
+                                .await?;
+                            responses.push((item.position, item.call, Some(index), message));
+                            continue;
+                        }
+                        let index = item.step.index();
+                        let notice = format!(
+                            "Subagent {} continues in the background. Do not repeat it. Its report will arrive automatically. Read the user's update first.",
+                            item.name
+                        );
+                        self.shared
+                            .progress
+                            .detail(
+                                crate::detail::Kind::Result(index),
+                                &notice,
+                                Some(crate::detail::Preview::Background),
+                            )
+                            .await?;
+                        let abort = item.abort.take();
+                        let name = item.name;
+                        let ids = item.ids;
+                        let policy = item.policy;
+                        let step = item.step;
+                        let res_rx = item.res_rx;
+                        let progress = self.shared.progress.clone();
+                        self.shared.lock().pending.insert(attempt, name.clone());
+                        self.tasks.spawn(async move {
+                            let _abort = abort;
+                            let result = match res_rx.await {
+                                Ok(result) => result,
+                                Err(_) => Err(Stopped.into()),
+                            };
+                            let report = format_background_report(name, ids, policy, &result);
+                            let _ = progress.finish(step, result, None).await;
+                            (attempt, report)
+                        });
+                        let message = tool_message(&item.call, notice, false);
+                        responses.push((item.position, item.call, Some(index), message));
+                    }
+                    break;
+                };
+                let Some(mut item) = pending.remove(&attempt) else {
+                    continue;
+                };
+                item.abort.disarm();
+                let result = match item.res_rx.await {
+                    Ok(result) => result,
+                    Err(_) => Err(Stopped.into()),
+                };
+                let (index, message) = self
+                    .shared
+                    .progress
+                    .finish_call(&item.call, item.step, result, None)
+                    .await?;
+                responses.push((item.position, item.call, Some(index), message));
             }
         }
         drop(sync_guard);
@@ -888,9 +1044,13 @@ async fn prepare_worker(
             }
         });
     let access = scope.catalog.access(profile)?;
+    let project_subagent = scope.catalog.project_subagent()?;
     let (settings, remote) = if let Some(stored) = saved.as_ref().and_then(|(_, s)| s.as_ref()) {
         ensure!(
-            req.model.as_ref().is_none_or(|m| m == &stored.choice.model)
+            req.provider
+                .as_ref()
+                .is_none_or(|p| p == &stored.route.provider)
+                && req.model.as_ref().is_none_or(|m| m == &stored.choice.model)
                 && req
                     .effort
                     .as_ref()
@@ -900,7 +1060,7 @@ async fn prepare_worker(
                     .as_ref()
                     .is_none_or(|i| Some(i) == stored.instructions.as_ref())
                 && req.report.is_none_or(|r| r == stored.report),
-            "model, effort, instructions and report are fixed at creation. Omit overrides for a follow-up."
+            "provider, model, effort, instructions and report are fixed at creation. Omit overrides for a follow-up."
         );
         ensure!(
             stored.access.source == access.source,
@@ -913,10 +1073,13 @@ async fn prepare_worker(
                 .worker_remote(&stored.choice, Some(&stored.route))?,
         )
     } else {
-        let choice =
-            shared
-                .remote
-                .worker_for_role(req.model.as_deref(), req.effort.as_deref(), access)?;
+        let choice = shared.remote.worker_for_role(
+            req.provider.as_deref(),
+            req.model.as_deref(),
+            req.effort.as_deref(),
+            access,
+            project_subagent,
+        )?;
         let remote = shared.remote.worker_remote(&choice, None)?;
         let settings = Settings {
             route: remote.route.clone(),
@@ -927,11 +1090,17 @@ async fn prepare_worker(
             report: req
                 .report
                 .or(access.report)
+                .or(project_subagent.and_then(|p| p.report))
                 .unwrap_or(shared.remote.subagent.report),
             approval: shared
                 .remote
                 .subagent
                 .approval
+                .max(
+                    project_subagent
+                        .and_then(|p| p.approval)
+                        .unwrap_or_default(),
+                )
                 .max(access.approval.unwrap_or_default()),
         };
         (settings, remote)
@@ -963,6 +1132,11 @@ async fn prepare_worker(
     settings.approval = settings
         .approval
         .max(shared.remote.subagent.approval)
+        .max(
+            project_subagent
+                .and_then(|p| p.approval)
+                .unwrap_or_default(),
+        )
         .max(access.approval.unwrap_or_default());
     let report_on_success = if direct && !resume {
         settings.report == ReportPolicy::EveryTurn

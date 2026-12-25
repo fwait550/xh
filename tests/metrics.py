@@ -299,6 +299,8 @@ def check_cli_stats(h):
 
 
 def check_failed_request(h):
+    h.config['retry'] = {'max_retries': 0}
+    h.save()
     instrument(h)
     h.delay = 0.03
     h.fail_next = 1

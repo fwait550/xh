@@ -51,7 +51,7 @@ def check_model_and_defaults(tmp):
             if len(parent) == 1:
                 assert body['model'] == PLANNER and body.get('reasoning_effort') == 'persistent', body['model']
                 fields = properties(body, 'subagent')
-                assert {'action', 'name', 'message', 'profile', 'model', 'effort', 'instructions', 'report'} <= set(fields), fields
+                assert {'action', 'name', 'message', 'profile', 'provider', 'model', 'effort', 'instructions', 'report'} <= set(fields), fields
                 assert 'agent' not in fields, fields
                 return [delegate(action='message', name='defaults', message='default-task')]
             if len(parent) == 2:
@@ -72,7 +72,7 @@ def check_model_and_defaults(tmp):
 
 
 def check_subagent_settings(tmp):
-    with Harness(tmp, subagent={'model': PLANNER, 'effort': 'high', 'report': 'every_turn'}) as h:
+    with Harness(tmp, subagent={'provider': LAB, 'model': PLANNER, 'effort': 'high', 'report': 'every_turn'}) as h:
         parent, workers = [], []
 
         def respond(body):
@@ -91,14 +91,63 @@ def check_subagent_settings(tmp):
         assert reply['turn']['output'] == 'done', reply
         assert workers[0]['model'] == PLANNER and workers[0].get('reasoning_effort') == 'high', workers[0].get('reasoning_effort')
         info = agents(h, reply['session'])['configured']
-        assert (info['model'], info['effort'], info['report']) == (PLANNER, 'high', 'every_turn'), info
-        print('PASS: settings subagent model, effort and report defaults/overrides')
+        assert (info['provider'], info['model'], info['effort'], info['report']) == (LAB, PLANNER, 'high', 'every_turn'), info
+
+        # Project .xh/settings.json overrides global settings.json.
+        (h.root / '.xh').mkdir(exist_ok=True)
+        (h.root / '.xh' / 'settings.json').write_text(
+            '{"subagent":{"provider":"' + LAB + '","model":"' + PLANNER + '","effort":"low","report":"final"}}'
+        )
+        parent.clear()
+        workers.clear()
+
+        def respond_project(body):
+            if child(body):
+                workers.append(body)
+                return 'project-report'
+            parent.append(body)
+            if len(parent) == 1:
+                return [delegate(action='message', name='projworker', message='project-task')]
+            if len(parent) == 2:
+                return [delegate(action='wait', name='projworker')]
+            return 'project-done'
+
+        h.script = respond_project
+        reply2 = h.run('ask', '--mode', 'read', 'project subagent settings')
+        assert reply2['turn']['output'] == 'project-done', reply2
+        assert workers[0]['model'] == PLANNER and workers[0].get('reasoning_effort') == 'low', workers[0].get('reasoning_effort')
+        info2 = agents(h, reply2['session'])['projworker']
+        assert (info2['provider'], info2['model'], info2['effort'], info2['report']) == (LAB, PLANNER, 'low', 'final'), info2
+
+        # Incomplete project .xh/settings.json fails closed instead of falling back to global or main.
+        (h.root / '.xh' / 'settings.json').write_text(
+            '{"subagent":{"model":"' + PLANNER + '","effort":"low"}}'
+        )
+        parent.clear()
+        workers.clear()
+
+        def respond_bad_project(body):
+            if child(body):
+                workers.append(body)
+                return 'unexpected'
+            parent.append(body)
+            if len(parent) == 1:
+                return [delegate(action='message', name='badproj', message='bad-project-task')]
+            return 'bad-project-rejected'
+
+        h.script = respond_bad_project
+        reply3 = h.run('ask', '--mode', 'read', 'bad project subagent settings')['turn']
+        assert reply3['output'] == 'bad-project-rejected' and not workers, workers
+        assert reply3['tools'][0]['status'] == 'failed', reply3['tools']
+        err = results(h.requests[-1])[-1]
+        assert 'missing provider' in err, err
+        print('PASS: global and project .xh/settings.json subagent settings with strict precedence and no fallback')
 
 
 def check_role_precedence(tmp):
     with Harness(tmp) as h:
         h.role(h.root, 'scout', (
-            '---\ndescription: Scout\nmodel: ' + PLANNER + '\neffort: high\nreport: every_turn\n'
+            '---\ndescription: Scout\nprovider: ' + LAB + '\nmodel: ' + PLANNER + '\neffort: high\nreport: every_turn\n'
             'tools: [read]\nmcp_servers: []\n---\nrole-instructions-marker'))
         parent, workers = [], {}
 
@@ -111,7 +160,7 @@ def check_role_precedence(tmp):
             n = len(parent)
             if n == 1:
                 return [delegate(action='message', name='overrides', profile='scout',
-                                 model=SOLVER, effort='persistent', instructions='creation-instructions-marker',
+                                 provider=LAB, model=SOLVER, effort='persistent', instructions='creation-instructions-marker',
                                  report='never', message='override-task')]
             if n == 2:
                 return [delegate(action='wait', name='overrides')]
@@ -152,7 +201,7 @@ def check_restart_and_validation(tmp):
                 return 'first-answer'
             parent.append(body)
             if len(parent) == 1:
-                return [delegate(action='message', name='kept', profile='keeper', model=PLANNER, effort='low',
+                return [delegate(action='message', name='kept', profile='keeper', provider=LAB, model=PLANNER, effort='low',
                                  instructions='standing-marker', report='every_turn', message='first-task')]
             if len(parent) == 2:
                 return [delegate(action='wait', name='kept')]
@@ -202,21 +251,25 @@ def check_restart_and_validation(tmp):
                 return 'unexpected-worker'
             parent.append(body)
             if len(parent) == 1:
-                return [delegate(action='message', name='kept', model=SOLVER, message='change-settings'),
-                        delegate(action='message', name='badmodel', model=MISSING, message='bad-model'),
-                        delegate(action='message', name='badlevel', model=SOLVER, effort='high', message='bad-level')]
+                return [delegate(action='message', name='kept', provider=LAB, model=SOLVER, effort='persistent', message='change-settings'),
+                        delegate(action='message', name='badmodel', provider=LAB, model=MISSING, effort='low', message='bad-model'),
+                        delegate(action='message', name='badlevel', provider=LAB, model=SOLVER, effort='high', message='bad-level'),
+                        delegate(action='message', name='noprovider', model=PLANNER, effort='low', message='missing-provider'),
+                        delegate(action='message', name='noeffort', provider=LAB, model=PLANNER, message='missing-effort')]
             return 'rejected'
 
         h.script = reject_override_and_choices
         rejected = h.run('ask', '--session', sid, 'reject settings')['turn']
         assert rejected['output'] == 'rejected' and not workers, workers
-        assert [tool['status'] for tool in rejected['tools']] == ['failed', 'failed', 'failed'], rejected['tools']
-        failed = results(h.requests[-1])[-3:]
+        assert [tool['status'] for tool in rejected['tools']] == ['failed'] * 5, rejected['tools']
+        failed = results(h.requests[-1])[-5:]
         assert all(item.startswith('Tool error') for item in failed), failed
         assert 'fixed at creation' in failed[0], failed[0]
-        assert 'Model unavailable' in failed[1], failed[1]
+        assert 'unavailable on provider' in failed[1], failed[1]
         assert 'thinking level' in failed[2].lower(), failed[2]
-        print('PASS: restart keeps worker settings/history; overrides, invalid model and invalid effort are rejected')
+        assert 'missing provider' in failed[3], failed[3]
+        assert 'effort is required' in failed[4], failed[4]
+        print('PASS: restart keeps worker settings/history; overrides, incomplete args, invalid model and invalid effort are rejected')
 
 
 def check_role_rewrite_and_source(tmp):

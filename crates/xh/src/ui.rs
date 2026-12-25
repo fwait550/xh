@@ -138,7 +138,8 @@ impl Terminal {
             let ticking = self.state.compaction.is_active()
                 || transcript.ticking()
                 || self.state.switcher.is_open()
-                    && self.state.roster.iter().any(|agent| agent.running);
+                    && (main.running().is_some()
+                        || self.state.roster.iter().any(|agent| agent.running));
             let allow_paste = !self.state.queue.is_open()
                 && !self.state.switcher.is_open()
                 && self
@@ -472,6 +473,12 @@ impl Terminal {
             .then(|| std::time::Instant::now() + std::time::Duration::from_secs(2));
         self.state.compaction = state;
     }
+    pub(crate) fn retry(&mut self, state: Option<crate::protocol::RetryState>) {
+        self.state.retry = state;
+    }
+    pub(crate) fn set_main_started_at(&mut self, started_at_ms: Option<u64>) {
+        self.state.main_started_at_ms = started_at_ms;
+    }
     pub(crate) fn is_compacting(&self) -> bool {
         self.state.compaction.is_active()
     }
@@ -669,6 +676,8 @@ struct State {
     workspace: Option<crate::protocol::Workspace>,
     compaction: crate::protocol::CompactionState,
     clear_compaction_at: Option<std::time::Instant>,
+    retry: Option<crate::protocol::RetryState>,
+    main_started_at_ms: Option<u64>,
     scroll_back: usize,
     max_scroll: usize,
     jump_hit: Option<(usize, std::ops::Range<usize>)>,
@@ -725,6 +734,8 @@ impl State {
             workspace: None,
             compaction: crate::protocol::CompactionState::idle(),
             clear_compaction_at: None,
+            retry: None,
+            main_started_at_ms: None,
             scroll_back: 0,
             max_scroll: 0,
             jump_hit: None,

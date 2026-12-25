@@ -581,6 +581,67 @@ def test_tui_unbound_upgrade_and_models_json_coexistence(gw: MockOAuthGateway):
     print('PASS: TUI unbound live upgrade, masked secret input, models.json coexistence, and /model hot-reload')
 
 
+def test_tui_usage_completion_only_signed_in_quota_providers(gw: MockOAuthGateway):
+    with tempfile.TemporaryDirectory() as raw:
+        tmp = Path(raw)
+        profile, project, env = make_env(tmp, gw)
+        (profile / 'models.json').write_text(json.dumps({
+            'providers': {
+                'lab': {
+                    'protocol': 'openai-completion',
+                    'base_url': f'{gw.base_url}/lab/v1',
+                    'default_model': 'lab-fixture',
+                    'model_metadata': {'lab-fixture': {'reasoning_efforts': {}}},
+                },
+            },
+        }))
+        (profile / 'settings.json').write_text(json.dumps({
+            'provider': 'lab',
+            'mode': 'read',
+        }))
+        # Sign in via CLI before opening TUI:
+        # - openrouter API key supports remote /usage
+        # - anthropic API key does NOT support remote /usage (requires OAuth)
+        # - openai-codex / google / xai are not signed in
+        res_or = run_cli(env, project, 'login', 'openrouter', '--api-key', '--json', stdin_data='sk-or-usage-e2e\n')
+        assert json.loads(res_or.stdout)['data']['flow']['phase'] == 'completed', res_or.stdout
+        res_ant = run_cli(env, project, 'login', 'anthropic', '--api-key', '--json', stdin_data='sk-ant-usage-e2e\n')
+        assert json.loads(res_ant.stdout)['data']['flow']['phase'] == 'completed', res_ant.stdout
+
+        old_cwd = os.getcwd()
+        os.chdir(project)
+        term = Terminal(env)
+        try:
+            term.wait('lab-fixture', '────')
+            # Without ever running /login or /logout in TUI, /usage completion must already
+            # reflect loaded auth status and show ONLY openrouter (not anthropic API key or unlogged-in providers).
+            term.send('/usage ')
+            term.wait(
+                'openrouter',
+                'OpenRouter · connected',
+                absent=('openai-codex', 'google', 'anthropic', 'github-copilot', 'vercel-gateway', 'xai'),
+            )
+            # Clear editor and check /logout completion shows both signed-in providers (openrouter + anthropic).
+            term.send('\x15/logout ')
+            term.wait(
+                'anthropic',
+                'openrouter',
+                absent=('openai-codex', 'google', 'xai'),
+            )
+            # Sign out openrouter directly and verify /usage completion drops it immediately.
+            term.send('\x15/logout openrouter\r')
+            term.wait('Signed out of openrouter')
+            term.send('/usage ')
+            term.wait('/usage', absent=('OpenRouter', 'anthropic', 'openai-codex', 'google'))
+            term.send('\x15')
+            term.detach()
+        finally:
+            os.chdir(old_cwd)
+            term.close()
+            run_cli(env, project, 'server', 'stop', check=False)
+    print('PASS: TUI /usage completion preloads auth status and filters by signed-in quota-capable credentials')
+
+
 def test_web_rpc_auth_and_view_only_rejection(gw: MockOAuthGateway):
     with tempfile.TemporaryDirectory() as raw:
         tmp = Path(raw)
@@ -709,6 +770,7 @@ def main():
         test_codex_cold_start_and_401_refresh(gw)
         test_anthropic_browser_callback_copy_code_and_tools(gw)
         test_tui_unbound_upgrade_and_models_json_coexistence(gw)
+        test_tui_usage_completion_only_signed_in_quota_providers(gw)
         test_web_rpc_auth_and_view_only_rejection(gw)
     finally:
         gw.close()

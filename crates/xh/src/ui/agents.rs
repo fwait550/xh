@@ -4,7 +4,7 @@
 //! the first row closes, Enter keeps, Ctrl+X/Ctrl+C/Esc return to origin,
 //! Esc clears a search first, and `close()` keeps the selection.
 use super::{Line, Tone, ctrl_char, plain_key, sanitize_inline, text_key, truncate_line};
-use crate::protocol::{AgentApproval, AgentInfo, AgentPhase, Snapshot, ToolStatus};
+use crate::protocol::{AgentApproval, AgentInfo, AgentPhase, Snapshot};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 use unicode_width::UnicodeWidthStr;
@@ -40,6 +40,7 @@ const SEARCH_HINTS: [&str; 5] = [
 pub(super) struct Main<'a> {
     pub task: Option<&'a str>,
     pub running: bool,
+    pub started_at_ms: Option<u64>,
     pub queued: usize,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
@@ -289,7 +290,7 @@ impl RowData {
                 child: false,
                 name: "main".into(),
                 task: main.task.map(sanitize_inline).unwrap_or_default(),
-                state: state_label(main.running, main.queued, None, now_ms),
+                state: state_label(main.running, main.queued, main.started_at_ms, now_ms),
                 state_tone: state_tone(main.running, main.queued),
                 model: model_label(main.model, main.effort),
                 profile: String::new(),
@@ -663,16 +664,7 @@ pub(super) fn state_text(agent: &AgentInfo, now_ms: u64) -> String {
                 Some("waiting_for_reply" | "needs_reply" | "needs reply")
             ));
     if needs_reply {
-        let mut label = String::from("needs reply");
-        if let Some(reason) = progress
-            .and_then(|p| p.waiting_reason.as_deref())
-            .map(str::trim)
-            .filter(|reason| !reason.is_empty())
-        {
-            label.push_str(" · ");
-            label.push_str(&sanitize_inline(reason));
-        }
-        return label;
+        return "needs reply".into();
     }
     let state = agent
         .state
@@ -692,43 +684,10 @@ pub(super) fn state_text(agent: &AgentInfo, now_ms: u64) -> String {
         Some(label) => label,
         None => state_label(agent.running, agent.queued, agent.started_at_ms, now_ms),
     };
-    if agent.running {
-        if has_custom && agent.queued > 0 {
-            label.push_str(&format!(" · {} waiting", agent.queued));
-        }
-        if let Some(progress) = progress
-            && progress.phase == AgentPhase::RunningTool
-            && let Some(tool) = progress
-                .current_tool
-                .as_ref()
-                .filter(|tool| tool.status == ToolStatus::Running)
-        {
-            let name = sanitize_inline(&tool.name);
-            if !name.is_empty() {
-                label.push_str(" · ");
-                label.push_str(&name);
-                if !name.eq_ignore_ascii_case("shell")
-                    && let Some(elapsed) = tool_elapsed(progress, now_ms)
-                {
-                    label.push(' ');
-                    label.push_str(&elapsed);
-                }
-            }
-        }
+    if agent.running && has_custom && agent.queued > 0 {
+        label.push_str(&format!(" · {} waiting", agent.queued));
     }
     label
-}
-
-fn tool_elapsed(progress: &crate::protocol::AgentProgress, now_ms: u64) -> Option<String> {
-    if let Some(started) = progress
-        .tool_started_at_ms
-        .filter(|&started| started <= now_ms)
-    {
-        return Some(elapsed_label(started, now_ms));
-    }
-    progress
-        .tool_elapsed_ms
-        .map(|elapsed| elapsed_label(0, elapsed))
 }
 
 fn state_tone(running: bool, queued: usize) -> Tone {
@@ -822,6 +781,7 @@ mod tests {
         Main {
             task: Some("Fix the login bug"),
             running: false,
+            started_at_ms: None,
             queued: 0,
             model: Some("group/example-2"),
             effort: Some("low"),
@@ -927,6 +887,7 @@ mod tests {
         let main = Main {
             task: Some("Fix the login bug"),
             running: true,
+            started_at_ms: Some(now - 12_000),
             queued: 1,
             model: Some("group/example-2"),
             effort: Some("low"),
@@ -951,7 +912,7 @@ mod tests {
         for expected in [
             "main",
             "Fix the login bug",
-            "working · 1 waiting",
+            "working 12s · 1 waiting",
             "example-2 low",
             "├─ tester",
             "Run the auth tests",
@@ -1028,6 +989,7 @@ mod tests {
         let main = Main {
             task: Some("Fix the login bug 中文"),
             running: false,
+            started_at_ms: None,
             queued: 0,
             model: Some("group/deepseek-flash"),
             effort: Some("persistent"),
@@ -1139,6 +1101,7 @@ mod tests {
         let main = Main {
             task: Some("Fix the login bug"),
             running: false,
+            started_at_ms: None,
             queued: 0,
             model: Some("group/example-2"),
             effort: Some("low"),
@@ -1170,13 +1133,13 @@ mod tests {
             phase: AgentPhase::RunningTool,
             current_tool: Some(crate::protocol::AgentToolProgress {
                 name: "shell".into(),
-                status: ToolStatus::Running,
+                status: crate::protocol::ToolStatus::Running,
             }),
             tool_started_at_ms: Some(NOW - 2_000),
             tool_elapsed_ms: Some(0),
             ..Default::default()
         });
-        assert_eq!(state_text(&worker, NOW), "working 10s · shell");
+        assert_eq!(state_text(&worker, NOW), "working 10s");
         let mut command = worker.clone();
         command
             .progress
@@ -1186,7 +1149,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .name = "bash".into();
-        assert_eq!(state_text(&command, NOW), "working 10s · bash 2s");
+        assert_eq!(state_text(&command, NOW), "working 10s");
         worker.progress = None;
         assert_eq!(state_text(&worker, NOW), "working 10s");
         worker.running = false;
@@ -1223,7 +1186,7 @@ mod tests {
             waiting_reason: Some("question".into()),
             ..Default::default()
         });
-        assert_eq!(state_text(&reply, NOW), "needs reply · question");
+        assert_eq!(state_text(&reply, NOW), "needs reply");
 
         let mut approval = agent("reviewer", true, 0);
         approval.approval = Some(AgentApproval {

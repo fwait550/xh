@@ -38,6 +38,14 @@ pub(crate) struct ChildScope {
 }
 
 impl ChildScope {
+    pub(crate) fn project_quiet_seconds(&self) -> Option<u64> {
+        self.catalog
+            .project_subagent()
+            .ok()
+            .flatten()
+            .and_then(|subagent| subagent.quiet_seconds)
+    }
+
     pub fn open(&self) -> Result<Toolbox> {
         self.workspace.verify()?;
         Ok(Toolbox {

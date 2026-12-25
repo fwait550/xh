@@ -322,12 +322,83 @@ def image_and_skill_steering(h):
     print('PASS: mid-turn Enter steers image + /skill bypassing Alt+Enter queue with zero stored image bytes')
 
 
+def sync_subagent_steering(h):
+    configure(h)
+    fast_done = threading.Event()
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+    steered_reply_sent = threading.Event()
+    report_received = threading.Event()
+
+    def respond(body):
+        text = json.dumps(body['messages'], ensure_ascii=False)
+        if not can_delegate(body):
+            last = body['messages'][-1]['content']
+            if last == 'fast-sync-task':
+                fast_done.set()
+                return 'fast-sync-answer-11'
+            if last == 'slow-sync-task':
+                slow_started.set()
+                assert release_slow.wait(12), 'slow sync worker was not released'
+                return 'slow-sync-answer-22'
+            raise AssertionError(f'unexpected worker task: {last!r}')
+        if 'slow-sync-answer-22' in text:
+            assert 'slow_worker' in text, text
+            report_received.set()
+            return 'SYNC-FINAL-OK-99'
+        if '看看子代理' in text:
+            assert 'fast-sync-answer-11' in text, text
+            assert 'Subagent slow_worker continues in the background' in text, text
+            assert not release_slow.is_set()
+            steered_reply_sent.set()
+            return 'SYNC-STEER-REPLY-55'
+        return [
+            delegate(name='fast_worker', task='fast-sync-task'),
+            delegate(name='slow_worker', task='slow-sync-task'),
+        ]
+
+    h.script = respond
+    sid = h.run('new', '--tools', 'read')['session']
+    view = Terminal(h.env, 'attach', sid, size=(45, 120))
+    try:
+        view.wait('────')
+        view.send('run-sync-batch\r')
+        assert fast_done.wait(5), 'fast sync worker did not finish'
+        assert slow_started.wait(5), 'slow sync worker did not start'
+        view.wait_status('Waiting', 'agent slow_worker · running', absent=('SYNC-STEER-REPLY-55',))
+
+        # Plain Enter steers immediately even while a synchronous subagent in the batch is still running.
+        view.send('看看子代理\r')
+        assert steered_reply_sent.wait(5), 'main agent did not answer steering while sync subagent was running'
+        view.wait_status('Waiting', 'SYNC-STEER-REPLY-55', absent=('SYNC-FINAL-OK-99',))
+        assert not release_slow.is_set()
+
+        # Releasing the backgrounded worker delivers its report and completes the turn cleanly.
+        release_slow.set()
+        assert report_received.wait(5), 'backgrounded sync subagent report did not arrive'
+        view.wait_status(None, 'SYNC-FINAL-OK-99')
+        view.detach()
+    finally:
+        release_slow.set()
+        view.close()
+
+    turns = h.run('history', sid)['turns']
+    assert len(turns) == 1, turns
+    assert [g['prompt'] for g in turns[0]['guidance']] == ['看看子代理']
+    assert 'SYNC-STEER-REPLY-55' in turns[0]['output']
+    assert 'SYNC-FINAL-OK-99' in turns[0]['output']
+    assert all(s['status'] == 'done' for s in turns[0]['tools']), turns[0]['tools']
+    print('PASS: plain Enter steers during synchronous subagent batch, moving slow workers to background without losing progress')
+
+
 if __name__ == '__main__':
     for explicit in (True, False):
         with tempfile.TemporaryDirectory(prefix='xh-steer-') as tmp, Harness(tmp) as harness:
             check(harness, explicit)
     with tempfile.TemporaryDirectory(prefix='xh-direct-') as tmp, Harness(tmp) as harness:
         check(harness, False, direct=True)
+    with tempfile.TemporaryDirectory(prefix='xh-sync-steer-') as tmp, Harness(tmp) as harness:
+        sync_subagent_steering(harness)
     with tempfile.TemporaryDirectory(prefix='xh-stream-') as tmp, Harness(tmp) as harness:
         generation(harness)
     with tempfile.TemporaryDirectory(prefix='xh-img-skill-') as tmp, Harness(tmp) as harness:

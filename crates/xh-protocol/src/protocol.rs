@@ -730,6 +730,15 @@ impl CompactionState {
     }
 }
 
+/// Volatile retry progress shared by every terminal attached to the session.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetryState {
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub delay_ms: u64,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1384,6 +1393,10 @@ pub enum Reply {
         session: String,
         state: CompactionState,
     },
+    Retry {
+        session: String,
+        state: Option<RetryState>,
+    },
     Event {
         session: String,
         event: Event,
@@ -1407,6 +1420,8 @@ pub enum Reply {
         workspace: Option<Workspace>,
         #[serde(default, skip_serializing_if = "CompactionState::is_idle")]
         compaction: CompactionState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running_started_at_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         session: String,

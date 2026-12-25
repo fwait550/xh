@@ -23,7 +23,7 @@ pub(super) enum Destination<'a> {
 
 const MAX_JSON: usize = 10 * 1024 * 1024;
 
-fn network_error(e: reqwest::Error) -> String {
+fn network_error(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "Model request timed out"
     } else if e.is_connect() {
@@ -48,18 +48,71 @@ impl Remote {
         let body = self.request_body(messages, tools)?;
         let encoded = serde_json::to_vec(&body).map_err(|_| "Cannot encode model request")?;
         let bytes = encoded.len();
-        let mut auth_oauth_retry: Option<(String, String)> = None;
-        let (endpoint_url, headers) =
-            if let Some(auth_id) = connection.definition.auth_provider.as_deref() {
-                let cred = crate::auth::AuthManager::ensure_fresh_credential(
+        // One atomic admission for the whole turn, including concurrent workers.
+        // Retries within a single logical request do not double-charge max_requests.
+        let attempt = meter
+            .map(|m| m.request(matches!(tx, Destination::Child(_)), bytes))
+            .transpose()?;
+        let mut retry_attempt = 0u32;
+        loop {
+            let mut auth_oauth_retry: Option<(String, String)> = None;
+            let (endpoint_url, headers) = if let Some(auth_id) =
+                connection.definition.auth_provider.as_deref()
+            {
+                let cred = match crate::auth::AuthManager::ensure_fresh_credential(
                     &self.profile,
                     &self.client,
                     auth_id,
                     None,
                 )
                 .await
-                .map_err(|_| "Missing or expired provider credentials; sign in again with /login")?
-                .ok_or("Missing provider credentials; sign in again with /login")?;
+                {
+                    Ok(Some(cred)) => cred,
+                    Ok(None) => {
+                        if retry_attempt > 0 {
+                            let _ = emit_retry(tx, None).await;
+                        }
+                        return Err(
+                            "Missing provider credentials; sign in again with /login".into()
+                        );
+                    }
+                    Err(err) => {
+                        if crate::auth::flow::is_transient_refresh_error(&err) {
+                            let reason = "Refreshing provider credentials after network error";
+                            if let Some(delay) =
+                                super::retry::compute_delay(&self.retry, retry_attempt + 1, None)
+                            {
+                                retry_attempt += 1;
+                                emit_retry(
+                                    tx,
+                                    Some(crate::protocol::RetryState {
+                                        attempt: retry_attempt,
+                                        max_attempts: self.retry.max_retries,
+                                        delay_ms: delay.as_millis() as u64,
+                                        reason: reason.into(),
+                                    }),
+                                )
+                                .await?;
+                                tokio::time::sleep(delay).await;
+                                continue;
+                            }
+                            if retry_attempt > 0 {
+                                let _ = emit_retry(tx, None).await;
+                            }
+                            return Err(
+                                "Could not refresh provider credentials due to a network error; try again"
+                                    .into(),
+                            );
+                        }
+                        if retry_attempt > 0 {
+                            let _ = emit_retry(tx, None).await;
+                        }
+                        return Err(
+                            "Missing or expired provider credentials; sign in again with /login"
+                                .into(),
+                        );
+                    }
+                };
                 if let crate::auth::StoredCredential::Oauth {
                     access, refresh, ..
                 } = &cred
@@ -83,121 +136,284 @@ impl Remote {
                         .ok_or("Missing provider credentials")?,
                 )
             };
-        let retry_body = auth_oauth_retry.as_ref().map(|_| encoded.clone());
-        let request = self
-            .client
-            .post(&endpoint_url)
-            .headers(headers)
-            .header(ACCEPT, "text/event-stream, application/json")
-            .header(CONTENT_TYPE, "application/json")
-            .body(encoded);
-        // One atomic admission for the whole turn, including concurrent workers.
-        let attempt = meter
-            .map(|m| m.request(matches!(tx, Destination::Child(_)), bytes))
-            .transpose()?;
-        let mut response = request.send().await.map_err(network_error)?;
-        if response.status() == StatusCode::UNAUTHORIZED
-            && let Some((auth_id, failed_access)) = auth_oauth_retry
-            && let Ok(Some(refreshed)) = crate::auth::AuthManager::ensure_fresh_credential(
-                &self.profile,
-                &self.client,
-                &auth_id,
-                Some(&failed_access),
-            )
-            .await
-            && let Ok((retry_url, retry_headers)) = build_auth_request_target(
-                &auth_id,
-                &connection.definition,
-                &self.route.model,
-                &refreshed,
-                messages,
-            )
-        {
-            response = self
+            let request = self
                 .client
-                .post(&retry_url)
-                .headers(retry_headers)
+                .post(&endpoint_url)
+                .headers(headers)
                 .header(ACCEPT, "text/event-stream, application/json")
                 .header(CONTENT_TYPE, "application/json")
-                .body(retry_body.unwrap_or_default())
-                .send()
-                .await
-                .map_err(network_error)?;
-        }
-        let code = response.status();
-        if !code.is_success() {
-            // A provider's URL, error body or custom status text may contain secrets.
-            let reason = match code.as_u16() {
-                401 | 403 => "check the API key and model access",
-                404 => "check provider.base_url and model",
-                429 => "rate limit or quota exceeded",
-                300..=399 => "redirects are disabled",
-                _ => "request rejected",
-            };
-            return Err(format!("Model HTTP {} · {reason}", code.as_u16()));
-        }
-        let json = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.split(';')
-                    .next()
-                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-            });
-        let mut answer =
-            if protocol == Protocol::Anthropic && connection.definition.claude_code_oauth {
-                Round::new_with_tools(protocol, *budget, Some(tools))
-            } else {
-                Round::new(protocol, *budget)
-            };
-        if json {
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(network_error)? {
-                if bytes.len() + chunk.len() > MAX_JSON {
-                    return Err("Model JSON response too large".into());
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            let result = answer.append(&bytes, false);
-            forward(&mut answer, tx).await?;
-            result?;
-        } else {
-            let mut decoder = Decoder::default();
-            // Some compatible endpoints leave the stream open after finish_reason.
-            // Wait briefly for the usage trailer without holding a completed tool call.
-            let mut trailer_deadline = None;
-            loop {
-                let chunk = if let Some(until) = trailer_deadline {
-                    match tokio::time::timeout_at(until, response.chunk()).await {
-                        Ok(Ok(chunk)) => chunk,
-                        Ok(Err(_)) | Err(_) => break,
+                .body(encoded.clone());
+            let mut response = match request.send().await {
+                Ok(response) => response,
+                Err(err) => {
+                    let msg = network_error(&err);
+                    if super::retry::classify_network_error(&err)
+                        && let Some(delay) =
+                            super::retry::compute_delay(&self.retry, retry_attempt + 1, None)
+                    {
+                        retry_attempt += 1;
+                        emit_retry(
+                            tx,
+                            Some(crate::protocol::RetryState {
+                                attempt: retry_attempt,
+                                max_attempts: self.retry.max_retries,
+                                delay_ms: delay.as_millis() as u64,
+                                reason: msg,
+                            }),
+                        )
+                        .await?;
+                        tokio::time::sleep(delay).await;
+                        continue;
                     }
-                } else {
-                    response.chunk().await.map_err(network_error)?
-                };
-                let Some(chunk) = chunk else { break };
-                let result = decoder.feed(&chunk, |data| answer.append(data, true));
-                forward(&mut answer, tx).await?;
-                result?;
-                if answer.ended() {
-                    break;
+                    if retry_attempt > 0 {
+                        let _ = emit_retry(tx, None).await;
+                    }
+                    return Err(msg);
                 }
-                if answer.done() && trailer_deadline.is_none() {
-                    trailer_deadline =
-                        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+            };
+            if response.status() == StatusCode::UNAUTHORIZED
+                && let Some((auth_id, failed_access)) = auth_oauth_retry
+                && let Ok(Some(refreshed)) = crate::auth::AuthManager::ensure_fresh_credential(
+                    &self.profile,
+                    &self.client,
+                    &auth_id,
+                    Some(&failed_access),
+                )
+                .await
+                && let Ok((retry_url, retry_headers)) = build_auth_request_target(
+                    &auth_id,
+                    &connection.definition,
+                    &self.route.model,
+                    &refreshed,
+                    messages,
+                )
+            {
+                response = match self
+                    .client
+                    .post(&retry_url)
+                    .headers(retry_headers)
+                    .header(ACCEPT, "text/event-stream, application/json")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(encoded.clone())
+                    .send()
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(err) => {
+                        let msg = network_error(&err);
+                        if super::retry::classify_network_error(&err)
+                            && let Some(delay) =
+                                super::retry::compute_delay(&self.retry, retry_attempt + 1, None)
+                        {
+                            retry_attempt += 1;
+                            emit_retry(
+                                tx,
+                                Some(crate::protocol::RetryState {
+                                    attempt: retry_attempt,
+                                    max_attempts: self.retry.max_retries,
+                                    delay_ms: delay.as_millis() as u64,
+                                    reason: msg,
+                                }),
+                            )
+                            .await?;
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        if retry_attempt > 0 {
+                            let _ = emit_retry(tx, None).await;
+                        }
+                        return Err(msg);
+                    }
+                };
+            }
+            let code = response.status();
+            if !code.is_success() {
+                let response_headers = response.headers().clone();
+                // Inspect up to 64 KiB internally for retry classification only;
+                // never surface the raw error body because it may contain secrets.
+                let body_snippet = read_error_snippet(&mut response, 64 * 1024).await;
+                if let super::retry::RetryDecision::Retry { server_delay } =
+                    super::retry::classify_http_status(code, &response_headers, &body_snippet)
+                    && let Some(delay) =
+                        super::retry::compute_delay(&self.retry, retry_attempt + 1, server_delay)
+                {
+                    retry_attempt += 1;
+                    emit_retry(
+                        tx,
+                        Some(crate::protocol::RetryState {
+                            attempt: retry_attempt,
+                            max_attempts: self.retry.max_retries,
+                            delay_ms: delay.as_millis() as u64,
+                            reason: super::retry::concise_http_reason(code),
+                        }),
+                    )
+                    .await?;
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                if retry_attempt > 0 {
+                    let _ = emit_retry(tx, None).await;
+                }
+                // A provider's URL, error body or custom status text may contain secrets.
+                let reason = match code.as_u16() {
+                    401 | 403 => "check the API key and model access",
+                    404 => "check provider.base_url and model",
+                    429 => "rate limit or quota exceeded",
+                    300..=399 => "redirects are disabled",
+                    _ => "request rejected",
+                };
+                return Err(format!("Model HTTP {} · {reason}", code.as_u16()));
+            }
+            if retry_attempt > 0 {
+                emit_retry(tx, None).await?;
+            }
+            let json = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.split(';')
+                        .next()
+                        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+                });
+            let mut answer =
+                if protocol == Protocol::Anthropic && connection.definition.claude_code_oauth {
+                    Round::new_with_tools(protocol, *budget, Some(tools))
+                } else {
+                    Round::new(protocol, *budget)
+                };
+            let mut emitted = false;
+            let mut retry_reason: Option<String> = None;
+            if json {
+                let mut bytes = Vec::new();
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if bytes.len() + chunk.len() > MAX_JSON {
+                                return Err("Model JSON response too large".into());
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            let msg = network_error(&err);
+                            if super::retry::classify_network_error(&err) {
+                                retry_reason = Some(msg);
+                                break;
+                            }
+                            return Err(msg);
+                        }
+                    }
+                }
+                if retry_reason.is_none() {
+                    let result = answer.append(&bytes, false);
+                    emitted |= forward(&mut answer, tx).await?;
+                    if let Err(err) = result {
+                        if !emitted && super::retry::classify_stream_error(err) {
+                            retry_reason = Some(err.to_owned());
+                        } else {
+                            return Err(err.to_owned());
+                        }
+                    }
+                }
+            } else {
+                let mut decoder = Decoder::default();
+                // Some compatible endpoints leave the stream open after finish_reason.
+                // Wait briefly for the usage trailer without holding a completed tool call.
+                let mut trailer_deadline = None;
+                loop {
+                    let chunk = if let Some(until) = trailer_deadline {
+                        match tokio::time::timeout_at(until, response.chunk()).await {
+                            Ok(Ok(chunk)) => chunk,
+                            Ok(Err(_)) | Err(_) => break,
+                        }
+                    } else {
+                        match response.chunk().await {
+                            Ok(chunk) => chunk,
+                            Err(err) => {
+                                let msg = network_error(&err);
+                                if !emitted && super::retry::classify_network_error(&err) {
+                                    retry_reason = Some(msg);
+                                    break;
+                                }
+                                return Err(msg);
+                            }
+                        }
+                    };
+                    let Some(chunk) = chunk else { break };
+                    let result = decoder.feed(&chunk, |data| answer.append(data, true));
+                    emitted |= forward(&mut answer, tx).await?;
+                    if let Err(err) = result {
+                        if !emitted && super::retry::classify_stream_error(err) {
+                            retry_reason = Some(err.to_owned());
+                            break;
+                        }
+                        return Err(err.to_owned());
+                    }
+                    if answer.ended() {
+                        break;
+                    }
+                    if answer.done() && trailer_deadline.is_none() {
+                        trailer_deadline =
+                            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+                    }
                 }
             }
+            if let Some(reason) = retry_reason {
+                if let Some(delay) =
+                    super::retry::compute_delay(&self.retry, retry_attempt + 1, None)
+                {
+                    retry_attempt += 1;
+                    emit_retry(
+                        tx,
+                        Some(crate::protocol::RetryState {
+                            attempt: retry_attempt,
+                            max_attempts: self.retry.max_retries,
+                            delay_ms: delay.as_millis() as u64,
+                            reason,
+                        }),
+                    )
+                    .await?;
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(reason);
+            }
+            *budget = answer.remaining();
+            let reply = match answer.finish() {
+                Ok(reply) => reply,
+                Err(err) => {
+                    let msg = err.to_owned();
+                    if !emitted
+                        && super::retry::classify_stream_error(&msg)
+                        && let Some(delay) =
+                            super::retry::compute_delay(&self.retry, retry_attempt + 1, None)
+                    {
+                        retry_attempt += 1;
+                        emit_retry(
+                            tx,
+                            Some(crate::protocol::RetryState {
+                                attempt: retry_attempt,
+                                max_attempts: self.retry.max_retries,
+                                delay_ms: delay.as_millis() as u64,
+                                reason: msg,
+                            }),
+                        )
+                        .await?;
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(msg);
+                }
+            };
+            if !self.metadata().supports_tool_use && !reply.calls.is_empty() {
+                return Err("Model returned tools despite disabled tool use".into());
+            }
+            if let Some(attempt) = attempt {
+                attempt.finish(reply.context_tokens);
+            }
+            return Ok(reply);
         }
-        *budget = answer.remaining();
-        let reply = answer.finish().map_err(str::to_owned)?;
-        if !self.metadata().supports_tool_use && !reply.calls.is_empty() {
-            return Err("Model returned tools despite disabled tool use".into());
-        }
-        if let Some(attempt) = attempt {
-            attempt.finish(reply.context_tokens);
-        }
-        Ok(reply)
     }
 
     fn request_body(&self, messages: &[Message], tools: &[Tool]) -> Result<Value, &'static str> {
@@ -352,8 +568,37 @@ fn merge_fields(body: &mut Value, fields: &Value) {
     }
 }
 
-async fn forward(answer: &mut Round, tx: Destination<'_>) -> Result<(), String> {
+async fn emit_retry(
+    tx: Destination<'_>,
+    state: Option<crate::protocol::RetryState>,
+) -> Result<(), String> {
+    if let Destination::Parent(tx) = tx {
+        tx.send(Output::Retry(state))
+            .await
+            .map_err(|_| "Session closed")?;
+    }
+    Ok(())
+}
+
+async fn read_error_snippet(response: &mut reqwest::Response, limit: usize) -> String {
+    let mut buf = Vec::new();
+    while buf.len() < limit {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(limit - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+async fn forward(answer: &mut Round, tx: Destination<'_>) -> Result<bool, String> {
     let segments = answer.take_output();
+    if segments.is_empty() {
+        return Ok(false);
+    }
     let Destination::Parent(tx) = tx else {
         if let Destination::Child(Some(run)) = tx {
             for segment in segments {
@@ -364,9 +609,10 @@ async fn forward(answer: &mut Round, tx: Destination<'_>) -> Result<(), String> 
                     Segment::Text(text) => run.text(&text),
                 }
             }
+            return Ok(true);
         }
         // Child and silent destinations never expose streamed text to viewers.
-        return Ok(());
+        return Ok(false);
     };
     for segment in segments {
         let output = match segment {
@@ -375,7 +621,7 @@ async fn forward(answer: &mut Round, tx: Destination<'_>) -> Result<(), String> 
         };
         tx.send(output).await.map_err(|_| "Session closed")?;
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

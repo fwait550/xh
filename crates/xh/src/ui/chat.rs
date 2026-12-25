@@ -124,6 +124,7 @@ impl State {
             let main = agents::Main {
                 task: agents::main_task(main_session),
                 running: main_session.running().is_some(),
+                started_at_ms: self.main_started_at_ms,
                 queued: main_session
                     .turns
                     .iter()
@@ -317,12 +318,25 @@ impl State {
         lines.extend(thumbnails);
         let mut dot = None;
         if has_rules {
-            let activity = session.running().map(|turn| {
-                if self.focus.is_none() && self.parent_waiting {
-                    "Waiting"
-                } else {
-                    transcript.activity_label(turn)
-                }
+            let retry_label = session.running().and_then(|_| {
+                self.retry.as_ref().map(|r| {
+                    let delay = crate::provider::retry::format_delay(r.delay_ms);
+                    let base = format!("Retrying {}/{} in {}", r.attempt, r.max_attempts, delay);
+                    if r.reason.is_empty() {
+                        base
+                    } else {
+                        format!("{base} · {}", r.reason)
+                    }
+                })
+            });
+            let activity = retry_label.as_deref().or_else(|| {
+                session.running().map(|turn| {
+                    if self.focus.is_none() && self.parent_waiting {
+                        "Waiting"
+                    } else {
+                        transcript.activity_label(turn)
+                    }
+                })
             });
             let (rule, column) =
                 top_rule(width, border, activity, steering, queued, &self.compaction);
@@ -415,14 +429,23 @@ fn top_rule(
     let mut line = Line::default();
     let mut dot = None;
     if let Some(label) = activity {
-        if width < label.width() + 7 {
+        if width < 12 {
+            return dot_only(width, border);
+        }
+        let max_label = width.saturating_sub(7);
+        let fitted = if label.width() > max_label {
+            truncate_line(label, max_label)
+        } else {
+            label.to_owned()
+        };
+        if fitted.is_empty() {
             return dot_only(width, border);
         }
         line.push(border, "── ");
         dot = Some(line.width());
         line.push(Tone::Working, ACTIVITY_DOT);
         line.push(Tone::Working, " ");
-        line.push(Tone::Working, label);
+        line.push(Tone::Working, &fitted);
     }
     if steering != 0 && width >= line.width() + 10 {
         line.push(

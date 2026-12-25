@@ -24,29 +24,20 @@ use xh_protocol::usage::{ProviderUsage, UsageBreakdown, UsageReport, UsageWindow
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_BODY_BYTES: usize = 256 * 1024;
 
-/// Built-in providers that support remote quota reporting when signed in via
-/// `auth.json` (OAuth account, or OpenRouter key).
-pub(crate) const QUOTA_PROVIDERS: &[&str] = &[
-    "anthropic",
-    "github-copilot",
-    "google",
-    "openai-codex",
-    "openrouter",
-    "vercel-gateway",
-    "xai",
-];
+/// Whether a saved `auth.json` credential kind for `provider_id` supports remote
+/// quota reporting.
+pub(crate) fn supports_remote_usage_kind(provider_id: &str, credential_kind: Option<&str>) -> bool {
+    matches!(
+        (provider_id, credential_kind),
+        (
+            "anthropic" | "github-copilot" | "google" | "openai-codex" | "vercel-gateway" | "xai",
+            Some("oauth"),
+        ) | ("openrouter", Some("oauth" | "api_key"))
+    )
+}
 
 pub(crate) fn supports_remote_usage(provider_id: &str, cred: &StoredCredential) -> bool {
-    match provider_id {
-        "anthropic" | "github-copilot" | "google" | "openai-codex" | "vercel-gateway" | "xai" => {
-            matches!(cred, StoredCredential::Oauth { .. })
-        }
-        "openrouter" => matches!(
-            cred,
-            StoredCredential::Oauth { .. } | StoredCredential::ApiKey { .. }
-        ),
-        _ => false,
-    }
+    supports_remote_usage_kind(provider_id, Some(cred.credential_kind()))
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -221,7 +212,7 @@ async fn fetch_one_provider(
                     account,
                     plan: None,
                     status: "error".into(),
-                    error: Some(format!("Authentication refresh failed: {err}")),
+                    error: Some(format!("Authentication refresh failed: {err:#}")),
                     credits: None,
                     windows: vec![],
                     breakdown: vec![],
@@ -258,7 +249,7 @@ async fn fetch_one_provider(
             account,
             plan: None,
             status: "error".into(),
-            error: Some(err.to_string()),
+            error: Some(format!("{err:#}")),
             credits: None,
             windows: vec![],
             breakdown: vec![],
@@ -287,29 +278,74 @@ fn bail_unsupported(
 }
 
 async fn get_json(client: &Client, url: &str, headers: HeaderMap) -> Result<Value> {
-    let resp = client
-        .get(url)
-        .headers(headers)
-        .timeout(FETCH_TIMEOUT)
-        .send()
-        .await
-        .context("request failed")?;
-    let status = resp.status();
-    let bytes = resp.bytes().await.context("failed to read response body")?;
-    if bytes.len() > MAX_BODY_BYTES {
-        bail!("usage response exceeded size limit");
-    }
-    if !status.is_success() {
-        let code = status.as_u16();
-        if code == 401 || code == 403 {
-            bail!("unauthorized ({code}) · sign in again with /login");
+    const RETRY_DELAYS_MS: [u64; 2] = [250, 600];
+    let mut last_err: Option<anyhow::Error> = None;
+    for next_delay_ms in RETRY_DELAYS_MS
+        .iter()
+        .copied()
+        .map(Some)
+        .chain(std::iter::once(None))
+    {
+        match client
+            .get(url)
+            .headers(headers.clone())
+            .timeout(FETCH_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if matches!(status.as_u16(), 408 | 500..=599)
+                    && let Some(delay_ms) = next_delay_ms
+                {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                let bytes = match resp.bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        let retryable = err.is_connect()
+                            || err.is_timeout()
+                            || err.is_body()
+                            || err.is_request();
+                        last_err =
+                            Some(anyhow::Error::new(err).context("failed to read response body"));
+                        if retryable && let Some(delay_ms) = next_delay_ms {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                };
+                if bytes.len() > MAX_BODY_BYTES {
+                    bail!("usage response exceeded size limit");
+                }
+                if !status.is_success() {
+                    let code = status.as_u16();
+                    if code == 401 || code == 403 {
+                        bail!("unauthorized ({code}) · sign in again with /login");
+                    }
+                    if code == 429 {
+                        bail!("rate limited (429) · try again shortly");
+                    }
+                    bail!("HTTP {code}");
+                }
+                return serde_json::from_slice(&bytes).context("invalid JSON response");
+            }
+            Err(err) => {
+                let retryable = !err.is_builder()
+                    && !err.is_redirect()
+                    && (err.is_connect() || err.is_timeout() || err.is_body() || err.is_request());
+                last_err = Some(anyhow::Error::new(err).context("request failed"));
+                if retryable && let Some(delay_ms) = next_delay_ms {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                break;
+            }
         }
-        if code == 429 {
-            bail!("rate limited (429) · try again shortly");
-        }
-        bail!("HTTP {code}");
     }
-    serde_json::from_slice(&bytes).context("invalid JSON response")
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("request failed")))
 }
 
 fn bearer_headers(token: &str) -> Result<HeaderMap> {

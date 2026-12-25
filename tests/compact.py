@@ -187,7 +187,7 @@ class Harness:
             other['context_window'] = other_window
         catalog = {MODEL: main, OTHER: other}
         provider = {'base_url': self.gateway.url, 'model_metadata': catalog}
-        settings = {'provider': 'lab', 'model': MODEL, 'mode': 'read'}
+        settings = {'provider': 'lab', 'model': MODEL, 'mode': 'read', 'retry': {'max_retries': 0}}
         (self.profile / 'settings.json').write_text(json.dumps(settings))
         (self.profile / 'models.json').write_text(json.dumps({'providers': {'lab': provider}}))
 

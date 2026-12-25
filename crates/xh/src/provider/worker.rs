@@ -1,11 +1,13 @@
-//! A user may explicitly choose a separate connection for workers. Model calls
-//! and project roles can only select models from that connection's catalog.
-use super::Remote;
+//! Strict subagent model resolution with no silent fallbacks.
+//! Precedence: explicit call arguments > role profile header > project `.xh/settings.json`
+//! > global `settings.json` > inherit the main agent's active provider, model and effort.
+use super::{Remote, registry::Definition};
 use crate::protocol::{ApprovalPolicy, Choice, ReportPolicy};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Subagent {
     pub provider: Option<String>,
@@ -29,66 +31,168 @@ impl Default for Subagent {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ProjectSubagent {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub report: Option<ReportPolicy>,
+    pub approval: Option<ApprovalPolicy>,
+    pub quiet_seconds: Option<u64>,
+}
+
+fn resolve_explicit_choice<'a>(
+    source: &str,
+    provider: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    get_def: impl Fn(&str) -> Result<&'a Definition>,
+) -> Result<Option<Choice>> {
+    if provider.is_none() && model.is_none() && effort.is_none() {
+        return Ok(None);
+    }
+    let provider = provider.with_context(|| {
+        format!(
+            "incomplete {source}: specify provider, model and effort together (missing provider)"
+        )
+    })?;
+    let model = model.with_context(|| {
+        format!("incomplete {source}: specify provider, model and effort together (missing model)")
+    })?;
+    let def = get_def(provider)?;
+    let meta = def
+        .metadata(model)
+        .with_context(|| format!("Model '{model}' unavailable on provider '{provider}'"))?;
+    let levels = meta.levels();
+    let effort = if levels.is_empty() {
+        if let Some(level) = effort {
+            bail!(
+                "Unsupported thinking level '{level}' for model '{model}' on provider '{provider}' (model does not support thinking levels)"
+            );
+        }
+        None
+    } else {
+        let level = effort.with_context(|| {
+            format!(
+                "incomplete {source}: effort is required for model '{model}' on provider '{provider}' (available: {})",
+                levels.join(", ")
+            )
+        })?;
+        ensure!(
+            meta.effort_fields(level).is_some(),
+            "Unsupported thinking level '{level}' for model '{model}' on provider '{provider}' (available: {})",
+            levels.join(", ")
+        );
+        Some(level.to_owned())
+    };
+    Ok(Some(Choice {
+        provider: Some(provider.to_owned()),
+        model: model.to_owned(),
+        effort,
+    }))
+}
+
 impl Subagent {
-    pub(super) fn model_for<'a>(
-        &'a self,
-        route: &'a crate::protocol::Route,
-        target: &'a super::registry::Definition,
-    ) -> Result<&'a str> {
-        if let Some(model) = &self.model {
-            return Ok(model);
-        }
-        if self
-            .provider
-            .as_deref()
-            .is_none_or(|name| name == route.provider)
-        {
-            return Ok(&route.model);
-        }
-        target.model_id(None)
+    pub(super) fn validate_for_registry(
+        &self,
+        providers: &BTreeMap<String, Definition>,
+    ) -> Result<Option<Choice>> {
+        resolve_explicit_choice(
+            "settings.json subagent settings",
+            self.provider.as_deref(),
+            self.model.as_deref(),
+            self.effort.as_deref(),
+            |name| {
+                providers
+                    .get(name)
+                    .with_context(|| format!("unknown subagent.provider '{name}'"))
+            },
+        )
     }
 }
 
 impl Remote {
-    fn worker_provider(&self) -> &str {
-        self.subagent
-            .provider
-            .as_deref()
-            .unwrap_or(&self.route.provider)
-    }
-
     pub(super) fn worker_for_role(
         &self,
+        provider: Option<&str>,
         model: Option<&str>,
         effort: Option<&str>,
         role: &crate::tools::Access,
+        project: Option<&ProjectSubagent>,
     ) -> Result<Choice> {
-        let name = self.worker_provider();
-        let def = &self
-            .connections
-            .get(name)
-            .context("unknown subagent provider")?
-            .definition;
-        let target = match model.or(role.model.as_deref()) {
-            Some(model) => model,
-            None => self.subagent.model_for(&self.route, def)?,
+        let get_def = |name: &str| -> Result<&Definition> {
+            let conn = self
+                .connections
+                .get(name)
+                .with_context(|| format!("Unknown provider '{name}'"))?;
+            ensure!(
+                conn.headers.is_some() || conn.definition.auth_provider.is_some(),
+                "Provider '{name}' credentials unavailable; sign in with /login or set the configured key and restart xh"
+            );
+            Ok(&conn.definition)
         };
-        let meta = def.metadata(target)?;
-        let supported = |level: &&str| meta.effort_fields(level).is_some();
-        let role_level = role.effort.as_deref().filter(|level| {
-            model.is_none() || role.model.as_deref() == Some(target) || supported(level)
-        });
-        let inherited = self
-            .subagent
-            .effort
-            .as_deref()
-            .filter(supported)
-            .or_else(|| {
-                (name == self.route.provider && target == self.route.model)
-                    .then_some(self.effort.as_deref())
-                    .flatten()
-            });
-        def.choose(target, effort.or(role_level).or(inherited))
+
+        if let Some(choice) =
+            resolve_explicit_choice("subagent parameters", provider, model, effort, get_def)?
+        {
+            return Ok(choice);
+        }
+
+        if let Some(choice) = resolve_explicit_choice(
+            "agent profile model settings",
+            role.provider.as_deref(),
+            role.model.as_deref(),
+            role.effort.as_deref(),
+            get_def,
+        )? {
+            return Ok(choice);
+        }
+
+        if let Some(project) = project
+            && let Some(choice) = resolve_explicit_choice(
+                "project .xh/settings.json subagent settings",
+                project.provider.as_deref(),
+                project.model.as_deref(),
+                project.effort.as_deref(),
+                get_def,
+            )?
+        {
+            return Ok(choice);
+        }
+
+        if let Some(choice) = resolve_explicit_choice(
+            "global settings.json subagent settings",
+            self.subagent.provider.as_deref(),
+            self.subagent.model.as_deref(),
+            self.subagent.effort.as_deref(),
+            get_def,
+        )? {
+            return Ok(choice);
+        }
+
+        // Neither tool arguments, role profile, project settings nor global settings
+        // configured a subagent model: inherit the main agent's active provider, model and effort.
+        let def = get_def(&self.route.provider)?;
+        let meta = def.metadata(&self.route.model).with_context(|| {
+            format!(
+                "Model '{}' unavailable on provider '{}'",
+                self.route.model, self.route.provider
+            )
+        })?;
+        if let Some(level) = self.effort.as_deref() {
+            ensure!(
+                meta.effort_fields(level).is_some(),
+                "Unsupported thinking level '{level}' for model '{}' on provider '{}'",
+                self.route.model,
+                self.route.provider
+            );
+        }
+        Ok(Choice {
+            provider: Some(self.route.provider.clone()),
+            model: self.route.model.clone(),
+            effort: self.effort.clone(),
+        })
     }
 
     pub(super) fn worker_remote(
@@ -96,7 +200,12 @@ impl Remote {
         choice: &Choice,
         binding: Option<&crate::protocol::Route>,
     ) -> Result<Self> {
-        let remote = self.select(self.worker_provider(), choice)?;
+        let provider = choice
+            .provider
+            .as_deref()
+            .or_else(|| binding.map(|saved| saved.provider.as_str()))
+            .unwrap_or(&self.route.provider);
+        let remote = self.select(provider, choice)?;
         ensure!(
             binding.is_none_or(|saved| saved == &remote.route),
             "worker provider changed. Restore its connection or create a new worker"

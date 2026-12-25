@@ -9,6 +9,7 @@ pub(crate) mod manage;
 pub(crate) mod message;
 mod registry;
 mod responses;
+pub(crate) mod retry;
 pub(crate) mod sse;
 mod stream;
 mod transport;
@@ -16,6 +17,7 @@ mod worker;
 pub(crate) use agent::{compact_call, ensure_not_compacted_placeholder, is_compacted_placeholder};
 pub(crate) use compact::{CompactOutput, CompactStream};
 pub(crate) use registry::Protocol;
+pub(crate) use worker::ProjectSubagent;
 
 use crate::protocol::{Choice, ImageData, Model, Route, ToolMode, ToolStep, Turn, Workspace};
 use anyhow::{Context, Result, bail, ensure};
@@ -48,6 +50,8 @@ struct Settings {
     padding: Option<u16>,
     auto_compact: Option<bool>,
     max_requests: Option<u32>,
+    #[serde(default)]
+    retry: retry::RetryPolicy,
     thinking_display: Option<ThinkingDisplay>,
     theme_mode: Option<crate::theme::Mode>,
     dark_theme: Option<crate::theme::Preset>,
@@ -324,6 +328,8 @@ struct Launch {
     subagent: worker::Subagent,
     auto_compact: bool,
     max_requests: Option<u32>,
+    #[serde(default)]
+    retry: retry::RetryPolicy,
     keys: BTreeMap<String, String>,
 }
 
@@ -398,13 +404,7 @@ fn resolve(dir: &Path) -> Result<Option<Launch>> {
     let def = &loaded.providers[&route.provider];
     let choice = def.choose(&route.model, settings.effort.as_deref())?;
     let subagent = settings.subagent;
-    let worker = subagent.provider.as_deref().unwrap_or(&route.provider);
-    let worker_def = loaded
-        .providers
-        .get(worker)
-        .context("unknown subagent.provider")?;
-    let worker_model = subagent.model_for(&route, worker_def)?;
-    worker_def.choose(worker_model, subagent.effort.as_deref())?;
+    let worker_choice = subagent.validate_for_registry(&loaded.providers)?;
     let mut keys = BTreeMap::new();
     for (name, provider) in &loaded.providers {
         if let Some(var) = &provider.api_key_env
@@ -413,8 +413,10 @@ fn resolve(dir: &Path) -> Result<Option<Launch>> {
             keys.insert(name.clone(), value);
         }
     }
-    for name in [route.provider.as_str(), worker] {
-        loaded.providers[name].headers_for(keys.get(name).map(String::as_str))?;
+    loaded.providers[route.provider.as_str()]
+        .headers_for(keys.get(route.provider.as_str()).map(String::as_str))?;
+    if let Some(worker) = worker_choice.as_ref().and_then(|c| c.provider.as_deref()) {
+        loaded.providers[worker].headers_for(keys.get(worker).map(String::as_str))?;
     }
     Ok(Some(Launch {
         registry,
@@ -427,6 +429,7 @@ fn resolve(dir: &Path) -> Result<Option<Launch>> {
         subagent,
         auto_compact: settings.auto_compact.unwrap_or(true),
         max_requests: settings.max_requests,
+        retry: settings.retry,
         keys,
     }))
 }
@@ -480,6 +483,7 @@ pub(crate) struct Remote {
     configured_effort: Option<String>,
     auto_compact: bool,
     max_requests: Option<u32>,
+    retry: retry::RetryPolicy,
     profile: std::path::PathBuf,
     client: Client,
     route: Route,
@@ -558,6 +562,7 @@ impl Provider {
             subagent,
             auto_compact,
             max_requests,
+            retry,
             keys,
         }) = config
         else {
@@ -598,6 +603,7 @@ impl Provider {
             configured_effort,
             auto_compact,
             max_requests,
+            retry,
             profile: dir.to_owned(),
             client,
             route,
@@ -634,15 +640,11 @@ impl Provider {
         let def = &loaded.providers[&route.provider];
         let choice = def.choose(&route.model, settings.effort.as_deref())?;
         let subagent = settings.subagent;
-        let worker = subagent.provider.as_deref().unwrap_or(&route.provider);
-        let worker_def = loaded
-            .providers
-            .get(worker)
-            .context("unknown subagent.provider")?;
-        let worker_model = subagent.model_for(&route, worker_def)?;
-        worker_def.choose(worker_model, subagent.effort.as_deref())?;
-        for name in [route.provider.as_str(), worker] {
-            loaded.providers[name].headers_for(keys.get(name).map(String::as_str))?;
+        let worker_choice = subagent.validate_for_registry(&loaded.providers)?;
+        loaded.providers[route.provider.as_str()]
+            .headers_for(keys.get(route.provider.as_str()).map(String::as_str))?;
+        if let Some(worker) = worker_choice.as_ref().and_then(|c| c.provider.as_deref()) {
+            loaded.providers[worker].headers_for(keys.get(worker).map(String::as_str))?;
         }
         let connections: BTreeMap<_, _> = loaded
             .providers
@@ -675,6 +677,7 @@ impl Provider {
             configured_effort: settings.effort,
             auto_compact: settings.auto_compact.unwrap_or(true),
             max_requests: settings.max_requests,
+            retry: settings.retry,
             profile: dir.to_owned(),
             client,
             route,
@@ -704,6 +707,7 @@ impl Provider {
                 && disk.effort.as_deref() == remote.configured_effort.as_deref()
                 && disk.auto_compact.unwrap_or(true) == remote.auto_compact
                 && disk.max_requests == remote.max_requests
+                && disk.retry == remote.retry
                 && disk.subagent == remote.subagent,
             "{changed}"
         );
@@ -729,23 +733,10 @@ impl Provider {
             })?;
         let expected = disk.route(&registry, None).context(changed)?;
         ensure!(expected == remote.route, "{changed}");
-        let worker = remote
+        remote
             .subagent
-            .provider
-            .as_deref()
-            .unwrap_or(remote.route.provider.as_str());
-        let worker_def = registry
-            .providers
-            .get(worker)
-            .context("unknown subagent provider")?;
-        let worker_model = remote.subagent.model_for(&remote.route, worker_def)?;
-        worker_def
-            .choose(worker_model, remote.subagent.effort.as_deref())
-            .with_context(|| {
-                format!(
-                    "provider {worker}: subagent model {worker_model} is unavailable in the refreshed catalog; keeping the current provider"
-                )
-            })?;
+            .validate_for_registry(&registry.providers)
+            .context("configured subagent model is unavailable in the refreshed catalog; keeping the current provider")?;
         let mut connections = BTreeMap::new();
         for (id, definition) in registry.providers {
             let headers = remote
@@ -991,6 +982,7 @@ pub(crate) enum Output {
     TakeInput(tokio::sync::oneshot::Sender<Handoff>),
     Usage(Option<u64>),
     Detail(crate::detail::Kind, String, Option<crate::detail::Preview>),
+    Retry(Option<crate::protocol::RetryState>),
     Text(String),
     Tool {
         step: ToolStep,
@@ -1147,8 +1139,8 @@ mod tests {
     #[test]
     fn launch_freezes_models_without_reading_another_application() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("models.json"), r#"{"providers":{"lab":{"base_url":"https://example.org/v1","model_metadata":{"a/b":{"context_window":131072},"other":{}}}}}"#).unwrap();
-        fs::write(dir.path().join("settings.json"),r#"{"provider":"lab","model":"a/b","subagent":{"model":"other","report":"every_turn","approval":"parent","quiet_seconds":0}}"#).unwrap();
+        fs::write(dir.path().join("models.json"), r#"{"providers":{"lab":{"base_url":"https://example.org/v1","model_metadata":{"a/b":{"context_window":131072,"reasoning_efforts":{"high":{"reasoning_effort":"high"}}},"other":{}}}}}"#).unwrap();
+        fs::write(dir.path().join("settings.json"),r#"{"provider":"lab","model":"a/b","subagent":{"provider":"lab","model":"other","report":"every_turn","approval":"parent","quiet_seconds":0}}"#).unwrap();
         let config: Launch = serde_json::from_slice(&launch_config(dir.path()).unwrap()).unwrap();
         assert!(config.keys.is_empty());
         assert_eq!(config.route.model, "a/b");
@@ -1166,8 +1158,13 @@ mod tests {
         );
         assert_eq!(config.subagent.quiet_seconds, 0);
         for bad in [
-            r#"{"model":"bad model"}"#,
-            r#"{"effort":"bad effort"}"#,
+            r#"{"provider":"lab"}"#,
+            r#"{"model":"other"}"#,
+            r#"{"effort":"high"}"#,
+            r#"{"provider":"lab","model":"a/b"}"#,
+            r#"{"provider":"lab","model":"other","effort":"high"}"#,
+            r#"{"provider":"lab","model":"bad model"}"#,
+            r#"{"provider":"lab","model":"a/b","effort":"bad effort"}"#,
             r#"{"report":"sometimes"}"#,
             r#"{"approval":"nobody"}"#,
             r#"{"quiet_seconds":-1}"#,
@@ -1493,5 +1490,385 @@ mod tests {
         let cleared = loaded.reload_after_auth(dir.path()).unwrap();
         assert!(cleared.route().is_none());
         assert!(cleared.names().is_empty());
+    }
+
+    #[test]
+    fn worker_resolution_enforces_strict_precedence_and_rejects_incomplete_without_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("models.json"),
+            r#"{
+              "providers": {
+                "magpie": {
+                  "protocol": "openai-completion",
+                  "base_url": "http://127.0.0.1:9999/v1",
+                  "default_model": "group/deepseek-flash",
+                  "model_metadata": {
+                    "group/deepseek-flash": {"reasoning_efforts": {"max": {}}},
+                    "plain-model": {}
+                  }
+                },
+                "google": {
+                  "protocol": "openai-completion",
+                  "base_url": "http://127.0.0.1:9998/v1",
+                  "default_model": "gemini-2.5-pro",
+                  "model_metadata": {
+                    "gemini-2.5-pro": {"reasoning_efforts": {"high": {}, "medium": {}}}
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        // 1. No global or project subagent settings -> inherit main agent's active provider/model/effort
+        //    (including after switching providers).
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"provider":"magpie","model":"group/deepseek-flash","effort":"max"}"#,
+        )
+        .unwrap();
+        let Provider(Some(remote)) = Provider::load(dir.path(), false).unwrap() else {
+            panic!("expected remote provider");
+        };
+        let switched = remote
+            .select(
+                "google",
+                &Choice {
+                    provider: Some("google".into()),
+                    model: "gemini-2.5-pro".into(),
+                    effort: Some("high".into()),
+                },
+            )
+            .unwrap();
+        let access = crate::tools::Access::default();
+        let inherited = switched
+            .worker_for_role(None, None, None, &access, None)
+            .unwrap();
+        assert_eq!(inherited.provider.as_deref(), Some("google"));
+        assert_eq!(inherited.model, "gemini-2.5-pro");
+        assert_eq!(inherited.effort.as_deref(), Some("high"));
+
+        // 2. Explicit tool arguments must be complete; partial or invalid args error with no fallback.
+        for (p, m, e, needle) in [
+            (
+                None,
+                Some("gemini-2.5-pro"),
+                Some("high"),
+                "missing provider",
+            ),
+            (Some("google"), None, Some("high"), "missing model"),
+            (None, None, Some("high"), "missing provider"),
+            (
+                Some("google"),
+                Some("gemini-2.5-pro"),
+                None,
+                "effort is required",
+            ),
+            (
+                Some("magpie"),
+                Some("plain-model"),
+                Some("high"),
+                "does not support thinking levels",
+            ),
+            (
+                Some("google"),
+                Some("group/deepseek-flash"),
+                Some("max"),
+                "Model 'group/deepseek-flash' unavailable on provider 'google'",
+            ),
+            (
+                Some("google"),
+                Some("gemini-2.5-pro"),
+                Some("max"),
+                "Unsupported thinking level 'max'",
+            ),
+            (
+                Some("missing"),
+                Some("x"),
+                Some("high"),
+                "Unknown provider 'missing'",
+            ),
+        ] {
+            let err = switched
+                .worker_for_role(p, m, e, &access, None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(needle), "expected '{needle}' in '{err}'");
+        }
+
+        // Complete tool args work, including cross-provider and level-less model without effort.
+        let explicit = switched
+            .worker_for_role(
+                Some("magpie"),
+                Some("group/deepseek-flash"),
+                Some("max"),
+                &access,
+                None,
+            )
+            .unwrap();
+        assert_eq!(explicit.provider.as_deref(), Some("magpie"));
+        assert_eq!(explicit.model, "group/deepseek-flash");
+        assert_eq!(explicit.effort.as_deref(), Some("max"));
+        let worker_remote = switched.worker_remote(&explicit, None).unwrap();
+        assert_eq!(worker_remote.route.provider, "magpie");
+        assert_eq!(worker_remote.route.model, "group/deepseek-flash");
+
+        let plain = switched
+            .worker_for_role(Some("magpie"), Some("plain-model"), None, &access, None)
+            .unwrap();
+        assert_eq!(plain.provider.as_deref(), Some("magpie"));
+        assert_eq!(plain.model, "plain-model");
+        assert!(plain.effort.is_none());
+
+        // 3. Global complete subagent settings take effect when omitted; project settings override global;
+        //    incomplete project settings fail closed instead of falling back to global or main.
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"provider":"magpie","model":"group/deepseek-flash","effort":"max","subagent":{"provider":"magpie","model":"group/deepseek-flash","effort":"max"}}"#,
+        )
+        .unwrap();
+        let Provider(Some(pinned)) = Provider::load(dir.path(), false).unwrap() else {
+            panic!("expected remote provider");
+        };
+        let pinned_switched = pinned
+            .select(
+                "google",
+                &Choice {
+                    provider: Some("google".into()),
+                    model: "gemini-2.5-pro".into(),
+                    effort: Some("high".into()),
+                },
+            )
+            .unwrap();
+        let from_global = pinned_switched
+            .worker_for_role(None, None, None, &access, None)
+            .unwrap();
+        assert_eq!(from_global.provider.as_deref(), Some("magpie"));
+        assert_eq!(from_global.model, "group/deepseek-flash");
+        assert_eq!(from_global.effort.as_deref(), Some("max"));
+
+        // Project settings with only non-model fields still use global model.
+        let project_report_only = ProjectSubagent {
+            report: Some(crate::protocol::ReportPolicy::EveryTurn),
+            ..Default::default()
+        };
+        let still_global = pinned_switched
+            .worker_for_role(None, None, None, &access, Some(&project_report_only))
+            .unwrap();
+        assert_eq!(still_global.provider.as_deref(), Some("magpie"));
+        assert_eq!(still_global.model, "group/deepseek-flash");
+
+        // Project settings with complete model override global.
+        let project_override = ProjectSubagent {
+            provider: Some("google".into()),
+            model: Some("gemini-2.5-pro".into()),
+            effort: Some("medium".into()),
+            ..Default::default()
+        };
+        let from_project = pinned_switched
+            .worker_for_role(None, None, None, &access, Some(&project_override))
+            .unwrap();
+        assert_eq!(from_project.provider.as_deref(), Some("google"));
+        assert_eq!(from_project.model, "gemini-2.5-pro");
+        assert_eq!(from_project.effort.as_deref(), Some("medium"));
+
+        // Incomplete project settings fail closed without falling back to global or main.
+        let bad_project = ProjectSubagent {
+            model: Some("gemini-2.5-pro".into()),
+            effort: Some("medium".into()),
+            ..Default::default()
+        };
+        let err = pinned_switched
+            .worker_for_role(None, None, None, &access, Some(&bad_project))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing provider"), "{err}");
+
+        // Incomplete global settings fail at load/resolve with no fallback.
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"provider":"magpie","model":"group/deepseek-flash","subagent":{"model":"group/deepseek-flash","effort":"max"}}"#,
+        )
+        .unwrap();
+        let Err(err) = Provider::load(dir.path(), false) else {
+            panic!("expected incomplete global subagent settings to fail");
+        };
+        assert!(err.to_string().contains("missing provider"), "{err:#}");
+    }
+
+    async fn spawn_mock_http_server(
+        responses: Vec<&'static [u8]>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_task = hits.clone();
+        tokio::spawn(async move {
+            for payload in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                if !payload.is_empty() {
+                    let _ = stream.write_all(payload).await;
+                    let _ = stream.flush().await;
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/v1"), hits)
+    }
+
+    fn load_retry_remote(base_url: &str, retry_json: &str) -> Remote {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("models.json"),
+            format!(
+                r#"{{
+                  "providers": {{
+                    "lab": {{
+                      "protocol": "openai-completion",
+                      "base_url": "{base_url}",
+                      "default_model": "lab-model",
+                      "model_metadata": {{ "lab-model": {{}} }}
+                    }}
+                  }}
+                }}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("settings.json"),
+            format!(r#"{{"provider":"lab","retry":{retry_json}}}"#),
+        )
+        .unwrap();
+        match Provider::load(dir.path(), false).unwrap() {
+            Provider(Some(remote)) => (*remote).clone(),
+            _ => panic!("expected remote provider"),
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_auto_retries_transient_http_and_connection_drops() {
+        let ok_body = r#"{"choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}]}"#;
+        let ok_http: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ok_body.len(),
+                ok_body
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let err_503: &'static [u8] =
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+        let err_429: &'static [u8] =
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow";
+        // Attempt 1: abrupt TCP drop (empty payload), Attempt 2: 503, Attempt 3: 429, Attempt 4: 200 OK
+        let (base_url, hits) = spawn_mock_http_server(vec![b"", err_503, err_429, ok_http]).await;
+        let remote = load_retry_remote(&base_url, r#"{"max_retries":3,"base_delay_ms":0}"#);
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut budget = 16 * 1024;
+        let messages = [message::Message::user("hi")];
+        let reply = remote
+            .request(
+                &messages,
+                &[],
+                transport::Destination::Parent(&tx),
+                &mut budget,
+                None,
+            )
+            .await
+            .expect("expected request to recover after transient failures");
+        assert!(matches!(
+            reply.assistant,
+            message::Message::Assistant { ref text, .. } if text == "recovered"
+        ));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+        drop(tx);
+        let mut retry_events = Vec::new();
+        while let Some(out) = rx.recv().await {
+            if let Output::Retry(state) = out {
+                retry_events.push(state);
+            }
+        }
+        // Expect 3 retry notices followed by a final clear (None) when attempt 4 gets 200 OK.
+        assert_eq!(retry_events.len(), 4);
+        assert_eq!(retry_events[0].as_ref().map(|r| r.attempt), Some(1));
+        assert_eq!(retry_events[1].as_ref().map(|r| r.attempt), Some(2));
+        assert_eq!(retry_events[2].as_ref().map(|r| r.attempt), Some(3));
+        assert!(retry_events[3].is_none());
+    }
+
+    #[tokio::test]
+    async fn transport_does_not_retry_quota_exhaustion_429() {
+        let body = r#"{"error":{"type":"insufficient_quota","message":"quota exhausted"}}"#;
+        let err_429: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let (base_url, hits) = spawn_mock_http_server(vec![err_429, err_429]).await;
+        let remote = load_retry_remote(&base_url, r#"{"max_retries":3,"base_delay_ms":0}"#);
+        let mut budget = 16 * 1024;
+        let messages = [message::Message::user("hi")];
+        let Err(err) = remote
+            .request(
+                &messages,
+                &[],
+                transport::Destination::Silent,
+                &mut budget,
+                None,
+            )
+            .await
+        else {
+            panic!("expected quota exhaustion error");
+        };
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(err, "Model HTTP 429 · rate limit or quota exceeded");
+    }
+
+    #[tokio::test]
+    async fn transport_does_not_retry_after_partial_stream_output() {
+        // Chunked SSE response that emits visible text then drops TCP connection abruptly
+        // without terminating chunk (triggers mid-stream read error).
+        let partial_sse: &'static [u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n57\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hello \"},\"finish_reason\":null}]}\n\n\r\n";
+        let (base_url, hits) = spawn_mock_http_server(vec![partial_sse, partial_sse]).await;
+        let remote = load_retry_remote(&base_url, r#"{"max_retries":3,"base_delay_ms":0}"#);
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut budget = 16 * 1024;
+        let messages = [message::Message::user("hi")];
+        let Err(err) = remote
+            .request(
+                &messages,
+                &[],
+                transport::Destination::Parent(&tx),
+                &mut budget,
+                None,
+            )
+            .await
+        else {
+            panic!("expected stream interruption error");
+        };
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(err.contains("interrupted"), "{err}");
+        let mut texts = Vec::new();
+        drop(tx);
+        while let Some(out) = rx.recv().await {
+            if let Output::Text(text) = out {
+                texts.push(text);
+            }
+        }
+        assert_eq!(texts, vec!["hello "]);
     }
 }

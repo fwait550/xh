@@ -1,6 +1,9 @@
 //! Project and profile instruction files. Only the catalog is sent by default.
 //! A role can narrow the session tools and MCP servers. It cannot grant extras.
-use crate::protocol::{ApprovalPolicy, ReportPolicy, Workspace};
+use crate::{
+    protocol::{ApprovalPolicy, ReportPolicy, Workspace},
+    provider::ProjectSubagent,
+};
 use anyhow::{Context as _, Result, ensure};
 #[cfg(unix)]
 use rustix::fs::Dir;
@@ -17,7 +20,7 @@ pub(crate) const DEFAULT_AGENT_PROFILE: &str = "default";
 const MAX_ENTRIES: usize = 64;
 const MAX_DOCUMENT: u64 = 64 * 1024;
 
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 pub(crate) struct Catalog {
     #[serde(skip)]
     rules: String,
@@ -25,6 +28,20 @@ pub(crate) struct Catalog {
     pub agents: BTreeMap<String, Document>,
     #[serde(skip)]
     invalid_agents: BTreeMap<String, String>,
+    #[serde(skip)]
+    project_subagent: Result<Option<ProjectSubagent>, String>,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            rules: String::new(),
+            skills: BTreeMap::new(),
+            agents: BTreeMap::new(),
+            invalid_agents: BTreeMap::new(),
+            project_subagent: Ok(None),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -43,6 +60,7 @@ fn default_source() -> String {
 impl Default for Access {
     fn default() -> Self {
         Self {
+            provider: None,
             model: None,
             effort: None,
             report: None,
@@ -56,6 +74,8 @@ impl Default for Access {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Access {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,6 +184,16 @@ impl Access {
             let key = key.trim();
             let value = value.trim();
             match key {
+                "provider" => {
+                    if access.provider.is_some() {
+                        return Err("duplicate provider field");
+                    }
+                    let provider = scalar(value)?;
+                    if crate::protocol::validate_id(provider).is_err() {
+                        return Err("invalid provider name");
+                    }
+                    access.provider = Some(provider.to_owned());
+                }
                 "model" => {
                     if access.model.is_some() {
                         return Err("duplicate model field");
@@ -494,10 +524,41 @@ fn scan(
     Ok(())
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProjectSettings {
+    subagent: Option<ProjectSubagent>,
+}
+
+fn load_project_subagent(root: &File) -> Result<Option<ProjectSubagent>, String> {
+    let xh_dir = match open(root, ".xh", true) {
+        Ok(dir) => dir,
+        Err(error) if missing(&error) => return Ok(None),
+        Err(error) => return Err(format!("{error:#}")),
+    };
+    let file = match open(&xh_dir, "settings.json", false) {
+        Ok(file) => file,
+        Err(error) if missing(&error) => return Ok(None),
+        Err(error) => return Err(format!("{error:#}")),
+    };
+    let text = read_text(file).map_err(|error| format!("{error:#}"))?;
+    let parsed: ProjectSettings = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "invalid JSON at line {}, column {}: {e}",
+            e.line(),
+            e.column()
+        )
+    })?;
+    Ok(parsed.subagent)
+}
+
 impl Catalog {
     pub fn load(ws: &Workspace, profile: &Path) -> Result<Self> {
         let dir = ws.open_root()?;
         let mut catalog = Self::default();
+        if ws.root.join(".xh") != profile {
+            catalog.project_subagent = load_project_subagent(&dir);
+        }
         let home = if profile.exists() && profile != ws.root {
             #[cfg(unix)]
             let home = File::open(profile)?;
@@ -581,6 +642,15 @@ impl Catalog {
         self.agents.get(profile).map(|doc| doc.body.as_str())
     }
 
+    pub(crate) fn project_subagent(&self) -> Result<Option<&ProjectSubagent>> {
+        match &self.project_subagent {
+            Ok(subagent) => Ok(subagent.as_ref()),
+            Err(reason) => Err(anyhow::anyhow!(
+                "Invalid project .xh/settings.json: {reason}"
+            )),
+        }
+    }
+
     pub(crate) fn access(&self, profile: &str) -> Result<&Access> {
         static INHERIT: OnceLock<Access> = OnceLock::new();
         if profile == DEFAULT_AGENT_PROFILE {
@@ -653,10 +723,11 @@ mod tests {
                 && inherited.server("local")
         );
         let limited = Access::parse(
-            "model: group/deepseek-flash\neffort: high\nreport: every_turn\napproval: parent\ntools: [read, 'edit', skill, subagent]\nmcp_servers: [\"test\"]",
+            "provider: magpie\nmodel: group/deepseek-flash\neffort: high\nreport: every_turn\napproval: parent\ntools: [read, 'edit', skill, subagent]\nmcp_servers: [\"test\"]",
             "user",
         )
         .unwrap();
+        assert_eq!(limited.provider.as_deref(), Some("magpie"));
         assert_eq!(limited.model.as_deref(), Some("group/deepseek-flash"));
         assert_eq!(limited.effort.as_deref(), Some("high"));
         assert_eq!(limited.report, Some(ReportPolicy::EveryTurn));
@@ -675,6 +746,9 @@ mod tests {
             "mcp_servers: [*]\nmcp_servers: []",
             "tools: [!]",
             "tools: [!!read]",
+            "provider:",
+            "provider: bad provider",
+            "provider: a\nprovider: b",
             "model:",
             "model: \"unterminated",
             "model: bad model",
@@ -921,6 +995,60 @@ mod tests {
         let json = serde_json::to_value(&catalog.agents["limited"])?;
         assert_eq!(json, serde_json::json!({"description": "project role"}));
         assert!(!json.to_string().contains("project body"));
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_loads_project_subagent_settings_and_fails_closed_on_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("project");
+        let profile = dir.path().join("profile");
+        fs::create_dir_all(root.join(".xh"))?;
+        fs::create_dir_all(&profile)?;
+
+        // Absent .xh/settings.json yields Ok(None).
+        let catalog = Catalog::load(
+            &Workspace::at(root.canonicalize()?, ToolMode::Read)?,
+            &profile,
+        )?;
+        assert!(catalog.project_subagent()?.is_none());
+
+        // Valid .xh/settings.json loads subagent override.
+        fs::write(
+            root.join(".xh/settings.json"),
+            r#"{"subagent":{"provider":"google","model":"gemini-2.5-pro","effort":"high","report":"every_turn","approval":"parent","quiet_seconds":30}}"#,
+        )?;
+        let catalog = Catalog::load(
+            &Workspace::at(root.canonicalize()?, ToolMode::Read)?,
+            &profile,
+        )?;
+        let sub = catalog
+            .project_subagent()?
+            .expect("expected project subagent");
+        assert_eq!(sub.provider.as_deref(), Some("google"));
+        assert_eq!(sub.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(sub.effort.as_deref(), Some("high"));
+        assert_eq!(sub.report, Some(ReportPolicy::EveryTurn));
+        assert_eq!(sub.approval, Some(ApprovalPolicy::Parent));
+        assert_eq!(sub.quiet_seconds, Some(30));
+
+        // Unknown top-level field or malformed JSON fails closed.
+        fs::write(root.join(".xh/settings.json"), r#"{"provider":"lab"}"#)?;
+        let catalog = Catalog::load(
+            &Workspace::at(root.canonicalize()?, ToolMode::Read)?,
+            &profile,
+        )?;
+        assert!(catalog.project_subagent().is_err());
+
+        // Symlinked .xh/settings.json fails closed.
+        fs::remove_file(root.join(".xh/settings.json"))?;
+        fs::write(profile.join("target.json"), r#"{"subagent":{}}"#)?;
+        symlink(profile.join("target.json"), root.join(".xh/settings.json"))?;
+        let catalog = Catalog::load(
+            &Workspace::at(root.canonicalize()?, ToolMode::Read)?,
+            &profile,
+        )?;
+        assert!(catalog.project_subagent().is_err());
         Ok(())
     }
 }

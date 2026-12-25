@@ -3024,7 +3024,13 @@ fn login_and_logout_slash_completion_and_submission() {
         Some(Action::Login(Some("anthropic".into())))
     );
 
-    // Refresh auth status and verify connected tag & /logout filtering.
+    // Before auth status is loaded, /usage and /logout must not list unlogged-in providers.
+    state.editor.restore("/usage ".into());
+    assert!(state.menu_lines(100, 6).is_empty());
+    state.editor.restore("/logout ".into());
+    assert!(state.menu_lines(100, 6).is_empty());
+
+    // Refresh auth status and verify connected tag, /logout, and /usage filtering.
     let providers = vec![
         xh_protocol::auth::AuthProviderInfo {
             id: "anthropic".into(),
@@ -3041,6 +3047,25 @@ fn login_and_logout_slash_completion_and_submission() {
                 label: "Claude Pro/Max".into(),
                 description: "OAuth".into(),
                 kind: "browser_pkce".into(),
+                available: true,
+                unavailable_reason: None,
+            }],
+        },
+        xh_protocol::auth::AuthProviderInfo {
+            id: "google".into(),
+            aliases: vec!["gemini".into()],
+            name: "Google Gemini".into(),
+            description: "Gemini".into(),
+            is_subscription: true,
+            signed_in: true,
+            credential_kind: Some("api_key".into()),
+            account: None,
+            configured_in_models_json: false,
+            methods: vec![xh_protocol::auth::AuthMethodInfo {
+                id: "api_key".into(),
+                label: "API key".into(),
+                description: "API key".into(),
+                kind: "api_key".into(),
                 available: true,
                 unavailable_reason: None,
             }],
@@ -3076,11 +3101,30 @@ fn login_and_logout_slash_completion_and_submission() {
                 unavailable_reason: None,
             }],
         },
+        xh_protocol::auth::AuthProviderInfo {
+            id: "openrouter".into(),
+            aliases: vec![],
+            name: "OpenRouter".into(),
+            description: "OpenRouter".into(),
+            is_subscription: false,
+            signed_in: true,
+            credential_kind: Some("api_key".into()),
+            account: None,
+            configured_in_models_json: false,
+            methods: vec![xh_protocol::auth::AuthMethodInfo {
+                id: "api_key".into(),
+                label: "API key".into(),
+                description: "API key".into(),
+                kind: "api_key".into(),
+                available: true,
+                unavailable_reason: None,
+            }],
+        },
     ];
     state.menu.set_auth_providers(&providers);
     state.editor.restore("/login ".into());
     let login_menu = state
-        .menu_lines(100, 6)
+        .menu_lines(100, 10)
         .iter()
         .map(|l| l.text.as_str())
         .collect::<Vec<_>>()
@@ -3092,30 +3136,55 @@ fn login_and_logout_slash_completion_and_submission() {
 
     state.editor.restore("/logout ".into());
     let logout_menu = state
-        .menu_lines(100, 6)
+        .menu_lines(100, 10)
         .iter()
         .map(|l| l.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
     assert!(logout_menu.contains("anthropic"));
+    assert!(logout_menu.contains("google"));
     assert!(logout_menu.contains("magpie"));
+    assert!(logout_menu.contains("openrouter"));
     assert!(!logout_menu.contains("openai-codex"));
     assert_eq!(
         state.input(key(KeyCode::Enter), &snap),
         Some(Action::Logout(Some("anthropic".into())))
     );
 
-    // /usage completes only signed-in quota-capable providers and opens UsageModal cleanly.
+    // /usage completes only signed-in providers whose credential kind supports remote quota.
     state.editor.restore("/usage ".into());
     let usage_menu = state
-        .menu_lines(100, 6)
+        .menu_lines(100, 10)
         .iter()
         .map(|l| l.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
     assert!(usage_menu.contains("anthropic"));
+    assert!(usage_menu.contains("openrouter"));
+    assert!(!usage_menu.contains("google"));
     assert!(!usage_menu.contains("magpie"));
     assert!(!usage_menu.contains("openai-codex"));
+
+    // Signing out clears supports_usage and strips the connected suffix cleanly.
+    state.menu.mark_auth_signed_in("anthropic", false);
+    state.editor.restore("/usage ".into());
+    let usage_after_logout = state
+        .menu_lines(100, 10)
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!usage_after_logout.contains("anthropic"));
+    assert!(usage_after_logout.contains("openrouter"));
+    state.editor.restore("/login an".into());
+    let login_after_logout = state
+        .menu_lines(100, 10)
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(login_after_logout.contains("Anthropic (Claude Pro/Max)"));
+    assert!(!login_after_logout.contains("connected"));
 
     state.editor.restore("/usage".into());
     assert_eq!(
@@ -3254,4 +3323,37 @@ fn auth_modal_renders_safely_in_chat_frame_and_intercepts_input() {
         }))
     );
     assert!(state.auth.is_none());
+}
+
+#[test]
+fn top_rule_displays_retry_progress_during_running_turn() {
+    let mut state = State::new(0, crate::provider::ThinkingDisplay::default());
+    let snap = snapshot(vec![turn("t1", "hi", "", Status::Running)]);
+
+    state.retry = Some(crate::protocol::RetryState {
+        attempt: 2,
+        max_attempts: 3,
+        delay_ms: 4_000,
+        reason: "Cannot connect to provider".into(),
+    });
+    let frame = state.frame(&snap, 1, "", 100, 20);
+    assert_frame_safe(&frame, 100, 20);
+    assert!(
+        frame
+            .text()
+            .contains("Retrying 2/3 in 4s · Cannot connect to provider"),
+        "{}",
+        frame.text()
+    );
+
+    // Narrow terminals truncate the retry label cleanly without panicking.
+    let narrow = state.frame(&snap, 1, "", 32, 12);
+    assert_frame_safe(&narrow, 32, 12);
+    assert!(narrow.text().contains("Retrying 2/3"), "{}", narrow.text());
+
+    // Clearing retry returns to normal activity label.
+    state.retry = None;
+    let cleared = state.frame(&snap, 1, "", 100, 20);
+    assert_frame_safe(&cleared, 100, 20);
+    assert!(!cleared.text().contains("Retrying"));
 }

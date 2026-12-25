@@ -38,6 +38,9 @@ pub(crate) struct Subscription {
     pub updates: broadcast::Receiver<Detail>,
     pub compaction: CompactionState,
     pub compaction_updates: broadcast::Receiver<CompactionState>,
+    pub retry: Option<crate::protocol::RetryState>,
+    pub retry_updates: broadcast::Receiver<Option<crate::protocol::RetryState>>,
+    pub running_started_at_ms: Option<u64>,
 }
 
 type Answer<T> = oneshot::Sender<Result<T>>;
@@ -87,6 +90,7 @@ impl Session {
         let busy = Arc::new(AtomicBool::new(has_work(&state)));
         let roster = Roster::load(&store, &id).await?;
         let (compaction_tx, _) = broadcast::channel(LIVE_BUFFER);
+        let (retry_tx, _) = broadcast::channel(LIVE_BUFFER);
         let mut actor = Actor {
             reset: watch::channel(()).0,
             roster: roster.clone(),
@@ -102,6 +106,9 @@ impl Session {
             updates: broadcast::channel(LIVE_BUFFER).0,
             compaction: CompactionState::idle(),
             compaction_tx,
+            retry: None,
+            retry_tx,
+            running_started_at_ms: None,
             job: None,
             next_job: 1,
             auto_last_attempt: None,
@@ -242,6 +249,9 @@ struct Actor {
     recalled: Vec<(String, String, Vec<ImageData>)>,
     compaction: CompactionState,
     compaction_tx: broadcast::Sender<CompactionState>,
+    retry: Option<crate::protocol::RetryState>,
+    retry_tx: broadcast::Sender<Option<crate::protocol::RetryState>>,
+    running_started_at_ms: Option<u64>,
     job: Option<CompactionJob>,
     next_job: u64,
     auto_last_attempt: Option<usize>,
@@ -1116,10 +1126,23 @@ impl Actor {
             updates: self.updates.subscribe(),
             compaction: self.compaction.clone(),
             compaction_updates: self.compaction_tx.subscribe(),
+            retry: self.retry.clone(),
+            retry_updates: self.retry_tx.subscribe(),
+            running_started_at_ms: self.state.running().and(self.running_started_at_ms),
         })
     }
 
+    fn set_retry(&mut self, state: Option<crate::protocol::RetryState>) {
+        if self.retry == state {
+            return;
+        }
+        self.retry = state.clone();
+        let _ = self.retry_tx.send(state);
+    }
+
     async fn interrupt(&mut self, id: String, reason: &str) -> Result<()> {
+        self.set_retry(None);
+        self.running_started_at_ms = None;
         self.publish(Change::Finished {
             id,
             status: Status::Interrupted,
@@ -1148,6 +1171,7 @@ impl Actor {
                 let expected = self.store.turn_image_count(&self.state.id, &id).await?;
                 let images = self.store.pending_images(&self.state.id, &id).await?;
                 self.publish(Change::Started { id: id.clone() }).await?;
+                self.running_started_at_ms = crate::store::feed::now_ms();
                 if images.len() != expected {
                     self.interrupt(
                         id,
@@ -1222,18 +1246,28 @@ impl Actor {
                             }
                             continue;
                         }
+                        Output::Retry(state) => {
+                            self.set_retry(state);
+                            continue;
+                        }
                         Output::Usage(context_tokens)=>{
                             if current.context_tokens==context_tokens{continue;}
                             Change::Usage{id:id.clone(),context_tokens}
                         }
-                        Output::Text(text) => Change::Delta { id: id.clone(), text },
+                        Output::Text(text) => {
+                            self.set_retry(None);
+                            Change::Delta { id: id.clone(), text }
+                        }
                         Output::Tool{mut step,committed}=>{
                             step.at=current.tools.iter().find(|s|s.index==step.index).map_or(at, |s|s.at);
                             ack=Some(committed);
+                            self.set_retry(None);
                             Change::Tool{id:id.clone(),step}
                         }
                         Output::Finished(result) => {
                             let current_output = current.output.clone();
+                            self.set_retry(None);
+                            self.running_started_at_ms = None;
                             let stream = active.take();
                             let stats = stream.as_ref().map(Stream::stats);
                             let error = match result {
@@ -1290,6 +1324,10 @@ impl Actor {
                     }
                     Some(Command::Cancel(id, reply)) => {
                         let result = self.cancel(id.clone(), &mut active).await;
+                        if self.state.running().is_none() {
+                            self.set_retry(None);
+                            self.running_started_at_ms = None;
+                        }
                         if result.is_ok() && let Some(stream)=active.as_mut(){stream.forget(&id);}
                         let _ = reply.send(result);
                         // On a failed cancellation commit the stopped request

@@ -44,7 +44,9 @@ use uuid::Uuid;
 use xh_protocol::auth::{AuthFlowPhase, AuthFlowView, AuthReply};
 
 const FLOW_TTL: Duration = Duration::from_secs(15 * 60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const OAUTH_RETRY_DELAYS_MS: [u64; 3] = [250, 600, 1200];
 const REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
 const META_KEY_LIFETIME_MS: i64 = 24 * 60 * 60 * 1000;
 const DEFAULT_TOKEN_TTL_SECS: i64 = 3600;
@@ -142,11 +144,13 @@ impl AuthManager {
             .flatten()
             .is_some();
         let client = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
             .timeout(HTTP_TIMEOUT)
             .build()
             .or_else(|err| {
                 if loopback_only {
                     Client::builder()
+                        .connect_timeout(CONNECT_TIMEOUT)
                         .timeout(HTTP_TIMEOUT)
                         .tls_certs_only([])
                         .build()
@@ -3159,6 +3163,87 @@ async fn ensure_fresh_credential_inner(
     Ok(Some(final_cred))
 }
 
+fn is_transient_reqwest_error(err: &reqwest::Error) -> bool {
+    if err.is_builder() || err.is_redirect() {
+        return false;
+    }
+    err.is_connect() || err.is_timeout() || err.is_body() || err.is_request()
+}
+
+fn is_transient_oauth_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500..=599)
+}
+
+/// Returns true when an OAuth credential refresh failed due to a transient
+/// network/TLS/server error rather than revoked or missing credentials.
+pub(crate) fn is_transient_refresh_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>()
+            && is_transient_reqwest_error(req_err)
+        {
+            return true;
+        }
+    }
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    if lower.contains("invalid_grant")
+        || lower.contains("unauthorized_client")
+        || lower.contains("missing dpop key")
+        || lower.contains("missing client_id")
+        || lower.contains("client_secret")
+        || lower.contains("no longer valid")
+    {
+        return false;
+    }
+    lower.contains("unexpected eof")
+        || lower.contains("connection reset")
+        || lower.contains("timed out")
+        || lower.contains("(408")
+        || lower.contains("(429")
+        || lower.contains("(500")
+        || lower.contains("(502")
+        || lower.contains("(503")
+        || lower.contains("(504")
+}
+
+async fn send_oauth_with_retry<F>(
+    mut build: F,
+    context_label: &'static str,
+) -> Result<reqwest::Response>
+where
+    F: FnMut() -> Result<reqwest::RequestBuilder>,
+{
+    let mut last_err: Option<anyhow::Error> = None;
+    for next_delay_ms in OAUTH_RETRY_DELAYS_MS
+        .iter()
+        .copied()
+        .map(Some)
+        .chain(std::iter::once(None))
+    {
+        let req = build()?;
+        match req.send().await {
+            Ok(resp) => {
+                if is_transient_oauth_status(resp.status())
+                    && let Some(delay_ms) = next_delay_ms
+                {
+                    sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Err(err) => {
+                let retryable = is_transient_reqwest_error(&err);
+                last_err = Some(anyhow::Error::new(err).context(context_label));
+                if retryable && let Some(delay_ms) = next_delay_ms {
+                    sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("{context_label}")))
+}
+
 async fn refresh_oauth_credential(
     client: &Client,
     endpoints: &OAuthEndpoints,
@@ -3183,18 +3268,23 @@ async fn refresh_oauth_credential(
 
     match provider_id {
         "anthropic" => {
-            let resp = client
-                .post(endpoints.anthropic_token())
-                .header(CONTENT_TYPE, "application/json")
-                .header(ACCEPT, "application/json")
-                .json(&json!({
-                    "grant_type": "refresh_token",
-                    "client_id": ANTHROPIC_CLIENT_ID,
-                    "refresh_token": refresh,
-                }))
-                .send()
-                .await
-                .context("Anthropic token refresh failed")?;
+            let url = endpoints.anthropic_token();
+            let body = json!({
+                "grant_type": "refresh_token",
+                "client_id": ANTHROPIC_CLIENT_ID,
+                "refresh_token": refresh,
+            });
+            let resp = send_oauth_with_retry(
+                || {
+                    Ok(client
+                        .post(&url)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header(ACCEPT, "application/json")
+                        .json(&body))
+                },
+                "Anthropic token refresh failed",
+            )
+            .await?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
@@ -3204,19 +3294,23 @@ async fn refresh_oauth_credential(
             parse_standard_oauth_token(&data, Some(refresh))
         }
         "openai-codex" => {
+            let url = endpoints.codex_token();
             let form = form_encode(&[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh),
                 ("client_id", CODEX_CLIENT_ID),
             ]);
-            let resp = client
-                .post(endpoints.codex_token())
-                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(ACCEPT, "application/json")
-                .body(form)
-                .send()
-                .await
-                .context("OpenAI Codex token refresh failed")?;
+            let resp = send_oauth_with_retry(
+                || {
+                    Ok(client
+                        .post(&url)
+                        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .header(ACCEPT, "application/json")
+                        .body(form.clone()))
+                },
+                "OpenAI Codex token refresh failed",
+            )
+            .await?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
@@ -3239,20 +3333,24 @@ async fn refresh_oauth_credential(
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .context("Stored OpenAI OAuth credential missing client_id; sign in again")?;
+            let url = endpoints.openai_token();
             let form = form_encode(&[
                 ("grant_type", "refresh_token"),
                 ("client_id", cid),
                 ("refresh_token", refresh),
                 ("resource", OPENAI_RESOURCE),
             ]);
-            let resp = client
-                .post(endpoints.openai_token())
-                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(ACCEPT, "application/json")
-                .body(form)
-                .send()
-                .await
-                .context("OpenAI token refresh failed")?;
+            let resp = send_oauth_with_retry(
+                || {
+                    Ok(client
+                        .post(&url)
+                        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .header(ACCEPT, "application/json")
+                        .body(form.clone()))
+                },
+                "OpenAI token refresh failed",
+            )
+            .await?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
@@ -3272,19 +3370,23 @@ async fn refresh_oauth_credential(
             .await
         }
         "kimi-coding" => {
+            let url = endpoints.kimi_token();
             let form = form_encode(&[
                 ("client_id", KIMI_CLIENT_ID),
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh),
             ]);
-            let resp = client
-                .post(endpoints.kimi_token())
-                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(ACCEPT, "application/json")
-                .body(form)
-                .send()
-                .await
-                .context("Kimi Code token refresh failed")?;
+            let resp = send_oauth_with_retry(
+                || {
+                    Ok(client
+                        .post(&url)
+                        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .header(ACCEPT, "application/json")
+                        .body(form.clone()))
+                },
+                "Kimi Code token refresh failed",
+            )
+            .await?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
@@ -3294,19 +3396,23 @@ async fn refresh_oauth_credential(
             parse_standard_oauth_token(&data, Some(refresh))
         }
         "xai" => {
+            let url = endpoints.xai_token();
             let form = form_encode(&[
                 ("grant_type", "refresh_token"),
                 ("client_id", XAI_CLIENT_ID),
                 ("refresh_token", refresh),
             ]);
-            let resp = client
-                .post(endpoints.xai_token())
-                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(ACCEPT, "application/json")
-                .body(form)
-                .send()
-                .await
-                .context("xAI token refresh failed")?;
+            let resp = send_oauth_with_retry(
+                || {
+                    Ok(client
+                        .post(&url)
+                        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .header(ACCEPT, "application/json")
+                        .body(form.clone()))
+                },
+                "xAI token refresh failed",
+            )
+            .await?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
@@ -3326,14 +3432,17 @@ async fn refresh_oauth_credential(
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh),
             ]);
-            let resp = client
-                .post(&meta.token_endpoint)
-                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(ACCEPT, "application/json")
-                .body(form)
-                .send()
-                .await
-                .context("Vercel token refresh failed")?;
+            let resp = send_oauth_with_retry(
+                || {
+                    Ok(client
+                        .post(&meta.token_endpoint)
+                        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .header(ACCEPT, "application/json")
+                        .body(form.clone()))
+                },
+                "Vercel token refresh failed",
+            )
+            .await?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
@@ -3376,30 +3485,34 @@ async fn refresh_oauth_credential(
             let mut iat_override: Option<i64> = None;
 
             for attempt in 0..=2 {
-                let jti = random_base64url(24)?;
-                let iat = iat_override.unwrap_or_else(now_secs);
-                let proof = dpop_pair.sign_proof(
-                    "POST",
-                    &token_url,
-                    &jti,
-                    iat,
-                    current_nonce.as_deref(),
-                )?;
                 let form = form_encode(&[
                     ("grant_type", "refresh_token"),
                     ("refresh_token", refresh),
                     ("client_id", &cid),
                     ("client_secret", &csecret),
                 ]);
-                let resp = client
-                    .post(&token_url)
-                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .header(ACCEPT, "application/json")
-                    .header("DPoP", proof)
-                    .body(form)
-                    .send()
-                    .await
-                    .context("Google token refresh request failed")?;
+                let nonce_for_attempt = current_nonce.clone();
+                let resp = send_oauth_with_retry(
+                    || {
+                        let jti = random_base64url(24)?;
+                        let iat = iat_override.unwrap_or_else(now_secs);
+                        let proof = dpop_pair.sign_proof(
+                            "POST",
+                            &token_url,
+                            &jti,
+                            iat,
+                            nonce_for_attempt.as_deref(),
+                        )?;
+                        Ok(client
+                            .post(&token_url)
+                            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .header(ACCEPT, "application/json")
+                            .header("DPoP", proof)
+                            .body(form.clone()))
+                    },
+                    "Google token refresh request failed",
+                )
+                .await?;
                 let status = resp.status();
                 let resp_nonce = resp
                     .headers()
@@ -4527,5 +4640,117 @@ mod tests {
         assert!(removed);
         assert!(!revoked);
         assert!(!AuthStore::read(temp.path()).unwrap().contains_key("magpie"));
+    }
+
+    #[tokio::test]
+    async fn google_refresh_retries_transient_connection_drops_and_classifies_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_jtis = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bg = Arc::clone(&seen_jtis);
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                if attempt < 2 {
+                    // Simulate an abrupt TCP/TLS EOF before sending any HTTP response.
+                    drop(stream);
+                    continue;
+                }
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some(dpop_line) = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("dpop:"))
+                    && let Some(jwt) = dpop_line.split_once(':').map(|(_, v)| v.trim())
+                    && let Some(payload_b64) = jwt.split('.').nth(1)
+                    && let Ok(bytes) = BASE64_URL_SAFE_NO_PAD.decode(payload_b64)
+                    && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                    && let Some(jti) = val["jti"].as_str()
+                {
+                    seen_bg.lock().await.push(jti.to_owned());
+                }
+                let body = json!({
+                    "access_token": "goog-access-fresh",
+                    "expires_in": 3600,
+                    "token_type": "Bearer"
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDPoP-Nonce: fresh-nonce-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let (_, pkcs8) = DpopKeyPair::generate().unwrap();
+        AuthStore::mutate(temp.path(), |map| {
+            map.insert(
+                "google".into(),
+                StoredCredential::Oauth {
+                    access: "goog-access-expired".into(),
+                    refresh: "goog-refresh-1".into(),
+                    expires: 1,
+                    account_id: Some("sub-1".into()),
+                    email: Some("dev@example.com".into()),
+                    client_id: Some(crate::auth::catalog::GOOGLE_DEFAULT_CLIENT_ID.into()),
+                    enterprise_domain: None,
+                    issuer: None,
+                    base_url: None,
+                    dpop_key: Some(pkcs8),
+                    dpop_nonce: Some("stale-nonce".into()),
+                    available_models: vec![],
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        let endpoints = OAuthEndpoints {
+            test_base: Some(format!("http://{addr}")),
+        };
+        let client = Client::new();
+        let refreshed = ensure_fresh_credential_inner(
+            temp.path(),
+            &client,
+            &endpoints,
+            "google",
+            None,
+            Some("test-secret"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let StoredCredential::Oauth {
+            access, dpop_nonce, ..
+        } = refreshed
+        else {
+            panic!("expected oauth");
+        };
+        assert_eq!(access, "goog-access-fresh");
+        assert_eq!(dpop_nonce.as_deref(), Some("fresh-nonce-1"));
+        assert_eq!(seen_jtis.lock().await.len(), 1);
+        server.abort();
+
+        // Error classification: permanent auth errors must NOT be classified as transient.
+        assert!(!is_transient_refresh_error(&anyhow::anyhow!(
+            "Google sign-in is no longer valid (invalid_grant). Sign in again."
+        )));
+        assert!(!is_transient_refresh_error(&anyhow::anyhow!(
+            "Stored Google OAuth credential missing DPoP key; sign in again"
+        )));
+        assert!(is_transient_refresh_error(&anyhow::anyhow!(
+            "Google token refresh request failed: unexpected eof while reading"
+        )));
+        assert!(is_transient_refresh_error(&anyhow::anyhow!(
+            "Google token refresh failed (503 Service Unavailable): temporary"
+        )));
     }
 }
