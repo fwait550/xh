@@ -839,6 +839,9 @@ impl Palette {
     pub fn style(&self, tone: Tone) -> &str {
         self.0.get(&tone).map_or("", String::as_str)
     }
+    pub fn is_styled(&self) -> bool {
+        !self.0.is_empty()
+    }
     pub(crate) fn should_probe() -> bool {
         env::var("NO_COLOR").unwrap_or_default().is_empty()
             && !env::var("TERM")

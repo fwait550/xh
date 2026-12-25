@@ -389,7 +389,10 @@ impl Terminal {
         self.state.menu.reset();
         self.state.auth = Some(auth::AuthModal::logout_picker(active_provider, providers));
     }
-    pub(crate) fn apply_auth_flow(&mut self, flow: xh_protocol::auth::AuthFlowView) {
+    pub(crate) fn apply_auth_flow(
+        &mut self,
+        flow: xh_protocol::auth::AuthFlowView,
+    ) -> Option<String> {
         self.state.show_status = false;
         self.state.menu.reset();
         if let Some(modal) = &mut self.state.auth {
@@ -397,6 +400,10 @@ impl Terminal {
         } else {
             self.state.auth = Some(auth::AuthModal::from_flow(flow));
         }
+        self.state
+            .auth
+            .as_mut()
+            .and_then(auth::AuthModal::take_auto_open_browser_url)
     }
     pub(crate) fn auth_feedback(&mut self, message: &str) {
         if let Some(modal) = &mut self.state.auth {

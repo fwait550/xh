@@ -9,10 +9,18 @@ pub(super) struct Line {
     pub inset: usize,
     /// A soft wrap continues the previous row with this many omitted spaces.
     pub continuation: Option<u32>,
+    /// Optional OSC 8 terminal hyperlink target for the non-inset content.
+    pub link: Option<String>,
     // Each run ends on a UTF-8 boundary in text. Colors are part of the diff.
     runs: Vec<(usize, Tone)>,
     // Display-only picture rows overlaid on these pixel cells in Kitty mode.
     pub(super) pictures: Vec<super::pictures::Picture>,
+}
+
+fn is_safe_osc8_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= 4096
+        && url.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
 }
 
 impl Line {
@@ -23,6 +31,11 @@ impl Line {
             text,
             ..Self::default()
         }
+    }
+
+    pub fn with_link(mut self, url: impl Into<String>) -> Self {
+        self.link = Some(url.into());
+        self
     }
 
     pub fn push(&mut self, tone: Tone, part: &str) {
@@ -134,8 +147,23 @@ impl Line {
 
     fn write_impl(&self, out: &mut Vec<u8>, palette: &Palette, kitty: bool) {
         debug_assert!(!self.text.chars().any(char::is_control));
+        let osc8_url = self
+            .link
+            .as_deref()
+            .filter(|url| palette.is_styled() && is_safe_osc8_url(url));
+        let mut osc8_open = false;
         let mut start = 0;
         for &(end, tone) in &self.runs {
+            if !osc8_open
+                && start >= self.inset
+                && start < end
+                && let Some(url) = osc8_url
+            {
+                out.extend_from_slice(b"\x1b]8;;");
+                out.extend_from_slice(url.as_bytes());
+                out.extend_from_slice(b"\x1b\\");
+                osc8_open = true;
+            }
             if let Tone::Pixels(top, bottom) = tone {
                 let count = (end - start) / '▀'.len_utf8();
                 if kitty {
@@ -157,6 +185,9 @@ impl Line {
                 out.extend_from_slice(b"\x1b[0m");
             }
             start = end;
+        }
+        if osc8_open {
+            out.extend_from_slice(b"\x1b]8;;\x1b\\");
         }
     }
 
@@ -220,5 +251,25 @@ mod tests {
         line.right_priority(Tone::Error, "failed 1.2s", 8);
         assert_eq!(line.width(), 8);
         assert!(line.text.ends_with("1.2s"));
+    }
+
+    #[test]
+    fn osc8_link_wraps_only_non_inset_content_when_styled() {
+        let url = "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=abc";
+        let mut line = Line::new(Tone::Accent, "https://accounts.google.com/...").with_link(url);
+        line.inset(2);
+
+        let mut plain = Vec::new();
+        line.write(&mut plain, &Palette::default());
+        assert_eq!(plain, line.text.as_bytes());
+
+        let mut styled = Vec::new();
+        line.write(
+            &mut styled,
+            &Palette::choose(&Default::default(), "xterm-256color", "", "", false),
+        );
+        let rendered = String::from_utf8(styled).unwrap();
+        assert!(rendered.starts_with("  \x1b]8;;https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=abc\x1b\\"));
+        assert!(rendered.ends_with("\x1b]8;;\x1b\\"));
     }
 }

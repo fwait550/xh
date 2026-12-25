@@ -1245,7 +1245,20 @@ async fn apply_auth_flow(
         }
         return Ok(None);
     }
-    terminal.apply_auth_flow(flow);
+    let auto_open_url = terminal.apply_auth_flow(flow);
+    if let Some(url) = auto_open_url
+        && !crate::ui::auth::browser_disabled_by_env()
+    {
+        let opened = crate::ui::auth::open_browser_url(&url);
+        let copied = crate::clipboard::copy_text(&url).await;
+        if opened && copied {
+            terminal.auth_feedback("Opened browser & copied URL · waiting for verification…");
+        } else if opened {
+            terminal.auth_feedback("Opened browser · waiting for verification…");
+        } else if copied {
+            terminal.auth_feedback("Copied authorization URL · open in browser to continue…");
+        }
+    }
     notice.clear();
     Ok(None)
 }

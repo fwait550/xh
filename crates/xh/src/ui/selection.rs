@@ -186,7 +186,7 @@ impl Selection {
                 };
                 self.previous_click = (clicks < 3).then_some((point, Instant::now(), clicks));
                 if clicks > 1 {
-                    self.span = expand(&lines[point.row], point, clicks == 3);
+                    self.span = expand(lines, point, clicks == 3);
                     return self.copy(lines);
                 }
                 // Send a click only once we know the pointer did not drag.
@@ -202,11 +202,44 @@ impl Selection {
     }
 }
 
-fn expand(line: &Line, point: Point, whole: bool) -> Option<Span> {
+fn expand(lines: &[Line], point: Point, whole: bool) -> Option<Span> {
+    let line = lines.get(point.row)?;
+    if whole {
+        if point.col < line.inset || line.inset >= line.text.len() {
+            return None;
+        }
+        let col_end = line.inset + line.text[line.inset..].width();
+        if point.col >= col_end {
+            return None;
+        }
+        let mut first_row = point.row;
+        while first_row > 0 && lines[first_row].continuation.is_some() {
+            first_row -= 1;
+        }
+        let mut last_row = point.row;
+        while last_row + 1 < lines.len() && lines[last_row + 1].continuation.is_some() {
+            last_row += 1;
+        }
+        let first_line = &lines[first_row];
+        let last_line = &lines[last_row];
+        let last_end = (last_line.inset + last_line.text[last_line.inset..].width())
+            .saturating_sub(1)
+            .max(last_line.inset);
+        return Some(Span {
+            first: Point {
+                row: first_row,
+                col: first_line.inset,
+            },
+            last: Point {
+                row: last_row,
+                col: last_end,
+            },
+        });
+    }
     let mut col = line.inset;
     let mut start = col;
     for g in line.text[line.inset..].graphemes(true) {
-        if !whole && !g.chars().any(|c| c.is_alphanumeric() || c == '_') {
+        if !g.chars().any(|c| c.is_alphanumeric() || c == '_') {
             if col > point.col {
                 break;
             }
@@ -262,14 +295,31 @@ mod tests {
         };
         let lines = &[line];
         assert_eq!(span.text(lines), "中e\u{301}");
+        assert_eq!(expand(lines, pt(7), false).unwrap().text(lines), "var_42");
         assert_eq!(
-            expand(&lines[0], pt(7), false).unwrap().text(lines),
-            "var_42"
-        );
-        assert_eq!(
-            expand(&lines[0], pt(7), true).unwrap().text(lines),
+            expand(lines, pt(7), true).unwrap().text(lines),
             "中e\u{301} var_42!"
         );
-        assert!(expand(&lines[0], pt(0), false).is_none());
+        assert!(expand(lines, pt(0), false).is_none());
+
+        // Triple-clicking any row of a soft-wrapped URL selects the full URL without newlines.
+        let mut r0 = Line::new(Tone::Accent, "https://example.com/oauth?a=1");
+        r0.inset(2);
+        let mut r1 = Line::new(Tone::Accent, "&response_type=code&state=xyz");
+        r1.continuation = Some(0);
+        r1.inset(2);
+        let wrapped = [r0, r1];
+        assert_eq!(
+            expand(&wrapped, Point { row: 0, col: 4 }, true)
+                .unwrap()
+                .text(&wrapped),
+            "https://example.com/oauth?a=1&response_type=code&state=xyz"
+        );
+        assert_eq!(
+            expand(&wrapped, Point { row: 1, col: 4 }, true)
+                .unwrap()
+                .text(&wrapped),
+            "https://example.com/oauth?a=1&response_type=code&state=xyz"
+        );
     }
 }

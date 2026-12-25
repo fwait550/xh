@@ -208,6 +208,8 @@ pub(crate) struct AuthModal {
     list_view: usize,
     list_page: usize,
     panel_height: usize,
+    url_rows: std::ops::Range<usize>,
+    auto_opened_flow_id: Option<String>,
 }
 
 fn sort_providers_alphabetically(providers: &mut [AuthProviderInfo]) {
@@ -240,6 +242,8 @@ impl AuthModal {
             list_view: 0,
             list_page: 0,
             panel_height: 0,
+            url_rows: 0..0,
+            auto_opened_flow_id: None,
         }
     }
 
@@ -270,6 +274,8 @@ impl AuthModal {
             list_view: 0,
             list_page: 0,
             panel_height: 0,
+            url_rows: 0..0,
+            auto_opened_flow_id: None,
         }
     }
 
@@ -311,6 +317,8 @@ impl AuthModal {
                 list_view: 0,
                 list_page: 0,
                 panel_height: 0,
+                url_rows: 0..0,
+                auto_opened_flow_id: None,
             };
             return Ok((Some(modal), None));
         }
@@ -359,6 +367,8 @@ impl AuthModal {
             list_view: 0,
             list_page: 0,
             panel_height: 0,
+            url_rows: 0..0,
+            auto_opened_flow_id: None,
         };
         Ok((Some(modal), None))
     }
@@ -385,6 +395,8 @@ impl AuthModal {
             list_view: 0,
             list_page: 0,
             panel_height: 0,
+            url_rows: 0..0,
+            auto_opened_flow_id: None,
         }
     }
 
@@ -401,6 +413,8 @@ impl AuthModal {
             list_view: 0,
             list_page: 0,
             panel_height: 0,
+            url_rows: 0..0,
+            auto_opened_flow_id: None,
         };
         modal.apply_flow(flow);
         modal
@@ -441,6 +455,21 @@ impl AuthModal {
             input,
             feedback,
         };
+    }
+
+    pub(crate) fn take_auto_open_browser_url(&mut self) -> Option<String> {
+        let View::Flow { flow, .. } = &self.view else {
+            return None;
+        };
+        if flow.phase != AuthFlowPhase::Browser {
+            return None;
+        }
+        let url = flow.auth_url.as_deref().filter(|u| !u.is_empty())?;
+        if self.auto_opened_flow_id.as_deref() == Some(flow.flow_id.as_str()) {
+            return None;
+        }
+        self.auto_opened_flow_id = Some(flow.flow_id.clone());
+        Some(url.to_owned())
     }
 
     pub(crate) fn set_feedback(&mut self, message: impl Into<String>) {
@@ -508,7 +537,7 @@ impl AuthModal {
             View::Logout { providers, .. } => (providers.len() + 4).clamp(5, MAX_MODAL_HEIGHT),
             View::Methods { methods, .. } => (methods.len() * 2 + 5).clamp(7, MAX_MODAL_HEIGHT),
             View::Flow { flow, .. } => match flow.phase {
-                AuthFlowPhase::Browser => 12,
+                AuthFlowPhase::Browser => 15,
                 AuthFlowPhase::DeviceCode => 10,
                 AuthFlowPhase::PromptText | AuthFlowPhase::PromptSecret => 8,
                 AuthFlowPhase::Exchanging | AuthFlowPhase::Failed | AuthFlowPhase::Completed => 6,
@@ -724,7 +753,48 @@ impl AuthModal {
                     _ => None,
                 }
             }
-            View::Flow { .. } => None,
+            View::Flow { flow, .. } => {
+                if !matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
+                    return None;
+                }
+                let (top, left) = self.origin?;
+                let rel_row = usize::from(row).checked_sub(top)?;
+                if usize::from(column) < left
+                    || rel_row >= self.panel_height
+                    || !self.url_rows.contains(&rel_row)
+                {
+                    return None;
+                }
+                match flow.phase {
+                    AuthFlowPhase::Browser => {
+                        let url = flow.auth_url.clone()?;
+                        Some(Outcome::Command(AuthCommand::OpenBrowser {
+                            copy_text: url.clone(),
+                            url,
+                            copied_label:
+                                "Opened browser & copied URL · waiting for browser callback…".into(),
+                        }))
+                    }
+                    AuthFlowPhase::DeviceCode => {
+                        let url = flow.auth_url.clone().unwrap_or_default();
+                        let code = flow.user_code.clone().unwrap_or_default();
+                        if url.is_empty() && code.is_empty() {
+                            return None;
+                        }
+                        let copied_label = if code.is_empty() {
+                            "Opened browser · waiting for verification…".into()
+                        } else {
+                            format!("Copied code {code} · waiting for browser verification…")
+                        };
+                        Some(Outcome::Command(AuthCommand::OpenBrowser {
+                            url,
+                            copy_text: code,
+                            copied_label,
+                        }))
+                    }
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -1888,6 +1958,7 @@ impl AuthModal {
     }
 
     fn render_flow(&mut self, width: usize, height: usize) -> (Vec<Line>, Option<(usize, usize)>) {
+        self.url_rows = 0..0;
         let View::Flow {
             flow,
             input,
@@ -1967,11 +2038,22 @@ impl AuthModal {
                 if let Some(url) = flow.auth_url.as_deref() {
                     let clean_url = sanitize_url_display(url);
                     let url_budget = max_content.saturating_sub(lines.len() + 2).max(1);
-                    for chunk in wrap_chars(&clean_url, width).into_iter().take(url_budget) {
+                    let url_start = lines.len();
+                    for (idx, chunk) in wrap_chars(&clean_url, width)
+                        .into_iter()
+                        .take(url_budget)
+                        .enumerate()
+                    {
                         if lines.len() < max_content {
-                            lines.push(Line::new(Tone::Accent, chunk));
+                            let mut row =
+                                Line::new(Tone::Accent, chunk).with_link(clean_url.clone());
+                            if idx > 0 {
+                                row.continuation = Some(0);
+                            }
+                            lines.push(row);
                         }
                     }
+                    self.url_rows = url_start..lines.len();
                 }
                 if let Some(label) = flow.prompt_label.as_deref()
                     && lines.len() + 2 <= max_content
@@ -2014,9 +2096,12 @@ impl AuthModal {
                     && lines.len() < max_content
                 {
                     let clean_url = sanitize_url_display(url);
-                    let mut row = Line::new(Tone::Muted, truncate_line("URL:  ", width));
+                    let mut row = Line::new(Tone::Muted, truncate_line("URL:  ", width))
+                        .with_link(clean_url.clone());
                     push_clipped(&mut row, width, Tone::Accent, &clean_url);
+                    let url_row = lines.len();
                     lines.push(row);
+                    self.url_rows = url_row..url_row + 1;
                 }
                 if let Some(code) = flow.user_code.as_deref()
                     && lines.len() < max_content
@@ -2866,5 +2951,78 @@ mod tests {
             panic!("expected Flow view");
         };
         assert_eq!(input.expanded_text(), "partial-callback");
+    }
+
+    #[test]
+    fn browser_url_auto_opens_once_links_every_wrapped_row_and_opens_on_click() {
+        use crossterm::event::{KeyModifiers, MouseEvent};
+
+        let full_google_url = "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=1023131902207-qip7ip8p3hl0hi4cptjkv2dkigkt03om.apps.googleusercontent.com&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Foauth2callback&scope=openid%20email%20profile%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgenerative-language.peruserquota&code_challenge=challenge_xyz_1234567890&code_challenge_method=S256&state=state_abc_1234567890&nonce=nonce_def_1234567890";
+        let flow = AuthFlowView {
+            flow_id: "flow-google-1".into(),
+            provider: "google".into(),
+            provider_name: "Google (AI Plan & Gemini)".into(),
+            method: "browser".into(),
+            phase: AuthFlowPhase::Browser,
+            methods: vec![],
+            auth_url: Some(full_google_url.into()),
+            user_code: None,
+            instructions: Some(
+                "Continue with Google in your browser. If the browser is on another machine, paste the final redirect URL here."
+                    .into(),
+            ),
+            prompt_label: Some("Redirect URL".into()),
+            prompt_placeholder: Some("http://127.0.0.1:54321/oauth2callback".into()),
+            secret_input: false,
+            error: None,
+            account: None,
+            active_provider: None,
+            available_providers: vec![],
+        };
+
+        let mut modal = AuthModal::from_flow(flow.clone());
+        // Auto-open triggers once for flow-google-1, then returns None on poll refreshes.
+        assert_eq!(
+            modal.take_auto_open_browser_url().as_deref(),
+            Some(full_google_url)
+        );
+        modal.apply_flow(flow);
+        assert_eq!(modal.take_auto_open_browser_url(), None);
+
+        modal.set_origin(4, 2);
+        let h = modal.preferred_height();
+        let (lines, _) = modal.page(80, h);
+        assert!(!modal.url_rows.is_empty());
+        // Every wrapped URL row carries the full OSC 8 link and soft-wrap continuation=Some(0) on rows 1..N,
+        // and joining them reconstructs the exact 430+ char URL with zero truncation!
+        let mut joined = String::new();
+        for (idx, row_idx) in modal.url_rows.clone().enumerate() {
+            let line = &lines[row_idx];
+            assert_eq!(line.link.as_deref(), Some(full_google_url));
+            if idx == 0 {
+                assert_eq!(line.continuation, None);
+            } else {
+                assert_eq!(line.continuation, Some(0));
+            }
+            joined.push_str(&line.text);
+        }
+        assert_eq!(joined, full_google_url);
+
+        // Clicking any wrapped URL row dispatches OpenBrowser with the complete URL.
+        let click_row = (4 + modal.url_rows.start) as u16;
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: click_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            modal.handle(click),
+            Some(Outcome::Command(AuthCommand::OpenBrowser {
+                url: full_google_url.into(),
+                copy_text: full_google_url.into(),
+                copied_label: "Opened browser & copied URL · waiting for browser callback…".into(),
+            }))
+        );
     }
 }

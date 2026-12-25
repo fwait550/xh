@@ -2250,9 +2250,9 @@ impl AuthManager {
         let redirect_uri = server.redirect_uri.clone();
 
         let query = form_encode(&[
+            ("response_type", "code"),
             ("client_id", &client_id),
             ("redirect_uri", &redirect_uri),
-            ("response_type", "code"),
             ("scope", GOOGLE_SCOPES),
             ("code_challenge", &pkce.challenge),
             ("code_challenge_method", "S256"),
