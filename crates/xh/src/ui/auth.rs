@@ -305,6 +305,9 @@ impl AuthModal {
         };
         let has_account = provider_supports_kind(&provider, AuthKind::Account);
         let has_api = provider_supports_kind(&provider, AuthKind::ApiKey);
+        if !has_account && !has_api {
+            return Err(format!("unknown auth provider: {raw}"));
+        }
         if has_account && has_api {
             let modal = Self {
                 view: View::ProviderAuthKind {

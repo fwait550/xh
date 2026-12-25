@@ -2990,6 +2990,25 @@ fn login_and_logout_slash_completion_and_submission() {
             credential_kind: Some("oauth".into()),
             account: Some("alice@example.com".into()),
             configured_in_models_json: false,
+            methods: vec![xh_protocol::auth::AuthMethodInfo {
+                id: "oauth".into(),
+                label: "Claude Pro/Max".into(),
+                description: "OAuth".into(),
+                kind: "browser_pkce".into(),
+                available: true,
+                unavailable_reason: None,
+            }],
+        },
+        xh_protocol::auth::AuthProviderInfo {
+            id: "magpie".into(),
+            aliases: vec![],
+            name: "magpie".into(),
+            description: "Stored credential".into(),
+            is_subscription: false,
+            signed_in: true,
+            credential_kind: Some("api_key".into()),
+            account: None,
+            configured_in_models_json: true,
             methods: vec![],
         },
         xh_protocol::auth::AuthProviderInfo {
@@ -3002,7 +3021,14 @@ fn login_and_logout_slash_completion_and_submission() {
             credential_kind: None,
             account: None,
             configured_in_models_json: false,
-            methods: vec![],
+            methods: vec![xh_protocol::auth::AuthMethodInfo {
+                id: "oauth".into(),
+                label: "ChatGPT Plus/Pro".into(),
+                description: "OAuth".into(),
+                kind: "browser_pkce".into(),
+                available: true,
+                unavailable_reason: None,
+            }],
         },
     ];
     state.menu.set_auth_providers(&providers);
@@ -3016,6 +3042,7 @@ fn login_and_logout_slash_completion_and_submission() {
     assert!(login_menu.contains("account"));
     assert!(login_menu.contains("api"));
     assert!(login_menu.contains("Anthropic (Claude Pro/Max) · connected (subscription)"));
+    assert!(!login_menu.contains("magpie"));
 
     state.editor.restore("/logout ".into());
     let logout_menu = state
@@ -3025,6 +3052,7 @@ fn login_and_logout_slash_completion_and_submission() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(logout_menu.contains("anthropic"));
+    assert!(logout_menu.contains("magpie"));
     assert!(!logout_menu.contains("openai-codex"));
     assert_eq!(
         state.input(key(KeyCode::Enter), &snap),

@@ -219,9 +219,12 @@ impl AuthManager {
                 )
             })
             .collect();
-        let extras: BTreeSet<String> = configured_in_models_json
-            .iter()
-            .chain(creds.keys())
+        // Only built-in providers appear in /login. Custom models.json gateways
+        // (such as aggregators like magpie) are not login providers; orphaned
+        // non-builtin credentials already saved in auth.json are included with
+        // no login methods solely so /logout can still remove them.
+        let extras: BTreeSet<String> = creds
+            .keys()
             .filter(|id| !known.contains(id.as_str()))
             .cloned()
             .collect();
@@ -345,55 +348,6 @@ impl AuthManager {
                 }
                 Some(method_id) => self.begin_method(&flow_id, spec, method_id, domain).await?,
             }
-        } else if let Some((custom_id, configured)) =
-            resolve_custom_provider_id(&self.profile_dir, provider)?
-        {
-            match method {
-                None => {
-                    let info = custom_provider_info(&custom_id, None, configured);
-                    let view = AuthFlowView {
-                        flow_id: flow_id.clone(),
-                        provider: custom_id.clone(),
-                        provider_name: custom_id.clone(),
-                        method: String::new(),
-                        phase: AuthFlowPhase::ChooseMethod,
-                        methods: info.methods,
-                        auth_url: None,
-                        user_code: None,
-                        instructions: Some(format!("Choose how to sign in to {custom_id}:")),
-                        prompt_label: Some("Method".into()),
-                        prompt_placeholder: None,
-                        secret_input: false,
-                        error: None,
-                        account: None,
-                        active_provider: None,
-                        available_providers: vec![],
-                    };
-                    ManagedFlow {
-                        created_at: Instant::now(),
-                        view: Arc::new(Mutex::new(view)),
-                        done_notify: Arc::new(Notify::new()),
-                        action: FlowAction::ChooseMethod {
-                            provider_id: custom_id,
-                            domain: domain.map(str::to_owned),
-                            only_account: false,
-                        },
-                    }
-                }
-                Some(m) if m.eq_ignore_ascii_case("account") || m.eq_ignore_ascii_case("oauth") => {
-                    bail!("{custom_id} does not support account sign-in");
-                }
-                Some(m) if m.eq_ignore_ascii_case("api_key") => begin_api_key_flow(
-                    &flow_id,
-                    &custom_id,
-                    &custom_id,
-                    &format!("{custom_id} API key"),
-                    domain,
-                ),
-                Some(method_id) => {
-                    bail!("unknown auth method '{method_id}' for {custom_id}");
-                }
-            }
         } else {
             bail!("unknown auth provider: {provider}");
         };
@@ -504,20 +458,11 @@ impl AuthManager {
                     !only_account || !chosen.eq_ignore_ascii_case("api_key"),
                     "API key is not an account sign-in method"
                 );
-                let next = if let Some(spec) = resolve_provider(&provider_id) {
-                    self.begin_method(flow_id, spec, chosen, domain.as_deref())
-                        .await?
-                } else if chosen.eq_ignore_ascii_case("api_key") {
-                    begin_api_key_flow(
-                        flow_id,
-                        &provider_id,
-                        &provider_id,
-                        &format!("{provider_id} API key"),
-                        domain.as_deref(),
-                    )
-                } else {
-                    bail!("unknown auth method '{chosen}' for {provider_id}");
-                };
+                let spec = resolve_provider(&provider_id)
+                    .with_context(|| format!("unknown auth provider: {provider_id}"))?;
+                let next = self
+                    .begin_method(flow_id, spec, chosen, domain.as_deref())
+                    .await?;
                 let snapshot = next.view.lock().await.clone();
                 let mut guard = self.flows.lock().await;
                 guard.insert(flow_id.to_owned(), next);
@@ -3055,20 +3000,16 @@ fn has_nonempty_env(name: &str) -> bool {
     env::var(name).ok().is_some_and(|v| !v.trim().is_empty())
 }
 
-fn resolve_custom_provider_id(profile_dir: &Path, input: &str) -> Result<Option<(String, bool)>> {
+fn resolve_stored_custom_provider_id(profile_dir: &Path, input: &str) -> Result<Option<String>> {
     let needle = input.trim();
     if needle.is_empty() {
         return Ok(None);
     }
-    let configured = crate::provider::models_json_provider_ids(profile_dir)?;
-    if let Some(id) = configured.iter().find(|id| id.eq_ignore_ascii_case(needle)) {
-        return Ok(Some((id.clone(), true)));
-    }
     let stored = AuthStore::read(profile_dir)?;
-    if let Some(id) = stored.keys().find(|id| id.eq_ignore_ascii_case(needle)) {
-        return Ok(Some((id.clone(), false)));
-    }
-    Ok(None)
+    Ok(stored
+        .keys()
+        .find(|id| id.eq_ignore_ascii_case(needle))
+        .cloned())
 }
 
 fn begin_api_key_flow(
@@ -3118,7 +3059,7 @@ async fn logout_inner(
 ) -> Result<(String, bool, bool)> {
     let canonical = if let Some(spec) = resolve_provider(provider) {
         spec.id.to_owned()
-    } else if let Some((custom_id, _)) = resolve_custom_provider_id(profile_dir, provider)? {
+    } else if let Some(custom_id) = resolve_stored_custom_provider_id(profile_dir, provider)? {
         custom_id
     } else {
         bail!("unknown auth provider: {provider}");
@@ -4520,12 +4461,13 @@ mod tests {
         let view = mgr.input(&view.flow_id, "ghu_copilot_token").await.unwrap();
         assert_eq!(view.phase, AuthFlowPhase::Completed);
 
-        // Custom models.json provider appears in status(), signs in via api_key, and logs out.
+        // Custom models.json aggregators (like magpie) must NOT appear in /login
+        // status or accept /login start.
         std::fs::write(
             temp.path().join("models.json"),
             json!({
                 "providers": {
-                    "local-proxy": {
+                    "magpie": {
                         "protocol": "openai-completion",
                         "base_url": "http://127.0.0.1:8080/v1",
                         "model_metadata": { "demo-1": {} }
@@ -4540,7 +4482,8 @@ mod tests {
         else {
             panic!("expected Status");
         };
-        assert_eq!(providers.len(), 41);
+        assert_eq!(providers.len(), 40);
+        assert!(!providers.iter().any(|p| p.id == "magpie"));
         for pair in providers.windows(2) {
             assert!(
                 pair[0].id.to_ascii_lowercase() <= pair[1].id.to_ascii_lowercase(),
@@ -4549,32 +4492,33 @@ mod tests {
                 pair[1].id
             );
         }
-        let custom = providers.iter().find(|p| p.id == "local-proxy").unwrap();
-        assert!(custom.configured_in_models_json);
-        assert!(!custom.signed_in);
+        assert!(mgr.start("magpie", Some("api_key"), None).await.is_err());
 
-        let view = mgr
-            .start("local-proxy", Some("api_key"), None)
-            .await
-            .unwrap();
-        assert_eq!(view.provider, "local-proxy");
-        assert_eq!(view.phase, AuthFlowPhase::PromptSecret);
-        let view = mgr.input(&view.flow_id, "sk-local-key").await.unwrap();
-        assert_eq!(view.phase, AuthFlowPhase::Completed);
-        assert!(
-            AuthStore::read(temp.path())
-                .unwrap()
-                .contains_key("local-proxy")
-        );
+        // Legacy/orphaned non-builtin credentials already in auth.json have no
+        // login methods (so they stay out of /login) but can still be logged out.
+        AuthStore::mutate(temp.path(), |map| {
+            map.insert(
+                "magpie".into(),
+                StoredCredential::ApiKey {
+                    key: "sk-legacy-magpie".into(),
+                    env: BTreeMap::new(),
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+        let AuthReply::Status { providers, .. } = mgr.status(None, vec![], &configured).unwrap()
+        else {
+            panic!("expected Status");
+        };
+        let orphan = providers.iter().find(|p| p.id == "magpie").unwrap();
+        assert!(orphan.signed_in);
+        assert!(orphan.methods.is_empty());
 
-        let (canonical, removed, revoked) = mgr.logout("local-proxy").await.unwrap();
-        assert_eq!(canonical, "local-proxy");
+        let (canonical, removed, revoked) = mgr.logout("magpie").await.unwrap();
+        assert_eq!(canonical, "magpie");
         assert!(removed);
         assert!(!revoked);
-        assert!(
-            !AuthStore::read(temp.path())
-                .unwrap()
-                .contains_key("local-proxy")
-        );
+        assert!(!AuthStore::read(temp.path()).unwrap().contains_key("magpie"));
     }
 }

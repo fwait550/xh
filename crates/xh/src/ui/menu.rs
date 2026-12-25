@@ -47,7 +47,7 @@ pub(super) struct Menu {
     pub dismissed: bool,
     pub models: Vec<Model>,
     pub providers: Vec<String>,
-    pub auth_providers: Vec<(String, String, bool)>,
+    pub auth_providers: Vec<(String, String, bool, bool)>,
     pub auth_status_loaded: bool,
     pub skills: Vec<(String, String)>,
     pub agents: Vec<(String, String)>,
@@ -65,7 +65,7 @@ impl Default for Menu {
             providers: Vec::new(),
             auth_providers: crate::auth::PROVIDERS
                 .iter()
-                .map(|spec| (spec.id.to_owned(), spec.name.to_owned(), false))
+                .map(|spec| (spec.id.to_owned(), spec.name.to_owned(), false, true))
                 .collect(),
             auth_status_loaded: false,
             skills: Vec::new(),
@@ -97,16 +97,16 @@ impl Menu {
                 } else {
                     p.name.clone()
                 };
-                (p.id.clone(), desc, p.signed_in)
+                (p.id.clone(), desc, p.signed_in, !p.methods.is_empty())
             })
             .collect();
         self.auth_providers
-            .sort_by_cached_key(|(id, _, _)| id.to_ascii_lowercase());
+            .sort_by_cached_key(|(id, _, _, _)| id.to_ascii_lowercase());
         self.auth_status_loaded = true;
     }
 
     pub fn mark_auth_signed_in(&mut self, id: &str, signed_in: bool) {
-        for (pid, desc, connected) in &mut self.auth_providers {
+        for (pid, desc, connected, _) in &mut self.auth_providers {
             if pid == id {
                 *connected = signed_in;
                 let base = desc
@@ -239,18 +239,18 @@ impl State {
                 self.menu
                     .auth_providers
                     .iter()
-                    .filter(|(id, _, _)| matches(id))
-                    .map(|(id, desc, _)| (id.as_str(), desc.as_str())),
+                    .filter(|(id, _, _, can_login)| *can_login && matches(id))
+                    .map(|(id, desc, _, _)| (id.as_str(), desc.as_str())),
             )
             .collect(),
             "/logout" => self
                 .menu
                 .auth_providers
                 .iter()
-                .filter(|(id, _, signed_in)| {
+                .filter(|(id, _, signed_in, _)| {
                     (!self.menu.auth_status_loaded || *signed_in) && matches(id)
                 })
-                .map(|(id, desc, _)| (id.as_str(), desc.as_str()))
+                .map(|(id, desc, _, _)| (id.as_str(), desc.as_str()))
                 .collect(),
             "/approve" | "/deny" => self
                 .menu

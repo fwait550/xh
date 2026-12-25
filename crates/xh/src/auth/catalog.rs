@@ -802,14 +802,7 @@ pub(crate) fn custom_provider_info(
         credential_kind: stored.map(|c| c.credential_kind().to_owned()),
         account: stored.and_then(StoredCredential::account_hint),
         configured_in_models_json,
-        methods: vec![AuthMethodInfo {
-            id: "api_key".into(),
-            label: format!("{id} API key"),
-            description: format!("Store an API key for {id}"),
-            kind: "api_key".into(),
-            available: true,
-            unavailable_reason: None,
-        }],
+        methods: vec![],
     }
 }
 
@@ -1154,9 +1147,7 @@ mod tests {
         assert_eq!(custom.id, "my-custom");
         assert_eq!(custom.name, "my-custom");
         assert!(custom.configured_in_models_json);
-        assert_eq!(custom.methods.len(), 1);
-        assert_eq!(custom.methods[0].id, "api_key");
-        assert_eq!(custom.methods[0].label, "my-custom API key");
+        assert!(custom.methods.is_empty());
     }
 
     #[test]
