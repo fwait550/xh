@@ -903,10 +903,14 @@ impl Remote {
         let meter = crate::metrics::Meter::new(self.request_limit(current.turn.max_requests));
         let progress = agent::Progress::parent(tx.clone(), meter.clone());
         let (direct_tx, direct_rx) = mpsc::channel(32);
+        let execution = Arc::new(std::sync::Mutex::new(
+            crate::store::execution::LiveExecution::new(producer, prompt),
+        ));
+        let worker_execution = Arc::clone(&execution);
         let task = tokio::spawn(async move {
             let result = self
                 .complete(
-                    prompt,
+                    worker_execution,
                     target_agent,
                     input,
                     workspace,
@@ -927,6 +931,7 @@ impl Remote {
             wake,
             pending: vec![],
             direct_tx,
+            execution,
         }
     }
 }
@@ -970,6 +975,7 @@ pub(crate) struct Stream {
     rx: mpsc::Receiver<Output>,
     task: tokio::task::JoinHandle<()>,
     direct_tx: mpsc::Sender<DirectAgent>,
+    execution: Arc<std::sync::Mutex<crate::store::execution::LiveExecution>>,
 }
 
 impl Stream {
@@ -1015,11 +1021,29 @@ impl Stream {
         self.wake.send_replace(false);
         std::mem::take(&mut self.pending)
     }
+    pub(crate) fn snapshot_execution(
+        &self,
+        current_output: &str,
+    ) -> crate::store::execution::TurnExecution {
+        self.execution
+            .lock()
+            .unwrap()
+            .snapshot_incomplete(current_output)
+    }
     pub async fn stop(active: &mut Option<Self>) {
         if let Some(mut stream) = active.take() {
             stream.task.abort();
             let _ = (&mut stream.task).await;
         }
+    }
+    pub async fn stop_and_snapshot(
+        active: &mut Option<Self>,
+        current_output: &str,
+    ) -> Option<crate::store::execution::TurnExecution> {
+        let mut stream = active.take()?;
+        stream.task.abort();
+        let _ = (&mut stream.task).await;
+        Some(stream.snapshot_execution(current_output))
     }
     pub async fn next(active: &mut Option<Self>) -> (String, Output) {
         let Some(stream) = active else {

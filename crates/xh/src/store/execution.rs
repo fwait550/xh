@@ -68,7 +68,146 @@ pub(crate) struct TurnExecution {
     pub steps: Vec<Step>,
 }
 
+#[derive(Clone, Debug)]
+struct PendingRound {
+    text: String,
+    replay: Option<Value>,
+    offset_end: usize,
+    tools: Vec<RecordedTool>,
+}
+
+/// Live in-flight builder for a running turn's execution record.
+///
+/// Updates are committed incrementally as each tool completes so cancelling or
+/// interrupting mid-turn still preserves every completed round and tool result.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveExecution {
+    execution: TurnExecution,
+    pending_round: Option<PendingRound>,
+}
+
+impl LiveExecution {
+    pub(crate) fn new(producer: Producer, prompt: String) -> Self {
+        Self {
+            execution: TurnExecution::new(producer, prompt),
+            pending_round: None,
+        }
+    }
+
+    pub(crate) fn push_user(&mut self, text: String, offset: usize, guidance_id: Option<String>) {
+        self.execution.push_user(text, offset, guidance_id);
+    }
+
+    pub(crate) fn push_assistant_text(&mut self, text: String, offset_end: usize) {
+        self.execution.push_assistant_text(text, offset_end);
+    }
+
+    pub(crate) fn begin_round(&mut self, text: String, replay: Option<Value>, offset_end: usize) {
+        self.pending_round = Some(PendingRound {
+            text,
+            replay,
+            offset_end,
+            tools: Vec::new(),
+        });
+    }
+
+    pub(crate) fn record_tool(&mut self, tool: RecordedTool) {
+        if let Some(round) = &mut self.pending_round {
+            round.tools.push(tool);
+        }
+    }
+
+    pub(crate) fn finish_round(&mut self) {
+        if let Some(round) = self.pending_round.take() {
+            self.execution
+                .push_round(round.text, round.replay, round.offset_end, round.tools);
+        }
+    }
+
+    pub(crate) fn clone_completed(&mut self) -> TurnExecution {
+        self.finish_round();
+        self.execution.clone()
+    }
+
+    /// Capture a protocol-valid snapshot of all completed progress up to an
+    /// abort or interruption, dropping any unfinished tool call in flight and
+    /// appending any streamed partial assistant text not yet recorded.
+    pub(crate) fn snapshot_incomplete(&self, current_output: &str) -> TurnExecution {
+        let mut out = self.execution.clone();
+        if let Some(pending) = &self.pending_round {
+            if !pending.tools.is_empty() {
+                // Drop provider replay on a partial tool batch so calls and
+                // results stay strictly 1:1 paired across every protocol.
+                out.push_round(
+                    pending.text.clone(),
+                    None,
+                    pending.offset_end,
+                    pending.tools.clone(),
+                );
+            } else if !pending.text.is_empty() {
+                out.push_assistant_text(pending.text.clone(), pending.offset_end);
+            }
+        }
+        let recorded_end = out.recorded_output_end();
+        if current_output.len() > recorded_end
+            && let Some(partial) = current_output.get(recorded_end..)
+            && !partial.is_empty()
+        {
+            out.push_assistant_text(partial.to_owned(), current_output.len());
+        }
+        out
+    }
+}
+
+pub(crate) fn incomplete_turn_note(turn: &Turn) -> Option<String> {
+    match turn.status {
+        Status::Cancelled => Some("[Turn cancelled by user before completion.]".into()),
+        Status::Interrupted => Some(match turn.error.as_deref().map(str::trim) {
+            Some(err) if !err.is_empty() => format!("[Turn interrupted before completion: {err}]"),
+            _ => "[Turn interrupted before completion.]".into(),
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn append_incomplete_note(messages: &mut Vec<Message>, turn: &Turn) {
+    if turn.boundary.is_some() {
+        return;
+    }
+    let Some(note) = incomplete_turn_note(turn) else {
+        return;
+    };
+    if let Some(Message::Assistant {
+        text,
+        calls,
+        replay,
+    }) = messages.last_mut()
+        && calls.is_empty()
+        && replay.is_none()
+    {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&note);
+    } else {
+        messages.push(Message::assistant(note));
+    }
+}
+
 impl TurnExecution {
+    fn recorded_output_end(&self) -> usize {
+        self.steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::AssistantText { offset_end, .. } | Step::Round { offset_end, .. } => {
+                    Some(*offset_end)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub(crate) fn new(producer: Producer, prompt: String) -> Self {
         Self {
             producer,
@@ -160,6 +299,7 @@ impl TurnExecution {
                     }
                 }
             }
+            append_incomplete_note(&mut out, turn);
             return out;
         };
 
@@ -395,7 +535,7 @@ impl super::Store {
     ) -> Result<HashMap<String, TurnExecution>> {
         let ids: Vec<String> = turns
             .iter()
-            .filter(|turn| turn.status == Status::Completed)
+            .filter(|turn| turn.status.is_finished())
             .map(|turn| turn.id.clone())
             .collect();
         if ids.is_empty() {
@@ -909,5 +1049,87 @@ mod tests {
         let agent_val: Value = serde_json::from_str(&calls[1].arguments).unwrap();
         assert_eq!(shell_val["command"], LEGACY_OMITTED_TEXT);
         assert_eq!(agent_val["message"], LEGACY_OMITTED_TEXT);
+    }
+
+    #[test]
+    fn live_execution_snapshot_preserves_completed_and_partial_rounds_and_status_notes() {
+        let prod = producer("demo");
+        let mut live = LiveExecution::new(prod.clone(), "inspect project".into());
+        let first_replay = json!([{"type": "thinking", "thinking": "t1", "signature": "s1"}]);
+        live.begin_round("checking...".into(), Some(first_replay.clone()), 11);
+        live.record_tool(RecordedTool {
+            call: call("c1", "read", "a.txt"),
+            step_index: Some(0),
+            content: "alpha".into(),
+            is_error: false,
+        });
+        live.finish_round();
+
+        // Start a second tool batch where only the first tool finishes before cancel.
+        live.begin_round(
+            String::new(),
+            Some(json!([{"type": "thinking", "thinking": "t2", "signature": "s2"}])),
+            11,
+        );
+        live.record_tool(RecordedTool {
+            call: call("c2", "read", "b.txt"),
+            step_index: Some(1),
+            content: "beta".into(),
+            is_error: false,
+        });
+        let snapped = live.snapshot_incomplete("checking...partial tail");
+
+        let mut cancelled = completed_turn(
+            "t-cancel",
+            "inspect project",
+            "checking...partial tail",
+            vec![tool_step(0, 11), tool_step(1, 11)],
+        );
+        cancelled.status = Status::Cancelled;
+        let msgs = snapped.messages(&cancelled, &prod);
+        assert_eq!(
+            msgs,
+            vec![
+                Message::user("inspect project"),
+                Message::Assistant {
+                    text: "checking...".into(),
+                    calls: vec![call("c1", "read", "a.txt")],
+                    replay: Some(first_replay),
+                },
+                Message::Tool {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    content: "alpha".into(),
+                    is_error: false,
+                },
+                Message::Assistant {
+                    text: String::new(),
+                    calls: vec![call("c2", "read", "b.txt")],
+                    replay: None,
+                },
+                Message::Tool {
+                    id: "c2".into(),
+                    name: "read".into(),
+                    content: "beta".into(),
+                    is_error: false,
+                },
+                Message::assistant("partial tail\n\n[Turn cancelled by user before completion.]"),
+            ]
+        );
+
+        // An interrupted turn that ended right after a tool result gets an
+        // assistant status message so the next user turn never creates two
+        // consecutive user/tool messages.
+        let mut interrupted = completed_turn("t-int", "inspect project", "", vec![]);
+        interrupted.status = Status::Interrupted;
+        interrupted.error = Some("Connection to model provider was interrupted".into());
+        let snapped_no_tail = live.snapshot_incomplete("checking...");
+        let int_msgs = snapped_no_tail.messages(&interrupted, &prod);
+        assert_eq!(
+            int_msgs.last().unwrap(),
+            &Message::assistant(
+                "[Turn interrupted before completion: Connection to model provider was interrupted]"
+            )
+        );
     }
 }

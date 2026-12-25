@@ -127,10 +127,19 @@ pub(crate) fn plan(context: &BranchContext) -> Plan {
     let Some(cutoff_node) = context.nodes.get(chain_index).cloned() else {
         return Plan::NothingToCompact;
     };
+    let slice_start = if previous == 0 {
+        0
+    } else {
+        completed[previous - 1] + 1
+    };
     let chunks = chunk_transcript(
-        completed[previous..cutoff]
+        context.turns[slice_start..=chain_index]
             .iter()
-            .map(|&i| &context.turns[i]),
+            .filter(|turn| {
+                turn.status == Status::Completed
+                    || (matches!(turn.status, Status::Cancelled | Status::Interrupted)
+                        && (!turn.output.is_empty() || !turn.tools.is_empty()))
+            }),
     );
     if chunks.is_empty() {
         return Plan::NothingToCompact;
@@ -166,7 +175,7 @@ pub(crate) fn estimate_context_tokens(summary: Option<&str>, turns: &[Turn]) -> 
         count_estimate_text(&summary_message(summary), &mut ascii, &mut other);
     }
     const MESSAGE_OVERHEAD: usize = 32;
-    for turn in turns.iter().filter(|turn| turn.status == Status::Completed) {
+    for turn in turns.iter().filter(|turn| turn.status.is_finished()) {
         count_estimate_text(&turn.prompt, &mut ascii, &mut other);
         count_estimate_text(&turn.output, &mut ascii, &mut other);
         for input in &turn.guidance {
@@ -310,6 +319,12 @@ fn turn_block(turn: &Turn) -> String {
     }
     block.push_str("\n\nAssistant:\n");
     block.push_str(&turn.output[at..]);
+    if let Some(note) = crate::store::execution::incomplete_turn_note(turn) {
+        if !turn.output[at..].is_empty() {
+            block.push('\n');
+        }
+        block.push_str(&note);
+    }
     let tools: Vec<String> = turn.visible_tools().map(|step| step.to_string()).collect();
     if !tools.is_empty() {
         block.push_str("\n\n[Tools: ");

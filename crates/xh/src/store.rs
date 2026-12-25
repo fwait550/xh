@@ -755,14 +755,9 @@ impl Store {
                     insert_session(&tx, &session, draft)?;
                 }
                 persist(&tx, &session, &event, &images)?;
-                if let (
-                    Some(execution),
-                    Change::Finished {
-                        id,
-                        status: Status::Completed,
-                        ..
-                    },
-                ) = (execution.as_ref(), &event.change)
+                if let (Some(execution), Change::Finished { id, status, .. }) =
+                    (execution.as_ref(), &event.change)
+                    && status.is_finished()
                 {
                     execution::save(&tx, &session, id, execution)?;
                 }

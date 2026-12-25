@@ -14,7 +14,9 @@ use crate::{
     detail::{Kind, Preview},
     metrics::{Meter, ToolGuard},
     protocol::{AgentStep, ImageData, Status, ToolStatus, ToolStep, Turn, Workspace},
-    store::execution::{Producer, RecordedTool, TurnExecution},
+    store::execution::{
+        LiveExecution, Producer, RecordedTool, TurnExecution, append_incomplete_note,
+    },
     tools::{ToolOutput, Toolbox},
 };
 use anyhow::{Context, ensure};
@@ -80,6 +82,7 @@ fn fallback_turn_messages(
     }
     messages.push(Message::user(&turn.prompt));
     messages[start..].reverse();
+    append_incomplete_note(messages, turn);
 }
 
 pub(super) fn messages(
@@ -97,7 +100,11 @@ pub(super) fn messages(
             summary,
         )));
     }
-    for turn in previous.iter().filter(|t| t.status == Status::Completed) {
+    for turn in previous.iter().filter(|t| {
+        t.status == Status::Completed
+            || (matches!(t.status, Status::Cancelled | Status::Interrupted)
+                && (executions.contains_key(&t.id) || !t.output.is_empty() || !t.tools.is_empty()))
+    }) {
         if let Some(execution) = executions.get(&turn.id) {
             messages.extend(execution.messages(turn, target));
         } else {
@@ -277,7 +284,7 @@ impl Remote {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn complete(
         &self,
-        raw_prompt: String,
+        execution: Arc<std::sync::Mutex<LiveExecution>>,
         target_agent: Option<String>,
         mut history: Vec<Message>,
         workspace: Option<Workspace>,
@@ -287,7 +294,6 @@ impl Remote {
         mut updates: tokio::sync::watch::Receiver<bool>,
         direct_rx: mpsc::Receiver<DirectAgent>,
     ) -> Result<TurnExecution, String> {
-        let mut execution = TurnExecution::new(self.producer(), raw_prompt);
         let prompt = history.last().map(Message::text).unwrap_or_default();
         let mut words = crate::protocol::strip_leading_image_labels(prompt)
             .trim()
@@ -378,7 +384,10 @@ impl Remote {
                         "Agent {name} is still working. Its report will arrive automatically. Answer the user first."
                     );
                     progress.finish(step, Ok(note.clone()), None).await?;
-                    execution.push_assistant_text(note.clone(), 0);
+                    execution
+                        .lock()
+                        .unwrap()
+                        .push_assistant_text(note.clone(), 0);
                     history.push(Message::assistant(note));
                 }
                 result => {
@@ -390,12 +399,15 @@ impl Remote {
                         return Err(content);
                     }
                     let offset_end = content.len();
-                    execution.push_assistant_text(content.clone(), offset_end);
+                    execution
+                        .lock()
+                        .unwrap()
+                        .push_assistant_text(content.clone(), offset_end);
                     tx.send(Output::Text(content.clone()))
                         .await
                         .map_err(|_| "Session closed")?;
                     if children.try_finish_idle() {
-                        return Ok(execution);
+                        return Ok(execution.lock().unwrap().clone_completed());
                     }
                     history.push(Message::assistant(content));
                     direct_pending = true;
@@ -427,10 +439,10 @@ impl Remote {
         if direct_pending {
             let (reports, arrived) = children.reports(true, &mut history).await?;
             for text in arrived {
-                execution.push_user(text, written, None);
+                execution.lock().unwrap().push_user(text, written, None);
             }
             if !reports {
-                return Ok(execution);
+                return Ok(execution.lock().unwrap().clone_completed());
             }
             if !*updates.borrow() {
                 written += 1;
@@ -479,7 +491,10 @@ impl Remote {
                         remaining = remaining
                             .checked_sub(used)
                             .ok_or("Model output limit reached")?;
-                        execution.push_assistant_text(partial.to_owned(), output.len());
+                        execution
+                            .lock()
+                            .unwrap()
+                            .push_assistant_text(partial.to_owned(), output.len());
                         history.push(Message::assistant(partial));
                     }
                     written = output.len();
@@ -488,7 +503,11 @@ impl Remote {
                         images,
                     } in inputs
                     {
-                        execution.push_user(input.prompt.clone(), input.at.offset, Some(input.id));
+                        execution.lock().unwrap().push_user(
+                            input.prompt.clone(),
+                            input.at.offset,
+                            Some(input.id),
+                        );
                         let mut message_text = input.prompt;
                         if let Some(skill_name) =
                             parse_skill_command(&message_text).map(str::to_owned)
@@ -556,7 +575,10 @@ impl Remote {
             }
             history.push(reply.assistant);
             let mut images = vec![];
-            let mut recorded_tools = Vec::with_capacity(reply.calls.len());
+            execution
+                .lock()
+                .unwrap()
+                .begin_round(visible, round_replay, round_offset_end);
             let mut calls = reply.calls.into_iter().peekable();
             while let Some(call) = calls.next() {
                 if *updates.borrow() {
@@ -565,13 +587,19 @@ impl Remote {
                         "Not started. The user sent an update. Reconsider after reading it.".into(),
                         true,
                     );
-                    recorded_tools.push(record_tool(call, None, &message));
+                    execution
+                        .lock()
+                        .unwrap()
+                        .record_tool(record_tool(call, None, &message));
                     history.push(message);
                     continue;
                 }
                 if call.name == "shell" {
                     let (index, message) = children.shell(&tools, call.clone()).await?;
-                    recorded_tools.push(record_tool(call, Some(index), &message));
+                    execution
+                        .lock()
+                        .unwrap()
+                        .record_tool(record_tool(call, Some(index), &message));
                     history.push(message);
                 } else if tools.delegate && is_agent_call(&call) {
                     let mut group = vec![call];
@@ -579,26 +607,32 @@ impl Remote {
                         group.push(next);
                     }
                     for (call, index, message) in children.dispatch(&tools, group).await? {
-                        recorded_tools.push(record_tool(call, index, &message));
+                        execution
+                            .lock()
+                            .unwrap()
+                            .record_tool(record_tool(call, index, &message));
                         history.push(message);
                     }
                 } else {
                     let (index, message) = progress
                         .execute(&mut tools, call.clone(), &mut images, None)
                         .await?;
-                    recorded_tools.push(record_tool(call, Some(index), &message));
+                    execution
+                        .lock()
+                        .unwrap()
+                        .record_tool(record_tool(call, Some(index), &message));
                     history.push(message);
                 }
             }
-            execution.push_round(visible, round_replay, round_offset_end, recorded_tools);
+            execution.lock().unwrap().finish_round();
             attach_images(&mut history, images);
             let (reports, arrived) = children.reports(idle, &mut history).await?;
             for text in arrived {
-                execution.push_user(text, written, None);
+                execution.lock().unwrap().push_user(text, written, None);
             }
             if idle {
                 if !reports {
-                    return Ok(execution);
+                    return Ok(execution.lock().unwrap().clone_completed());
                 }
                 if *updates.borrow() {
                     continue;
@@ -1174,6 +1208,80 @@ mod tests {
                 },
                 Message::assistant("tool answer"),
                 Message::user("next question"),
+            ]
+        );
+    }
+
+    #[test]
+    fn messages_preserve_started_cancelled_and_interrupted_turns_and_skip_unstarted_cancelled() {
+        let target = producer();
+        let mut cancel_exec = TurnExecution::new(target.clone(), "read project".into());
+        let call = Call {
+            id: "c-cancel".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"README.md"}"#.into(),
+        };
+        cancel_exec.push_round(
+            String::new(),
+            None,
+            0,
+            vec![RecordedTool {
+                call: call.clone(),
+                step_index: Some(0),
+                content: "readme".into(),
+                is_error: false,
+            }],
+        );
+        let mut int_turn = turn(
+            "interrupted",
+            "[Image #1] check screenshot",
+            "",
+            Status::Interrupted,
+        );
+        int_turn.error = Some("Connection to model provider was interrupted".into());
+        let int_exec = TurnExecution::new(target.clone(), int_turn.prompt.clone());
+
+        let previous = vec![
+            turn("unstarted-cancel", "never ran", "", Status::Cancelled),
+            turn("started-cancel", "read project", "", Status::Cancelled),
+            int_turn,
+        ];
+        let current = turn("now", "continue", "", Status::Running);
+        let details = crate::detail::Details::default();
+        let mut executions = HashMap::new();
+        executions.insert("started-cancel".into(), cancel_exec);
+        executions.insert("interrupted".into(), int_exec);
+
+        let built = messages(
+            &previous,
+            &current,
+            &details,
+            None,
+            &[],
+            &target,
+            &executions,
+        );
+        assert_eq!(
+            built,
+            vec![
+                Message::user("read project"),
+                Message::Assistant {
+                    text: String::new(),
+                    calls: vec![call],
+                    replay: None,
+                },
+                Message::Tool {
+                    id: "c-cancel".into(),
+                    name: "read".into(),
+                    content: "readme".into(),
+                    is_error: false,
+                },
+                Message::assistant("[Turn cancelled by user before completion.]"),
+                Message::user("[Image #1] check screenshot"),
+                Message::assistant(
+                    "[Turn interrupted before completion: Connection to model provider was interrupted]"
+                ),
+                Message::user("continue"),
             ]
         );
     }

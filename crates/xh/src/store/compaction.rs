@@ -141,6 +141,28 @@ fn branch_context(db: &rusqlite::Connection, session: &str) -> Result<BranchCont
     })
 }
 
+fn has_turn_execution(db: &rusqlite::Connection, session: &str, turn_id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn_executions WHERE session=?1 AND turn=?2)",
+        params![session, turn_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn turn_in_model_context(
+    db: &rusqlite::Connection,
+    session: &str,
+    turn: &crate::protocol::Turn,
+) -> Result<bool> {
+    match turn.status {
+        Status::Completed => Ok(true),
+        Status::Cancelled | Status::Interrupted => Ok(!turn.output.is_empty()
+            || !turn.tools.is_empty()
+            || has_turn_execution(db, session, &turn.id)?),
+        Status::Queued | Status::Running => Ok(false),
+    }
+}
+
 fn model_context(
     db: &rusqlite::Connection,
     session: &str,
@@ -175,7 +197,7 @@ fn model_context(
                 break;
             }
             let (turn, parent) = tree::node_turn(db, session, &cursor)?;
-            if turn.status == Status::Completed {
+            if turn_in_model_context(db, session, &turn)? {
                 context.turns.push(turn);
             }
             cursor = parent;
@@ -200,9 +222,29 @@ fn model_context(
         WHERE c.session=? AND c.cutoff LIKE '%:a' AND t.status='completed' AND t.ordinal<=?
         ORDER BY t.ordinal DESC LIMIT 1",params![session,end],|row|Ok((row.get::<_,i64>(0)?,SummaryRecord{cutoff:row.get(1)?,summary:row.get(2)?,model:row.get(3)?,covered_turns:row.get(4)?}))).optional()?;
     let (start, summary) = best.map_or((0, None), |(ordinal, record)| (ordinal, Some(record)));
-    let turns=db.prepare_cached("SELECT id,prompt,output,status,error,tools,choice,context_tokens,guidance,max_requests,stats,agent
-        FROM turns WHERE session=? AND ordinal>? AND ordinal<=? AND status='completed' ORDER BY ordinal")?
-        .query_map(params![session,start,end],read_turn)?.collect::<rusqlite::Result<_>>()?;
+    let turns = db
+        .prepare_cached(
+            "SELECT t.id,t.prompt,t.output,t.status,t.error,t.tools,t.choice,t.context_tokens,t.guidance,t.max_requests,t.stats,t.agent
+             FROM turns t
+             WHERE t.session=? AND t.ordinal>? AND t.ordinal<=?
+               AND (
+                   t.status='completed'
+                   OR (
+                       t.status IN ('cancelled','interrupted')
+                       AND (
+                           t.output != ''
+                           OR (t.tools != '[]' AND t.tools != '')
+                           OR EXISTS(
+                               SELECT 1 FROM turn_executions te
+                               WHERE te.session=t.session AND te.turn=t.id
+                           )
+                       )
+                   )
+               )
+             ORDER BY t.ordinal",
+        )?
+        .query_map(params![session, start, end], read_turn)?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(ModelContext { summary, turns })
 }
 
@@ -483,5 +525,168 @@ mod tests {
             covered_turns: 2,
         };
         assert!(db.save_summary("s", stale).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn model_context_keeps_started_cancelled_and_interrupted_turns_and_skips_unstarted() {
+        let db = Store::open(":memory:".into()).await.unwrap();
+        init(&db, "s").await;
+        let mut seq = 0u64;
+        let mut next = |change: Change| {
+            seq += 1;
+            Event { seq, change }
+        };
+        let prod = crate::store::execution::Producer {
+            provider: "test".into(),
+            protocol: crate::provider::Protocol::Completion,
+            model: "demo".into(),
+        };
+
+        // 1. Queued then cancelled before running (no execution, no output, no tools) -> excluded.
+        db.append(
+            "s",
+            &next(Change::Queued {
+                id: "q-cancel".into(),
+                agent: None,
+                prompt: "never started".into(),
+                max_requests: None,
+                steering: false,
+            }),
+        )
+        .await
+        .unwrap();
+        db.append(
+            "s",
+            &next(Change::Finished {
+                id: "q-cancel".into(),
+                status: Status::Cancelled,
+                error: None,
+                stats: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 2. Started then cancelled with saved TurnExecution -> included!
+        db.append(
+            "s",
+            &next(Change::Queued {
+                id: "run-cancel".into(),
+                agent: None,
+                prompt: "first request".into(),
+                max_requests: None,
+                steering: false,
+            }),
+        )
+        .await
+        .unwrap();
+        db.append(
+            "s",
+            &next(Change::Started {
+                id: "run-cancel".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        db.append_turn(
+            "s",
+            &next(Change::Finished {
+                id: "run-cancel".into(),
+                status: Status::Cancelled,
+                error: None,
+                stats: None,
+            }),
+            Vec::new(),
+            Some(crate::store::execution::TurnExecution::new(
+                prod.clone(),
+                "first request".into(),
+            )),
+        )
+        .await
+        .unwrap();
+
+        // 3. Started then interrupted with saved TurnExecution -> included!
+        db.append(
+            "s",
+            &next(Change::Queued {
+                id: "run-int".into(),
+                agent: None,
+                prompt: "second request".into(),
+                max_requests: None,
+                steering: false,
+            }),
+        )
+        .await
+        .unwrap();
+        db.append(
+            "s",
+            &next(Change::Started {
+                id: "run-int".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        db.append_turn(
+            "s",
+            &next(Change::Finished {
+                id: "run-int".into(),
+                status: Status::Interrupted,
+                error: Some("Connection to model provider was interrupted".into()),
+                stats: None,
+            }),
+            Vec::new(),
+            Some(crate::store::execution::TurnExecution::new(
+                prod,
+                "second request".into(),
+            )),
+        )
+        .await
+        .unwrap();
+
+        // 4. Follow-up "continue" turn sees both started turns in linear history.
+        db.append(
+            "s",
+            &next(Change::Queued {
+                id: "follow".into(),
+                agent: None,
+                prompt: "continue".into(),
+                max_requests: None,
+                steering: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let linear = db.model_context("s", "follow", false).await.unwrap();
+        let ids: Vec<_> = linear.turns.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["run-cancel", "run-int"]);
+        let execs = db.turn_executions("s", &linear.turns).await.unwrap();
+        assert!(execs.contains_key("run-cancel"));
+        assert!(execs.contains_key("run-int"));
+
+        // Branched history preserves the exact same filtering.
+        let (tree_seq, _, _) = db.tree("s".into()).await.unwrap();
+        db.navigate("s".into(), tree_seq, "run-int:a".into())
+            .await
+            .unwrap();
+        let mut seq = db.load("s").await.unwrap().seq;
+        seq += 1;
+        db.append(
+            "s",
+            &Event {
+                seq,
+                change: Change::Queued {
+                    id: "branch-follow".into(),
+                    agent: None,
+                    prompt: "continue on branch".into(),
+                    max_requests: None,
+                    steering: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let branched = db.model_context("s", "branch-follow", false).await.unwrap();
+        let branch_ids: Vec<_> = branched.turns.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(branch_ids, vec!["run-cancel", "run-int"]);
     }
 }

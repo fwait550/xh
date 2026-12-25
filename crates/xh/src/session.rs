@@ -791,18 +791,28 @@ impl Actor {
             .await?
             .context("unknown turn")?;
         if !turn.status.is_finished() {
+            let mut partial_execution = None;
             if turn.status == Status::Running {
                 turn.stats = active.as_ref().map(Stream::stats);
+                let current_output = self
+                    .state
+                    .running()
+                    .map(|t| t.output.clone())
+                    .unwrap_or_default();
                 // Drop the tool future and notify its workers before viewers
-                // can observe a cancelled turn.
-                Stream::stop(active).await;
+                // can observe a cancelled turn, then preserve completed steps.
+                partial_execution = Stream::stop_and_snapshot(active, &current_output).await;
             }
-            self.publish(Change::Finished {
-                id,
-                status: Status::Cancelled,
-                stats: turn.stats.clone(),
-                error: None,
-            })
+            self.publish_turn(
+                Change::Finished {
+                    id,
+                    status: Status::Cancelled,
+                    stats: turn.stats.clone(),
+                    error: None,
+                },
+                Vec::new(),
+                partial_execution,
+            )
             .await?;
             turn.status = Status::Cancelled;
             turn.close_tools();
@@ -1201,13 +1211,19 @@ impl Actor {
                             Change::Tool{id:id.clone(),step}
                         }
                         Output::Finished(result) => {
-                            let stats = active.take().map(|stream| stream.stats());
+                            let current_output = current.output.clone();
+                            let stream = active.take();
+                            let stats = stream.as_ref().map(Stream::stats);
                             let error = match result {
                                 Ok(execution) => {
                                     completed_execution = Some(execution);
                                     None
                                 }
-                                Err(error) => Some(error),
+                                Err(error) => {
+                                    completed_execution =
+                                        stream.map(|s| s.snapshot_execution(&current_output));
+                                    Some(error)
+                                }
                             };
                             let status = if error.is_some() { Status::Interrupted } else { Status::Completed };
                             // Never start an unmetered summary POST after a capped turn.
