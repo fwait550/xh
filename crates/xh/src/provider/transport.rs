@@ -243,6 +243,16 @@ impl Remote {
     }
 }
 
+fn to_builtin_protocol(protocol: Protocol) -> crate::auth::BuiltinProtocol {
+    match protocol {
+        Protocol::Completion => crate::auth::BuiltinProtocol::OpenAiCompletion,
+        Protocol::Responses => crate::auth::BuiltinProtocol::OpenAiResponses,
+        Protocol::Anthropic => crate::auth::BuiltinProtocol::AnthropicMessages,
+        Protocol::Gemini => crate::auth::BuiltinProtocol::GoogleGemini,
+        Protocol::GoogleInteractions => crate::auth::BuiltinProtocol::GoogleInteractions,
+    }
+}
+
 fn build_auth_request_target(
     auth_id: &str,
     def: &Definition,
@@ -250,9 +260,36 @@ fn build_auth_request_target(
     cred: &crate::auth::StoredCredential,
     messages: &[Message],
 ) -> Result<(String, HeaderMap), String> {
-    let mut headers = crate::auth::build_request_headers(auth_id, cred, Some(model))
-        .map_err(|_| "Invalid provider credentials")?;
+    let builtin_protocol = to_builtin_protocol(def.protocol_for(model));
+    let mut headers = crate::auth::build_request_headers_for_protocol(
+        auth_id,
+        cred,
+        Some(model),
+        Some(builtin_protocol),
+    )
+    .map_err(|_| "Invalid provider credentials")?;
     let mut url = def.endpoint(model);
+    if auth_id == "azure" {
+        let api_version = cred
+            .env_value("AZURE_OPENAI_API_VERSION")
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("AZURE_OPENAI_API_VERSION")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "v1".to_owned());
+        if api_version.len() > 64
+            || !api_version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err("Invalid AZURE_OPENAI_API_VERSION".into());
+        }
+        let sep = if url.contains('?') { '&' } else { '?' };
+        url = format!("{url}{sep}api-version={api_version}");
+    }
     if auth_id == "github-copilot" {
         let initiator = if messages
             .last()
@@ -744,5 +781,93 @@ mod tests {
         assert_eq!(meter.final_stats().requests, 1);
 
         server.abort();
+    }
+
+    #[test]
+    fn multi_protocol_base_url_override_and_azure_api_version_build_expected_targets() {
+        use super::super::Provider;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let azure_cred = crate::auth::StoredCredential::ApiKey {
+            key: "az-secret".into(),
+            env: BTreeMap::from([
+                (
+                    "AZURE_OPENAI_BASE_URL".into(),
+                    "https://demo-res.openai.azure.com/openai/v1".into(),
+                ),
+                (
+                    "AZURE_OPENAI_API_VERSION".into(),
+                    "2025-04-01-preview".into(),
+                ),
+            ]),
+        };
+        let opencode_cred = crate::auth::StoredCredential::ApiKey {
+            key: "oc-secret".into(),
+            env: BTreeMap::new(),
+        };
+        crate::auth::AuthStore::mutate(dir.path(), |map| {
+            map.insert("azure".into(), azure_cred.clone());
+            map.insert("opencode".into(), opencode_cred.clone());
+            Ok(())
+        })
+        .unwrap();
+
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"provider":"azure","model":"gpt-6.2-sol"}"#,
+        )
+        .unwrap();
+        let provider = Provider::load(dir.path(), false).unwrap();
+        let remote = provider.bound(provider.route()).unwrap();
+        let def = &remote.connection().definition;
+        let (url, headers) =
+            build_auth_request_target("azure", def, "gpt-6.2-sol", &azure_cred, &[]).unwrap();
+        assert_eq!(
+            url,
+            "https://demo-res.openai.azure.com/openai/v1/responses?api-version=2025-04-01-preview"
+        );
+        assert_eq!(headers["api-key"], "az-secret");
+        assert!(headers.get(reqwest::header::AUTHORIZATION).is_none());
+
+        let (url, _) =
+            build_auth_request_target("azure", def, "deepseek-v4-pro", &azure_cred, &[]).unwrap();
+        assert_eq!(
+            url,
+            "https://demo-res.openai.azure.com/openai/v1/chat/completions?api-version=2025-04-01-preview"
+        );
+
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"provider":"opencode","model":"claude-sonnet-5-5"}"#,
+        )
+        .unwrap();
+        let provider = Provider::load(dir.path(), false).unwrap();
+        let remote = provider.bound(provider.route()).unwrap();
+        let def = &remote.connection().definition;
+        let (url, headers) =
+            build_auth_request_target("opencode", def, "claude-sonnet-5-5", &opencode_cred, &[])
+                .unwrap();
+        assert_eq!(url, "https://opencode.ai/inference/anthropic/v1/messages");
+        assert_eq!(headers["x-api-key"], "oc-secret");
+        assert_eq!(headers["anthropic-version"], "2023-06-01");
+
+        let (url, headers) =
+            build_auth_request_target("opencode", def, "gemini-4-neon", &opencode_cred, &[])
+                .unwrap();
+        assert_eq!(
+            url,
+            "https://opencode.ai/inference/google/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(headers["x-goog-api-key"], "oc-secret");
+
+        let (url, headers) =
+            build_auth_request_target("opencode", def, "kimi-k3.1-pro", &opencode_cred, &[])
+                .unwrap();
+        assert_eq!(
+            url,
+            "https://opencode.ai/inference/openai/v1/chat/completions"
+        );
+        assert_eq!(headers[reqwest::header::AUTHORIZATION], "Bearer oc-secret");
     }
 }

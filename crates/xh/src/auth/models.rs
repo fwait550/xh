@@ -7,9 +7,17 @@ use crate::auth::{
     store::StoredCredential,
 };
 use anyhow::{Context, Result, ensure};
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
+use reqwest::{
+    Url,
+    header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
+};
+use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    sync::OnceLock,
+};
 
 pub(crate) const ANTHROPIC_OAUTH_BETA: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14";
 pub(crate) const ANTHROPIC_OAUTH_USER_AGENT: &str = "claude-cli/2.1.322";
@@ -28,6 +36,7 @@ pub(crate) struct BuiltinModelSpec {
     pub id: String,
     pub name: String,
     pub protocol: BuiltinProtocol,
+    pub base_url: Option<String>,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub efforts: Vec<String>,
@@ -62,12 +71,177 @@ impl StaticModel {
             id: self.id.to_owned(),
             name: self.name.to_owned(),
             protocol: self.protocol,
+            base_url: None,
             context_window: Some(self.context_window),
             max_output_tokens: self.max_output_tokens,
             efforts: self.efforts.iter().map(|s| (*s).to_owned()).collect(),
             default_effort: self.default_effort.map(str::to_owned),
         }
     }
+}
+
+#[derive(Deserialize)]
+struct PiProviderCatalog {
+    protocol: String,
+    base_url: String,
+    default_model: String,
+    models: Vec<PiModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct PiModelEntry {
+    id: String,
+    name: String,
+    context_window: Option<u64>,
+    max_output_tokens: Option<u64>,
+    #[serde(default)]
+    reasoning: bool,
+    #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+}
+
+fn pi_catalog() -> &'static BTreeMap<String, PiProviderCatalog> {
+    static CATALOG: OnceLock<BTreeMap<String, PiProviderCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!("pi_models.json"))
+            .expect("embedded pi_models.json must be valid JSON")
+    })
+}
+
+fn parse_pi_protocol(raw: &str) -> Option<BuiltinProtocol> {
+    match raw {
+        "openai-completion" => Some(BuiltinProtocol::OpenAiCompletion),
+        "openai-responses" => Some(BuiltinProtocol::OpenAiResponses),
+        "anthropic-messages" => Some(BuiltinProtocol::AnthropicMessages),
+        "google-gemini" => Some(BuiltinProtocol::GoogleGemini),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_adaptive_anthropic_model(id: &str) -> bool {
+    let bare = id.rsplit('/').next().unwrap_or(id);
+    if !bare.starts_with("claude-") {
+        return false;
+    }
+    if bare.starts_with("claude-fable-") {
+        return true;
+    }
+    if bare.contains("-4-5") || bare.contains("-4.5") {
+        return false;
+    }
+    bare.contains("-4-6")
+        || bare.contains("-4.6")
+        || bare.contains("-4-7")
+        || bare.contains("-4.7")
+        || bare.contains("-4-8")
+        || bare.contains("-4.8")
+        || bare.contains("-5")
+}
+
+fn pi_model_efforts(id: &str, protocol: BuiltinProtocol, reasoning: bool) -> Vec<String> {
+    if !reasoning {
+        return vec![];
+    }
+    match protocol {
+        BuiltinProtocol::OpenAiCompletion | BuiltinProtocol::OpenAiResponses => {
+            EFFORTS_LMH.iter().map(|s| (*s).to_owned()).collect()
+        }
+        BuiltinProtocol::AnthropicMessages => {
+            if is_adaptive_anthropic_model(id) {
+                ["low", "medium", "high", "max"]
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
+            } else {
+                vec![]
+            }
+        }
+        BuiltinProtocol::GoogleGemini => {
+            if id.starts_with("gemini-3") || id.starts_with("gemini-4") {
+                EFFORTS_LMH.iter().map(|s| (*s).to_owned()).collect()
+            } else {
+                vec![]
+            }
+        }
+        BuiltinProtocol::GoogleInteractions => vec![],
+    }
+}
+
+pub(crate) fn normalize_azure_endpoint(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 2048
+            && !trimmed
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control()),
+        "Azure OpenAI endpoint or resource name must be non-empty without whitespace"
+    );
+    if trimmed.contains("://") {
+        let mut url = Url::parse(trimmed).context("invalid Azure OpenAI base URL")?;
+        ensure!(
+            url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "Azure OpenAI base URL must not contain credentials, a query, or a fragment"
+        );
+        let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+        ensure!(
+            url.scheme() == "https" || (url.scheme() == "http" && local),
+            "use HTTPS for Azure OpenAI endpoints outside localhost"
+        );
+        let is_azure_host = url.host_str().is_some_and(|host| {
+            let lower = host.to_ascii_lowercase();
+            lower.ends_with(".openai.azure.com")
+                || lower.ends_with(".cognitiveservices.azure.com")
+                || lower.ends_with(".ai.azure.com")
+        });
+        if is_azure_host {
+            let path = url.path().trim_end_matches('/');
+            if path.is_empty() || path == "/openai" {
+                url.set_path("/openai/v1");
+            }
+        }
+        Ok(url.as_str().trim_end_matches('/').to_owned())
+    } else {
+        ensure!(
+            trimmed.len() <= 128
+                && !trimmed.starts_with('-')
+                && !trimmed.ends_with('-')
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "Azure OpenAI resource name must contain only ASCII letters, digits, and hyphens"
+        );
+        Ok(format!("https://{trimmed}.openai.azure.com/openai/v1"))
+    }
+}
+
+pub(crate) fn validate_cloudflare_id(raw: &str, label: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && !matches!(trimmed, "." | "..")
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "{label} must contain only ASCII letters, digits, '.', '_', or '-'"
+    );
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_cred_or_env(cred: &StoredCredential, name: &str) -> Option<String> {
+    cred.env_value(name).map(str::to_owned).or_else(|| {
+        env::var(name)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
 }
 
 const EFFORTS_LMH: &[&str] = &["low", "medium", "high"];
@@ -1513,31 +1687,154 @@ pub(crate) fn builtin_runtime_for(
                     .map(StaticModel::to_spec)
                     .collect(),
             }),
-            StoredCredential::ApiKey { .. } => Some(BuiltinProviderRuntime {
-                provider_id: "google".into(),
-                protocol: BuiltinProtocol::GoogleGemini,
-                base_url: test_oauth_base
-                    .map(|b| format!("{b}/google/v1beta"))
-                    .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".into()),
-                default_model: "gemini-4-neon".into(),
-                fetch_models: false,
-                codex_mode: false,
-                claude_code_oauth: false,
-                models: GOOGLE_GEMINI_MODELS
+            StoredCredential::ApiKey { .. } => {
+                let mut models: Vec<BuiltinModelSpec> = GOOGLE_GEMINI_MODELS
                     .iter()
                     .map(StaticModel::to_spec)
-                    .collect(),
-            }),
+                    .collect();
+                let mut seen: BTreeSet<String> = models.iter().map(|m| m.id.clone()).collect();
+                if let Some(catalog) = pi_catalog().get("google") {
+                    for entry in &catalog.models {
+                        if seen.insert(entry.id.clone()) {
+                            models.push(BuiltinModelSpec {
+                                id: entry.id.clone(),
+                                name: entry.name.clone(),
+                                protocol: BuiltinProtocol::GoogleGemini,
+                                base_url: None,
+                                context_window: entry.context_window,
+                                max_output_tokens: entry.max_output_tokens,
+                                efforts: pi_model_efforts(
+                                    &entry.id,
+                                    BuiltinProtocol::GoogleGemini,
+                                    entry.reasoning,
+                                ),
+                                default_effort: None,
+                            });
+                        }
+                    }
+                }
+                Some(BuiltinProviderRuntime {
+                    provider_id: "google".into(),
+                    protocol: BuiltinProtocol::GoogleGemini,
+                    base_url: test_oauth_base
+                        .map(|b| format!("{b}/google/v1beta"))
+                        .unwrap_or_else(|| {
+                            "https://generativelanguage.googleapis.com/v1beta".into()
+                        }),
+                    default_model: "gemini-4-neon".into(),
+                    fetch_models: false,
+                    codex_mode: false,
+                    claude_code_oauth: false,
+                    models,
+                })
+            }
         },
-        _ => None,
+        other => pi_runtime_for(other, cred, test_oauth_base),
     }
 }
 
-/// Builds per-request HTTP headers for a built-in provider + credential.
-pub(crate) fn build_request_headers(
+fn pi_runtime_for(
+    provider_id: &str,
+    cred: &StoredCredential,
+    test_oauth_base: Option<&str>,
+) -> Option<BuiltinProviderRuntime> {
+    let catalog = pi_catalog().get(provider_id)?;
+    let default_protocol = parse_pi_protocol(&catalog.protocol)?;
+    let (base_url, cf_account, cf_gateway) = if let Some(test_base) = test_oauth_base {
+        let suffix = if provider_id == "google-vertex" {
+            "v1beta"
+        } else {
+            "v1"
+        };
+        (format!("{test_base}/{provider_id}/{suffix}"), None, None)
+    } else if provider_id == "azure" {
+        let raw = resolve_cred_or_env(cred, "AZURE_OPENAI_BASE_URL")
+            .or_else(|| resolve_cred_or_env(cred, "AZURE_OPENAI_RESOURCE_NAME"))?;
+        let normalized = normalize_azure_endpoint(&raw).ok()?;
+        (normalized, None, None)
+    } else if provider_id == "cloudflare-workers-ai" {
+        let acct = resolve_cred_or_env(cred, "CLOUDFLARE_ACCOUNT_ID")?;
+        let acct = validate_cloudflare_id(&acct, "CLOUDFLARE_ACCOUNT_ID").ok()?;
+        let resolved = catalog.base_url.replace("{CLOUDFLARE_ACCOUNT_ID}", &acct);
+        (resolved, Some(acct), None)
+    } else if provider_id == "cloudflare-ai-gateway" {
+        let acct = resolve_cred_or_env(cred, "CLOUDFLARE_ACCOUNT_ID")?;
+        let acct = validate_cloudflare_id(&acct, "CLOUDFLARE_ACCOUNT_ID").ok()?;
+        let gw = resolve_cred_or_env(cred, "CLOUDFLARE_GATEWAY_ID")?;
+        let gw = validate_cloudflare_id(&gw, "CLOUDFLARE_GATEWAY_ID").ok()?;
+        let resolved = catalog
+            .base_url
+            .replace("{CLOUDFLARE_ACCOUNT_ID}", &acct)
+            .replace("{CLOUDFLARE_GATEWAY_ID}", &gw);
+        (resolved, Some(acct), Some(gw))
+    } else {
+        (catalog.base_url.clone(), None, None)
+    };
+
+    let models = catalog
+        .models
+        .iter()
+        .map(|entry| {
+            let model_protocol = entry
+                .protocol
+                .as_deref()
+                .and_then(parse_pi_protocol)
+                .unwrap_or(default_protocol);
+            let model_base = if test_oauth_base.is_some() {
+                None
+            } else {
+                entry.base_url.as_ref().map(|raw| {
+                    let mut url = raw.clone();
+                    if let Some(acct) = cf_account.as_deref() {
+                        url = url.replace("{CLOUDFLARE_ACCOUNT_ID}", acct);
+                    }
+                    if let Some(gw) = cf_gateway.as_deref() {
+                        url = url.replace("{CLOUDFLARE_GATEWAY_ID}", gw);
+                    }
+                    url
+                })
+            };
+            BuiltinModelSpec {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                protocol: model_protocol,
+                base_url: model_base,
+                context_window: entry.context_window,
+                max_output_tokens: entry.max_output_tokens,
+                efforts: pi_model_efforts(&entry.id, model_protocol, entry.reasoning),
+                default_effort: None,
+            }
+        })
+        .collect();
+
+    Some(BuiltinProviderRuntime {
+        provider_id: provider_id.to_owned(),
+        protocol: default_protocol,
+        base_url,
+        default_model: catalog.default_model.clone(),
+        fetch_models: false,
+        codex_mode: false,
+        claude_code_oauth: false,
+        models,
+    })
+}
+
+#[cfg(test)]
+fn build_request_headers(
     provider_id: &str,
     cred: &StoredCredential,
     model_id: Option<&str>,
+) -> Result<HeaderMap> {
+    build_request_headers_for_protocol(provider_id, cred, model_id, None)
+}
+
+/// Builds per-request HTTP headers for a provider + credential, taking the
+/// resolved model protocol into account (for multi-protocol and custom providers).
+pub(crate) fn build_request_headers_for_protocol(
+    provider_id: &str,
+    cred: &StoredCredential,
+    model_id: Option<&str>,
+    protocol: Option<BuiltinProtocol>,
 ) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     match (provider_id, cred) {
@@ -1554,7 +1851,7 @@ pub(crate) fn build_request_headers(
             );
             headers.insert("x-app", HeaderValue::from_static("cli"));
         }
-        ("anthropic", StoredCredential::ApiKey { key }) => {
+        ("anthropic", StoredCredential::ApiKey { key, .. }) => {
             insert_sensitive_header(&mut headers, "x-api-key", key)?;
             headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
         }
@@ -1578,7 +1875,7 @@ pub(crate) fn build_request_headers(
             );
         }
         ("github-copilot", StoredCredential::Oauth { access, .. })
-        | ("github-copilot", StoredCredential::ApiKey { key: access }) => {
+        | ("github-copilot", StoredCredential::ApiKey { key: access, .. }) => {
             insert_sensitive_bearer(&mut headers, access)?;
             headers.insert(USER_AGENT, HeaderValue::from_static(COPILOT_USER_AGENT));
             headers.insert(
@@ -1593,31 +1890,67 @@ pub(crate) fn build_request_headers(
                 "copilot-integration-id",
                 HeaderValue::from_static(COPILOT_INTEGRATION_ID),
             );
-            let is_claude = model_id.is_some_and(|m| m.starts_with("claude-"));
+            let is_claude = protocol == Some(BuiltinProtocol::AnthropicMessages)
+                || model_id.is_some_and(|m| m.starts_with("claude-"));
             if is_claude {
                 headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
             }
         }
         ("vercel-gateway", StoredCredential::Oauth { access, .. })
-        | ("vercel-gateway", StoredCredential::ApiKey { key: access }) => {
+        | ("vercel-gateway", StoredCredential::ApiKey { key: access, .. }) => {
             insert_sensitive_bearer(&mut headers, access)?;
             headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
         }
-        ("google", StoredCredential::ApiKey { key }) => {
+        ("google", StoredCredential::ApiKey { key, .. }) => {
             insert_sensitive_header(&mut headers, "x-goog-api-key", key)?;
         }
         ("google", StoredCredential::Oauth { access, .. }) => {
             insert_sensitive_bearer(&mut headers, access)?;
         }
-        (_, StoredCredential::Oauth { access, .. })
-        | (_, StoredCredential::ApiKey { key: access }) => {
+        ("azure", StoredCredential::ApiKey { key, .. }) => {
+            insert_sensitive_header(&mut headers, "api-key", key)?;
+        }
+        ("cloudflare-ai-gateway", StoredCredential::ApiKey { key, .. }) => {
+            insert_sensitive_named_bearer(&mut headers, "cf-aig-authorization", key)?;
+            if protocol == Some(BuiltinProtocol::AnthropicMessages) {
+                headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+            }
+        }
+        ("openrouter", StoredCredential::Oauth { access, .. })
+        | ("openrouter", StoredCredential::ApiKey { key: access, .. }) => {
+            insert_sensitive_bearer(&mut headers, access)?;
+            if protocol == Some(BuiltinProtocol::AnthropicMessages) {
+                headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+            }
+        }
+        (_, StoredCredential::Oauth { access, .. }) => {
             insert_sensitive_bearer(&mut headers, access)?;
         }
+        (_, StoredCredential::ApiKey { key, .. }) => match protocol {
+            Some(BuiltinProtocol::AnthropicMessages) => {
+                insert_sensitive_header(&mut headers, "x-api-key", key)?;
+                headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+            }
+            Some(BuiltinProtocol::GoogleGemini) => {
+                insert_sensitive_header(&mut headers, "x-goog-api-key", key)?;
+            }
+            _ => {
+                insert_sensitive_bearer(&mut headers, key)?;
+            }
+        },
     }
     Ok(headers)
 }
 
 fn insert_sensitive_bearer(headers: &mut HeaderMap, token: &str) -> Result<()> {
+    insert_sensitive_named_bearer(headers, AUTHORIZATION.as_str(), token)
+}
+
+fn insert_sensitive_named_bearer(
+    headers: &mut HeaderMap,
+    name: &'static str,
+    token: &str,
+) -> Result<()> {
     ensure!(
         !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
         "invalid bearer credential"
@@ -1625,7 +1958,7 @@ fn insert_sensitive_bearer(headers: &mut HeaderMap, token: &str) -> Result<()> {
     let mut val =
         HeaderValue::from_str(&format!("Bearer {token}")).context("invalid bearer token")?;
     val.set_sensitive(true);
-    headers.insert(AUTHORIZATION, val);
+    headers.insert(HeaderName::from_static(name), val);
     Ok(())
 }
 
@@ -1663,6 +1996,7 @@ mod tests {
         };
         let api_key = StoredCredential::ApiKey {
             key: "sk-key-1".into(),
+            env: BTreeMap::new(),
         };
 
         let ant_oauth = build_request_headers("anthropic", &oauth, None).unwrap();
@@ -1729,5 +2063,208 @@ mod tests {
         assert_eq!(ids, vec!["claude-sonnet-5.5", "gemini-4-neon"]);
         assert_eq!(rt.models[0].protocol, BuiltinProtocol::AnthropicMessages);
         assert_eq!(rt.models[1].protocol, BuiltinProtocol::OpenAiCompletion);
+    }
+
+    #[test]
+    fn loads_all_pi_catalog_providers_with_expected_urls_protocols_and_efforts() {
+        let plain_key = StoredCredential::ApiKey {
+            key: "sk-test-123".into(),
+            env: BTreeMap::new(),
+        };
+        assert_eq!(pi_catalog().len(), 31);
+
+        // Google API key merges all 24 pi models while preserving gemini-4-neon default.
+        let google_rt = builtin_runtime_for("google", &plain_key, None).unwrap();
+        assert_eq!(google_rt.default_model, "gemini-4-neon");
+        assert_eq!(google_rt.models.len(), 24);
+        assert!(google_rt.models.iter().any(|m| m.id == "gemma-4-31b-it"));
+
+        // Every provider works under test_oauth_base without touching real hosts.
+        for pid in pi_catalog().keys() {
+            let rt = builtin_runtime_for(pid, &plain_key, Some("http://127.0.0.1:9999")).unwrap();
+            assert!(!rt.models.is_empty(), "{pid} should have models");
+            assert!(
+                rt.models.iter().any(|m| m.id == rt.default_model),
+                "{pid} default_model {} missing from models",
+                rt.default_model
+            );
+            assert!(
+                rt.base_url.starts_with("http://127.0.0.1:9999/"),
+                "{pid} base_url should use test_oauth_base: {}",
+                rt.base_url
+            );
+            assert!(rt.models.iter().all(|m| m.base_url.is_none()));
+        }
+
+        // Anthropic-protocol providers end in /v1 so Protocol::Anthropic appends /messages.
+        let minimax = builtin_runtime_for("minimax", &plain_key, None).unwrap();
+        assert_eq!(minimax.base_url, "https://api.minimax.io/anthropic/v1");
+        assert_eq!(minimax.protocol, BuiltinProtocol::AnthropicMessages);
+        let minimax_cn = builtin_runtime_for("minimax-cn", &plain_key, None).unwrap();
+        assert_eq!(minimax_cn.base_url, "https://api.minimaxi.com/anthropic/v1");
+
+        let fireworks = builtin_runtime_for("fireworks", &plain_key, None).unwrap();
+        assert_eq!(fireworks.base_url, "https://api.fireworks.ai/inference/v1");
+        assert!(
+            fireworks
+                .models
+                .iter()
+                .any(|m| m.protocol == BuiltinProtocol::AnthropicMessages)
+        );
+
+        let opencode = builtin_runtime_for("opencode", &plain_key, None).unwrap();
+        let oc_claude = opencode
+            .models
+            .iter()
+            .find(|m| m.id == "claude-sonnet-5-5")
+            .unwrap();
+        assert_eq!(oc_claude.protocol, BuiltinProtocol::AnthropicMessages);
+        assert_eq!(
+            oc_claude.base_url.as_deref(),
+            Some("https://opencode.ai/inference/anthropic/v1")
+        );
+        assert_eq!(oc_claude.efforts, vec!["low", "medium", "high", "max"]);
+        assert_eq!(oc_claude.default_effort, None);
+        let oc_haiku_45 = opencode
+            .models
+            .iter()
+            .find(|m| m.id == "claude-haiku-4-5")
+            .unwrap();
+        assert!(oc_haiku_45.efforts.is_empty());
+
+        let mistral = builtin_runtime_for("mistral", &plain_key, None).unwrap();
+        assert_eq!(mistral.protocol, BuiltinProtocol::OpenAiCompletion);
+        assert_eq!(mistral.base_url, "https://api.mistral.ai/v1");
+
+        let vertex = builtin_runtime_for("google-vertex", &plain_key, None).unwrap();
+        assert_eq!(vertex.protocol, BuiltinProtocol::GoogleGemini);
+        assert_eq!(
+            vertex.base_url,
+            "https://aiplatform.googleapis.com/v1/publishers/google"
+        );
+        let v_g4 = vertex
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-4-argon")
+            .unwrap();
+        assert_eq!(v_g4.efforts, vec!["low", "medium", "high"]);
+        assert_eq!(v_g4.default_effort, None);
+
+        // Azure normalization and cred.env resolution.
+        assert_eq!(
+            normalize_azure_endpoint("my-res").unwrap(),
+            "https://my-res.openai.azure.com/openai/v1"
+        );
+        assert_eq!(
+            normalize_azure_endpoint("https://my-res.openai.azure.com").unwrap(),
+            "https://my-res.openai.azure.com/openai/v1"
+        );
+        assert_eq!(
+            normalize_azure_endpoint("https://my-res.cognitiveservices.azure.com/openai").unwrap(),
+            "https://my-res.cognitiveservices.azure.com/openai/v1"
+        );
+        assert_eq!(
+            normalize_azure_endpoint("http://127.0.0.1:8080/openai/v1").unwrap(),
+            "http://127.0.0.1:8080/openai/v1"
+        );
+        assert!(normalize_azure_endpoint("http://evil.example.com").is_err());
+
+        let azure_cred = StoredCredential::ApiKey {
+            key: "az-key".into(),
+            env: BTreeMap::from([("AZURE_OPENAI_RESOURCE_NAME".into(), "demo-res".into())]),
+        };
+        let azure_rt = builtin_runtime_for("azure", &azure_cred, None).unwrap();
+        assert_eq!(
+            azure_rt.base_url,
+            "https://demo-res.openai.azure.com/openai/v1"
+        );
+        assert_eq!(azure_rt.protocol, BuiltinProtocol::OpenAiResponses);
+        assert!(
+            azure_rt
+                .models
+                .iter()
+                .any(|m| m.id == "deepseek-v4-pro"
+                    && m.protocol == BuiltinProtocol::OpenAiCompletion)
+        );
+
+        // Cloudflare substitution and validation.
+        let cf_cred = StoredCredential::ApiKey {
+            key: "cf-key".into(),
+            env: BTreeMap::from([
+                ("CLOUDFLARE_ACCOUNT_ID".into(), "acct_123".into()),
+                ("CLOUDFLARE_GATEWAY_ID".into(), "gw-1".into()),
+            ]),
+        };
+        let cf_workers = builtin_runtime_for("cloudflare-workers-ai", &cf_cred, None).unwrap();
+        assert_eq!(
+            cf_workers.base_url,
+            "https://api.cloudflare.com/client/v4/accounts/acct_123/ai/v1"
+        );
+        let cf_gw = builtin_runtime_for("cloudflare-ai-gateway", &cf_cred, None).unwrap();
+        assert_eq!(
+            cf_gw.base_url,
+            "https://gateway.ai.cloudflare.com/v1/acct_123/gw-1/compat"
+        );
+        let cf_claude = cf_gw
+            .models
+            .iter()
+            .find(|m| m.id == "claude-sonnet-5-5")
+            .unwrap();
+        assert_eq!(
+            cf_claude.base_url.as_deref(),
+            Some("https://gateway.ai.cloudflare.com/v1/acct_123/gw-1/anthropic/v1")
+        );
+        assert!(validate_cloudflare_id("../evil", "id").is_err());
+        assert!(validate_cloudflare_id("a/b", "id").is_err());
+
+        // Protocol-aware headers.
+        let az_hdrs = build_request_headers_for_protocol(
+            "azure",
+            &azure_cred,
+            Some("gpt-6.2-sol"),
+            Some(BuiltinProtocol::OpenAiResponses),
+        )
+        .unwrap();
+        assert_eq!(az_hdrs["api-key"], "az-key");
+        assert!(az_hdrs.get(AUTHORIZATION).is_none());
+
+        let cf_hdrs = build_request_headers_for_protocol(
+            "cloudflare-ai-gateway",
+            &cf_cred,
+            Some("claude-sonnet-5-5"),
+            Some(BuiltinProtocol::AnthropicMessages),
+        )
+        .unwrap();
+        assert_eq!(cf_hdrs["cf-aig-authorization"], "Bearer cf-key");
+        assert_eq!(cf_hdrs["anthropic-version"], "2023-06-01");
+
+        let custom_ant = build_request_headers_for_protocol(
+            "custom-ant",
+            &plain_key,
+            Some("claude-x"),
+            Some(BuiltinProtocol::AnthropicMessages),
+        )
+        .unwrap();
+        assert_eq!(custom_ant["x-api-key"], "sk-test-123");
+        assert_eq!(custom_ant["anthropic-version"], "2023-06-01");
+
+        let custom_gem = build_request_headers_for_protocol(
+            "google-vertex",
+            &plain_key,
+            Some("gemini-4-argon"),
+            Some(BuiltinProtocol::GoogleGemini),
+        )
+        .unwrap();
+        assert_eq!(custom_gem["x-goog-api-key"], "sk-test-123");
+
+        let or_ant = build_request_headers_for_protocol(
+            "openrouter",
+            &plain_key,
+            Some("anthropic/claude-sonnet-5.5"),
+            Some(BuiltinProtocol::AnthropicMessages),
+        )
+        .unwrap();
+        assert_eq!(or_ant[AUTHORIZATION], "Bearer sk-test-123");
+        assert_eq!(or_ant["anthropic-version"], "2023-06-01");
     }
 }

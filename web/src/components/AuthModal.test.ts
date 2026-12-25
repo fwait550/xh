@@ -174,6 +174,84 @@ describe("AuthModal provider list and badges", () => {
     expect(apiHtml).toContain("Set API key");
   });
 
+  it("filters API key providers by searchQuery across id, name, description, and aliases", async () => {
+    const apiProviders: AuthProviderInfo[] = [
+      ...sampleProviders,
+      {
+        id: "cloudflare-ai-gateway",
+        aliases: ["cf", "workers"],
+        name: "Cloudflare AI Gateway",
+        description: "Route API calls through Cloudflare Gateway",
+        signed_in: false,
+        configured_in_models_json: false,
+        methods: [
+          {
+            id: "api_key",
+            label: "API Key",
+            description: "Store Cloudflare token",
+            kind: "api_key",
+            available: true,
+          },
+        ],
+      },
+      {
+        id: "deepseek",
+        aliases: ["ds"],
+        name: "DeepSeek",
+        description: "DeepSeek reasoning and chat API",
+        signed_in: false,
+        configured_in_models_json: false,
+        methods: [
+          {
+            id: "api_key",
+            label: "API Key",
+            description: "Store DeepSeek key",
+            kind: "api_key",
+            available: true,
+          },
+        ],
+      },
+    ];
+
+    stubAuthFetch((action) => {
+      if (action.kind === "status") {
+        return {
+          kind: "status",
+          available_providers: ["anthropic"],
+          providers: apiProviders,
+        };
+      }
+      throw new Error(`Unexpected action ${action.kind}`);
+    });
+
+    const ctrl = createAuthController();
+    await ctrl.open();
+    ctrl.setAuthTab("api_key");
+
+    const initialHtml = await renderModal(ctrl);
+    expect(initialHtml).toContain("data-auth-search");
+    expect(initialHtml).toContain('placeholder="Filter providers…"');
+    expect(initialHtml).toContain("Anthropic");
+    expect(initialHtml).toContain("Cloudflare AI Gateway");
+    expect(initialHtml).toContain("DeepSeek");
+
+    // Multi-term case-insensitive match across alias + description
+    ctrl.setSearchQuery("CF gateway");
+    const cfHtml = await renderModal(ctrl);
+    expect(cfHtml).toContain("Cloudflare AI Gateway");
+    expect(cfHtml).not.toContain("DeepSeek");
+    expect(cfHtml).not.toContain("Anthropic");
+
+    // Empty state when no provider matches
+    ctrl.setSearchQuery("no-such-provider");
+    const emptyHtml = await renderModal(ctrl);
+    expect(emptyHtml).toContain("No matching providers.");
+
+    // Switching tabs clears searchQuery
+    ctrl.setAuthTab("account");
+    expect(ctrl.state.searchQuery).toBe("");
+  });
+
   it("matches providers by id, name, or alias and validates http(s) URLs", () => {
     expect(findProviderMatch(sampleProviders, "claude")?.id).toBe("anthropic");
     expect(findProviderMatch(sampleProviders, "CODEX")?.id).toBe(
@@ -572,6 +650,170 @@ describe("AuthModal choose_method and prompt_secret (API key)", () => {
       op: "auth",
       action: { kind: "cancel", flow_id: "flow-text-1" },
     });
+  });
+
+  it("resets input across sequential prompt_secret -> prompt_text -> prompt_text steps while preserving browser poll input", async () => {
+    vi.useFakeTimers();
+    let step = 0;
+
+    const { requests } = stubAuthFetch((action) => {
+      if (
+        action.kind === "start" &&
+        action.provider === "cloudflare-ai-gateway"
+      ) {
+        step = 1;
+        return {
+          kind: "flow",
+          flow: {
+            flow_id: "flow-cf-1",
+            provider: "cloudflare-ai-gateway",
+            provider_name: "Cloudflare AI Gateway",
+            method: "api_key",
+            phase: "prompt_secret",
+            prompt_label: "Cloudflare API token",
+            prompt_placeholder: "cf-token",
+            secret_input: true,
+          },
+        };
+      }
+      if (action.kind === "input" && action.flow_id === "flow-cf-1") {
+        step++;
+        if (step === 2) {
+          return {
+            kind: "flow",
+            flow: {
+              flow_id: "flow-cf-1",
+              provider: "cloudflare-ai-gateway",
+              provider_name: "Cloudflare AI Gateway",
+              method: "api_key",
+              phase: "prompt_text",
+              prompt_label: "Cloudflare account ID",
+              prompt_placeholder: "account-id",
+              secret_input: false,
+            },
+          };
+        }
+        if (step === 3) {
+          return {
+            kind: "flow",
+            flow: {
+              flow_id: "flow-cf-1",
+              provider: "cloudflare-ai-gateway",
+              provider_name: "Cloudflare AI Gateway",
+              method: "api_key",
+              phase: "prompt_text",
+              prompt_label: "Cloudflare AI Gateway ID",
+              prompt_placeholder: "gateway-id",
+              secret_input: false,
+            },
+          };
+        }
+        return {
+          kind: "flow",
+          flow: {
+            flow_id: "flow-cf-1",
+            provider: "cloudflare-ai-gateway",
+            provider_name: "Cloudflare AI Gateway",
+            method: "api_key",
+            phase: "completed",
+            secret_input: false,
+            available_providers: ["cloudflare-ai-gateway"],
+          },
+        };
+      }
+      if (action.kind === "start" && action.provider === "openai-codex") {
+        return {
+          kind: "flow",
+          flow: {
+            flow_id: "flow-br-keep",
+            provider: "openai-codex",
+            provider_name: "OpenAI Codex",
+            method: "oauth",
+            phase: "browser",
+            auth_url: "https://auth.openai.com/authorize",
+            prompt_label: "Callback URL",
+            secret_input: false,
+          },
+        };
+      }
+      if (action.kind === "poll" && action.flow_id === "flow-br-keep") {
+        return {
+          kind: "flow",
+          flow: {
+            flow_id: "flow-br-keep",
+            provider: "openai-codex",
+            provider_name: "OpenAI Codex",
+            method: "oauth",
+            phase: "browser",
+            auth_url: "https://auth.openai.com/authorize",
+            prompt_label: "Callback URL",
+            secret_input: false,
+          },
+        };
+      }
+      if (action.kind === "status") {
+        return {
+          kind: "status",
+          available_providers: ["cloudflare-ai-gateway"],
+          providers: sampleProviders,
+        };
+      }
+      if (action.kind === "cancel") {
+        return { kind: "cancelled", flow_id: action.flow_id };
+      }
+      throw new Error(`Unexpected action ${JSON.stringify(action)}`);
+    });
+
+    const ctrl = createAuthController();
+    await ctrl.startProvider("cloudflare-ai-gateway", "api_key");
+    expect(ctrl.state.flow?.phase).toBe("prompt_secret");
+    expect(ctrl.state.flow?.prompt_label).toBe("Cloudflare API token");
+
+    ctrl.state.inputValue = "cf-secret-token";
+    await ctrl.submitInput();
+    expect(ctrl.state.flow?.phase).toBe("prompt_text");
+    expect(ctrl.state.flow?.prompt_label).toBe("Cloudflare account ID");
+    expect(ctrl.state.inputValue).toBe("");
+
+    // Step 2 -> Step 3 (prompt_text -> prompt_text with a new prompt_label)
+    ctrl.state.inputValue = "acct-123";
+    await ctrl.submitInput();
+    expect(ctrl.state.flow?.phase).toBe("prompt_text");
+    expect(ctrl.state.flow?.prompt_label).toBe("Cloudflare AI Gateway ID");
+    expect(ctrl.state.inputValue).toBe("");
+    const step3Html = await renderModal(ctrl);
+    expect(step3Html).toContain("Cloudflare AI Gateway ID");
+    expect(step3Html).toContain('placeholder="gateway-id"');
+
+    // Step 3 -> completed
+    ctrl.state.inputValue = "gw-456";
+    await ctrl.submitInput();
+    expect(ctrl.state.flow?.phase).toBe("completed");
+    expect(requests.filter((r) => r.action.kind === "input")).toEqual([
+      {
+        op: "auth",
+        action: {
+          kind: "input",
+          flow_id: "flow-cf-1",
+          input: "cf-secret-token",
+        },
+      },
+      {
+        op: "auth",
+        action: { kind: "input", flow_id: "flow-cf-1", input: "acct-123" },
+      },
+      {
+        op: "auth",
+        action: { kind: "input", flow_id: "flow-cf-1", input: "gw-456" },
+      },
+    ]);
+
+    // Same-flow browser polling with unchanged prompt_label preserves typed callback
+    await ctrl.startProvider("openai-codex", "oauth");
+    ctrl.state.inputValue = "http://127.0.0.1:1455/cb?code=partial";
+    await vi.advanceTimersByTimeAsync(BROWSER_POLL_MS);
+    expect(ctrl.state.inputValue).toBe("http://127.0.0.1:1455/cb?code=partial");
+    ctrl.dispose();
   });
 });
 

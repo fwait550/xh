@@ -77,6 +77,24 @@ export function providerSupportsTab(
     : provider.methods.some((m) => m.kind !== "api_key");
 }
 
+export function matchesProviderQuery(
+  provider: AuthProviderInfo,
+  query: string,
+): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  const terms = needle.split(/\s+/);
+  const haystack = [
+    provider.id,
+    provider.name,
+    provider.description,
+    ...(provider.aliases ?? []),
+  ]
+    .join(" ")
+    .toLowerCase();
+  return terms.every((term) => haystack.includes(term));
+}
+
 export interface AuthControllerState {
   loading: boolean;
   busyProvider: string | null;
@@ -84,6 +102,7 @@ export interface AuthControllerState {
   cancelling: boolean;
   error: string;
   authTab: AuthTab;
+  searchQuery: string;
   activeProvider: string | undefined;
   availableProviders: string[];
   providers: AuthProviderInfo[];
@@ -100,6 +119,7 @@ export interface AuthControllerOptions {
 export interface AuthController {
   state: AuthControllerState;
   setAuthTab(tab: AuthTab): void;
+  setSearchQuery(query: string): void;
   loadStatus(opts?: { silent?: boolean }): Promise<void>;
   open(initialProvider?: string): Promise<void>;
   startProvider(provider: string, method?: string): Promise<void>;
@@ -137,6 +157,7 @@ export function createAuthController(
     cancelling: false,
     error: "",
     authTab: "account",
+    searchQuery: "",
     activeProvider: undefined,
     availableProviders: [],
     providers: [],
@@ -146,7 +167,12 @@ export function createAuthController(
 
   function setAuthTab(tab: AuthTab): void {
     state.authTab = tab;
+    state.searchQuery = "";
     state.error = "";
+  }
+
+  function setSearchQuery(query: string): void {
+    state.searchQuery = query;
   }
 
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -172,14 +198,15 @@ export function createAuthController(
     if (seq !== flowSeq) return;
     const prevPhase = state.flow?.phase;
     const prevFlowId = state.flow?.flow_id;
+    const prevPromptLabel = state.flow?.prompt_label;
     state.flow = flow;
     state.error = "";
-    if (prevFlowId !== flow.flow_id || prevPhase !== flow.phase) {
-      if (flow.phase !== "browser") {
-        state.inputValue = "";
-      } else if (prevFlowId !== flow.flow_id) {
-        state.inputValue = "";
-      }
+    if (
+      prevFlowId !== flow.flow_id ||
+      prevPhase !== flow.phase ||
+      prevPromptLabel !== flow.prompt_label
+    ) {
+      state.inputValue = "";
     }
     if (flow.available_providers) {
       state.availableProviders = flow.available_providers;
@@ -291,6 +318,7 @@ export function createAuthController(
     stopPoll();
     flowSeq++;
     state.flow = null;
+    state.searchQuery = "";
     state.inputValue = "";
     state.error = "";
     await loadStatus();
@@ -429,6 +457,7 @@ export function createAuthController(
   return {
     state,
     setAuthTab,
+    setSearchQuery,
     loadStatus,
     open,
     startProvider,
@@ -458,6 +487,7 @@ import {
   LogOut,
   Plus,
   RefreshCw,
+  Search,
   ShieldAlert,
   X,
 } from "lucide-vue-next";
@@ -558,7 +588,11 @@ function onBackdropClick(event: MouseEvent) {
 
 const visibleProviders = computed(() =>
   state.providers
-    .filter((p) => providerSupportsTab(p, state.authTab))
+    .filter(
+      (p) =>
+        providerSupportsTab(p, state.authTab) &&
+        matchesProviderQuery(p, state.searchQuery),
+    )
     .slice()
     .sort((a, b) =>
       a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
@@ -744,7 +778,28 @@ async function createSessionWithFlowProvider() {
             </button>
           </div>
 
-          <ul class="provider-list">
+          <div class="auth-search">
+            <Search class="auth-search-icon" :size="14" aria-hidden="true" />
+            <input
+              v-model="state.searchQuery"
+              type="search"
+              class="auth-search-input"
+              data-auth-search
+              :placeholder="t('Filter providers…')"
+              :aria-label="t('Filter providers…')"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+
+          <div
+            v-if="!visibleProviders.length && state.searchQuery.trim()"
+            class="auth-center-state auth-empty-search"
+          >
+            <span>{{ t("No matching providers.") }}</span>
+          </div>
+
+          <ul v-else class="provider-list">
             <li
               v-for="provider in visibleProviders"
               :key="provider.id"
@@ -1329,6 +1384,49 @@ async function createSessionWithFlowProvider() {
   box-shadow: var(--shadow-xs);
 }
 
+.auth-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.auth-search-icon {
+  position: absolute;
+  left: 11px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.auth-search-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 11px 0 32px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg-subtle);
+  color: var(--fg);
+  font-size: 13px;
+  transition:
+    border-color 0.14s ease,
+    box-shadow 0.14s ease,
+    background-color 0.14s ease;
+}
+
+.auth-search-input::placeholder {
+  color: var(--muted);
+}
+
+.auth-search-input:focus {
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--soft);
+  outline: none;
+}
+
+.auth-empty-search {
+  padding: 20px 16px;
+}
+
 .other-auth-badge {
   background: var(--surface);
   border: 1px solid var(--line);
@@ -1598,7 +1696,8 @@ async function createSessionWithFlowProvider() {
     justify-content: flex-end;
   }
 
-  .flow-field input {
+  .flow-field input,
+  .auth-search-input {
     font-size: 16px;
   }
 }

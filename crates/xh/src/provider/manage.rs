@@ -275,7 +275,14 @@ async fn fetch_models(dir: &Path, name: &str, def: &Definition) -> Result<Catalo
         let cred = crate::auth::AuthManager::ensure_fresh_credential(dir, &client, auth_id, None)
             .await?
             .with_context(|| format!("provider {name}: missing stored credentials"))?;
-        crate::auth::build_request_headers(auth_id, &cred, None)?
+        let builtin_proto = match def.protocol {
+            Protocol::Completion => crate::auth::BuiltinProtocol::OpenAiCompletion,
+            Protocol::Responses => crate::auth::BuiltinProtocol::OpenAiResponses,
+            Protocol::Anthropic => crate::auth::BuiltinProtocol::AnthropicMessages,
+            Protocol::Gemini => crate::auth::BuiltinProtocol::GoogleGemini,
+            Protocol::GoogleInteractions => crate::auth::BuiltinProtocol::GoogleInteractions,
+        };
+        crate::auth::build_request_headers_for_protocol(auth_id, &cred, None, Some(builtin_proto))?
     } else {
         def.headers()?
     };

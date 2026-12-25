@@ -9,12 +9,12 @@ use crate::auth::{
         GOOGLE_QUOTA_SCOPE, GOOGLE_SCOPES, KIMI_CLIENT_ID, META_CLIENT_ID, OAuthEndpoints,
         OPENAI_CALLBACK_PORT, OPENAI_DIRECT_SCOPE, OPENAI_DYNAMIC_CLIENT_ID, OPENAI_REDIRECT_URI,
         OPENAI_RESOURCE, OPENAI_SCOPE, PROVIDERS, ProviderSpec, VERCEL_CLIENT_ID, VERCEL_SCOPE,
-        XAI_CLIENT_ID, XAI_SCOPE, copilot_base_url_from_token, google_client_id,
-        google_client_secret, google_client_secret_for, method_infos, parse_enterprise_domain,
-        provider_info, resolve_provider,
+        XAI_CLIENT_ID, XAI_SCOPE, copilot_base_url_from_token, custom_provider_info,
+        google_client_id, google_client_secret, google_client_secret_for, method_infos,
+        parse_enterprise_domain, provider_info, resolve_provider,
     },
     dpop::{DpopKeyPair, parse_http_date_unix},
-    models::parse_copilot_models_response,
+    models::{normalize_azure_endpoint, parse_copilot_models_response, validate_cloudflare_id},
     pkce::{
         PkcePair, decode_jwt_payload, extract_jwt_email, extract_jwt_sub,
         extract_openai_account_id, form_encode, parse_authorization_input, random_base64url,
@@ -29,7 +29,8 @@ use reqwest::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    env,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -88,14 +89,26 @@ struct ManagedFlow {
     action: FlowAction,
 }
 
+#[derive(Clone, Copy)]
+enum ApiKeyStep {
+    Secret,
+    AzureEndpoint,
+    CloudflareAccountId,
+    CloudflareGatewayId,
+}
+
 enum FlowAction {
     ChooseMethod {
-        provider_id: &'static str,
+        provider_id: String,
         domain: Option<String>,
         only_account: bool,
     },
     ApiKey {
-        provider_id: &'static str,
+        provider_id: String,
+        step: ApiKeyStep,
+        key: Option<String>,
+        env: BTreeMap<String, String>,
+        domain: Option<String>,
     },
     EnterpriseDomain,
     CopyCodeAnthropic {
@@ -195,7 +208,8 @@ impl AuthManager {
         configured_in_models_json: &BTreeSet<String>,
     ) -> Result<AuthReply> {
         let creds = AuthStore::read(&self.profile_dir)?;
-        let providers = PROVIDERS
+        let known: BTreeSet<&str> = PROVIDERS.iter().map(|spec| spec.id).collect();
+        let mut providers: Vec<_> = PROVIDERS
             .iter()
             .map(|spec| {
                 provider_info(
@@ -205,6 +219,24 @@ impl AuthManager {
                 )
             })
             .collect();
+        let extras: BTreeSet<String> = configured_in_models_json
+            .iter()
+            .chain(creds.keys())
+            .filter(|id| !known.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in extras {
+            providers.push(custom_provider_info(
+                &id,
+                creds.get(&id),
+                configured_in_models_json.contains(&id),
+            ));
+        }
+        providers.sort_by(|a, b| {
+            a.id.to_ascii_lowercase()
+                .cmp(&b.id.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(AuthReply::Status {
             active_provider,
             available_providers,
@@ -232,56 +264,12 @@ impl AuthManager {
         method: Option<&str>,
         domain: Option<&str>,
     ) -> Result<AuthFlowView> {
-        let spec = resolve_provider(provider)
-            .with_context(|| format!("unknown auth provider: {provider}"))?;
         let flow_id = format!("auth-{}", random_hex(12)?);
 
-        let managed = match method {
-            None => {
-                let methods = method_infos(spec);
-                let view = AuthFlowView {
-                    flow_id: flow_id.clone(),
-                    provider: spec.id.to_owned(),
-                    provider_name: spec.name.to_owned(),
-                    method: String::new(),
-                    phase: AuthFlowPhase::ChooseMethod,
-                    methods,
-                    auth_url: None,
-                    user_code: None,
-                    instructions: Some(format!("Choose how to sign in to {}:", spec.name)),
-                    prompt_label: Some("Method".into()),
-                    prompt_placeholder: None,
-                    secret_input: false,
-                    error: None,
-                    account: None,
-                    active_provider: None,
-                    available_providers: vec![],
-                };
-                ManagedFlow {
-                    created_at: Instant::now(),
-                    view: Arc::new(Mutex::new(view)),
-                    done_notify: Arc::new(Notify::new()),
-                    action: FlowAction::ChooseMethod {
-                        provider_id: spec.id,
-                        domain: domain.map(str::to_owned),
-                        only_account: false,
-                    },
-                }
-            }
-            Some(m) if m.eq_ignore_ascii_case("account") || m.eq_ignore_ascii_case("oauth") => {
-                let methods: Vec<_> = method_infos(spec)
-                    .into_iter()
-                    .filter(|info| info.kind != "api_key")
-                    .collect();
-                ensure!(
-                    !methods.is_empty(),
-                    "{} does not support account sign-in",
-                    spec.name
-                );
-                if methods.len() == 1 && methods[0].available {
-                    self.begin_method(&flow_id, spec, &methods[0].id, domain)
-                        .await?
-                } else {
+        let managed = if let Some(spec) = resolve_provider(provider) {
+            match method {
+                None => {
+                    let methods = method_infos(spec);
                     let view = AuthFlowView {
                         flow_id: flow_id.clone(),
                         provider: spec.id.to_owned(),
@@ -305,14 +293,109 @@ impl AuthManager {
                         view: Arc::new(Mutex::new(view)),
                         done_notify: Arc::new(Notify::new()),
                         action: FlowAction::ChooseMethod {
-                            provider_id: spec.id,
+                            provider_id: spec.id.to_owned(),
                             domain: domain.map(str::to_owned),
-                            only_account: true,
+                            only_account: false,
                         },
                     }
                 }
+                Some(m) if m.eq_ignore_ascii_case("account") || m.eq_ignore_ascii_case("oauth") => {
+                    let methods: Vec<_> = method_infos(spec)
+                        .into_iter()
+                        .filter(|info| info.kind != "api_key")
+                        .collect();
+                    ensure!(
+                        !methods.is_empty(),
+                        "{} does not support account sign-in",
+                        spec.name
+                    );
+                    if methods.len() == 1 && methods[0].available {
+                        self.begin_method(&flow_id, spec, &methods[0].id, domain)
+                            .await?
+                    } else {
+                        let view = AuthFlowView {
+                            flow_id: flow_id.clone(),
+                            provider: spec.id.to_owned(),
+                            provider_name: spec.name.to_owned(),
+                            method: String::new(),
+                            phase: AuthFlowPhase::ChooseMethod,
+                            methods,
+                            auth_url: None,
+                            user_code: None,
+                            instructions: Some(format!("Choose how to sign in to {}:", spec.name)),
+                            prompt_label: Some("Method".into()),
+                            prompt_placeholder: None,
+                            secret_input: false,
+                            error: None,
+                            account: None,
+                            active_provider: None,
+                            available_providers: vec![],
+                        };
+                        ManagedFlow {
+                            created_at: Instant::now(),
+                            view: Arc::new(Mutex::new(view)),
+                            done_notify: Arc::new(Notify::new()),
+                            action: FlowAction::ChooseMethod {
+                                provider_id: spec.id.to_owned(),
+                                domain: domain.map(str::to_owned),
+                                only_account: true,
+                            },
+                        }
+                    }
+                }
+                Some(method_id) => self.begin_method(&flow_id, spec, method_id, domain).await?,
             }
-            Some(method_id) => self.begin_method(&flow_id, spec, method_id, domain).await?,
+        } else if let Some((custom_id, configured)) =
+            resolve_custom_provider_id(&self.profile_dir, provider)?
+        {
+            match method {
+                None => {
+                    let info = custom_provider_info(&custom_id, None, configured);
+                    let view = AuthFlowView {
+                        flow_id: flow_id.clone(),
+                        provider: custom_id.clone(),
+                        provider_name: custom_id.clone(),
+                        method: String::new(),
+                        phase: AuthFlowPhase::ChooseMethod,
+                        methods: info.methods,
+                        auth_url: None,
+                        user_code: None,
+                        instructions: Some(format!("Choose how to sign in to {custom_id}:")),
+                        prompt_label: Some("Method".into()),
+                        prompt_placeholder: None,
+                        secret_input: false,
+                        error: None,
+                        account: None,
+                        active_provider: None,
+                        available_providers: vec![],
+                    };
+                    ManagedFlow {
+                        created_at: Instant::now(),
+                        view: Arc::new(Mutex::new(view)),
+                        done_notify: Arc::new(Notify::new()),
+                        action: FlowAction::ChooseMethod {
+                            provider_id: custom_id,
+                            domain: domain.map(str::to_owned),
+                            only_account: false,
+                        },
+                    }
+                }
+                Some(m) if m.eq_ignore_ascii_case("account") || m.eq_ignore_ascii_case("oauth") => {
+                    bail!("{custom_id} does not support account sign-in");
+                }
+                Some(m) if m.eq_ignore_ascii_case("api_key") => begin_api_key_flow(
+                    &flow_id,
+                    &custom_id,
+                    &custom_id,
+                    &format!("{custom_id} API key"),
+                    domain,
+                ),
+                Some(method_id) => {
+                    bail!("unknown auth method '{method_id}' for {custom_id}");
+                }
+            }
+        } else {
+            bail!("unknown auth provider: {provider}");
         };
 
         let snapshot = managed.view.lock().await.clone();
@@ -338,12 +421,16 @@ impl AuthManager {
     pub(crate) async fn input(&self, flow_id: &str, input: &str) -> Result<AuthFlowView> {
         enum Dispatch {
             ChooseMethod {
-                provider_id: &'static str,
+                provider_id: String,
                 domain: Option<String>,
                 only_account: bool,
             },
             ApiKey {
-                provider_id: &'static str,
+                provider_id: String,
+                step: ApiKeyStep,
+                key: Option<String>,
+                env: BTreeMap<String, String>,
+                domain: Option<String>,
                 view: Arc<Mutex<AuthFlowView>>,
             },
             EnterpriseDomain,
@@ -369,12 +456,22 @@ impl AuthManager {
                     domain,
                     only_account,
                 } => Dispatch::ChooseMethod {
-                    provider_id,
+                    provider_id: provider_id.clone(),
                     domain: domain.clone(),
                     only_account: *only_account,
                 },
-                FlowAction::ApiKey { provider_id } => Dispatch::ApiKey {
+                FlowAction::ApiKey {
                     provider_id,
+                    step,
+                    key,
+                    env,
+                    domain,
+                } => Dispatch::ApiKey {
+                    provider_id: provider_id.clone(),
+                    step: *step,
+                    key: key.clone(),
+                    env: env.clone(),
+                    domain: domain.clone(),
                     view: flow.view.clone(),
                 },
                 FlowAction::EnterpriseDomain => Dispatch::EnterpriseDomain,
@@ -407,26 +504,146 @@ impl AuthManager {
                     !only_account || !chosen.eq_ignore_ascii_case("api_key"),
                     "API key is not an account sign-in method"
                 );
-                let spec = resolve_provider(provider_id).context("unknown provider")?;
-                let next = self
-                    .begin_method(flow_id, spec, chosen, domain.as_deref())
-                    .await?;
+                let next = if let Some(spec) = resolve_provider(&provider_id) {
+                    self.begin_method(flow_id, spec, chosen, domain.as_deref())
+                        .await?
+                } else if chosen.eq_ignore_ascii_case("api_key") {
+                    begin_api_key_flow(
+                        flow_id,
+                        &provider_id,
+                        &provider_id,
+                        &format!("{provider_id} API key"),
+                        domain.as_deref(),
+                    )
+                } else {
+                    bail!("unknown auth method '{chosen}' for {provider_id}");
+                };
                 let snapshot = next.view.lock().await.clone();
                 let mut guard = self.flows.lock().await;
                 guard.insert(flow_id.to_owned(), next);
                 Ok(snapshot)
             }
-            Dispatch::ApiKey { provider_id, view } => {
-                let key = input.trim();
-                ensure!(
-                    !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()),
-                    "API key must be non-empty printable ASCII without whitespace"
-                );
+            Dispatch::ApiKey {
+                provider_id,
+                step,
+                mut key,
+                mut env,
+                domain,
+                view,
+            } => {
+                let next_step = match step {
+                    ApiKeyStep::Secret => {
+                        let secret = input.trim();
+                        ensure!(
+                            !secret.is_empty() && secret.bytes().all(|b| b.is_ascii_graphic()),
+                            "API key must be non-empty printable ASCII without whitespace"
+                        );
+                        key = Some(secret.to_owned());
+                        match provider_id.as_str() {
+                            "azure" => {
+                                if let Some(raw_domain) =
+                                    domain.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    let normalized = normalize_azure_endpoint(raw_domain)?;
+                                    env.insert("AZURE_OPENAI_BASE_URL".into(), normalized);
+                                    None
+                                } else if has_nonempty_env("AZURE_OPENAI_BASE_URL")
+                                    || has_nonempty_env("AZURE_OPENAI_RESOURCE_NAME")
+                                {
+                                    None
+                                } else {
+                                    Some(ApiKeyStep::AzureEndpoint)
+                                }
+                            }
+                            "cloudflare-workers-ai" => {
+                                if has_nonempty_env("CLOUDFLARE_ACCOUNT_ID") {
+                                    None
+                                } else {
+                                    Some(ApiKeyStep::CloudflareAccountId)
+                                }
+                            }
+                            "cloudflare-ai-gateway" => {
+                                if !has_nonempty_env("CLOUDFLARE_ACCOUNT_ID") {
+                                    Some(ApiKeyStep::CloudflareAccountId)
+                                } else if !has_nonempty_env("CLOUDFLARE_GATEWAY_ID") {
+                                    Some(ApiKeyStep::CloudflareGatewayId)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    ApiKeyStep::AzureEndpoint => {
+                        let normalized = normalize_azure_endpoint(input)?;
+                        env.insert("AZURE_OPENAI_BASE_URL".into(), normalized);
+                        None
+                    }
+                    ApiKeyStep::CloudflareAccountId => {
+                        let account_id = validate_cloudflare_id(input, "Cloudflare account ID")?;
+                        env.insert("CLOUDFLARE_ACCOUNT_ID".into(), account_id);
+                        if provider_id == "cloudflare-ai-gateway"
+                            && !has_nonempty_env("CLOUDFLARE_GATEWAY_ID")
+                        {
+                            Some(ApiKeyStep::CloudflareGatewayId)
+                        } else {
+                            None
+                        }
+                    }
+                    ApiKeyStep::CloudflareGatewayId => {
+                        let gateway_id = validate_cloudflare_id(input, "Cloudflare AI Gateway ID")?;
+                        env.insert("CLOUDFLARE_GATEWAY_ID".into(), gateway_id);
+                        None
+                    }
+                };
+
+                if let Some(next_step) = next_step {
+                    let (instructions, label, placeholder) = match next_step {
+                        ApiKeyStep::AzureEndpoint => (
+                            "Enter your Azure OpenAI endpoint URL or resource name:",
+                            "Azure OpenAI base URL or resource name",
+                            "https://your-resource.openai.azure.com or your-resource",
+                        ),
+                        ApiKeyStep::CloudflareAccountId => (
+                            "Enter your Cloudflare account ID:",
+                            "Cloudflare account ID",
+                            "Cloudflare account ID",
+                        ),
+                        ApiKeyStep::CloudflareGatewayId => (
+                            "Enter your Cloudflare AI Gateway ID:",
+                            "Cloudflare AI Gateway ID",
+                            "my-gateway",
+                        ),
+                        ApiKeyStep::Secret => unreachable!("next_step is never Secret"),
+                    };
+                    let mut v = view.lock().await;
+                    v.phase = AuthFlowPhase::PromptText;
+                    v.instructions = Some(instructions.into());
+                    v.prompt_label = Some(label.into());
+                    v.prompt_placeholder = Some(placeholder.into());
+                    v.secret_input = false;
+                    v.error = None;
+                    let snapshot = v.clone();
+                    drop(v);
+                    if let Some(flow) = self.flows.lock().await.get_mut(flow_id) {
+                        flow.action = FlowAction::ApiKey {
+                            provider_id,
+                            step: next_step,
+                            key,
+                            env,
+                            domain,
+                        };
+                    }
+                    return Ok(snapshot);
+                }
+
+                let final_key = key.context("API key missing")?;
                 AuthStore::mutate(&self.profile_dir, |map| {
                     map.insert(
-                        provider_id.to_owned(),
+                        provider_id.clone(),
                         StoredCredential::ApiKey {
-                            key: key.to_owned(),
+                            key: final_key,
+                            env,
                         },
                     );
                     Ok(())
@@ -563,32 +780,13 @@ impl AuthManager {
         );
 
         if method.kind == "api_key" {
-            let view = AuthFlowView {
-                flow_id: flow_id.to_owned(),
-                provider: spec.id.to_owned(),
-                provider_name: spec.name.to_owned(),
-                method: method_id.to_owned(),
-                phase: AuthFlowPhase::PromptSecret,
-                methods: vec![],
-                auth_url: None,
-                user_code: None,
-                instructions: Some(format!("Paste your {} API key:", spec.name)),
-                prompt_label: Some(format!("{} API key", spec.name)),
-                prompt_placeholder: Some("Paste API key".into()),
-                secret_input: true,
-                error: None,
-                account: None,
-                active_provider: None,
-                available_providers: vec![],
-            };
-            return Ok(ManagedFlow {
-                created_at: Instant::now(),
-                view: Arc::new(Mutex::new(view)),
-                done_notify: Arc::new(Notify::new()),
-                action: FlowAction::ApiKey {
-                    provider_id: spec.id,
-                },
-            });
+            return Ok(begin_api_key_flow(
+                flow_id,
+                spec.id,
+                spec.name,
+                &method.label,
+                domain,
+            ));
         }
 
         match (spec.id, method_id) {
@@ -2853,15 +3051,78 @@ fn validate_google_id_token(
     Ok((sub, email))
 }
 
+fn has_nonempty_env(name: &str) -> bool {
+    env::var(name).ok().is_some_and(|v| !v.trim().is_empty())
+}
+
+fn resolve_custom_provider_id(profile_dir: &Path, input: &str) -> Result<Option<(String, bool)>> {
+    let needle = input.trim();
+    if needle.is_empty() {
+        return Ok(None);
+    }
+    let configured = crate::provider::models_json_provider_ids(profile_dir)?;
+    if let Some(id) = configured.iter().find(|id| id.eq_ignore_ascii_case(needle)) {
+        return Ok(Some((id.clone(), true)));
+    }
+    let stored = AuthStore::read(profile_dir)?;
+    if let Some(id) = stored.keys().find(|id| id.eq_ignore_ascii_case(needle)) {
+        return Ok(Some((id.clone(), false)));
+    }
+    Ok(None)
+}
+
+fn begin_api_key_flow(
+    flow_id: &str,
+    provider_id: &str,
+    provider_name: &str,
+    key_label: &str,
+    domain: Option<&str>,
+) -> ManagedFlow {
+    let view = AuthFlowView {
+        flow_id: flow_id.to_owned(),
+        provider: provider_id.to_owned(),
+        provider_name: provider_name.to_owned(),
+        method: "api_key".into(),
+        phase: AuthFlowPhase::PromptSecret,
+        methods: vec![],
+        auth_url: None,
+        user_code: None,
+        instructions: Some(format!("Paste your {key_label}:")),
+        prompt_label: Some(key_label.to_owned()),
+        prompt_placeholder: Some("Paste API key".into()),
+        secret_input: true,
+        error: None,
+        account: None,
+        active_provider: None,
+        available_providers: vec![],
+    };
+    ManagedFlow {
+        created_at: Instant::now(),
+        view: Arc::new(Mutex::new(view)),
+        done_notify: Arc::new(Notify::new()),
+        action: FlowAction::ApiKey {
+            provider_id: provider_id.to_owned(),
+            step: ApiKeyStep::Secret,
+            key: None,
+            env: BTreeMap::new(),
+            domain: domain.map(str::to_owned),
+        },
+    }
+}
+
 async fn logout_inner(
     profile_dir: &Path,
     client: &Client,
     endpoints: &OAuthEndpoints,
     provider: &str,
 ) -> Result<(String, bool, bool)> {
-    let spec =
-        resolve_provider(provider).with_context(|| format!("unknown auth provider: {provider}"))?;
-    let canonical = spec.id.to_owned();
+    let canonical = if let Some(spec) = resolve_provider(provider) {
+        spec.id.to_owned()
+    } else if let Some((custom_id, _)) = resolve_custom_provider_id(profile_dir, provider)? {
+        custom_id
+    } else {
+        bail!("unknown auth provider: {provider}");
+    };
     let removed_cred = AuthStore::mutate(profile_dir, |map| Ok(map.remove(&canonical)))?;
     let Some(cred) = removed_cred else {
         return Ok((canonical, false, false));
@@ -3532,7 +3793,8 @@ mod tests {
         assert_eq!(
             stored.get("anthropic"),
             Some(&StoredCredential::ApiKey {
-                key: "sk-ant-test-key-123".into()
+                key: "sk-ant-test-key-123".into(),
+                env: BTreeMap::new(),
             })
         );
 
@@ -4164,5 +4426,155 @@ mod tests {
         assert_eq!(revoke_seen.load(Ordering::SeqCst), 1);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_step_azure_cloudflare_and_custom_models_json_api_key_flows() {
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = AuthManager::new(temp.path().to_path_buf());
+
+        // Azure: secret -> endpoint URL / resource name -> normalized AZURE_OPENAI_BASE_URL.
+        let view = mgr
+            .start("azure-openai", Some("api_key"), None)
+            .await
+            .unwrap();
+        assert_eq!(view.provider, "azure");
+        assert_eq!(view.phase, AuthFlowPhase::PromptSecret);
+        assert!(view.secret_input);
+
+        let view = mgr.input(&view.flow_id, "az-secret-1").await.unwrap();
+        assert_eq!(view.phase, AuthFlowPhase::PromptText);
+        assert!(!view.secret_input);
+        assert_eq!(
+            view.prompt_label.as_deref(),
+            Some("Azure OpenAI base URL or resource name")
+        );
+
+        // Invalid input returns Err and keeps flow on the endpoint step for retry.
+        assert!(
+            mgr.input(&view.flow_id, "http://insecure.example.com")
+                .await
+                .is_err()
+        );
+
+        let view = mgr.input(&view.flow_id, "my-azure-res").await.unwrap();
+        assert_eq!(view.phase, AuthFlowPhase::Completed);
+        let stored = AuthStore::read(temp.path()).unwrap();
+        assert_eq!(
+            stored.get("azure"),
+            Some(&StoredCredential::ApiKey {
+                key: "az-secret-1".into(),
+                env: BTreeMap::from([(
+                    "AZURE_OPENAI_BASE_URL".into(),
+                    "https://my-azure-res.openai.azure.com/openai/v1".into(),
+                )]),
+            })
+        );
+
+        // Cloudflare Workers AI: secret -> account ID.
+        let view = mgr
+            .start("cloudflare-workers-ai", Some("api_key"), None)
+            .await
+            .unwrap();
+        assert_eq!(view.phase, AuthFlowPhase::PromptSecret);
+        let view = mgr.input(&view.flow_id, "cf-workers-key").await.unwrap();
+        assert_eq!(view.phase, AuthFlowPhase::PromptText);
+        assert_eq!(view.prompt_label.as_deref(), Some("Cloudflare account ID"));
+        let view = mgr.input(&view.flow_id, "acct-workers-1").await.unwrap();
+        assert_eq!(view.phase, AuthFlowPhase::Completed);
+
+        // Cloudflare AI Gateway: secret -> account ID -> gateway ID.
+        let view = mgr
+            .start("cloudflare-ai-gateway", Some("api_key"), None)
+            .await
+            .unwrap();
+        let view = mgr.input(&view.flow_id, "cf-gw-key").await.unwrap();
+        assert_eq!(view.phase, AuthFlowPhase::PromptText);
+        assert_eq!(view.prompt_label.as_deref(), Some("Cloudflare account ID"));
+        let view = mgr.input(&view.flow_id, "acct-gw-1").await.unwrap();
+        assert_eq!(view.phase, AuthFlowPhase::PromptText);
+        assert_eq!(
+            view.prompt_label.as_deref(),
+            Some("Cloudflare AI Gateway ID")
+        );
+        let view = mgr.input(&view.flow_id, "my-gateway").await.unwrap();
+        assert_eq!(view.phase, AuthFlowPhase::Completed);
+        let stored = AuthStore::read(temp.path()).unwrap();
+        assert_eq!(
+            stored.get("cloudflare-ai-gateway"),
+            Some(&StoredCredential::ApiKey {
+                key: "cf-gw-key".into(),
+                env: BTreeMap::from([
+                    ("CLOUDFLARE_ACCOUNT_ID".into(), "acct-gw-1".into()),
+                    ("CLOUDFLARE_GATEWAY_ID".into(), "my-gateway".into()),
+                ]),
+            })
+        );
+
+        // GitHub Copilot supports API key token sign-in.
+        let view = mgr
+            .start("github-copilot", Some("api_key"), None)
+            .await
+            .unwrap();
+        assert_eq!(view.phase, AuthFlowPhase::PromptSecret);
+        let view = mgr.input(&view.flow_id, "ghu_copilot_token").await.unwrap();
+        assert_eq!(view.phase, AuthFlowPhase::Completed);
+
+        // Custom models.json provider appears in status(), signs in via api_key, and logs out.
+        std::fs::write(
+            temp.path().join("models.json"),
+            json!({
+                "providers": {
+                    "local-proxy": {
+                        "protocol": "openai-completion",
+                        "base_url": "http://127.0.0.1:8080/v1",
+                        "model_metadata": { "demo-1": {} }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let configured = crate::provider::models_json_provider_ids(temp.path()).unwrap();
+        let AuthReply::Status { providers, .. } = mgr.status(None, vec![], &configured).unwrap()
+        else {
+            panic!("expected Status");
+        };
+        assert_eq!(providers.len(), 41);
+        for pair in providers.windows(2) {
+            assert!(
+                pair[0].id.to_ascii_lowercase() <= pair[1].id.to_ascii_lowercase(),
+                "{} should precede {}",
+                pair[0].id,
+                pair[1].id
+            );
+        }
+        let custom = providers.iter().find(|p| p.id == "local-proxy").unwrap();
+        assert!(custom.configured_in_models_json);
+        assert!(!custom.signed_in);
+
+        let view = mgr
+            .start("local-proxy", Some("api_key"), None)
+            .await
+            .unwrap();
+        assert_eq!(view.provider, "local-proxy");
+        assert_eq!(view.phase, AuthFlowPhase::PromptSecret);
+        let view = mgr.input(&view.flow_id, "sk-local-key").await.unwrap();
+        assert_eq!(view.phase, AuthFlowPhase::Completed);
+        assert!(
+            AuthStore::read(temp.path())
+                .unwrap()
+                .contains_key("local-proxy")
+        );
+
+        let (canonical, removed, revoked) = mgr.logout("local-proxy").await.unwrap();
+        assert_eq!(canonical, "local-proxy");
+        assert!(removed);
+        assert!(!revoked);
+        assert!(
+            !AuthStore::read(temp.path())
+                .unwrap()
+                .contains_key("local-proxy")
+        );
     }
 }

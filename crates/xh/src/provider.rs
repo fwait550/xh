@@ -303,6 +303,8 @@ struct LaunchAuthMeta {
     claude_code_oauth: bool,
     #[serde(default)]
     model_protocols: BTreeMap<String, Protocol>,
+    #[serde(default)]
+    model_base_urls: BTreeMap<String, String>,
 }
 
 // The launching client freezes the normalized configured registry, cache
@@ -333,10 +335,20 @@ fn extract_auth_meta(registry: &Registry) -> BTreeMap<String, LaunchAuthMeta> {
             .iter()
             .filter_map(|(model, meta)| meta.protocol_override.map(|proto| (model.clone(), proto)))
             .collect();
+        let model_base_urls: BTreeMap<String, String> = def
+            .model_metadata
+            .iter()
+            .filter_map(|(model, meta)| {
+                meta.base_url_override
+                    .as_ref()
+                    .map(|url| (model.clone(), url.clone()))
+            })
+            .collect();
         if def.auth_provider.is_some()
             || def.codex_mode
             || def.claude_code_oauth
             || !model_protocols.is_empty()
+            || !model_base_urls.is_empty()
         {
             out.insert(
                 id.clone(),
@@ -345,6 +357,7 @@ fn extract_auth_meta(registry: &Registry) -> BTreeMap<String, LaunchAuthMeta> {
                     codex_mode: def.codex_mode,
                     claude_code_oauth: def.claude_code_oauth,
                     model_protocols,
+                    model_base_urls,
                 },
             );
         }
@@ -361,6 +374,11 @@ fn apply_auth_meta(registry: &mut Registry, auth_meta: &BTreeMap<String, LaunchA
             for (model, proto) in &meta.model_protocols {
                 if let Some(model_meta) = def.model_metadata.get_mut(model) {
                     model_meta.protocol_override = Some(*proto);
+                }
+            }
+            for (model, base_url) in &meta.model_base_urls {
+                if let Some(model_meta) = def.model_metadata.get_mut(model) {
+                    model_meta.base_url_override = Some(base_url.clone());
                 }
             }
         }

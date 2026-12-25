@@ -420,13 +420,18 @@ impl AuthModal {
             return;
         }
         // Preserve in-progress user input and feedback across polling refreshes
-        // of the exact same flow & phase (e.g. while typing/pasting in Browser phase).
+        // of the exact same flow, phase, and prompt (e.g. while typing/pasting
+        // in Browser phase), while clearing input when a multi-step flow advances
+        // to a different prompt label.
         let (input, feedback) = match &mut self.view {
             View::Flow {
                 flow: prev,
                 input,
                 feedback,
-            } if prev.flow_id == flow.flow_id && prev.phase == flow.phase => {
+            } if prev.flow_id == flow.flow_id
+                && prev.phase == flow.phase
+                && prev.prompt_label == flow.prompt_label =>
+            {
                 (std::mem::take(input), feedback.take())
             }
             _ => (Editor::default(), None),
@@ -867,6 +872,7 @@ impl AuthModal {
         plain: bool,
         is_press: bool,
     ) -> Option<Outcome> {
+        let page_step = self.list_page.max(1);
         let View::Providers {
             auth_kind,
             from_root,
@@ -915,6 +921,14 @@ impl AuthModal {
             }
             KeyCode::Down if plain && len > 0 => {
                 *selected = (*selected + 1) % len;
+                Some(Outcome::Redraw)
+            }
+            KeyCode::PageUp if plain && len > 0 => {
+                *selected = selected.saturating_sub(page_step).min(len - 1);
+                Some(Outcome::Redraw)
+            }
+            KeyCode::PageDown if plain && len > 0 => {
+                *selected = selected.saturating_add(page_step).min(len - 1);
                 Some(Outcome::Redraw)
             }
             KeyCode::Home if plain => {
@@ -1018,6 +1032,7 @@ impl AuthModal {
     }
 
     fn handle_logout_key(&mut self, key: KeyEvent, plain: bool, is_press: bool) -> Option<Outcome> {
+        let page_step = self.list_page.max(1);
         let View::Logout {
             providers,
             selected,
@@ -1039,6 +1054,14 @@ impl AuthModal {
             }
             KeyCode::Down if plain && len > 0 => {
                 *selected = (*selected + 1) % len;
+                Some(Outcome::Redraw)
+            }
+            KeyCode::PageUp if plain && len > 0 => {
+                *selected = selected.saturating_sub(page_step).min(len - 1);
+                Some(Outcome::Redraw)
+            }
+            KeyCode::PageDown if plain && len > 0 => {
+                *selected = selected.saturating_add(page_step).min(len - 1);
                 Some(Outcome::Redraw)
             }
             KeyCode::Home if plain => {
@@ -1550,7 +1573,14 @@ impl AuthModal {
                         },
                         &sanitize_inline(&provider.id),
                     );
-                    let id_col = 18usize.min(width.saturating_sub(6));
+                    let id_col = if width >= 96 {
+                        31
+                    } else if width >= 76 {
+                        24
+                    } else {
+                        18
+                    }
+                    .min(width.saturating_sub(6));
                     if row.width() < id_col {
                         let pad = " ".repeat(id_col - row.width());
                         push_clipped(
@@ -2628,5 +2658,213 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn forty_api_providers() -> Vec<AuthProviderInfo> {
+        (0..40)
+            .map(|i| {
+                let (id, aliases, name, description) = match i {
+                    5 => (
+                        "cloudflare-workers-ai".to_owned(),
+                        vec!["cf".to_owned(), "workers".to_owned()],
+                        "Cloudflare Workers AI".to_owned(),
+                        "Cloudflare AI Gateway and Workers AI models".to_owned(),
+                    ),
+                    28 => (
+                        "qwen-token-plan-individual-cn".to_owned(),
+                        vec!["qwen".to_owned(), "dashscope".to_owned()],
+                        "Qwen Token Plan (CN)".to_owned(),
+                        "Alibaba Cloud DashScope token plan".to_owned(),
+                    ),
+                    _ => (
+                        format!("provider-{i:02}"),
+                        vec![format!("alias-{i:02}")],
+                        format!("Provider {i:02}"),
+                        format!("API key provider #{i:02}"),
+                    ),
+                };
+                AuthProviderInfo {
+                    id,
+                    aliases,
+                    name,
+                    description,
+                    is_subscription: false,
+                    signed_in: i < 25,
+                    credential_kind: (i < 25).then(|| "api_key".to_owned()),
+                    account: None,
+                    configured_in_models_json: false,
+                    methods: vec![AuthMethodInfo {
+                        id: "api_key".into(),
+                        label: "API key".into(),
+                        description: "Store an API key".into(),
+                        kind: "api_key".into(),
+                        available: true,
+                        unavailable_reason: None,
+                    }],
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn page_keys_scroll_and_clamp_across_forty_providers_and_filter_narrows() {
+        let providers = forty_api_providers();
+        let mut modal =
+            AuthModal::provider_picker_for_kind(AuthKind::ApiKey, true, None, providers.clone());
+        // Height 14 -> heading + blank + 11 body rows + hint, so list_page == 11.
+        let (lines, _) = modal.page(104, 14);
+        assert_eq!(modal.list_page, 11);
+        let rendered = lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("cloudflare-workers-ai"));
+
+        // PageDown steps by list_page (11) and clamps at the last item (39) instead of wrapping.
+        assert_eq!(modal.handle(key(KeyCode::PageDown)), Some(Outcome::Redraw));
+        let View::Providers { selected, .. } = &modal.view else {
+            panic!("expected Providers view");
+        };
+        assert_eq!(*selected, 11);
+
+        for _ in 0..5 {
+            assert_eq!(modal.handle(key(KeyCode::PageDown)), Some(Outcome::Redraw));
+        }
+        let View::Providers { selected, .. } = &modal.view else {
+            panic!("expected Providers view");
+        };
+        assert_eq!(*selected, 39);
+
+        // PageUp steps back by list_page and clamps at 0 instead of wrapping.
+        assert_eq!(modal.handle(key(KeyCode::PageUp)), Some(Outcome::Redraw));
+        let View::Providers { selected, .. } = &modal.view else {
+            panic!("expected Providers view");
+        };
+        assert_eq!(*selected, 28);
+
+        for _ in 0..5 {
+            assert_eq!(modal.handle(key(KeyCode::PageUp)), Some(Outcome::Redraw));
+        }
+        let View::Providers { selected, .. } = &modal.view else {
+            panic!("expected Providers view");
+        };
+        assert_eq!(*selected, 0);
+
+        // Type-to-filter narrows across id / alias / description and Enter picks the match.
+        for ch in "cf gateway".chars() {
+            assert_eq!(modal.handle(key(KeyCode::Char(ch))), Some(Outcome::Redraw));
+        }
+        let (filtered_lines, _) = modal.page(104, 14);
+        let filtered_text = filtered_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(filtered_text.contains("cloudflare-workers-ai"));
+        assert!(!filtered_text.contains("provider-00"));
+        assert_eq!(
+            modal.handle(key(KeyCode::Enter)),
+            Some(Outcome::Command(AuthCommand::Start {
+                provider: "cloudflare-workers-ai".into(),
+                method: Some("api_key".into()),
+                domain: None,
+            }))
+        );
+
+        // Logout picker also supports PageDown / PageUp clamping across 25 signed-in providers.
+        let mut logout = AuthModal::logout_picker(None, providers);
+        let _ = logout.page(104, 14);
+        assert_eq!(logout.list_page, 11);
+        assert_eq!(logout.handle(key(KeyCode::PageDown)), Some(Outcome::Redraw));
+        let View::Logout { selected, .. } = &logout.view else {
+            panic!("expected Logout view");
+        };
+        assert_eq!(*selected, 11);
+        for _ in 0..4 {
+            assert_eq!(logout.handle(key(KeyCode::PageDown)), Some(Outcome::Redraw));
+        }
+        let View::Logout { selected, .. } = &logout.view else {
+            panic!("expected Logout view");
+        };
+        assert_eq!(*selected, 24);
+        for _ in 0..4 {
+            assert_eq!(logout.handle(key(KeyCode::PageUp)), Some(Outcome::Redraw));
+        }
+        let View::Logout { selected, .. } = &logout.view else {
+            panic!("expected Logout view");
+        };
+        assert_eq!(*selected, 0);
+    }
+
+    #[test]
+    fn apply_flow_clears_editor_when_prompt_label_changes_and_preserves_browser_poll() {
+        let step1 = AuthFlowView {
+            flow_id: "f-cf".into(),
+            provider: "cloudflare-ai-gateway".into(),
+            provider_name: "Cloudflare AI Gateway".into(),
+            method: "api_key".into(),
+            phase: AuthFlowPhase::PromptText,
+            methods: vec![],
+            auth_url: None,
+            user_code: None,
+            instructions: Some("Enter your Cloudflare account ID".into()),
+            prompt_label: Some("Cloudflare account ID".into()),
+            prompt_placeholder: Some("account-id".into()),
+            secret_input: false,
+            error: None,
+            account: None,
+            active_provider: None,
+            available_providers: vec![],
+        };
+        let mut modal = AuthModal::from_flow(step1.clone());
+        assert_eq!(
+            modal.handle(Event::Paste("acct-12345".into())),
+            Some(Outcome::Redraw)
+        );
+        let View::Flow { input, .. } = &modal.view else {
+            panic!("expected Flow view");
+        };
+        assert_eq!(input.expanded_text(), "acct-12345");
+
+        // Advancing to a second PromptText step with a new prompt_label clears the Editor.
+        let mut step2 = step1;
+        step2.prompt_label = Some("Cloudflare AI Gateway ID".into());
+        step2.prompt_placeholder = Some("gateway-id".into());
+        modal.apply_flow(step2);
+        let View::Flow { input, .. } = &modal.view else {
+            panic!("expected Flow view");
+        };
+        assert_eq!(input.expanded_text(), "");
+
+        // Same-flow Browser polling refresh with unchanged prompt_label preserves typed text.
+        let browser = AuthFlowView {
+            flow_id: "f-br-poll".into(),
+            provider: "anthropic".into(),
+            provider_name: "Anthropic".into(),
+            method: "browser".into(),
+            phase: AuthFlowPhase::Browser,
+            methods: vec![],
+            auth_url: Some("https://claude.ai/oauth/authorize".into()),
+            user_code: None,
+            instructions: Some("Complete login in your browser".into()),
+            prompt_label: Some("Callback URL".into()),
+            prompt_placeholder: Some("code#state".into()),
+            secret_input: false,
+            error: None,
+            account: None,
+            active_provider: None,
+            available_providers: vec![],
+        };
+        modal.apply_flow(browser.clone());
+        assert_eq!(
+            modal.handle(Event::Paste("partial-callback".into())),
+            Some(Outcome::Redraw)
+        );
+        modal.apply_flow(browser);
+        let View::Flow { input, .. } = &modal.view else {
+            panic!("expected Flow view");
+        };
+        assert_eq!(input.expanded_text(), "partial-callback");
     }
 }

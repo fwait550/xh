@@ -257,7 +257,7 @@ xh login anthropic --api-key     # 从终端掩码输入或标准输入管道读
 xh logout codex                  # 移除本机凭证并尝试向服务端吊销令牌
 ```
 
-内置按字母正序支持 `anthropic`（别名 `claude`）、`github-copilot`（`copilot`）、`google`（`gemini`、`google-ai-ultra`，同时支持 Google AI Pro/Ultra 订阅 OAuth 与 Gemini API Key）、`kimi-coding`（`kimi`）、`meta`（`muse`）、`openai`、`openai-codex`（`codex`、`chatgpt`）、`openrouter`、`vercel-gateway`（`gateway`、`vercel`）和 `xai`（`grok`）。远程 SSH 环境下可用 `--no-browser`（或 `XH_NO_BROWSER=1`），选择设备码、复制授权码（`code#state`）或直接将浏览器重定向后的回调链接粘贴回输入框完成验证。
+**账号/订阅登录（Account）** 内置按字母正序覆盖 10 个订阅与账号 OAuth 服务商：`anthropic`（别名 `claude`）、`github-copilot`（`copilot`）、`google`（`gemini`、`google-ai-ultra`，同时支持 Google AI Pro/Ultra 订阅 OAuth 与 Gemini API Key）、`kimi-coding`（`kimi`）、`meta`（`muse`）、`openai`、`openai-codex`（`codex`、`chatgpt`）、`openrouter`、`vercel-gateway`（`gateway`、`vercel`）和 `xai`（`grok`）。**API 密钥配置（API key）** 覆盖约 40 个内置 `pi` 兼容服务商（如 DeepSeek、Qwen、Z.AI、Moonshot、MiniMax、Xiaomi、Groq、Cerebras、Together、Fireworks、Mistral、Hugging Face、NVIDIA、Baseten、OpenCode、Azure、Cloudflare、Google Vertex AI、Ant Ling 等）以及用户在 `models.json` 中定义的任意自定义服务商；对于需要附加参数的服务商（如 Cloudflare Account ID / Gateway ID 或 Azure Base URL），向导会分步提示填写。TUI 服务商列表支持直接输入过滤与 Page Up / Page Down 翻页，Web 端亦提供实时筛选输入框。远程 SSH 环境下可用 `--no-browser`（或 `XH_NO_BROWSER=1`），选择设备码、复制授权码（`code#state`）或直接将浏览器重定向后的回调链接粘贴回输入框完成验证。
 
 `auth.json` 与 `models.json` 可以同时使用：首次在未配置默认连接的环境完成登录时，xh 会自动将其设为默认连接并升级当前空白草稿会话；已有默认连接（例如 `models.json` 中的自定义网关）时，新登录的服务商不会打断正在进行的会话，随时可通过 `/provider` 或 Web 新建会话弹窗切换，无需执行 `xh server stop`。Web 端仅控制设备可执行登录与退出，只读设备（`--view`）会被拒绝。
 

@@ -2960,7 +2960,7 @@ fn login_and_logout_slash_completion_and_submission() {
         Some(Action::Logout(None))
     );
 
-    // Tab completion for /login <pattern> completes all 10 providers seeded from catalog.
+    // Tab completion for /login <pattern> completes all built-in providers in alphabetical order.
     state.editor.restore("/login an".into());
     let menu_text = state
         .menu_lines(80, 6)
@@ -2968,7 +2968,9 @@ fn login_and_logout_slash_completion_and_submission() {
         .map(|l| l.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    assert!(menu_text.contains("ant-ling"));
     assert!(menu_text.contains("anthropic"));
+    state.editor.restore("/login anth".into());
     assert_eq!(state.input(key(KeyCode::Tab), &snap), Some(Action::Redraw));
     assert_eq!(state.editor.text, "/login anthropic");
     assert_eq!(

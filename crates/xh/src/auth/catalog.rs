@@ -1,4 +1,4 @@
-//! Canonical 10-provider OAuth catalog, alias resolution, and endpoint mapping.
+//! Canonical 40-provider OAuth & API-key catalog, alias resolution, and endpoint mapping.
 use crate::auth::{
     pkce::{normalize_domain, test_oauth_base_url},
     store::StoredCredential,
@@ -76,6 +76,19 @@ pub(crate) struct ProviderSpec {
 
 pub(crate) const PROVIDERS: &[ProviderSpec] = &[
     ProviderSpec {
+        id: "ant-ling",
+        aliases: &[],
+        name: "Ant Ling",
+        description: "Ant Ling API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Ant Ling API key",
+            description: "Store an Ant Ling API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
         id: "anthropic",
         aliases: &["claude"],
         name: "Anthropic (Claude Pro/Max)",
@@ -103,6 +116,97 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         ],
     },
     ProviderSpec {
+        id: "azure",
+        aliases: &["azure-openai", "azure-openai-responses"],
+        name: "Azure",
+        description: "Azure OpenAI API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Azure OpenAI API key",
+            description: "Store an Azure OpenAI API key and endpoint",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "baseten",
+        aliases: &[],
+        name: "Baseten",
+        description: "Baseten API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Baseten API key",
+            description: "Store a Baseten API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "cerebras",
+        aliases: &[],
+        name: "Cerebras",
+        description: "Cerebras API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Cerebras API key",
+            description: "Store a Cerebras API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "cloudflare-ai-gateway",
+        aliases: &[],
+        name: "Cloudflare AI Gateway",
+        description: "Cloudflare AI Gateway API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Cloudflare API key",
+            description: "Store a Cloudflare API key, account ID, and gateway ID",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "cloudflare-workers-ai",
+        aliases: &[],
+        name: "Cloudflare Workers AI",
+        description: "Cloudflare Workers AI API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Cloudflare API key",
+            description: "Store a Cloudflare API key and account ID",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "deepseek",
+        aliases: &[],
+        name: "DeepSeek",
+        description: "DeepSeek API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "DeepSeek API key",
+            description: "Store a DeepSeek API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "fireworks",
+        aliases: &[],
+        name: "Fireworks",
+        description: "Fireworks API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Fireworks API key",
+            description: "Store a Fireworks API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
         id: "github-copilot",
         aliases: &["copilot"],
         name: "GitHub Copilot",
@@ -120,6 +224,12 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
                 label: "GitHub Copilot (Enterprise)",
                 description: "Device code login for a GitHub Enterprise domain",
                 kind: "device_code",
+            },
+            MethodSpec {
+                id: "api_key",
+                label: "GitHub Copilot token",
+                description: "Store a GitHub Copilot token (COPILOT_GITHUB_TOKEN)",
+                kind: "api_key",
             },
         ],
     },
@@ -143,6 +253,45 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
                 kind: "api_key",
             },
         ],
+    },
+    ProviderSpec {
+        id: "google-vertex",
+        aliases: &["vertex"],
+        name: "Google Vertex AI",
+        description: "Google Vertex AI API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Google Cloud credentials",
+            description: "Store a Google Vertex AI API key (x-goog-api-key)",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "groq",
+        aliases: &[],
+        name: "Groq",
+        description: "Groq API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Groq API key",
+            description: "Store a Groq API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "huggingface",
+        aliases: &["hf"],
+        name: "Hugging Face",
+        description: "Hugging Face Router token",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Hugging Face token",
+            description: "Store a Hugging Face token",
+            kind: "api_key",
+        }],
     },
     ProviderSpec {
         id: "kimi-coding",
@@ -187,6 +336,84 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         ],
     },
     ProviderSpec {
+        id: "minimax",
+        aliases: &[],
+        name: "MiniMax",
+        description: "MiniMax API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "MiniMax API key",
+            description: "Store a MiniMax API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "minimax-cn",
+        aliases: &[],
+        name: "MiniMax CN",
+        description: "MiniMax CN API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "MiniMax CN API key",
+            description: "Store a MiniMax CN API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "mistral",
+        aliases: &[],
+        name: "Mistral",
+        description: "Mistral API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Mistral API key",
+            description: "Store a Mistral API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "moonshotai",
+        aliases: &["moonshot"],
+        name: "Moonshot AI",
+        description: "Moonshot AI API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Moonshot AI API key",
+            description: "Store a Moonshot AI API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "moonshotai-cn",
+        aliases: &[],
+        name: "Moonshot AI CN",
+        description: "Moonshot AI CN API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Moonshot AI API key",
+            description: "Store a Moonshot AI CN API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "nvidia",
+        aliases: &["nim"],
+        name: "NVIDIA",
+        description: "NVIDIA API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "NVIDIA API key",
+            description: "Store an NVIDIA API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
         id: "openai",
         aliases: &["openai-api"],
         name: "OpenAI (ChatGPT Direct / API)",
@@ -229,6 +456,32 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         ],
     },
     ProviderSpec {
+        id: "opencode",
+        aliases: &[],
+        name: "OpenCode Zen",
+        description: "OpenCode Zen API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "OpenCode API key",
+            description: "Store an OpenCode API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "opencode-go",
+        aliases: &[],
+        name: "OpenCode Go",
+        description: "OpenCode Go API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "OpenCode API key",
+            description: "Store an OpenCode API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
         id: "openrouter",
         aliases: &[],
         name: "OpenRouter",
@@ -250,8 +503,73 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         ],
     },
     ProviderSpec {
+        id: "qwen-token-plan",
+        aliases: &[],
+        name: "Qwen Token Plan Team",
+        description: "Qwen Token Plan Team API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Qwen Token Plan Team API key",
+            description: "Store a Qwen Token Plan Team API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "qwen-token-plan-cn",
+        aliases: &[],
+        name: "Qwen Token Plan Team CN",
+        description: "Qwen Token Plan Team CN API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Qwen Token Plan Team CN API key",
+            description: "Store a Qwen Token Plan Team CN API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "qwen-token-plan-individual",
+        aliases: &[],
+        name: "Qwen Token Plan Individual",
+        description: "Qwen Token Plan Individual API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Qwen Token Plan Individual API key",
+            description: "Store a Qwen Token Plan Individual API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "qwen-token-plan-individual-cn",
+        aliases: &[],
+        name: "Qwen Token Plan Individual CN",
+        description: "Qwen Token Plan Individual CN API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Qwen Token Plan Individual CN API key",
+            description: "Store a Qwen Token Plan Individual CN API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "together",
+        aliases: &["together-ai"],
+        name: "Together",
+        description: "Together API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Together API key",
+            description: "Store a Together API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
         id: "vercel-gateway",
-        aliases: &["gateway", "vercel"],
+        aliases: &["gateway", "vercel", "vercel-ai-gateway"],
         name: "Vercel AI Gateway",
         description: "Sign in with Vercel OIDC device flow or AI Gateway API key",
         is_subscription: false,
@@ -296,6 +614,84 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
                 kind: "api_key",
             },
         ],
+    },
+    ProviderSpec {
+        id: "xiaomi",
+        aliases: &["mimo"],
+        name: "Xiaomi",
+        description: "Xiaomi API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Xiaomi API key",
+            description: "Store a Xiaomi API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "xiaomi-token-plan-ams",
+        aliases: &[],
+        name: "Xiaomi Token Plan AMS",
+        description: "Xiaomi Token Plan AMS API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Xiaomi Token Plan AMS API key",
+            description: "Store a Xiaomi Token Plan AMS API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "xiaomi-token-plan-cn",
+        aliases: &[],
+        name: "Xiaomi Token Plan CN",
+        description: "Xiaomi Token Plan CN API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Xiaomi Token Plan CN API key",
+            description: "Store a Xiaomi Token Plan CN API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "xiaomi-token-plan-sgp",
+        aliases: &[],
+        name: "Xiaomi Token Plan SGP",
+        description: "Xiaomi Token Plan SGP API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Xiaomi Token Plan SGP API key",
+            description: "Store a Xiaomi Token Plan SGP API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "zai",
+        aliases: &["zhipu", "glm"],
+        name: "Z.AI",
+        description: "Z.AI API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Z.AI API key",
+            description: "Store a Z.AI API key",
+            kind: "api_key",
+        }],
+    },
+    ProviderSpec {
+        id: "zai-coding-cn",
+        aliases: &["bigmodel"],
+        name: "Z.AI Coding CN",
+        description: "Z.AI Coding CN API key",
+        is_subscription: false,
+        methods: &[MethodSpec {
+            id: "api_key",
+            label: "Z.AI Coding CN API key",
+            description: "Store a Z.AI Coding CN API key",
+            kind: "api_key",
+        }],
     },
 ];
 
@@ -383,6 +779,37 @@ pub(crate) fn provider_info(
         account: stored.and_then(StoredCredential::account_hint),
         configured_in_models_json,
         methods: method_infos(spec),
+    }
+}
+
+pub(crate) fn custom_provider_info(
+    id: &str,
+    stored: Option<&StoredCredential>,
+    configured_in_models_json: bool,
+) -> AuthProviderInfo {
+    let description = if configured_in_models_json {
+        "Custom provider configured in models.json"
+    } else {
+        "Stored credential"
+    };
+    AuthProviderInfo {
+        id: id.to_owned(),
+        aliases: vec![],
+        name: id.to_owned(),
+        description: description.to_owned(),
+        is_subscription: false,
+        signed_in: stored.is_some(),
+        credential_kind: stored.map(|c| c.credential_kind().to_owned()),
+        account: stored.and_then(StoredCredential::account_hint),
+        configured_in_models_json,
+        methods: vec![AuthMethodInfo {
+            id: "api_key".into(),
+            label: format!("{id} API key"),
+            description: format!("Store an API key for {id}"),
+            kind: "api_key".into(),
+            available: true,
+            unavailable_reason: None,
+        }],
     }
 }
 
@@ -670,24 +1097,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_all_ten_providers_and_aliases_in_alphabetical_order() {
-        assert_eq!(PROVIDERS.len(), 10);
-        let expected = [
-            ("anthropic", "claude"),
-            ("github-copilot", "copilot"),
-            ("google", "gemini"),
-            ("kimi-coding", "kimi"),
-            ("meta", "muse"),
-            ("openai", "openai-api"),
-            ("openai-codex", "codex"),
-            ("openrouter", "openrouter"),
-            ("vercel-gateway", "vercel"),
-            ("xai", "grok"),
-        ];
-        for ((id, alias), spec) in expected.iter().zip(PROVIDERS.iter()) {
-            assert_eq!(spec.id, *id);
-            assert_eq!(resolve_provider(alias).unwrap().id, *id);
-            assert_eq!(resolve_provider(id).unwrap().id, *id);
+    fn resolves_all_forty_providers_and_aliases_in_alphabetical_order() {
+        assert_eq!(PROVIDERS.len(), 40);
+        let api_key_count = PROVIDERS
+            .iter()
+            .filter(|spec| spec.methods.iter().any(|m| m.kind == "api_key"))
+            .count();
+        assert_eq!(api_key_count, 39);
+        for spec in PROVIDERS {
+            assert_eq!(resolve_provider(spec.id).unwrap().id, spec.id);
+            for alias in spec.aliases {
+                assert_eq!(resolve_provider(alias).unwrap().id, spec.id);
+            }
         }
         for pair in PROVIDERS.windows(2) {
             assert!(
@@ -696,16 +1117,46 @@ mod tests {
                 pair[0].id,
                 pair[1].id
             );
-            assert!(
-                pair[0].name.to_ascii_lowercase() < pair[1].name.to_ascii_lowercase(),
-                "{} should precede {}",
-                pair[0].name,
-                pair[1].name
-            );
         }
-        assert_eq!(resolve_provider("chatgpt").unwrap().id, "openai-codex");
-        assert_eq!(resolve_provider("gateway").unwrap().id, "vercel-gateway");
-        assert_eq!(resolve_provider("google-ai-ultra").unwrap().id, "google");
+        let alias_checks = [
+            ("claude", "anthropic"),
+            ("azure-openai", "azure"),
+            ("azure-openai-responses", "azure"),
+            ("copilot", "github-copilot"),
+            ("gemini", "google"),
+            ("google-ai-ultra", "google"),
+            ("vertex", "google-vertex"),
+            ("hf", "huggingface"),
+            ("kimi", "kimi-coding"),
+            ("muse", "meta"),
+            ("moonshot", "moonshotai"),
+            ("nim", "nvidia"),
+            ("openai-api", "openai"),
+            ("codex", "openai-codex"),
+            ("chatgpt", "openai-codex"),
+            ("together-ai", "together"),
+            ("gateway", "vercel-gateway"),
+            ("vercel", "vercel-gateway"),
+            ("vercel-ai-gateway", "vercel-gateway"),
+            ("grok", "xai"),
+            ("mimo", "xiaomi"),
+            ("zhipu", "zai"),
+            ("glm", "zai"),
+            ("bigmodel", "zai-coding-cn"),
+        ];
+        for (alias, expected_id) in alias_checks {
+            assert_eq!(resolve_provider(alias).unwrap().id, expected_id);
+        }
+        let copilot = resolve_provider("github-copilot").unwrap();
+        assert!(copilot.methods.iter().any(|m| m.id == "api_key"));
+
+        let custom = custom_provider_info("my-custom", None, true);
+        assert_eq!(custom.id, "my-custom");
+        assert_eq!(custom.name, "my-custom");
+        assert!(custom.configured_in_models_json);
+        assert_eq!(custom.methods.len(), 1);
+        assert_eq!(custom.methods[0].id, "api_key");
+        assert_eq!(custom.methods[0].label, "my-custom API key");
     }
 
     #[test]

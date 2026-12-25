@@ -10,7 +10,7 @@ pub(crate) mod store;
 pub(crate) use catalog::PROVIDERS;
 pub(crate) use flow::AuthManager;
 pub(crate) use models::{
-    BuiltinModelSpec, BuiltinProtocol, BuiltinProviderRuntime, build_request_headers,
+    BuiltinModelSpec, BuiltinProtocol, BuiltinProviderRuntime, build_request_headers_for_protocol,
     builtin_runtime_for,
 };
 pub(crate) use store::{AuthStore, StoredCredential};

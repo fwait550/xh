@@ -41,6 +41,8 @@ pub(super) struct Metadata {
     reasoning_efforts: Option<serde_json::Map<String, Value>>,
     #[serde(skip)]
     pub protocol_override: Option<Protocol>,
+    #[serde(skip)]
+    pub base_url_override: Option<String>,
 }
 
 impl Default for Metadata {
@@ -53,6 +55,7 @@ impl Default for Metadata {
             default_effort: None,
             reasoning_efforts: None,
             protocol_override: None,
+            base_url_override: None,
         }
     }
 }
@@ -413,7 +416,11 @@ impl Definition {
         for spec in runtime.models {
             let model_protocol = from_builtin_protocol(spec.protocol);
             validate_model(model_protocol, &spec.id)?;
-            let meta = builtin_model_metadata(&spec, provider_protocol)?;
+            let mut meta = builtin_model_metadata(&spec, provider_protocol)?;
+            if let Some(model_base) = spec.base_url.as_deref() {
+                let normalized = base_url(model_base)?;
+                meta.base_url_override = (normalized != normalized_base).then_some(normalized);
+            }
             meta.validate(provider_protocol)?;
             model_metadata.insert(spec.id, meta);
         }
@@ -485,7 +492,12 @@ impl Definition {
     }
 
     pub fn endpoint(&self, model: &str) -> String {
-        self.endpoint_with_base(&self.base_url, model)
+        let base = self
+            .model_metadata
+            .get(model)
+            .and_then(|meta| meta.base_url_override.as_deref())
+            .unwrap_or(&self.base_url);
+        self.endpoint_with_base(base, model)
     }
 
     pub(super) fn model_id<'a>(&'a self, model: Option<&'a str>) -> Result<&'a str> {
@@ -594,26 +606,6 @@ fn from_builtin_protocol(protocol: BuiltinProtocol) -> Protocol {
     }
 }
 
-fn is_adaptive_anthropic_model(id: &str) -> bool {
-    let bare = id.rsplit('/').next().unwrap_or(id);
-    if !bare.starts_with("claude-") {
-        return false;
-    }
-    if bare.starts_with("claude-fable-") {
-        return true;
-    }
-    if bare.contains("-4-5") || bare.contains("-4.5") {
-        return false;
-    }
-    bare.contains("-4-6")
-        || bare.contains("-4.6")
-        || bare.contains("-4-7")
-        || bare.contains("-4.7")
-        || bare.contains("-4-8")
-        || bare.contains("-4.8")
-        || bare.contains("-5")
-}
-
 fn builtin_model_metadata(
     spec: &BuiltinModelSpec,
     provider_protocol: Protocol,
@@ -657,7 +649,7 @@ fn builtin_model_metadata(
             }
         }
         BuiltinProtocol::AnthropicMessages => {
-            if is_adaptive_anthropic_model(&spec.id) {
+            if crate::auth::models::is_adaptive_anthropic_model(&spec.id) {
                 let is_4_6 = spec.id.contains("4-6") || spec.id.contains("4.6");
                 for level in &spec.efforts {
                     validate_effort(level)?;
@@ -690,5 +682,6 @@ fn builtin_model_metadata(
         default_effort,
         reasoning_efforts: Some(efforts),
         protocol_override: (model_protocol != provider_protocol).then_some(model_protocol),
+        base_url_override: None,
     })
 }

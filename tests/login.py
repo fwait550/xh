@@ -307,7 +307,26 @@ class MockHandler(BaseHTTPRequestHandler):
             self._send_sse(events)
             return
 
-        # 4. Local `lab` provider in models.json coexistence test
+        # 4. Local `lab` provider in models.json coexistence test & DeepSeek built-in API-key test
+        if self.path == '/deepseek/v1/chat/completions':
+            assert headers_lower.get('authorization') == 'Bearer sk-deepseek-e2e', headers_lower
+            assert isinstance(parsed, dict) and parsed.get('model') == 'deepseek-v4-pro', parsed
+            events = [
+                b'data: ' + json.dumps({
+                    'id': 'chatcmpl-ds',
+                    'object': 'chat.completion.chunk',
+                    'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'deepseek-builtin-ok'}, 'finish_reason': None}],
+                }).encode() + b'\n\n',
+                b'data: ' + json.dumps({
+                    'id': 'chatcmpl-ds',
+                    'object': 'chat.completion.chunk',
+                    'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}],
+                }).encode() + b'\n\n',
+                b'data: [DONE]\n\n',
+            ]
+            self._send_sse(events)
+            return
+
         if self.path == '/lab/v1/chat/completions':
             events = [
                 b'data: ' + json.dumps({
@@ -599,12 +618,56 @@ def test_web_rpc_auth_and_view_only_rejection(gw: MockOAuthGateway):
             })
             assert st == 200, (st, raw_status)
             status_data = json.loads(raw_status)['data']
-            assert status_data['kind'] == 'status' and len(status_data['providers']) == 10, status_data
+            assert status_data['kind'] == 'status' and len(status_data['providers']) == 40, status_data
             ids = [p['id'] for p in status_data['providers']]
-            assert ids == sorted(ids), ids
+            assert ids == sorted(ids, key=str.lower), ids
+            account_ids = [
+                p['id'] for p in status_data['providers']
+                if any(m['kind'] != 'api_key' for m in p['methods'])
+            ]
+            api_key_ids = [
+                p['id'] for p in status_data['providers']
+                if any(m['kind'] == 'api_key' for m in p['methods'])
+            ]
+            assert len(account_ids) == 10 and len(api_key_ids) == 39, (len(account_ids), len(api_key_ids))
+            for expected_api_id in ('ant-ling', 'azure', 'cloudflare-ai-gateway', 'deepseek', 'github-copilot', 'google-vertex', 'minimax', 'mistral', 'opencode', 'qwen-token-plan', 'xiaomi', 'zai'):
+                assert expected_api_id in api_key_ids, (expected_api_id, api_key_ids)
             assert all('auth_source' not in p for p in status_data['providers']), status_data
             google_entry = next(p for p in status_data['providers'] if p['id'] == 'google')
             assert google_entry['methods'][0]['id'] == 'browser' and google_entry['methods'][0]['available'] is True, google_entry
+
+            # Multi-step API-key setup over RPC (Cloudflare Workers AI: secret -> account ID)
+            st, _, raw_cf_start = post(port, origin, ctrl_tok, '/api/v1/rpc', {
+                'op': 'auth',
+                'action': {'kind': 'start', 'provider': 'cloudflare-workers-ai', 'method': 'api_key'},
+            })
+            assert st == 200, (st, raw_cf_start)
+            cf_flow = json.loads(raw_cf_start)['data']['flow']
+            assert cf_flow['phase'] == 'prompt_secret', cf_flow
+            st, _, raw_cf_key = post(port, origin, ctrl_tok, '/api/v1/rpc', {
+                'op': 'auth',
+                'action': {'kind': 'input', 'flow_id': cf_flow['flow_id'], 'input': 'cf-secret-tok'},
+            })
+            assert st == 200, (st, raw_cf_key)
+            cf_step2 = json.loads(raw_cf_key)['data']['flow']
+            assert cf_step2['phase'] == 'prompt_text' and cf_step2['prompt_label'] == 'Cloudflare account ID', cf_step2
+            st, _, raw_cf_done = post(port, origin, ctrl_tok, '/api/v1/rpc', {
+                'op': 'auth',
+                'action': {'kind': 'input', 'flow_id': cf_flow['flow_id'], 'input': 'acct_cf_99'},
+            })
+            assert st == 200 and json.loads(raw_cf_done)['data']['flow']['phase'] == 'completed', (st, raw_cf_done)
+            st, _, _ = post(port, origin, ctrl_tok, '/api/v1/rpc', {
+                'op': 'auth',
+                'action': {'kind': 'logout', 'provider': 'cloudflare-workers-ai'},
+            })
+            assert st == 200
+
+            # Pure built-in API-key provider (`deepseek`) cold-start login + inference!
+            res_ds = run_cli(env, project, 'login', 'deepseek', '--api-key', '--json', stdin_data='sk-deepseek-e2e\n')
+            assert json.loads(res_ds.stdout)['data']['flow']['phase'] == 'completed', res_ds.stdout
+            ask_ds = run_cli(env, project, 'ask', '--max-requests', '1', 'hello deepseek')
+            assert 'deepseek-builtin-ok' in ask_ds.stdout, ask_ds.stdout
+            run_cli(env, project, 'logout', 'deepseek', '--json')
 
             st, _, raw_start = post(port, origin, ctrl_tok, '/api/v1/rpc', {
                 'op': 'auth',

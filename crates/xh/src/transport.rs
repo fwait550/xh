@@ -135,6 +135,11 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<ClientSocket>
         "FX_GOOGLE_OAUTH_CLIENT_SECRET",
         "KIMI_CODE_OAUTH_HOST",
         "KIMI_OAUTH_HOST",
+        "AZURE_OPENAI_BASE_URL",
+        "AZURE_OPENAI_RESOURCE_NAME",
+        "AZURE_OPENAI_API_VERSION",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_GATEWAY_ID",
         "XH_TEST_OAUTH_BASE_URL",
     ] {
         if let Some(value) = env::var_os(key) {

@@ -136,6 +136,8 @@ const messages = {
     "管理此主机上的模型服务商订阅与 API 密钥。",
   "Loading providers…": "正在加载服务商…",
   "No providers available.": "暂无可用服务商。",
+  "Filter providers…": "筛选服务商…",
+  "No matching providers.": "没有匹配的服务商。",
   Connected: "已连接",
   "Not connected": "未连接",
   "Sign in with an account": "账号 / 订阅登录",

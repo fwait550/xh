@@ -45,6 +45,8 @@ pub(crate) enum StoredCredential {
     },
     ApiKey {
         key: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
     },
 }
 
@@ -78,10 +80,15 @@ impl fmt::Debug for StoredCredential {
                 .field("dpop_nonce", &dpop_nonce.as_ref().map(|_| "<redacted>"))
                 .field("available_models_len", &available_models.len())
                 .finish(),
-            Self::ApiKey { .. } => f
-                .debug_struct("ApiKey")
-                .field("key", &"<redacted>")
-                .finish(),
+            Self::ApiKey { env, .. } => {
+                let mut dbg = f.debug_struct("ApiKey");
+                dbg.field("key", &"<redacted>");
+                if !env.is_empty() {
+                    let env_keys: Vec<&str> = env.keys().map(String::as_str).collect();
+                    dbg.field("env_keys", &env_keys);
+                }
+                dbg.finish()
+            }
         }
     }
 }
@@ -91,6 +98,17 @@ impl StoredCredential {
         match self {
             Self::Oauth { .. } => "oauth",
             Self::ApiKey { .. } => "api_key",
+        }
+    }
+
+    pub(crate) fn env_value(&self, name: &str) -> Option<&str> {
+        match self {
+            Self::ApiKey { env, .. } => env
+                .get(name)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            Self::Oauth { .. } => None,
         }
     }
 
@@ -327,11 +345,33 @@ mod tests {
 
         let api_key = StoredCredential::ApiKey {
             key: "sk-live-secret-key".into(),
+            env: BTreeMap::from([(
+                "AZURE_OPENAI_BASE_URL".into(),
+                "https://secret-res.openai.azure.com/openai/v1".into(),
+            )]),
         };
         let key_debug = format!("{api_key:?}");
         assert!(!key_debug.contains("sk-live-secret-key"));
+        assert!(!key_debug.contains("secret-res"));
         assert!(key_debug.contains("<redacted>"));
+        assert!(key_debug.contains("AZURE_OPENAI_BASE_URL"));
         assert_eq!(api_key.account_hint(), None);
+        assert_eq!(
+            api_key.env_value("AZURE_OPENAI_BASE_URL"),
+            Some("https://secret-res.openai.azure.com/openai/v1")
+        );
+
+        let legacy: StoredCredential =
+            serde_json::from_str(r#"{"type":"api_key","key":"sk-legacy"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            StoredCredential::ApiKey {
+                key: "sk-legacy".into(),
+                env: BTreeMap::new(),
+            }
+        );
+        let serialized_legacy = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized_legacy.contains("\"env\""));
 
         let id_only = StoredCredential::Oauth {
             access: "tok-access".into(),

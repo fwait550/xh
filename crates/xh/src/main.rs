@@ -915,6 +915,12 @@ async fn run_login(
                     ui::auth::AuthKind::ApiKey => "Select provider (API key):",
                 }
             );
+            let id_width = filtered
+                .iter()
+                .map(|p| p.id.len())
+                .max()
+                .unwrap_or(15)
+                .clamp(15, 32);
             for (i, p) in filtered.iter().enumerate() {
                 let mut tags = Vec::new();
                 if active_provider.as_deref() == Some(p.id.as_str()) {
@@ -922,11 +928,12 @@ async fn run_login(
                 }
                 tags.push(ui::auth::provider_kind_status_text(p, chosen_kind));
                 eprintln!(
-                    "  {:>2}. {:<15} {} [{}]",
+                    "  {:>2}. {:<width$} {} [{}]",
                     i + 1,
                     safe_text(&p.id),
                     safe_text(&p.name),
-                    tags.join(", ")
+                    tags.join(", "),
+                    width = id_width
                 );
             }
             if method.is_none() {
@@ -1279,6 +1286,12 @@ async fn run_logout(
                 return Ok(());
             }
             eprintln!("Sign out of a provider:");
+            let id_width = signed_in
+                .iter()
+                .map(|p| p.id.len())
+                .max()
+                .unwrap_or(15)
+                .clamp(15, 32);
             for (i, p) in signed_in.iter().enumerate() {
                 let acc = p
                     .account
@@ -1287,10 +1300,11 @@ async fn run_logout(
                     .map(|a| format!(" ({})", safe_text(a)))
                     .unwrap_or_default();
                 eprintln!(
-                    "  {}. {:<15} {}{acc}",
+                    "  {:>2}. {:<width$} {}{acc}",
                     i + 1,
                     safe_text(&p.id),
-                    safe_text(&p.name)
+                    safe_text(&p.name),
+                    width = id_width
                 );
             }
             loop {
