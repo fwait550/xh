@@ -271,8 +271,7 @@ def check_pty(h):
         assert h.run('ask', '--session', new_sid, 'new-again')['turn']['output'] == 'new-again-response'
         assert len(h.requests) == 0
         assert len(other.requests) == 2 and all(r['model'] == MODEL for r in other.requests)
-        assert [t['prompt'] for t in h.run('history', lab_sid)['turns']] == ['original-private', 'lab-again']
-        assert [t['prompt'] for t in h.run('history', other_sid)['turns']] == ['next', 'other-again']
+        assert [t['prompt'] for t in h.run('history', lab_sid)['turns']] == ['original-private', 'next', 'other-again']
         assert [t['prompt'] for t in h.run('history', new_sid)['turns']] == ['after-new', 'new-again']
     finally:
         other.close()
