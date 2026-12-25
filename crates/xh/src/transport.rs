@@ -174,7 +174,7 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<ClientSocket>
         return Err(error).context("cannot initialize the xh service");
     }
     drop(stdin);
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(8);
     let mut child_exited_ok_at: Option<Instant> = None;
     loop {
         if let Some(stream) = try_connect(profile).await? {
@@ -194,13 +194,23 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<ClientSocket>
             child_exited_ok_at.get_or_insert_with(Instant::now);
         }
         if child_exited_ok_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(400))
+            && (has_legacy_endpoint(profile) || profile.record().exists())
             && server_lock_held(profile)
         {
             bail!(crate::protocol::RESTART_SERVER);
         }
-        ensure!(Instant::now() < until, "timed out starting xh service");
+        if Instant::now() >= until {
+            if child_exited_ok_at.is_some() && server_lock_held(profile) {
+                bail!(crate::protocol::RESTART_SERVER);
+            }
+            bail!("timed out starting xh service");
+        }
         sleep(Duration::from_millis(15)).await;
     }
+}
+
+fn has_legacy_endpoint(profile: &Profile) -> bool {
+    profile.dir.join("xh.sock").exists() || profile.dir.join("xh.pipe").exists()
 }
 
 fn server_lock_held(profile: &Profile) -> bool {

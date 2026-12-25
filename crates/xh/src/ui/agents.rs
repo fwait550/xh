@@ -170,7 +170,7 @@ impl Agents {
                 Some(a) => {
                     hit(&a.name)
                         || hit(&a.profile)
-                        || a.task.as_deref().is_some_and(&hit)
+                        || a.task.as_deref().is_some_and(hit)
                         || a.approval.as_ref().is_some_and(|approval| {
                             hit(&approval.id) || hit(&approval.tool) || hit(&approval.summary)
                         })
