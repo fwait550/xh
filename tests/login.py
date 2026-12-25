@@ -490,6 +490,10 @@ def test_tui_unbound_upgrade_and_models_json_coexistence(gw: MockOAuthGateway):
         term = Terminal(env)
         try:
             term.wait('No model configured', '────')
+            term.send('/login\r')
+            term.wait('anthropic', 'google', absent=('[pi]', '[fx]'))
+            term.send('\x1b')
+            term.wait(absent=('Sign in',))
             term.send('/login kimi\r')
             term.wait('Sign in with Kimi Code', 'Kimi API key')
             term.send('\r')
@@ -591,6 +595,9 @@ def test_web_rpc_auth_and_view_only_rejection(gw: MockOAuthGateway):
             assert st == 200, (st, raw_status)
             status_data = json.loads(raw_status)['data']
             assert status_data['kind'] == 'status' and len(status_data['providers']) == 10, status_data
+            assert all('auth_source' not in p for p in status_data['providers']), status_data
+            google_entry = next(p for p in status_data['providers'] if p['id'] == 'google')
+            assert google_entry['methods'][0]['id'] == 'browser' and google_entry['methods'][0]['available'] is True, google_entry
 
             st, _, raw_start = post(port, origin, ctrl_tok, '/api/v1/rpc', {
                 'op': 'auth',

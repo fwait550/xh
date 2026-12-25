@@ -321,7 +321,6 @@ export interface AuthProviderInfo {
   aliases?: string[];
   name: string;
   description: string;
-  auth_source: "pi" | "fx" | string;
   signed_in: boolean;
   credential_kind?: "oauth" | "api_key" | string;
   account?: string;

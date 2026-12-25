@@ -10,8 +10,8 @@ use crate::auth::{
         OPENAI_CALLBACK_PORT, OPENAI_DIRECT_SCOPE, OPENAI_DYNAMIC_CLIENT_ID, OPENAI_REDIRECT_URI,
         OPENAI_RESOURCE, OPENAI_SCOPE, PROVIDERS, ProviderSpec, VERCEL_CLIENT_ID, VERCEL_SCOPE,
         XAI_CLIENT_ID, XAI_SCOPE, copilot_base_url_from_token, google_client_id,
-        google_client_secret, method_infos, parse_enterprise_domain, provider_info,
-        resolve_provider,
+        google_client_secret, google_client_secret_for, method_infos, parse_enterprise_domain,
+        provider_info, resolve_provider,
     },
     dpop::{DpopKeyPair, parse_http_date_unix},
     models::parse_copilot_models_response,
@@ -2727,12 +2727,6 @@ async fn exchange_google_code(
         .await
         .context("Google token exchange request failed")?;
     let status = resp.status();
-    let dpop_nonce = resp
-        .headers()
-        .get("dpop-nonce")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
     let data: Value = resp.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
         bail!(
@@ -2768,7 +2762,7 @@ async fn exchange_google_code(
         issuer: None,
         base_url: None,
         dpop_key: Some(dpop_pkcs8),
-        dpop_nonce,
+        dpop_nonce: None,
         available_models: vec![],
     })
 }
@@ -3110,8 +3104,8 @@ async fn refresh_oauth_credential(
                 .unwrap_or_else(google_client_id);
             let csecret = google_secret_override
                 .map(str::to_owned)
-                .or_else(google_client_secret)
-                .context("Set XH_GOOGLE_OAUTH_CLIENT_SECRET to refresh Google OAuth tokens")?;
+                .or_else(|| google_client_secret_for(&cid))
+                .context("Set XH_GOOGLE_OAUTH_CLIENT_SECRET to refresh custom Google OAuth client tokens")?;
             let token_url = endpoints.google_token();
 
             let mut current_nonce = dpop_nonce.clone();

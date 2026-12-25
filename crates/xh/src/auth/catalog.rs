@@ -43,17 +43,18 @@ pub(crate) const XAI_SCOPE: &str = "openid profile email offline_access grok-cli
 
 pub(crate) const META_CLIENT_ID: &str = "1031625952748946";
 
-// Priority 2 (`fx` fallback where `pi` has no built-in OAuth credentials).
-pub(crate) const VERCEL_CLIENT_ID: &str = "cl_zzh5hiOZbwJ9bfqEcYqPIJv3TaPaEYL0";
-pub(crate) const VERCEL_DEFAULT_ISSUER: &str = "https://vercel.com";
-pub(crate) const VERCEL_SCOPE: &str = "openid offline_access";
-
 pub(crate) const GOOGLE_DEFAULT_CLIENT_ID: &str =
-    "4117256784-doof8aerdr54fofhim6jcsajalvrp9gf.apps.googleusercontent.com";
+    "1023131902207-qip7ip8p3hl0hi4cptjkv2dkigkt03om.apps.googleusercontent.com";
+pub(crate) const GOOGLE_DEFAULT_CLIENT_SECRET: &str = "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";
 pub(crate) const GOOGLE_QUOTA_SCOPE: &str =
     "https://www.googleapis.com/auth/generative-language.peruserquota";
 pub(crate) const GOOGLE_SCOPES: &str =
     "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota";
+
+// Priority 2 (`fx` fallback where `pi` has no built-in OAuth credentials).
+pub(crate) const VERCEL_CLIENT_ID: &str = "cl_zzh5hiOZbwJ9bfqEcYqPIJv3TaPaEYL0";
+pub(crate) const VERCEL_DEFAULT_ISSUER: &str = "https://vercel.com";
+pub(crate) const VERCEL_SCOPE: &str = "openid offline_access";
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MethodSpec {
@@ -69,7 +70,6 @@ pub(crate) struct ProviderSpec {
     pub aliases: &'static [&'static str],
     pub name: &'static str,
     pub description: &'static str,
-    pub auth_source: &'static str,
     pub methods: &'static [MethodSpec],
 }
 
@@ -79,7 +79,6 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["claude"],
         name: "Anthropic (Claude Pro/Max)",
         description: "Claude Pro/Max subscription OAuth or Anthropic API key",
-        auth_source: "pi",
         methods: &[
             MethodSpec {
                 id: "browser",
@@ -106,7 +105,6 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["codex", "chatgpt"],
         name: "OpenAI Codex (ChatGPT Plus/Pro)",
         description: "ChatGPT Plus/Pro Codex subscription OAuth",
-        auth_source: "pi",
         methods: &[
             MethodSpec {
                 id: "browser",
@@ -127,7 +125,6 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["openai-api"],
         name: "OpenAI (ChatGPT Direct / API)",
         description: "OpenAI Responses API via Sign in with ChatGPT or API key",
-        auth_source: "pi",
         methods: &[
             MethodSpec {
                 id: "browser",
@@ -148,7 +145,6 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["copilot"],
         name: "GitHub Copilot",
         description: "GitHub Copilot individual, business, or enterprise subscription",
-        auth_source: "pi",
         methods: &[
             MethodSpec {
                 id: "device",
@@ -169,7 +165,6 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["kimi"],
         name: "Kimi Code (Subscription)",
         description: "Kimi Code subscription OAuth or API key",
-        auth_source: "pi",
         methods: &[
             MethodSpec {
                 id: "device",
@@ -190,7 +185,6 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["grok"],
         name: "xAI (SuperGrok / X Premium)",
         description: "SuperGrok / X Premium OAuth or xAI API key",
-        auth_source: "pi",
         methods: &[
             MethodSpec {
                 id: "device",
@@ -201,7 +195,7 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
             MethodSpec {
                 id: "browser",
                 label: "SuperGrok / X Premium (Browser)",
-                description: "Browser PKCE authorization flow (fx fallback)",
+                description: "Browser PKCE authorization flow via auth.x.ai",
                 kind: "browser_oauth",
             },
             MethodSpec {
@@ -217,7 +211,6 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &[],
         name: "OpenRouter",
         description: "OpenRouter OAuth PKCE key exchange or API key",
-        auth_source: "pi",
         methods: &[
             MethodSpec {
                 id: "browser",
@@ -238,7 +231,6 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["muse"],
         name: "Meta (Muse Subscription)",
         description: "Meta Muse Code OAuth subscription or Model API key",
-        auth_source: "pi",
         methods: &[
             MethodSpec {
                 id: "device",
@@ -259,7 +251,6 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["gateway", "vercel"],
         name: "Vercel AI Gateway",
         description: "Sign in with Vercel OIDC device flow or AI Gateway API key",
-        auth_source: "fx",
         methods: &[
             MethodSpec {
                 id: "device",
@@ -279,20 +270,19 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         id: "google",
         aliases: &["gemini", "google-ai-ultra"],
         name: "Google (AI Plan & Gemini)",
-        description: "Gemini API key or Google AI Pro/Ultra Plan OAuth with DPoP",
-        auth_source: "fx",
+        description: "Google AI Pro/Ultra Plan OAuth or Gemini API key",
         methods: &[
+            MethodSpec {
+                id: "browser",
+                label: "Google AI Pro/Ultra Plan (Browser)",
+                description: "Sign in with Google Desktop OAuth (PKCE + DPoP)",
+                kind: "browser_oauth",
+            },
             MethodSpec {
                 id: "api_key",
                 label: "Gemini API key",
                 description: "Store a Gemini Developer API key (x-goog-api-key)",
                 kind: "api_key",
-            },
-            MethodSpec {
-                id: "browser",
-                label: "Google AI Pro/Ultra Plan (Browser)",
-                description: "Google Desktop OAuth with PKCE and RFC 9449 DPoP",
-                kind: "browser_oauth",
             },
         ],
     },
@@ -317,29 +307,43 @@ pub(crate) fn google_client_id() -> String {
         .unwrap_or_else(|| GOOGLE_DEFAULT_CLIENT_ID.to_owned())
 }
 
-pub(crate) fn google_client_secret() -> Option<String> {
-    env::var("XH_GOOGLE_OAUTH_CLIENT_SECRET")
+pub(crate) fn google_client_secret_for(client_id: &str) -> Option<String> {
+    let custom_secret = env::var("XH_GOOGLE_OAUTH_CLIENT_SECRET")
         .ok()
         .or_else(|| env::var("FX_GOOGLE_OAUTH_CLIENT_SECRET").ok())
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    if custom_secret.is_some() {
+        return custom_secret;
+    }
+    if client_id == GOOGLE_DEFAULT_CLIENT_ID {
+        Some(GOOGLE_DEFAULT_CLIENT_SECRET.to_owned())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn google_client_secret() -> Option<String> {
+    let cid = google_client_id();
+    google_client_secret_for(&cid)
 }
 
 pub(crate) fn method_infos(spec: &ProviderSpec) -> Vec<AuthMethodInfo> {
     spec.methods
         .iter()
         .map(|m| {
-            let (available, unavailable_reason) = if spec.id == "google"
-                && m.id == "browser"
-                && google_client_secret().is_none()
-            {
-                (
-                    false,
-                    Some("Set XH_GOOGLE_OAUTH_CLIENT_SECRET (or use Gemini API key)".to_owned()),
-                )
-            } else {
-                (true, None)
-            };
+            let (available, unavailable_reason) =
+                if spec.id == "google" && m.id == "browser" && google_client_secret().is_none() {
+                    (
+                        false,
+                        Some(
+                            "Set XH_GOOGLE_OAUTH_CLIENT_SECRET for custom XH_GOOGLE_OAUTH_CLIENT_ID"
+                                .to_owned(),
+                        ),
+                    )
+                } else {
+                    (true, None)
+                };
             AuthMethodInfo {
                 id: m.id.to_owned(),
                 label: m.label.to_owned(),
@@ -362,7 +366,6 @@ pub(crate) fn provider_info(
         aliases: spec.aliases.iter().map(|s| (*s).to_owned()).collect(),
         name: spec.name.to_owned(),
         description: spec.description.to_owned(),
-        auth_source: spec.auth_source.to_owned(),
         signed_in: stored.is_some(),
         credential_kind: stored.map(|c| c.credential_kind().to_owned()),
         account: stored.and_then(StoredCredential::account_hint),

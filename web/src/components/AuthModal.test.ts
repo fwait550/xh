@@ -25,7 +25,6 @@ const sampleProviders: AuthProviderInfo[] = [
     aliases: ["claude"],
     name: "Anthropic",
     description: "Claude Pro / Max subscription or API key",
-    auth_source: "pi",
     signed_in: true,
     credential_kind: "oauth",
     account: "alice@example.com",
@@ -52,7 +51,6 @@ const sampleProviders: AuthProviderInfo[] = [
     aliases: ["codex", "chatgpt"],
     name: "OpenAI Codex",
     description: "ChatGPT Plus / Pro subscription",
-    auth_source: "fx",
     signed_in: false,
     configured_in_models_json: false,
     methods: [
@@ -70,7 +68,6 @@ const sampleProviders: AuthProviderInfo[] = [
     aliases: ["copilot"],
     name: "GitHub Copilot",
     description: "GitHub Copilot device code login",
-    auth_source: "pi",
     signed_in: false,
     configured_in_models_json: false,
     methods: [
@@ -129,7 +126,7 @@ afterEach(() => {
 });
 
 describe("AuthModal provider list and badges", () => {
-  it("loads providers via RPC and renders signed-in, account, auth_source, and models.json badges", async () => {
+  it("loads providers via RPC and renders signed-in, account, and models.json badges without source labels", async () => {
     const { requests } = stubAuthFetch((action) => {
       if (action.kind === "status") {
         return {
@@ -158,8 +155,8 @@ describe("AuthModal provider list and badges", () => {
     expect(html).toContain("Connected");
     expect(html).toContain("alice@example.com");
     expect(html).toContain("models.json");
-    expect(html).toContain(">pi<");
-    expect(html).toContain(">fx<");
+    expect(html).not.toContain(">pi<");
+    expect(html).not.toContain(">fx<");
     expect(html).toContain("Reconnect");
     expect(html).toContain("Log out");
     expect(html).toContain("Sign in");

@@ -650,9 +650,6 @@ async function createSessionWithFlowProvider() {
             <div class="provider-info">
               <div class="provider-top">
                 <strong class="provider-name">{{ provider.name }}</strong>
-                <span class="badge source-badge">{{
-                  provider.auth_source
-                }}</span>
                 <span v-if="provider.signed_in" class="badge connected-badge">
                   <i class="status-dot" />{{ t("Connected") }}
                 </span>
@@ -1173,13 +1170,6 @@ async function createSessionWithFlowProvider() {
   font-size: 11px;
   font-weight: 560;
   line-height: 1;
-}
-
-.source-badge {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  color: var(--muted);
-  font-family: var(--font-mono);
 }
 
 .connected-badge {

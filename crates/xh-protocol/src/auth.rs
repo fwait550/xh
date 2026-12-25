@@ -128,8 +128,6 @@ pub struct AuthProviderInfo {
     pub aliases: Vec<String>,
     pub name: String,
     pub description: String,
-    /// "pi" or "fx"
-    pub auth_source: String,
     pub signed_in: bool,
     /// "oauth" | "api_key"
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,7 +354,6 @@ mod tests {
                 aliases: vec!["claude".into()],
                 name: "Anthropic (Claude Pro/Max)".into(),
                 description: "Claude Pro/Max OAuth or API key".into(),
-                auth_source: "pi".into(),
                 signed_in: true,
                 credential_kind: Some("oauth".into()),
                 account: None,

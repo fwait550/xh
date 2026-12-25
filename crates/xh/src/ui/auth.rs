@@ -996,7 +996,6 @@ impl AuthModal {
                         );
                     }
                     // Reserve trailing badges on wider terminals
-                    let badge_source = format!("[{}]", sanitize_inline(&provider.auth_source));
                     let mut badges: Vec<(Tone, String)> = Vec::new();
                     if is_active {
                         badges.push((
@@ -1022,12 +1021,6 @@ impl AuthModal {
                                 Tone::Success
                             },
                             tag,
-                        ));
-                    }
-                    if width >= 54 {
-                        badges.push((
-                            if is_sel { Tone::Selected } else { Tone::Muted },
-                            badge_source,
                         ));
                     }
                     let badges_width: usize = badges.iter().map(|(_, s)| s.width() + 1).sum();
@@ -1667,7 +1660,6 @@ mod tests {
                 aliases: vec!["claude".into()],
                 name: "Anthropic (Claude Pro/Max)".into(),
                 description: "Claude Pro/Max OAuth or API key".into(),
-                auth_source: "pi".into(),
                 signed_in: true,
                 credential_kind: Some("oauth".into()),
                 account: Some("alice@example.com".into()),
@@ -1696,7 +1688,6 @@ mod tests {
                 aliases: vec!["gemini".into()],
                 name: "Google (AI Plan & Gemini)".into(),
                 description: "Gemini API key or OAuth".into(),
-                auth_source: "fx".into(),
                 signed_in: false,
                 credential_kind: None,
                 account: None,
@@ -1754,6 +1745,8 @@ mod tests {
         assert!(text.contains("anthropic"));
         assert!(text.contains("[connected"));
         assert!(text.contains("[active]"));
+        assert!(!text.contains("[pi]"));
+        assert!(!text.contains("[fx]"));
 
         // Filter by alias "gemini"
         for ch in "gemini".chars() {
