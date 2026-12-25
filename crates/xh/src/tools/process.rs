@@ -38,11 +38,22 @@ pub(crate) struct Group {
 impl Group {
     #[cfg(unix)]
     pub(crate) fn spawn(mut command: Command) -> Result<Self> {
-        let child = command
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .context("cannot start tool process")?;
+        command.process_group(0).kill_on_drop(true);
+        // A concurrent fork() in another thread briefly duplicates open write
+        // descriptors until its execve() closes O_CLOEXEC handles (ETXTBSY).
+        let mut attempts = 0u32;
+        let child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 8 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1 << attempts.min(3)));
+                    attempts += 1;
+                }
+                Err(err) => return Err(err).context("cannot start tool process"),
+            }
+        };
         let pgid = child
             .id()
             .and_then(|id| Pid::from_raw(id as i32))

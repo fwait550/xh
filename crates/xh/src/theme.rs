@@ -559,6 +559,7 @@ pub(crate) struct DetectedTerminal {
     pub bg: Option<Rgb>,
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn parse_terminal_probe(bytes: &[u8]) -> (DetectedTerminal, bool) {
     let mut osc_rgb = None;
     let mut osc_light = None;
@@ -643,6 +644,7 @@ fn parse_osc_channel(part: &[u8]) -> Option<u32> {
     Some((val * 0xffff) / max)
 }
 
+#[cfg(any(unix, test))]
 fn parse_da1(bytes: &[u8]) -> Option<usize> {
     const PREFIX: &[u8] = b"\x1b[?";
     let rest = bytes.strip_prefix(PREFIX)?;

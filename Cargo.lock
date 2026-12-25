@@ -3448,7 +3448,6 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "winwrap",
  "winx",
 ]
 

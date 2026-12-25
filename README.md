@@ -6,10 +6,10 @@ xh 支持 `openai-completion`、`openai-responses`、`anthropic-messages` 和 `g
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/fwait550/xh/releases) 下载 Linux 的 `.tar.gz` 或 Windows 的 `.zip`，并下载同一版本的 `SHA256SUMS`。在下载目录核对文件的 SHA-256 值，解压后运行包内的 `xh --version`。例如，在 Linux x86_64 上检查 `v0.0.3` 的下载包可以运行以下命令。
+从 [GitHub Releases](https://github.com/fwait550/xh/releases) 下载 Linux 的 `.tar.gz` 或 Windows 的 `.zip`，并下载同一版本的 `SHA256SUMS`。在下载目录核对文件的 SHA-256 值，解压后运行包内的 `xh --version`。例如，在 Linux x86_64 上检查 `v0.0.4` 的下载包可以运行以下命令。
 
 ```sh
-name=xh-v0.0.3-x86_64-unknown-linux-gnu
+name=xh-v0.0.4-x86_64-unknown-linux-gnu
 awk -v file="$name.tar.gz" '$2 == file' SHA256SUMS | sha256sum -c - &&
   tar -xzf "$name.tar.gz" &&
   "./$name/xh" --version
@@ -24,7 +24,7 @@ awk -v file="$name.tar.gz" '$2 == file' SHA256SUMS | sha256sum -c - &&
 在 Windows 10 或更高版本的 PowerShell 中可以这样验证和解压。
 
 ```powershell
-$name = 'xh-v0.0.3-x86_64-pc-windows-msvc'
+$name = 'xh-v0.0.4-x86_64-pc-windows-msvc'
 $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
 if ((Get-Content SHA256SUMS) -notcontains "$hash  $name.zip") { throw 'SHA-256 mismatch' }
 Expand-Archive "$name.zip" -DestinationPath .
@@ -58,7 +58,7 @@ cargo build --release --locked
 
 | 操作 | 效果 |
 | --- | --- |
-| Enter | 空闲时开始任务。主代理工作时，把普通文字追加到当前任务。带图片的消息和直接调用技能或代理的命令单独排队 |
+| Enter | 空闲时开始任务。主代理工作时，把普通文字、图片或直接调用技能的输入追加到当前任务；指定子代理的消息直接唤醒或引导对应子代理 |
 | Shift+Enter 或 Ctrl+J | 在光标处换行，不发送。终端无法区分 Shift+Enter 和 Enter 时使用 Ctrl+J |
 | Alt+Enter | 按接收顺序提交为独立任务，等待前面的工作完成 |
 | Alt+↑ | 撤回共享队列中最后一条尚未开始的消息，放回本终端的草稿 |
@@ -167,7 +167,7 @@ Linux 的 Wayland 使用 `wl-paste`，X11 使用 `xclip`。Windows 使用系统 
 
 - 列表按最近活动排序。未命名的会话使用第一条消息作为摘要。`[current]` 表示当前会话，`Running`、`queued`、`Idle` 和 `connected` 会随任务及连接变化自动更新。
 - 输入标题、摘要或 ID 可搜索，全部项目视图还可以按路径搜索。按 ↑ ↓ 移动，Enter 打开，Esc 取消。切换只影响本终端，原来的任务继续运行。重新打开的会话仍使用原项目目录和上次保存的工具模式。
-- 搜索框有文字时，Backspace 删除一个字符，Ctrl+U 清空搜索。搜索框为空时，Backspace 显示删除确认。按 Esc 取消，按 Enter 永久删除所选会话及其分支和子代理历史。项目文件不受影响。当前会话、仍有客户端连接的会话和有未完成任务的会话都不能删除。
+- 搜索框有文字时，Backspace 删除一个字符，Ctrl+U 或 Esc 清空搜索。搜索框为空时，Backspace 或 Delete 显示删除确认（不可删除的会话显示原因提示），按 Esc 取消并留在列表，按 Enter 永久删除所选会话及其分支和子代理历史。项目文件不受影响。当前会话、仍有客户端连接的会话和有未完成任务的会话都不能删除。
 
 `xh sessions --json` 和 `xh resume --json` 返回所有项目中已有消息的会话快照。`directory` 为已知的项目路径，即使会话关闭了工具也会记录创建目录。仅记录目录不会授予文件访问权限。
 
@@ -204,7 +204,7 @@ Linux 本机优先用 `wl-copy`（Wayland）、`xclip` 或 `xsel`（X11）。Win
 }
 ```
 
-- `theme_mode` 默认为 `auto`（可设为 `dark` 或 `light`）。终端在 `auto` 模式下当 `COLORFGBG` 的背景编号为 7 或 15 时使用浅色，否则使用深色；Web 界面跟随系统明暗（也可在页面内手动切换）。正文默认沿用终端前景色，终端背景不变。
+- `theme_mode` 默认为 `auto`（可设为 `dark` 或 `light`）。终端在 `auto` 模式下优先通过 OSC 11 与 DEC Mode 2031 探测并实时跟随终端明暗切换，无应答时当 `COLORFGBG` 的背景编号为 7 或 15 使用浅色，否则使用深色；Web 界面跟随系统明暗（也可在页面内手动切换）。正文默认沿用终端前景色，终端背景不变。
 - `dark_theme` 和 `light_theme` 支持 `catppuccin-mocha`、`catppuccin-macchiato`、`catppuccin-frappe`、`catppuccin-latte`、`catppuccin` 和 `classic`。也兼容旧的 `theme.mode` 写法，或直接写 `"theme": "catppuccin-mocha"` 简写；顶层字段优先。
 - `theme_accent` 支持 Catppuccin 14 种强调色名（默认 `blue`，可选 `sapphire`、`sky`、`teal`、`green`、`yellow`、`peach`、`maroon`、`red`、`mauve`、`pink`、`flamingo`、`rosewater`、`lavender`）或 `#RRGGBB`。
 
@@ -556,7 +556,7 @@ session=$("$xh_bin" new --detach --title script-demo)
 - `"$xh_bin" cancel "$session" --turn first` 按 ID 取消运行中或排队的任务。再次取消已经结束的任务会返回原来的结果。
 - `"$xh_bin" history "$session" --before first --json` 读取指定任务之前的记录。默认返回当前分支，每页最多 64 条，页内从早到晚排序。用上一页的第一条任务 ID 继续向前查询。
 
-每个会话同时运行一个任务，最多排队 32 个。单条输入最多 8192 字节。终端可以滚动查看最近 64 个任务的完整问答。更早的记录可通过 `history` 分页查看。
+每个会话同时运行一个任务，最多排队 32 个。单条输入最多 256 KiB。终端可以滚动查看最近 64 个任务的完整问答。更早的记录可通过 `history` 分页查看。
 
 ## Web 和远程访问
 
@@ -641,11 +641,11 @@ fx --profile xh-lead
 
 仅在发布时将 `dev` 合入 `main` 并推送版本标签。先在 `dev` 更新工作区 `Cargo.toml` 和 `Cargo.lock` 中的 xh 版本，完成[验证](#验证)后合入并推送 `main`。可以在 GitHub Actions 的 [Release 工作流](.github/workflows/release.yml) 里选择 `main` 手动试跑。也可以运行 `gh api --method POST repos/fwait550/xh/dispatches -f event_type=check-main` 检查 `main`。试跑只上传临时构建产物，普通分支推送不会触发发布。
 
-确认本地 `main` 和已推送的版本提交一致后，在该提交上创建并推送版本标签。例如发布 `0.0.3` 时运行以下命令。
+确认本地 `main` 和已推送的版本提交一致后，在该提交上创建并推送版本标签。例如发布 `0.0.5` 时运行以下命令。
 
 ```sh
-git tag -a v0.0.3 main -m 'xh v0.0.3'
-git push origin refs/tags/v0.0.3
+git tag -a v0.0.5 main -m 'xh v0.0.5'
+git push origin refs/tags/v0.0.5
 ```
 
 工作流检查标签是否匹配 `v` 加工作区版本，并确认提交在远端 `main` 的历史中。Linux x86_64、Linux ARM64 和 Windows x64 分别构建并解压验证。Linux x86_64 运行格式、Clippy、Rust 测试和终端集成测试，Windows 运行 CLI、并发服务、PowerShell 和本地模拟网关测试。全部通过后，工作流会再次核对标签和 `main`，再把三个压缩包和 `SHA256SUMS` 发布到同一个 GitHub Release。带预发布后缀的标签会生成预发布版。
@@ -653,7 +653,7 @@ git push origin refs/tags/v0.0.3
 如果版本标签已推送但没有触发构建，先检查 Actions 和 Releases，确认没有运行中的任务或已发布的同名版本。可以通过 GitHub 的 `repository_dispatch` 事件补跑一次。工作流会从原标签指向的提交构建，并再次检查它属于 `main`。下面的命令需要对仓库有内容写入权限。
 
 ```sh
-gh api --method POST repos/fwait550/xh/dispatches -f event_type=release-tag -f 'client_payload[tag]=v0.0.3'
+gh api --method POST repos/fwait550/xh/dispatches -f event_type=release-tag -f 'client_payload[tag]=v0.0.5'
 ```
 
 ## 验证
