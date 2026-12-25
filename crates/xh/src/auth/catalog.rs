@@ -103,48 +103,6 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         ],
     },
     ProviderSpec {
-        id: "openai-codex",
-        aliases: &["codex", "chatgpt"],
-        name: "OpenAI Codex (ChatGPT Plus/Pro)",
-        description: "ChatGPT Plus/Pro Codex subscription OAuth",
-        is_subscription: true,
-        methods: &[
-            MethodSpec {
-                id: "browser",
-                label: "ChatGPT Plus/Pro (Browser)",
-                description: "Sign in via browser with PKCE callback or redirect URL paste",
-                kind: "browser_oauth",
-            },
-            MethodSpec {
-                id: "device",
-                label: "ChatGPT Plus/Pro (Device code)",
-                description: "Sign in headlessly with a one-time device code",
-                kind: "device_code",
-            },
-        ],
-    },
-    ProviderSpec {
-        id: "openai",
-        aliases: &["openai-api"],
-        name: "OpenAI (ChatGPT Direct / API)",
-        description: "OpenAI Responses API via Sign in with ChatGPT or API key",
-        is_subscription: true,
-        methods: &[
-            MethodSpec {
-                id: "browser",
-                label: "Sign in with ChatGPT",
-                description: "Dynamic client registration via browser callback",
-                kind: "browser_oauth",
-            },
-            MethodSpec {
-                id: "api_key",
-                label: "OpenAI API key",
-                description: "Store an OpenAI API key",
-                kind: "api_key",
-            },
-        ],
-    },
-    ProviderSpec {
         id: "github-copilot",
         aliases: &["copilot"],
         name: "GitHub Copilot",
@@ -166,6 +124,27 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         ],
     },
     ProviderSpec {
+        id: "google",
+        aliases: &["gemini", "google-ai-ultra"],
+        name: "Google (AI Plan & Gemini)",
+        description: "Google AI Pro/Ultra Plan OAuth or Gemini API key",
+        is_subscription: true,
+        methods: &[
+            MethodSpec {
+                id: "browser",
+                label: "Google AI Pro/Ultra Plan (Browser)",
+                description: "Sign in with Google Desktop OAuth (PKCE + DPoP)",
+                kind: "browser_oauth",
+            },
+            MethodSpec {
+                id: "api_key",
+                label: "Gemini API key",
+                description: "Store a Gemini Developer API key (x-goog-api-key)",
+                kind: "api_key",
+            },
+        ],
+    },
+    ProviderSpec {
         id: "kimi-coding",
         aliases: &["kimi"],
         name: "Kimi Code (Subscription)",
@@ -182,54 +161,6 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
                 id: "api_key",
                 label: "Kimi API key",
                 description: "Store a Kimi Code API key",
-                kind: "api_key",
-            },
-        ],
-    },
-    ProviderSpec {
-        id: "xai",
-        aliases: &["grok"],
-        name: "xAI (SuperGrok / X Premium)",
-        description: "SuperGrok / X Premium OAuth or xAI API key",
-        is_subscription: true,
-        methods: &[
-            MethodSpec {
-                id: "device",
-                label: "SuperGrok / X Premium (Device code)",
-                description: "Device authorization flow via auth.x.ai",
-                kind: "device_code",
-            },
-            MethodSpec {
-                id: "browser",
-                label: "SuperGrok / X Premium (Browser)",
-                description: "Browser PKCE authorization flow via auth.x.ai",
-                kind: "browser_oauth",
-            },
-            MethodSpec {
-                id: "api_key",
-                label: "xAI API key",
-                description: "Store an xAI API key",
-                kind: "api_key",
-            },
-        ],
-    },
-    ProviderSpec {
-        id: "openrouter",
-        aliases: &[],
-        name: "OpenRouter",
-        description: "OpenRouter OAuth PKCE key exchange or API key",
-        is_subscription: false,
-        methods: &[
-            MethodSpec {
-                id: "browser",
-                label: "Sign in with OpenRouter",
-                description: "Browser PKCE exchange for a permanent OpenRouter API key",
-                kind: "browser_oauth",
-            },
-            MethodSpec {
-                id: "api_key",
-                label: "OpenRouter API key",
-                description: "Store an OpenRouter API key",
                 kind: "api_key",
             },
         ],
@@ -256,6 +187,69 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         ],
     },
     ProviderSpec {
+        id: "openai",
+        aliases: &["openai-api"],
+        name: "OpenAI (ChatGPT Direct / API)",
+        description: "OpenAI Responses API via Sign in with ChatGPT or API key",
+        is_subscription: true,
+        methods: &[
+            MethodSpec {
+                id: "browser",
+                label: "Sign in with ChatGPT",
+                description: "Dynamic client registration via browser callback",
+                kind: "browser_oauth",
+            },
+            MethodSpec {
+                id: "api_key",
+                label: "OpenAI API key",
+                description: "Store an OpenAI API key",
+                kind: "api_key",
+            },
+        ],
+    },
+    ProviderSpec {
+        id: "openai-codex",
+        aliases: &["codex", "chatgpt"],
+        name: "OpenAI Codex (ChatGPT Plus/Pro)",
+        description: "ChatGPT Plus/Pro Codex subscription OAuth",
+        is_subscription: true,
+        methods: &[
+            MethodSpec {
+                id: "browser",
+                label: "ChatGPT Plus/Pro (Browser)",
+                description: "Sign in via browser with PKCE callback or redirect URL paste",
+                kind: "browser_oauth",
+            },
+            MethodSpec {
+                id: "device",
+                label: "ChatGPT Plus/Pro (Device code)",
+                description: "Sign in headlessly with a one-time device code",
+                kind: "device_code",
+            },
+        ],
+    },
+    ProviderSpec {
+        id: "openrouter",
+        aliases: &[],
+        name: "OpenRouter",
+        description: "OpenRouter OAuth PKCE key exchange or API key",
+        is_subscription: false,
+        methods: &[
+            MethodSpec {
+                id: "browser",
+                label: "Sign in with OpenRouter",
+                description: "Browser PKCE exchange for a permanent OpenRouter API key",
+                kind: "browser_oauth",
+            },
+            MethodSpec {
+                id: "api_key",
+                label: "OpenRouter API key",
+                description: "Store an OpenRouter API key",
+                kind: "api_key",
+            },
+        ],
+    },
+    ProviderSpec {
         id: "vercel-gateway",
         aliases: &["gateway", "vercel"],
         name: "Vercel AI Gateway",
@@ -277,22 +271,28 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         ],
     },
     ProviderSpec {
-        id: "google",
-        aliases: &["gemini", "google-ai-ultra"],
-        name: "Google (AI Plan & Gemini)",
-        description: "Google AI Pro/Ultra Plan OAuth or Gemini API key",
+        id: "xai",
+        aliases: &["grok"],
+        name: "xAI (SuperGrok / X Premium)",
+        description: "SuperGrok / X Premium OAuth or xAI API key",
         is_subscription: true,
         methods: &[
             MethodSpec {
                 id: "browser",
-                label: "Google AI Pro/Ultra Plan (Browser)",
-                description: "Sign in with Google Desktop OAuth (PKCE + DPoP)",
+                label: "SuperGrok / X Premium (Browser)",
+                description: "Browser PKCE authorization flow via auth.x.ai",
                 kind: "browser_oauth",
             },
             MethodSpec {
+                id: "device",
+                label: "SuperGrok / X Premium (Device code)",
+                description: "Device authorization flow via auth.x.ai",
+                kind: "device_code",
+            },
+            MethodSpec {
                 id: "api_key",
-                label: "Gemini API key",
-                description: "Store a Gemini Developer API key (x-goog-api-key)",
+                label: "xAI API key",
+                description: "Store an xAI API key",
                 kind: "api_key",
             },
         ],
@@ -670,24 +670,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_all_ten_providers_and_aliases() {
+    fn resolves_all_ten_providers_and_aliases_in_alphabetical_order() {
         assert_eq!(PROVIDERS.len(), 10);
         let expected = [
             ("anthropic", "claude"),
-            ("openai-codex", "codex"),
-            ("openai", "openai-api"),
             ("github-copilot", "copilot"),
-            ("kimi-coding", "kimi"),
-            ("xai", "grok"),
-            ("openrouter", "openrouter"),
-            ("meta", "muse"),
-            ("vercel-gateway", "vercel"),
             ("google", "gemini"),
+            ("kimi-coding", "kimi"),
+            ("meta", "muse"),
+            ("openai", "openai-api"),
+            ("openai-codex", "codex"),
+            ("openrouter", "openrouter"),
+            ("vercel-gateway", "vercel"),
+            ("xai", "grok"),
         ];
         for ((id, alias), spec) in expected.iter().zip(PROVIDERS.iter()) {
             assert_eq!(spec.id, *id);
             assert_eq!(resolve_provider(alias).unwrap().id, *id);
             assert_eq!(resolve_provider(id).unwrap().id, *id);
+        }
+        for pair in PROVIDERS.windows(2) {
+            assert!(
+                pair[0].id.to_ascii_lowercase() < pair[1].id.to_ascii_lowercase(),
+                "{} should precede {}",
+                pair[0].id,
+                pair[1].id
+            );
+            assert!(
+                pair[0].name.to_ascii_lowercase() < pair[1].name.to_ascii_lowercase(),
+                "{} should precede {}",
+                pair[0].name,
+                pair[1].name
+            );
         }
         assert_eq!(resolve_provider("chatgpt").unwrap().id, "openai-codex");
         assert_eq!(resolve_provider("gateway").unwrap().id, "vercel-gateway");

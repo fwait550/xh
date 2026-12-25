@@ -100,6 +100,8 @@ impl Menu {
                 (p.id.clone(), desc, p.signed_in)
             })
             .collect();
+        self.auth_providers
+            .sort_by_cached_key(|(id, _, _)| id.to_ascii_lowercase());
         self.auth_status_loaded = true;
     }
 

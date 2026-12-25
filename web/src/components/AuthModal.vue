@@ -557,7 +557,12 @@ function onBackdropClick(event: MouseEvent) {
 }
 
 const visibleProviders = computed(() =>
-  state.providers.filter((p) => providerSupportsTab(p, state.authTab)),
+  state.providers
+    .filter((p) => providerSupportsTab(p, state.authTab))
+    .slice()
+    .sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+    ),
 );
 
 function isSameAuthTabConfigured(provider: AuthProviderInfo): boolean {

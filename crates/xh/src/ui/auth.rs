@@ -210,11 +210,24 @@ pub(crate) struct AuthModal {
     panel_height: usize,
 }
 
+fn sort_providers_alphabetically(providers: &mut [AuthProviderInfo]) {
+    providers.sort_by(|a, b| {
+        a.id.to_ascii_lowercase()
+            .cmp(&b.id.to_ascii_lowercase())
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+    });
+}
+
 impl AuthModal {
     pub(crate) fn login_root(
         active_provider: Option<String>,
-        providers: Vec<AuthProviderInfo>,
+        mut providers: Vec<AuthProviderInfo>,
     ) -> Self {
+        sort_providers_alphabetically(&mut providers);
         Self {
             view: View::AuthKind {
                 active_provider,
@@ -234,8 +247,9 @@ impl AuthModal {
         auth_kind: AuthKind,
         from_root: bool,
         active_provider: Option<String>,
-        providers: Vec<AuthProviderInfo>,
+        mut providers: Vec<AuthProviderInfo>,
     ) -> Self {
+        sort_providers_alphabetically(&mut providers);
         let rows = Self::filtered_providers(&providers, auth_kind, "");
         let selected = active_provider
             .as_deref()
@@ -353,7 +367,8 @@ impl AuthModal {
         active_provider: Option<String>,
         providers: Vec<AuthProviderInfo>,
     ) -> Self {
-        let signed_in: Vec<_> = providers.into_iter().filter(|p| p.signed_in).collect();
+        let mut signed_in: Vec<_> = providers.into_iter().filter(|p| p.signed_in).collect();
+        sort_providers_alphabetically(&mut signed_in);
         let selected = active_provider
             .as_deref()
             .and_then(|active| signed_in.iter().position(|p| p.id == active))
