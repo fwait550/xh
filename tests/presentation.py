@@ -95,8 +95,8 @@ def check(h):
         finally:
             view.close()
     h.run('server', 'stop')
-    h.env['XH_PREVIEWS'] = '0'
-    view = Terminal(h.env, 'attach', sid)
+    no_previews = dict(h.env, XH_PREVIEWS='0')
+    view = Terminal(no_previews, 'attach', sid)
     try:
         view.wait('finished-reply', 'read', absent=(*private, '· done'))
         click(view, 'read')
@@ -104,6 +104,7 @@ def check(h):
         view.detach()
     finally:
         view.close()
+        h.run('server', 'stop')
     print('PASS: file ranges, compact directory count and expanded entries, independent folds, viewers, tree and restart')
 
 
