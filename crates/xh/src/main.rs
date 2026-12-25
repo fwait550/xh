@@ -821,18 +821,69 @@ async fn read_secret_interactive(prompt: &str) -> Result<Option<String>> {
     rx.await.context("secret prompt cancelled")?
 }
 
+async fn prompt_cli_auth_kind(header: &str) -> Result<ui::auth::AuthKind> {
+    eprintln!("{header}");
+    eprintln!("  1. Sign in with an account");
+    eprintln!("  2. Sign in with an API key");
+    loop {
+        let Some(answer) = read_line_cancellable(Some("Select method (1-2): ")).await? else {
+            bail!("Sign-in cancelled");
+        };
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "1" | "account" | "oauth" | "subscription" => return Ok(ui::auth::AuthKind::Account),
+            "2" | "api" | "api_key" | "api-key" | "apikey" => {
+                return Ok(ui::auth::AuthKind::ApiKey);
+            }
+            _ => eprintln!("Enter 1 for account sign-in or 2 for API key."),
+        }
+    }
+}
+
 async fn run_login(
     profile: &Profile,
     provider: Option<String>,
-    method: Option<String>,
+    mut method: Option<String>,
     domain: Option<String>,
     no_browser: bool,
     interactive: bool,
     json: bool,
 ) -> Result<()> {
+    let kind_arg = provider.as_deref().and_then(ui::auth::parse_auth_kind);
     let provider = match provider {
-        Some(p) => p,
-        None => {
+        Some(p) if kind_arg.is_none() => {
+            if interactive && method.is_none() {
+                let AuthReply::Status { providers, .. } = auth_rpc(profile, AuthOp::Status).await?
+                else {
+                    bail!("unexpected auth status response");
+                };
+                if let Some(found) = providers.iter().find(|cand| {
+                    cand.id.eq_ignore_ascii_case(&p)
+                        || cand.aliases.iter().any(|a| a.eq_ignore_ascii_case(&p))
+                }) {
+                    let has_account =
+                        ui::auth::provider_supports_kind(found, ui::auth::AuthKind::Account);
+                    let has_api =
+                        ui::auth::provider_supports_kind(found, ui::auth::AuthKind::ApiKey);
+                    let chosen_kind = if has_account && has_api {
+                        prompt_cli_auth_kind(&format!(
+                            "Select authentication method for {}:",
+                            safe_text(&found.name)
+                        ))
+                        .await?
+                    } else if has_api {
+                        ui::auth::AuthKind::ApiKey
+                    } else {
+                        ui::auth::AuthKind::Account
+                    };
+                    method = Some(match chosen_kind {
+                        ui::auth::AuthKind::Account => "account".into(),
+                        ui::auth::AuthKind::ApiKey => "api_key".into(),
+                    });
+                }
+            }
+            p
+        }
+        _ => {
             ensure!(
                 interactive,
                 "xh login requires a provider argument in non-interactive mode"
@@ -845,34 +896,49 @@ async fn run_login(
             else {
                 bail!("unexpected auth status response");
             };
-            eprintln!("Sign in to a subscription or provider:");
-            for (i, p) in providers.iter().enumerate() {
+            let chosen_kind = if let Some(k) = kind_arg {
+                k
+            } else if method.as_deref() == Some("api_key") {
+                ui::auth::AuthKind::ApiKey
+            } else {
+                prompt_cli_auth_kind("Select authentication method:").await?
+            };
+            let filtered: Vec<_> = providers
+                .into_iter()
+                .filter(|p| ui::auth::provider_supports_kind(p, chosen_kind))
+                .collect();
+            ensure!(!filtered.is_empty(), "no providers available");
+            eprintln!(
+                "{}",
+                match chosen_kind {
+                    ui::auth::AuthKind::Account => "Select provider (Account):",
+                    ui::auth::AuthKind::ApiKey => "Select provider (API key):",
+                }
+            );
+            for (i, p) in filtered.iter().enumerate() {
                 let mut tags = Vec::new();
                 if active_provider.as_deref() == Some(p.id.as_str()) {
                     tags.push("active".to_owned());
                 }
-                if p.signed_in {
-                    match p.account.as_deref().filter(|a| !a.is_empty()) {
-                        Some(acc) => tags.push(format!("connected · {}", safe_text(acc))),
-                        None => tags.push("connected".to_owned()),
-                    }
-                }
-                let tag_str = if tags.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [{}]", tags.join(", "))
-                };
+                tags.push(ui::auth::provider_kind_status_text(p, chosen_kind));
                 eprintln!(
-                    "  {:>2}. {:<15} {}{tag_str}",
+                    "  {:>2}. {:<15} {} [{}]",
                     i + 1,
                     safe_text(&p.id),
-                    safe_text(&p.name)
+                    safe_text(&p.name),
+                    tags.join(", ")
                 );
+            }
+            if method.is_none() {
+                method = Some(match chosen_kind {
+                    ui::auth::AuthKind::Account => "account".into(),
+                    ui::auth::AuthKind::ApiKey => "api_key".into(),
+                });
             }
             loop {
                 let Some(answer) = read_line_cancellable(Some(&format!(
                     "Select provider (1-{} or name): ",
-                    providers.len()
+                    filtered.len()
                 )))
                 .await?
                 else {
@@ -880,11 +946,11 @@ async fn run_login(
                 };
                 let trimmed = answer.trim();
                 if let Ok(idx) = trimmed.parse::<usize>()
-                    && (1..=providers.len()).contains(&idx)
+                    && (1..=filtered.len()).contains(&idx)
                 {
-                    break providers[idx - 1].id.clone();
+                    break filtered[idx - 1].id.clone();
                 }
-                if let Some(found) = providers.iter().find(|p| {
+                if let Some(found) = filtered.iter().find(|p| {
                     p.id.eq_ignore_ascii_case(trimmed)
                         || p.aliases.iter().any(|a| a.eq_ignore_ascii_case(trimmed))
                 }) {
@@ -892,7 +958,7 @@ async fn run_login(
                 }
                 eprintln!(
                     "Enter a number from 1 to {} or a provider name.",
-                    providers.len()
+                    filtered.len()
                 );
             }
         }

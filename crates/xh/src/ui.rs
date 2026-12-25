@@ -368,14 +368,17 @@ impl Terminal {
     pub(crate) fn mark_auth_signed_in(&mut self, provider: &str, signed_in: bool) {
         self.state.menu.mark_auth_signed_in(provider, signed_in);
     }
-    pub(crate) fn open_auth_picker(
+    pub(crate) fn open_login(
         &mut self,
         active_provider: Option<String>,
         providers: Vec<xh_protocol::auth::AuthProviderInfo>,
-    ) {
+        arg: Option<&str>,
+    ) -> std::result::Result<Option<auth::AuthCommand>, String> {
         self.state.show_status = false;
         self.state.menu.reset();
-        self.state.auth = Some(auth::AuthModal::provider_picker(active_provider, providers));
+        let (modal, cmd) = auth::AuthModal::open_login(active_provider, providers, arg)?;
+        self.state.auth = modal;
+        Ok(cmd)
     }
     pub(crate) fn open_logout_picker(
         &mut self,

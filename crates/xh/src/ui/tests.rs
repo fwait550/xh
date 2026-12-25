@@ -2983,6 +2983,7 @@ fn login_and_logout_slash_completion_and_submission() {
             aliases: vec!["claude".into()],
             name: "Anthropic (Claude Pro/Max)".into(),
             description: "Claude".into(),
+            is_subscription: true,
             signed_in: true,
             credential_kind: Some("oauth".into()),
             account: Some("alice@example.com".into()),
@@ -2994,6 +2995,7 @@ fn login_and_logout_slash_completion_and_submission() {
             aliases: vec!["codex".into()],
             name: "OpenAI Codex (ChatGPT Plus/Pro)".into(),
             description: "Codex".into(),
+            is_subscription: true,
             signed_in: false,
             credential_kind: None,
             account: None,
@@ -3009,7 +3011,9 @@ fn login_and_logout_slash_completion_and_submission() {
         .map(|l| l.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(login_menu.contains("Anthropic (Claude Pro/Max) · connected"));
+    assert!(login_menu.contains("account"));
+    assert!(login_menu.contains("api"));
+    assert!(login_menu.contains("Anthropic (Claude Pro/Max) · connected (subscription)"));
 
     state.editor.restore("/logout ".into());
     let logout_menu = state
@@ -3031,7 +3035,7 @@ fn login_and_logout_slash_completion_and_submission() {
         state.input(key(KeyCode::Enter), &snap),
         Some(Action::Redraw)
     );
-    assert_eq!(state.menu.hint, "Usage: /login [PROVIDER]");
+    assert_eq!(state.menu.hint, "Usage: /login [account | api | PROVIDER]");
     assert_eq!(state.editor.text, "/login foo bar");
 
     state.editor.restore("/logout foo bar".into());

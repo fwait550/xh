@@ -89,7 +89,11 @@ impl Menu {
             .iter()
             .map(|p| {
                 let desc = if p.signed_in {
-                    format!("{} · connected", p.name)
+                    format!(
+                        "{} · connected ({})",
+                        p.name,
+                        super::auth::credential_type_label(p)
+                    )
                 } else {
                     p.name.clone()
                 };
@@ -223,13 +227,20 @@ impl State {
                     )
                 })
                 .collect(),
-            "/login" => self
-                .menu
-                .auth_providers
-                .iter()
-                .filter(|(id, _, _)| matches(id))
-                .map(|(id, desc, _)| (id.as_str(), desc.as_str()))
-                .collect(),
+            "/login" => [
+                ("account", "Sign in with an account (subscription / OAuth)"),
+                ("api", "Sign in with an API key"),
+            ]
+            .into_iter()
+            .filter(|(id, _)| matches(id))
+            .chain(
+                self.menu
+                    .auth_providers
+                    .iter()
+                    .filter(|(id, _, _)| matches(id))
+                    .map(|(id, desc, _)| (id.as_str(), desc.as_str())),
+            )
+            .collect(),
             "/logout" => self
                 .menu
                 .auth_providers
@@ -510,7 +521,7 @@ impl State {
             "/login" if arg.is_empty() => Action::Login(None),
             "/login" if arg.split_whitespace().count() > 1 => {
                 self.editor.restore(text);
-                self.hint("Usage: /login [PROVIDER]")
+                self.hint("Usage: /login [account | api | PROVIDER]")
             }
             "/login" => Action::Login(Some(arg.to_owned())),
             "/logout" if arg.is_empty() => Action::Logout(None),

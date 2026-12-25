@@ -92,6 +92,7 @@ enum FlowAction {
     ChooseMethod {
         provider_id: &'static str,
         domain: Option<String>,
+        only_account: bool,
     },
     ApiKey {
         provider_id: &'static str,
@@ -263,7 +264,52 @@ impl AuthManager {
                     action: FlowAction::ChooseMethod {
                         provider_id: spec.id,
                         domain: domain.map(str::to_owned),
+                        only_account: false,
                     },
+                }
+            }
+            Some(m) if m.eq_ignore_ascii_case("account") || m.eq_ignore_ascii_case("oauth") => {
+                let methods: Vec<_> = method_infos(spec)
+                    .into_iter()
+                    .filter(|info| info.kind != "api_key")
+                    .collect();
+                ensure!(
+                    !methods.is_empty(),
+                    "{} does not support account sign-in",
+                    spec.name
+                );
+                if methods.len() == 1 && methods[0].available {
+                    self.begin_method(&flow_id, spec, &methods[0].id, domain)
+                        .await?
+                } else {
+                    let view = AuthFlowView {
+                        flow_id: flow_id.clone(),
+                        provider: spec.id.to_owned(),
+                        provider_name: spec.name.to_owned(),
+                        method: String::new(),
+                        phase: AuthFlowPhase::ChooseMethod,
+                        methods,
+                        auth_url: None,
+                        user_code: None,
+                        instructions: Some(format!("Choose how to sign in to {}:", spec.name)),
+                        prompt_label: Some("Method".into()),
+                        prompt_placeholder: None,
+                        secret_input: false,
+                        error: None,
+                        account: None,
+                        active_provider: None,
+                        available_providers: vec![],
+                    };
+                    ManagedFlow {
+                        created_at: Instant::now(),
+                        view: Arc::new(Mutex::new(view)),
+                        done_notify: Arc::new(Notify::new()),
+                        action: FlowAction::ChooseMethod {
+                            provider_id: spec.id,
+                            domain: domain.map(str::to_owned),
+                            only_account: true,
+                        },
+                    }
                 }
             }
             Some(method_id) => self.begin_method(&flow_id, spec, method_id, domain).await?,
@@ -294,6 +340,7 @@ impl AuthManager {
             ChooseMethod {
                 provider_id: &'static str,
                 domain: Option<String>,
+                only_account: bool,
             },
             ApiKey {
                 provider_id: &'static str,
@@ -320,9 +367,11 @@ impl AuthManager {
                 FlowAction::ChooseMethod {
                     provider_id,
                     domain,
+                    only_account,
                 } => Dispatch::ChooseMethod {
                     provider_id,
                     domain: domain.clone(),
+                    only_account: *only_account,
                 },
                 FlowAction::ApiKey { provider_id } => Dispatch::ApiKey {
                     provider_id,
@@ -351,10 +400,16 @@ impl AuthManager {
             Dispatch::ChooseMethod {
                 provider_id,
                 domain,
+                only_account,
             } => {
+                let chosen = input.trim();
+                ensure!(
+                    !only_account || !chosen.eq_ignore_ascii_case("api_key"),
+                    "API key is not an account sign-in method"
+                );
                 let spec = resolve_provider(provider_id).context("unknown provider")?;
                 let next = self
-                    .begin_method(flow_id, spec, input.trim(), domain.as_deref())
+                    .begin_method(flow_id, spec, chosen, domain.as_deref())
                     .await?;
                 let snapshot = next.view.lock().await.clone();
                 let mut guard = self.flows.lock().await;

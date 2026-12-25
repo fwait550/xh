@@ -321,6 +321,7 @@ export interface AuthProviderInfo {
   aliases?: string[];
   name: string;
   description: string;
+  is_subscription?: boolean;
   signed_in: boolean;
   credential_kind?: "oauth" | "api_key" | string;
   account?: string;

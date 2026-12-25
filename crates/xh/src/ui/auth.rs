@@ -10,7 +10,19 @@ use xh_protocol::auth::{AuthFlowPhase, AuthFlowView, AuthMethodInfo, AuthProvide
 
 pub(super) const MAX_MODAL_HEIGHT: usize = 16;
 
+const KIND_HINTS: [&str; 4] = [
+    "↑↓ select   Enter continue   Esc close",
+    "↑↓ select  Enter continue  Esc",
+    "Enter continue  Esc",
+    "Esc close",
+];
 const PICKER_HINTS: [&str; 4] = [
+    "↑↓ select   Enter continue   Type to filter   Esc back",
+    "↑↓ select  Enter continue  Esc back",
+    "Enter continue  Esc",
+    "Esc",
+];
+const PICKER_CLOSE_HINTS: [&str; 4] = [
     "↑↓ select   Enter continue   Type to filter   Esc close",
     "↑↓ select  Enter continue  Esc close",
     "Enter continue  Esc close",
@@ -86,9 +98,82 @@ pub(super) enum Outcome {
     Command(AuthCommand),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthKind {
+    Account,
+    ApiKey,
+}
+
+pub(crate) fn parse_auth_kind(raw: &str) -> Option<AuthKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "account" | "oauth" | "subscription" => Some(AuthKind::Account),
+        "api" | "api_key" | "api-key" | "apikey" => Some(AuthKind::ApiKey),
+        _ => None,
+    }
+}
+
+pub(crate) fn provider_supports_kind(provider: &AuthProviderInfo, kind: AuthKind) -> bool {
+    match kind {
+        AuthKind::Account => provider.methods.iter().any(|m| m.kind != "api_key"),
+        AuthKind::ApiKey => provider.methods.iter().any(|m| m.kind == "api_key"),
+    }
+}
+
+pub(crate) fn credential_type_label(provider: &AuthProviderInfo) -> &'static str {
+    match provider.credential_kind.as_deref() {
+        Some("api_key") => "API key",
+        _ if provider.is_subscription => "subscription",
+        _ => "account",
+    }
+}
+
+fn is_same_credential_kind(provider: &AuthProviderInfo, kind: AuthKind) -> bool {
+    matches!(
+        (kind, provider.credential_kind.as_deref()),
+        (AuthKind::Account, Some("oauth") | None) | (AuthKind::ApiKey, Some("api_key"))
+    )
+}
+
+pub(crate) fn provider_kind_status_text(provider: &AuthProviderInfo, kind: AuthKind) -> String {
+    if !provider.signed_in {
+        return "not configured".into();
+    }
+    if is_same_credential_kind(provider, kind) {
+        match provider.account.as_deref().filter(|a| !a.is_empty()) {
+            Some(acc) => format!("✓ configured · {}", sanitize_inline(acc)),
+            None => "✓ configured".into(),
+        }
+    } else {
+        format!("{} configured", credential_type_label(provider))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum BackTarget {
+    Providers {
+        auth_kind: AuthKind,
+        from_root: bool,
+        active_provider: Option<String>,
+        providers: Vec<AuthProviderInfo>,
+        provider_id: String,
+    },
+    ProviderAuthKind(AuthProviderInfo),
+}
+
 #[derive(Debug)]
 enum View {
+    AuthKind {
+        active_provider: Option<String>,
+        providers: Vec<AuthProviderInfo>,
+        selected: usize,
+    },
+    ProviderAuthKind {
+        provider: AuthProviderInfo,
+        selected: usize,
+    },
     Providers {
+        auth_kind: AuthKind,
+        from_root: bool,
         active_provider: Option<String>,
         providers: Vec<AuthProviderInfo>,
         query: String,
@@ -117,7 +202,7 @@ enum View {
 #[derive(Debug)]
 pub(crate) struct AuthModal {
     view: View,
-    saved_picker: Option<(Option<String>, Vec<AuthProviderInfo>)>,
+    back_target: Option<BackTarget>,
     origin: Option<(usize, usize)>,
     list_top: usize,
     list_view: usize,
@@ -126,28 +211,142 @@ pub(crate) struct AuthModal {
 }
 
 impl AuthModal {
-    pub(crate) fn provider_picker(
+    pub(crate) fn login_root(
         active_provider: Option<String>,
         providers: Vec<AuthProviderInfo>,
     ) -> Self {
-        let selected = active_provider
-            .as_deref()
-            .and_then(|active| providers.iter().position(|p| p.id == active))
-            .unwrap_or(0);
         Self {
-            saved_picker: Some((active_provider.clone(), providers.clone())),
-            view: View::Providers {
+            view: View::AuthKind {
                 active_provider,
                 providers,
-                query: String::new(),
-                selected,
+                selected: 0,
             },
+            back_target: None,
             origin: None,
             list_top: 0,
             list_view: 0,
             list_page: 0,
             panel_height: 0,
         }
+    }
+
+    pub(crate) fn provider_picker_for_kind(
+        auth_kind: AuthKind,
+        from_root: bool,
+        active_provider: Option<String>,
+        providers: Vec<AuthProviderInfo>,
+    ) -> Self {
+        let rows = Self::filtered_providers(&providers, auth_kind, "");
+        let selected = active_provider
+            .as_deref()
+            .and_then(|active| rows.iter().position(|&idx| providers[idx].id == active))
+            .unwrap_or(0);
+        Self {
+            view: View::Providers {
+                auth_kind,
+                from_root,
+                active_provider,
+                providers,
+                query: String::new(),
+                selected,
+            },
+            back_target: None,
+            origin: None,
+            list_top: 0,
+            list_view: 0,
+            list_page: 0,
+            panel_height: 0,
+        }
+    }
+
+    pub(crate) fn open_login(
+        active_provider: Option<String>,
+        providers: Vec<AuthProviderInfo>,
+        arg: Option<&str>,
+    ) -> Result<(Option<Self>, Option<AuthCommand>), String> {
+        let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok((Some(Self::login_root(active_provider, providers)), None));
+        };
+        if let Some(kind) = parse_auth_kind(raw) {
+            return Ok((
+                Some(Self::provider_picker_for_kind(
+                    kind,
+                    false,
+                    active_provider,
+                    providers,
+                )),
+                None,
+            ));
+        }
+        let Some(provider) = providers.into_iter().find(|p| {
+            p.id.eq_ignore_ascii_case(raw) || p.aliases.iter().any(|a| a.eq_ignore_ascii_case(raw))
+        }) else {
+            return Err(format!("unknown auth provider: {raw}"));
+        };
+        let has_account = provider_supports_kind(&provider, AuthKind::Account);
+        let has_api = provider_supports_kind(&provider, AuthKind::ApiKey);
+        if has_account && has_api {
+            let modal = Self {
+                view: View::ProviderAuthKind {
+                    provider,
+                    selected: 0,
+                },
+                back_target: None,
+                origin: None,
+                list_top: 0,
+                list_view: 0,
+                list_page: 0,
+                panel_height: 0,
+            };
+            return Ok((Some(modal), None));
+        }
+        if has_api {
+            return Ok((
+                None,
+                Some(AuthCommand::Start {
+                    provider: provider.id,
+                    method: Some("api_key".into()),
+                    domain: None,
+                }),
+            ));
+        }
+        let account_methods: Vec<_> = provider
+            .methods
+            .iter()
+            .filter(|m| m.kind != "api_key")
+            .cloned()
+            .collect();
+        if account_methods.len() == 1 && account_methods[0].available {
+            return Ok((
+                None,
+                Some(AuthCommand::Start {
+                    provider: provider.id,
+                    method: Some(account_methods[0].id.clone()),
+                    domain: None,
+                }),
+            ));
+        }
+        let selected = account_methods
+            .iter()
+            .position(|m| m.available)
+            .unwrap_or(0);
+        let modal = Self {
+            view: View::Methods {
+                provider: provider.id,
+                provider_name: provider.name,
+                flow_id: None,
+                methods: account_methods,
+                selected,
+                feedback: None,
+            },
+            back_target: None,
+            origin: None,
+            list_top: 0,
+            list_view: 0,
+            list_page: 0,
+            panel_height: 0,
+        };
+        Ok((Some(modal), None))
     }
 
     pub(crate) fn logout_picker(
@@ -165,7 +364,7 @@ impl AuthModal {
                 providers: signed_in,
                 selected,
             },
-            saved_picker: None,
+            back_target: None,
             origin: None,
             list_top: 0,
             list_view: 0,
@@ -181,7 +380,7 @@ impl AuthModal {
                 input: Editor::default(),
                 feedback: None,
             },
-            saved_picker: None,
+            back_target: None,
             origin: None,
             list_top: 0,
             list_view: 0,
@@ -277,7 +476,15 @@ impl AuthModal {
 
     pub(super) fn preferred_height(&self) -> usize {
         match &self.view {
-            View::Providers { providers, .. } => (providers.len() + 4).clamp(6, MAX_MODAL_HEIGHT),
+            View::AuthKind { .. } | View::ProviderAuthKind { .. } => 7,
+            View::Providers {
+                providers,
+                auth_kind,
+                ..
+            } => {
+                let count = Self::filtered_providers(providers, *auth_kind, "").len();
+                (count + 4).clamp(6, MAX_MODAL_HEIGHT)
+            }
             View::Logout { providers, .. } => (providers.len() + 4).clamp(5, MAX_MODAL_HEIGHT),
             View::Methods { methods, .. } => (methods.len() * 2 + 5).clamp(7, MAX_MODAL_HEIGHT),
             View::Flow { flow, .. } => match flow.phase {
@@ -290,16 +497,21 @@ impl AuthModal {
         }
     }
 
-    fn filtered_providers(providers: &[AuthProviderInfo], query: &str) -> Vec<usize> {
+    fn filtered_providers(
+        providers: &[AuthProviderInfo],
+        auth_kind: AuthKind,
+        query: &str,
+    ) -> Vec<usize> {
         let needle = query.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            return (0..providers.len()).collect();
-        }
         let terms: Vec<_> = needle.split_whitespace().collect();
         providers
             .iter()
             .enumerate()
+            .filter(|(_, p)| provider_supports_kind(p, auth_kind))
             .filter(|(_, p)| {
+                if terms.is_empty() {
+                    return true;
+                }
                 let haystack = format!(
                     "{} {} {} {}",
                     p.id.to_ascii_lowercase(),
@@ -343,6 +555,7 @@ impl AuthModal {
         }
         match &mut self.view {
             View::Providers {
+                auth_kind,
                 providers,
                 query,
                 selected,
@@ -350,7 +563,7 @@ impl AuthModal {
             } => {
                 query.push_str(&cleaned);
                 query.truncate(query.floor_char_boundary(128));
-                let len = Self::filtered_providers(providers, query).len();
+                let len = Self::filtered_providers(providers, *auth_kind, query).len();
                 *selected = (*selected).min(len.saturating_sub(1));
                 Some(Outcome::Redraw)
             }
@@ -374,13 +587,52 @@ impl AuthModal {
     fn handle_mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) -> Option<Outcome> {
         let hit = self.hit_list(column, row);
         match &mut self.view {
+            View::AuthKind { selected, .. } => match kind {
+                MouseEventKind::ScrollUp => {
+                    *selected = 0;
+                    Some(Outcome::Redraw)
+                }
+                MouseEventKind::ScrollDown => {
+                    *selected = 1;
+                    Some(Outcome::Redraw)
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let at = hit?;
+                    if at < 2 {
+                        *selected = at;
+                        return self.confirm_auth_kind();
+                    }
+                    None
+                }
+                _ => None,
+            },
+            View::ProviderAuthKind { selected, .. } => match kind {
+                MouseEventKind::ScrollUp => {
+                    *selected = 0;
+                    Some(Outcome::Redraw)
+                }
+                MouseEventKind::ScrollDown => {
+                    *selected = 1;
+                    Some(Outcome::Redraw)
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let at = hit?;
+                    if at < 2 {
+                        *selected = at;
+                        return self.confirm_provider_auth_kind();
+                    }
+                    None
+                }
+                _ => None,
+            },
             View::Providers {
+                auth_kind,
                 providers,
                 query,
                 selected,
                 ..
             } => {
-                let rows = Self::filtered_providers(providers, query);
+                let rows = Self::filtered_providers(providers, *auth_kind, query);
                 let last = rows.len().saturating_sub(1);
                 match kind {
                     MouseEventKind::ScrollUp => {
@@ -470,11 +722,120 @@ impl AuthModal {
         let is_press = key.kind == KeyEventKind::Press;
 
         match &self.view {
+            View::AuthKind { .. } => self.handle_auth_kind_key(key, plain, is_press),
+            View::ProviderAuthKind { .. } => {
+                self.handle_provider_auth_kind_key(key, plain, is_press)
+            }
             View::Providers { .. } => self.handle_providers_key(key, plain, is_press),
             View::Logout { .. } => self.handle_logout_key(key, plain, is_press),
             View::Methods { .. } => self.handle_methods_key(key, plain, is_press),
             View::Flow { .. } => self.handle_flow_key(key, plain, is_press),
         }
+    }
+
+    fn handle_auth_kind_key(
+        &mut self,
+        key: KeyEvent,
+        plain: bool,
+        is_press: bool,
+    ) -> Option<Outcome> {
+        let View::AuthKind { selected, .. } = &mut self.view else {
+            return None;
+        };
+        match key.code {
+            KeyCode::Esc if plain && is_press => Some(Outcome::Close),
+            KeyCode::Up | KeyCode::Down if plain => {
+                *selected = 1 - (*selected).min(1);
+                Some(Outcome::Redraw)
+            }
+            KeyCode::Home if plain => {
+                *selected = 0;
+                Some(Outcome::Redraw)
+            }
+            KeyCode::End if plain => {
+                *selected = 1;
+                Some(Outcome::Redraw)
+            }
+            KeyCode::Enter if plain && is_press => self.confirm_auth_kind(),
+            _ => None,
+        }
+    }
+
+    fn confirm_auth_kind(&mut self) -> Option<Outcome> {
+        let (auth_kind, active_provider, providers) = match &self.view {
+            View::AuthKind {
+                active_provider,
+                providers,
+                selected,
+            } => (
+                if *selected == 0 {
+                    AuthKind::Account
+                } else {
+                    AuthKind::ApiKey
+                },
+                active_provider.clone(),
+                providers.clone(),
+            ),
+            _ => return None,
+        };
+        let rows = Self::filtered_providers(&providers, auth_kind, "");
+        let selected = active_provider
+            .as_deref()
+            .and_then(|active| rows.iter().position(|&idx| providers[idx].id == active))
+            .unwrap_or(0);
+        self.view = View::Providers {
+            auth_kind,
+            from_root: true,
+            active_provider,
+            providers,
+            query: String::new(),
+            selected,
+        };
+        Some(Outcome::Redraw)
+    }
+
+    fn handle_provider_auth_kind_key(
+        &mut self,
+        key: KeyEvent,
+        plain: bool,
+        is_press: bool,
+    ) -> Option<Outcome> {
+        let View::ProviderAuthKind { selected, .. } = &mut self.view else {
+            return None;
+        };
+        match key.code {
+            KeyCode::Esc if plain && is_press => Some(Outcome::Close),
+            KeyCode::Up | KeyCode::Down if plain => {
+                *selected = 1 - (*selected).min(1);
+                Some(Outcome::Redraw)
+            }
+            KeyCode::Home if plain => {
+                *selected = 0;
+                Some(Outcome::Redraw)
+            }
+            KeyCode::End if plain => {
+                *selected = 1;
+                Some(Outcome::Redraw)
+            }
+            KeyCode::Enter if plain && is_press => self.confirm_provider_auth_kind(),
+            _ => None,
+        }
+    }
+
+    fn confirm_provider_auth_kind(&mut self) -> Option<Outcome> {
+        let (provider, auth_kind) = match &self.view {
+            View::ProviderAuthKind { provider, selected } => (
+                provider.clone(),
+                if *selected == 0 {
+                    AuthKind::Account
+                } else {
+                    AuthKind::ApiKey
+                },
+            ),
+            _ => return None,
+        };
+        self.back_target = Some(BackTarget::ProviderAuthKind(provider.clone()));
+        self.activate_provider_kind(provider, auth_kind)
     }
 
     fn cancel_or_close(&self) -> Outcome {
@@ -492,21 +853,33 @@ impl AuthModal {
         is_press: bool,
     ) -> Option<Outcome> {
         let View::Providers {
+            auth_kind,
+            from_root,
+            active_provider,
             providers,
             query,
             selected,
-            ..
         } = &mut self.view
         else {
             return None;
         };
-        let rows = Self::filtered_providers(providers, query);
+        let kind_copy = *auth_kind;
+        let rows = Self::filtered_providers(providers, kind_copy, query);
         let len = rows.len();
         match key.code {
             KeyCode::Esc if plain && is_press => {
                 if !query.is_empty() {
                     query.clear();
                     *selected = 0;
+                    Some(Outcome::Redraw)
+                } else if *from_root {
+                    let active_copy = active_provider.clone();
+                    let providers_copy = providers.clone();
+                    self.view = View::AuthKind {
+                        active_provider: active_copy,
+                        providers: providers_copy,
+                        selected: usize::from(kind_copy == AuthKind::ApiKey),
+                    };
                     Some(Outcome::Redraw)
                 } else {
                     Some(Outcome::Close)
@@ -539,7 +912,7 @@ impl AuthModal {
             }
             KeyCode::Backspace | KeyCode::Delete if plain => {
                 if query.pop().is_some() {
-                    let next_len = Self::filtered_providers(providers, query).len();
+                    let next_len = Self::filtered_providers(providers, kind_copy, query).len();
                     *selected = (*selected).min(next_len.saturating_sub(1));
                     Some(Outcome::Redraw)
                 } else {
@@ -549,7 +922,7 @@ impl AuthModal {
             KeyCode::Enter if plain && is_press => self.confirm_provider(),
             KeyCode::Char(c) if text_key(key) && !c.is_control() && query.len() < 128 => {
                 query.push(c);
-                let next_len = Self::filtered_providers(providers, query).len();
+                let next_len = Self::filtered_providers(providers, kind_copy, query).len();
                 *selected = (*selected).min(next_len.saturating_sub(1));
                 Some(Outcome::Redraw)
             }
@@ -558,44 +931,71 @@ impl AuthModal {
     }
 
     fn confirm_provider(&mut self) -> Option<Outcome> {
-        let provider = {
+        let (provider, auth_kind, back) = {
             let View::Providers {
+                auth_kind,
+                from_root,
+                active_provider,
                 providers,
                 query,
                 selected,
-                ..
             } = &self.view
             else {
                 return None;
             };
-            let rows = Self::filtered_providers(providers, query);
+            let rows = Self::filtered_providers(providers, *auth_kind, query);
             let idx = *rows.get(*selected).or_else(|| rows.first())?;
-            providers[idx].clone()
+            let chosen = providers[idx].clone();
+            let back = BackTarget::Providers {
+                auth_kind: *auth_kind,
+                from_root: *from_root,
+                active_provider: active_provider.clone(),
+                providers: providers.clone(),
+                provider_id: chosen.id.clone(),
+            };
+            (chosen, *auth_kind, back)
         };
-        if provider.methods.len() == 1 && provider.methods[0].available {
+        self.back_target = Some(back);
+        self.activate_provider_kind(provider, auth_kind)
+    }
+
+    fn activate_provider_kind(
+        &mut self,
+        provider: AuthProviderInfo,
+        auth_kind: AuthKind,
+    ) -> Option<Outcome> {
+        if auth_kind == AuthKind::ApiKey {
             return Some(Outcome::Command(AuthCommand::Start {
                 provider: provider.id,
-                method: Some(provider.methods[0].id.clone()),
+                method: Some("api_key".into()),
                 domain: None,
             }));
         }
-        if provider.methods.is_empty() {
+        let methods: Vec<_> = provider
+            .methods
+            .into_iter()
+            .filter(|m| m.kind != "api_key")
+            .collect();
+        if methods.len() == 1 && methods[0].available {
+            return Some(Outcome::Command(AuthCommand::Start {
+                provider: provider.id,
+                method: Some(methods[0].id.clone()),
+                domain: None,
+            }));
+        }
+        if methods.is_empty() {
             return Some(Outcome::Command(AuthCommand::Start {
                 provider: provider.id,
                 method: None,
                 domain: None,
             }));
         }
-        let selected = provider
-            .methods
-            .iter()
-            .position(|m| m.available)
-            .unwrap_or(0);
+        let selected = methods.iter().position(|m| m.available).unwrap_or(0);
         self.view = View::Methods {
             provider: provider.id,
             provider_name: provider.name,
             flow_id: None,
-            methods: provider.methods,
+            methods,
             selected,
             feedback: None,
         };
@@ -659,21 +1059,36 @@ impl AuthModal {
                 if let Some(flow_id) = flow_id {
                     return Some(Outcome::Command(AuthCommand::Cancel { flow_id }));
                 }
-                if let Some((active_provider, providers)) = self.saved_picker.clone() {
-                    let prev_provider = match &self.view {
-                        View::Methods { provider, .. } => Some(provider.clone()),
-                        _ => None,
-                    };
-                    let selected = prev_provider
-                        .as_deref()
-                        .and_then(|id| providers.iter().position(|p| p.id == id))
-                        .unwrap_or(0);
-                    self.view = View::Providers {
-                        active_provider,
-                        providers,
-                        query: String::new(),
-                        selected,
-                    };
+                if let Some(back) = self.back_target.take() {
+                    match back {
+                        BackTarget::Providers {
+                            auth_kind,
+                            from_root,
+                            active_provider,
+                            providers,
+                            provider_id,
+                        } => {
+                            let rows = Self::filtered_providers(&providers, auth_kind, "");
+                            let selected = rows
+                                .iter()
+                                .position(|&idx| providers[idx].id == provider_id)
+                                .unwrap_or(0);
+                            self.view = View::Providers {
+                                auth_kind,
+                                from_root,
+                                active_provider,
+                                providers,
+                                query: String::new(),
+                                selected,
+                            };
+                        }
+                        BackTarget::ProviderAuthKind(provider) => {
+                            self.view = View::ProviderAuthKind {
+                                provider,
+                                selected: 0,
+                            };
+                        }
+                    }
                     return Some(Outcome::Redraw);
                 }
                 Some(Outcome::Close)
@@ -906,6 +1321,8 @@ impl AuthModal {
         self.list_top = 0;
 
         match &self.view {
+            View::AuthKind { .. } => (self.render_auth_kind(width, height), None),
+            View::ProviderAuthKind { .. } => (self.render_provider_auth_kind(width, height), None),
             View::Providers { .. } => (self.render_providers(width, height), None),
             View::Logout { .. } => (self.render_logout(width, height), None),
             View::Methods { .. } => (self.render_methods(width, height), None),
@@ -913,8 +1330,147 @@ impl AuthModal {
         }
     }
 
+    fn render_auth_kind(&mut self, width: usize, height: usize) -> Vec<Line> {
+        let View::AuthKind { selected, .. } = &self.view else {
+            return Vec::new();
+        };
+        let selected = (*selected).min(1);
+        self.render_two_option_kind_selector(
+            width,
+            height,
+            "Select authentication method",
+            selected,
+            (
+                "Sign in with an account",
+                "Subscription or account OAuth sign-in",
+                None,
+            ),
+            (
+                "Sign in with an API key",
+                "Configure a provider API key",
+                None,
+            ),
+        )
+    }
+
+    fn render_provider_auth_kind(&mut self, width: usize, height: usize) -> Vec<Line> {
+        let View::ProviderAuthKind { provider, selected } = &self.view else {
+            return Vec::new();
+        };
+        let selected = (*selected).min(1);
+        let account_status = (provider.signed_in
+            && provider.credential_kind.as_deref() == Some("oauth"))
+        .then_some("✓ configured");
+        let api_status = (provider.signed_in
+            && provider.credential_kind.as_deref() == Some("api_key"))
+        .then_some("✓ configured");
+        let title = format!(
+            "Select authentication method for {}",
+            sanitize_inline(&provider.name)
+        );
+        self.render_two_option_kind_selector(
+            width,
+            height,
+            &title,
+            selected,
+            (
+                "Sign in with an account",
+                if provider.is_subscription {
+                    "Subscription OAuth sign-in"
+                } else {
+                    "Account OAuth sign-in"
+                },
+                account_status,
+            ),
+            (
+                "Sign in with an API key",
+                "Store a provider API key",
+                api_status,
+            ),
+        )
+    }
+
+    fn render_two_option_kind_selector(
+        &mut self,
+        width: usize,
+        height: usize,
+        title: &str,
+        selected: usize,
+        first: (&str, &str, Option<&str>),
+        second: (&str, &str, Option<&str>),
+    ) -> Vec<Line> {
+        let heading = height >= 3;
+        let blank = height >= 5;
+        let hint = height >= 2;
+        let mut lines = Vec::with_capacity(height);
+        if heading {
+            lines.push(Line::new(Tone::Bold, truncate_line(title, width)));
+            if blank {
+                lines.push(Line::default());
+            }
+        }
+        self.list_top = lines.len();
+        let body =
+            height.saturating_sub(usize::from(heading) + usize::from(blank) + usize::from(hint));
+        let items = [first, second];
+        let shown = body.min(items.len());
+        self.list_page = shown;
+        self.list_view = 0;
+
+        for (pos, (label, desc, configured)) in items.iter().enumerate().take(shown) {
+            let is_sel = pos == selected;
+            let mut row = Line::new(
+                if is_sel { Tone::Selected } else { Tone::Muted },
+                truncate_line(if is_sel { "› " } else { "  " }, width),
+            );
+            push_clipped(
+                &mut row,
+                width,
+                if is_sel {
+                    Tone::SelectedText
+                } else {
+                    Tone::Text
+                },
+                label,
+            );
+            if let Some(status) = configured
+                && row.width() + status.width() + 2 <= width
+            {
+                push_clipped(
+                    &mut row,
+                    width,
+                    if is_sel {
+                        Tone::SelectedText
+                    } else {
+                        Tone::Success
+                    },
+                    &format!("  {status}"),
+                );
+            }
+            if row.width() + 5 < width {
+                push_clipped(
+                    &mut row,
+                    width,
+                    if is_sel { Tone::Selected } else { Tone::Muted },
+                    &format!("  · {desc}"),
+                );
+            }
+            if is_sel {
+                row.fill(Tone::Selected, width);
+            }
+            lines.push(row);
+        }
+        lines.resize_with(height.saturating_sub(usize::from(hint)), Line::default);
+        if hint {
+            lines.push(hint_line(&KIND_HINTS, width));
+        }
+        lines
+    }
+
     fn render_providers(&mut self, width: usize, height: usize) -> Vec<Line> {
         let View::Providers {
+            auth_kind,
+            from_root,
             active_provider,
             providers,
             query,
@@ -923,17 +1479,18 @@ impl AuthModal {
         else {
             return Vec::new();
         };
-        let rows = Self::filtered_providers(providers, query);
+        let rows = Self::filtered_providers(providers, *auth_kind, query);
         let selected = (*selected).min(rows.len().saturating_sub(1));
         let heading = height >= 3;
         let blank = height >= 4;
         let hint = height >= 2;
         let mut lines = Vec::with_capacity(height);
         if heading {
-            let mut head = Line::new(
-                Tone::Bold,
-                truncate_line("Sign in to a subscription or provider", width),
-            );
+            let title = match auth_kind {
+                AuthKind::Account => "Select provider · Account",
+                AuthKind::ApiKey => "Select provider · API key",
+            };
+            let mut head = Line::new(Tone::Bold, truncate_line(title, width));
             if !query.is_empty() && head.width() < width {
                 let q = sanitize_inline(query);
                 let suffix = truncate_line(&format!("  / {q}"), width - head.width());
@@ -995,7 +1552,6 @@ impl AuthModal {
                             "  ",
                         );
                     }
-                    // Reserve trailing badges on wider terminals
                     let mut badges: Vec<(Tone, String)> = Vec::new();
                     if is_active {
                         badges.push((
@@ -1008,19 +1564,35 @@ impl AuthModal {
                         ));
                     }
                     if provider.signed_in {
-                        let tag = match provider.account.as_deref().filter(|a| !a.is_empty()) {
-                            Some(acc) if width >= 72 => {
-                                format!("[connected · {}]", sanitize_inline(acc))
-                            }
-                            _ => "[connected]".into(),
-                        };
+                        if is_same_credential_kind(provider, *auth_kind) {
+                            let tag = match provider.account.as_deref().filter(|a| !a.is_empty()) {
+                                Some(acc) if width >= 72 => {
+                                    format!("✓ configured · {}", sanitize_inline(acc))
+                                }
+                                _ => "✓ configured".into(),
+                            };
+                            badges.push((
+                                if is_sel {
+                                    Tone::SelectedText
+                                } else {
+                                    Tone::Success
+                                },
+                                tag,
+                            ));
+                        } else {
+                            badges.push((
+                                if is_sel {
+                                    Tone::SelectedText
+                                } else {
+                                    Tone::Warning
+                                },
+                                format!("• {} configured", credential_type_label(provider)),
+                            ));
+                        }
+                    } else if width >= 62 {
                         badges.push((
-                            if is_sel {
-                                Tone::SelectedText
-                            } else {
-                                Tone::Success
-                            },
-                            tag,
+                            if is_sel { Tone::Selected } else { Tone::Muted },
+                            "• not configured".into(),
                         ));
                     }
                     let badges_width: usize = badges.iter().map(|(_, s)| s.width() + 1).sum();
@@ -1053,10 +1625,12 @@ impl AuthModal {
         }
         lines.resize_with(height.saturating_sub(usize::from(hint)), Line::default);
         if hint {
-            let variants = if query.is_empty() {
+            let variants = if !query.is_empty() {
+                &PICKER_FILTER_HINTS
+            } else if *from_root {
                 &PICKER_HINTS
             } else {
-                &PICKER_FILTER_HINTS
+                &PICKER_CLOSE_HINTS
             };
             lines.push(hint_line(variants, width));
         }
@@ -1124,7 +1698,11 @@ impl AuthModal {
                             &mut row,
                             width,
                             if is_sel { Tone::Selected } else { Tone::Muted },
-                            &format!("  {}", sanitize_inline(&provider.name)),
+                            &format!(
+                                "  {} [{}]",
+                                sanitize_inline(&provider.name),
+                                credential_type_label(provider)
+                            ),
                         );
                     }
                     if let Some(acc) = provider.account.as_deref().filter(|a| !a.is_empty())
@@ -1660,6 +2238,7 @@ mod tests {
                 aliases: vec!["claude".into()],
                 name: "Anthropic (Claude Pro/Max)".into(),
                 description: "Claude Pro/Max OAuth or API key".into(),
+                is_subscription: true,
                 signed_in: true,
                 credential_kind: Some("oauth".into()),
                 account: Some("alice@example.com".into()),
@@ -1688,6 +2267,7 @@ mod tests {
                 aliases: vec!["gemini".into()],
                 name: "Google (AI Plan & Gemini)".into(),
                 description: "Gemini API key or OAuth".into(),
+                is_subscription: true,
                 signed_in: false,
                 credential_kind: None,
                 account: None,
@@ -1733,42 +2313,65 @@ mod tests {
     }
 
     #[test]
-    fn picker_navigates_filters_and_selects_method() {
-        let mut modal = AuthModal::provider_picker(Some("anthropic".into()), sample_providers());
-        let (lines, cursor) = modal.page(90, 10);
+    fn picker_separates_account_vs_api_key_and_navigates() {
+        let mut modal = AuthModal::login_root(Some("anthropic".into()), sample_providers());
+        let (lines, cursor) = modal.page(90, 8);
         assert!(cursor.is_none());
-        let text: String = lines
+        let root_text: String = lines
             .iter()
             .map(|l| l.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("anthropic"));
-        assert!(text.contains("[connected"));
-        assert!(text.contains("[active]"));
-        assert!(!text.contains("[pi]"));
-        assert!(!text.contains("[fx]"));
+        assert!(root_text.contains("Select authentication method"));
+        assert!(root_text.contains("Sign in with an account"));
+        assert!(root_text.contains("Sign in with an API key"));
 
-        // Filter by alias "gemini"
-        for ch in "gemini".chars() {
-            assert_eq!(modal.handle(key(KeyCode::Char(ch))), Some(Outcome::Redraw));
-        }
+        // Enter Account list first
         assert_eq!(modal.handle(key(KeyCode::Enter)), Some(Outcome::Redraw));
-        // Now in method picker for google
         let (lines, _) = modal.page(90, 10);
         let text: String = lines
             .iter()
             .map(|l| l.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Gemini API key"));
-        assert!(text.contains("XH_GOOGLE_OAUTH_CLIENT_SECRET"));
+        assert!(text.contains("Select provider · Account"));
+        assert!(text.contains("anthropic"));
+        assert!(text.contains("✓ configured"));
+        assert!(text.contains("[active]"));
+        assert!(!text.contains("[pi]"));
+        assert!(!text.contains("[fx]"));
 
-        // Selecting unavailable method shows feedback instead of starting
+        // Filter by alias "gemini" -> Enter opens Google's account method (which is marked unavailable in sample_providers)
+        for ch in "gemini".chars() {
+            assert_eq!(modal.handle(key(KeyCode::Char(ch))), Some(Outcome::Redraw));
+        }
+        assert_eq!(modal.handle(key(KeyCode::Enter)), Some(Outcome::Redraw));
+        let (lines, _) = modal.page(90, 10);
+        let text: String = lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Google AI Pro/Ultra Plan"));
+        assert!(!text.contains("Gemini API key"));
+
+        // Esc from methods -> back to Account provider list -> Esc back to root -> Down + Enter into API key list!
+        assert_eq!(modal.handle(key(KeyCode::Esc)), Some(Outcome::Redraw));
+        assert_eq!(modal.handle(key(KeyCode::Esc)), Some(Outcome::Redraw));
         assert_eq!(modal.handle(key(KeyCode::Down)), Some(Outcome::Redraw));
         assert_eq!(modal.handle(key(KeyCode::Enter)), Some(Outcome::Redraw));
 
-        // Selecting available method emits Start
-        assert_eq!(modal.handle(key(KeyCode::Up)), Some(Outcome::Redraw));
+        let (lines, _) = modal.page(90, 10);
+        let api_text: String = lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(api_text.contains("Select provider · API key"));
+        assert!(api_text.contains("• subscription configured"));
+
+        // Selecting Google in API key mode starts `api_key` immediately without intermediate menu!
+        assert_eq!(modal.handle(key(KeyCode::Down)), Some(Outcome::Redraw));
         assert_eq!(
             modal.handle(key(KeyCode::Enter)),
             Some(Outcome::Command(AuthCommand::Start {
@@ -1946,7 +2549,13 @@ mod tests {
     #[test]
     fn modal_rendering_stays_within_bounds_on_narrow_and_short_screens() {
         let flows = [
-            AuthModal::provider_picker(Some("anthropic".into()), sample_providers()),
+            AuthModal::login_root(Some("anthropic".into()), sample_providers()),
+            AuthModal::provider_picker_for_kind(
+                AuthKind::Account,
+                true,
+                Some("anthropic".into()),
+                sample_providers(),
+            ),
             AuthModal::logout_picker(Some("anthropic".into()), sample_providers()),
             AuthModal::from_flow(AuthFlowView {
                 flow_id: "f1".into(),

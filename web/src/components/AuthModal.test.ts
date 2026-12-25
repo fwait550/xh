@@ -25,6 +25,7 @@ const sampleProviders: AuthProviderInfo[] = [
     aliases: ["claude"],
     name: "Anthropic",
     description: "Claude Pro / Max subscription or API key",
+    is_subscription: true,
     signed_in: true,
     credential_kind: "oauth",
     account: "alice@example.com",
@@ -149,6 +150,8 @@ describe("AuthModal provider list and badges", () => {
 
     const html = await renderModal(ctrl);
     expect(html).toContain("Subscriptions &amp; Providers");
+    expect(html).toContain("Sign in with an account");
+    expect(html).toContain("Sign in with an API key");
     expect(html).toContain("Anthropic");
     expect(html).toContain("OpenAI Codex");
     expect(html).toContain("GitHub Copilot");
@@ -160,6 +163,15 @@ describe("AuthModal provider list and badges", () => {
     expect(html).toContain("Reconnect");
     expect(html).toContain("Log out");
     expect(html).toContain("Sign in");
+
+    // Switching to API key tab filters out OAuth-only providers and shows cross-auth status
+    ctrl.setAuthTab("api_key");
+    const apiHtml = await renderModal(ctrl);
+    expect(apiHtml).toContain("Anthropic");
+    expect(apiHtml).not.toContain("OpenAI Codex");
+    expect(apiHtml).not.toContain("GitHub Copilot");
+    expect(apiHtml).toContain("Subscription configured");
+    expect(apiHtml).toContain("Set API key");
   });
 
   it("matches providers by id, name, or alias and validates http(s) URLs", () => {

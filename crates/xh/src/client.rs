@@ -673,58 +673,69 @@ async fn conversation(
                     Err(error) => notice = format!("{error:#}"),
                 }
             }
-            Action::Login(provider) => match provider {
-                None => match rpc(
-                    profile,
-                    Request::Auth {
-                        action: AuthOp::Status,
-                    },
-                    true,
-                )
-                .await
-                {
-                    Ok(Reply::Auth {
-                        data:
-                            AuthReply::Status {
-                                active_provider,
-                                available_providers,
-                                providers,
-                            },
-                    }) => {
-                        terminal.set_available_providers(available_providers);
-                        terminal.set_auth_providers(&providers);
-                        terminal.open_auth_picker(active_provider, providers);
-                        notice.clear();
-                    }
-                    Ok(_) => notice = "Unexpected auth status response".into(),
-                    Err(error) => notice = format!("{error:#}"),
+            Action::Login(arg) => match rpc(
+                profile,
+                Request::Auth {
+                    action: AuthOp::Status,
                 },
-                Some(provider) => match rpc(
-                    profile,
-                    Request::Auth {
-                        action: AuthOp::Start {
-                            provider,
-                            method: None,
-                            domain: None,
+                true,
+            )
+            .await
+            {
+                Ok(Reply::Auth {
+                    data:
+                        AuthReply::Status {
+                            active_provider,
+                            available_providers,
+                            providers,
                         },
-                    },
-                    true,
-                )
-                .await
-                {
-                    Ok(Reply::Auth {
-                        data: AuthReply::Flow { flow },
-                    }) => {
-                        if let Some(next) =
-                            apply_auth_flow(profile, terminal, state, &peer, *flow, &mut notice)
-                                .await?
+                }) => {
+                    terminal.set_available_providers(available_providers);
+                    terminal.set_auth_providers(&providers);
+                    match terminal.open_login(active_provider, providers, arg.as_deref()) {
+                        Ok(None) => notice.clear(),
+                        Ok(Some(AuthCommand::Start {
+                            provider,
+                            method,
+                            domain,
+                        })) => match rpc(
+                            profile,
+                            Request::Auth {
+                                action: AuthOp::Start {
+                                    provider,
+                                    method,
+                                    domain,
+                                },
+                            },
+                            true,
+                        )
+                        .await
                         {
-                            return Ok(Some(next));
-                        }
+                            Ok(Reply::Auth {
+                                data: AuthReply::Flow { flow },
+                            }) => {
+                                if let Some(next) = apply_auth_flow(
+                                    profile,
+                                    terminal,
+                                    state,
+                                    &peer,
+                                    *flow,
+                                    &mut notice,
+                                )
+                                .await?
+                                {
+                                    return Ok(Some(next));
+                                }
+                            }
+                            Ok(_) => notice = "Unexpected auth response".into(),
+                            Err(error) => notice = format!("{error:#}"),
+                        },
+                        Ok(Some(_)) => notice.clear(),
+                        Err(msg) => notice = msg,
                     }
-                    Ok(_) => notice = "Unexpected auth response".into(),
-                    Err(error) => notice = format!("{error:#}"),
-                },
+                }
+                Ok(_) => notice = "Unexpected auth status response".into(),
+                Err(error) => notice = format!("{error:#}"),
             },
             Action::Logout(provider) => match provider {
                 None => match rpc(

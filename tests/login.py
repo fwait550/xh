@@ -491,11 +491,16 @@ def test_tui_unbound_upgrade_and_models_json_coexistence(gw: MockOAuthGateway):
         try:
             term.wait('No model configured', '────')
             term.send('/login\r')
-            term.wait('anthropic', 'google', absent=('[pi]', '[fx]'))
+            term.wait('Select authentication method', 'Sign in with an account', 'Sign in with an API key')
+            term.send('\r')
+            term.wait('Select provider · Account', 'anthropic', 'google', absent=('[pi]', '[fx]'))
+            # Esc returns to root `Select authentication method`, second Esc closes modal
             term.send('\x1b')
-            term.wait(absent=('Sign in',))
+            term.wait('Select authentication method')
+            term.send('\x1b')
+            term.wait(absent=('Select authentication method',))
             term.send('/login kimi\r')
-            term.wait('Sign in with Kimi Code', 'Kimi API key')
+            term.wait('Select authentication method for Kimi Code', 'Sign in with an account', 'Sign in with an API key')
             term.send('\r')
             # Wait for device flow to complete and auto-upgrade unbound draft session!
             term.wait('kimi-for-coding', absent=('No model configured',), timeout=10)
@@ -531,9 +536,9 @@ def test_tui_unbound_upgrade_and_models_json_coexistence(gw: MockOAuthGateway):
         try:
             term.wait('lab-fixture', '────')
             term.send('/login anthropic\r')
-            term.wait('Claude Pro/Max (Browser)', 'Anthropic API key')
-            # Select 3rd method: Anthropic API key
-            term.send('\x1b[B\x1b[B\r')
+            term.wait('Select authentication method for Anthropic', 'Sign in with an account', 'Sign in with an API key')
+            # Select 2nd option: Sign in with an API key -> jumps directly to masked API key input!
+            term.send('\x1b[B\r')
             term.wait('API key')
             secret = 'sk-ant-tui-secret-999'
             term.send(secret)

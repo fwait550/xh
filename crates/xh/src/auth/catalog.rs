@@ -70,6 +70,7 @@ pub(crate) struct ProviderSpec {
     pub aliases: &'static [&'static str],
     pub name: &'static str,
     pub description: &'static str,
+    pub is_subscription: bool,
     pub methods: &'static [MethodSpec],
 }
 
@@ -79,6 +80,7 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["claude"],
         name: "Anthropic (Claude Pro/Max)",
         description: "Claude Pro/Max subscription OAuth or Anthropic API key",
+        is_subscription: true,
         methods: &[
             MethodSpec {
                 id: "browser",
@@ -105,6 +107,7 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["codex", "chatgpt"],
         name: "OpenAI Codex (ChatGPT Plus/Pro)",
         description: "ChatGPT Plus/Pro Codex subscription OAuth",
+        is_subscription: true,
         methods: &[
             MethodSpec {
                 id: "browser",
@@ -125,6 +128,7 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["openai-api"],
         name: "OpenAI (ChatGPT Direct / API)",
         description: "OpenAI Responses API via Sign in with ChatGPT or API key",
+        is_subscription: true,
         methods: &[
             MethodSpec {
                 id: "browser",
@@ -145,6 +149,7 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["copilot"],
         name: "GitHub Copilot",
         description: "GitHub Copilot individual, business, or enterprise subscription",
+        is_subscription: true,
         methods: &[
             MethodSpec {
                 id: "device",
@@ -165,6 +170,7 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["kimi"],
         name: "Kimi Code (Subscription)",
         description: "Kimi Code subscription OAuth or API key",
+        is_subscription: true,
         methods: &[
             MethodSpec {
                 id: "device",
@@ -185,6 +191,7 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["grok"],
         name: "xAI (SuperGrok / X Premium)",
         description: "SuperGrok / X Premium OAuth or xAI API key",
+        is_subscription: true,
         methods: &[
             MethodSpec {
                 id: "device",
@@ -211,6 +218,7 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &[],
         name: "OpenRouter",
         description: "OpenRouter OAuth PKCE key exchange or API key",
+        is_subscription: false,
         methods: &[
             MethodSpec {
                 id: "browser",
@@ -231,6 +239,7 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["muse"],
         name: "Meta (Muse Subscription)",
         description: "Meta Muse Code OAuth subscription or Model API key",
+        is_subscription: true,
         methods: &[
             MethodSpec {
                 id: "device",
@@ -251,6 +260,7 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["gateway", "vercel"],
         name: "Vercel AI Gateway",
         description: "Sign in with Vercel OIDC device flow or AI Gateway API key",
+        is_subscription: false,
         methods: &[
             MethodSpec {
                 id: "device",
@@ -271,6 +281,7 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
         aliases: &["gemini", "google-ai-ultra"],
         name: "Google (AI Plan & Gemini)",
         description: "Google AI Pro/Ultra Plan OAuth or Gemini API key",
+        is_subscription: true,
         methods: &[
             MethodSpec {
                 id: "browser",
@@ -366,6 +377,7 @@ pub(crate) fn provider_info(
         aliases: spec.aliases.iter().map(|s| (*s).to_owned()).collect(),
         name: spec.name.to_owned(),
         description: spec.description.to_owned(),
+        is_subscription: spec.is_subscription,
         signed_in: stored.is_some(),
         credential_kind: stored.map(|c| c.credential_kind().to_owned()),
         account: stored.and_then(StoredCredential::account_hint),

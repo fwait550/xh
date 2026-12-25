@@ -50,12 +50,40 @@ export function findProviderMatch(
   );
 }
 
+export type AuthTab = "account" | "api_key";
+
+export function parseAuthTabArg(query: string): AuthTab | undefined {
+  const needle = query.trim().toLowerCase();
+  if (needle === "account" || needle === "oauth" || needle === "subscription") {
+    return "account";
+  }
+  if (
+    needle === "api" ||
+    needle === "api_key" ||
+    needle === "api-key" ||
+    needle === "apikey"
+  ) {
+    return "api_key";
+  }
+  return undefined;
+}
+
+export function providerSupportsTab(
+  provider: AuthProviderInfo,
+  tab: AuthTab,
+): boolean {
+  return tab === "api_key"
+    ? provider.methods.some((m) => m.kind === "api_key")
+    : provider.methods.some((m) => m.kind !== "api_key");
+}
+
 export interface AuthControllerState {
   loading: boolean;
   busyProvider: string | null;
   submitting: boolean;
   cancelling: boolean;
   error: string;
+  authTab: AuthTab;
   activeProvider: string | undefined;
   availableProviders: string[];
   providers: AuthProviderInfo[];
@@ -71,6 +99,7 @@ export interface AuthControllerOptions {
 
 export interface AuthController {
   state: AuthControllerState;
+  setAuthTab(tab: AuthTab): void;
   loadStatus(opts?: { silent?: boolean }): Promise<void>;
   open(initialProvider?: string): Promise<void>;
   startProvider(provider: string, method?: string): Promise<void>;
@@ -107,12 +136,18 @@ export function createAuthController(
     submitting: false,
     cancelling: false,
     error: "",
+    authTab: "account",
     activeProvider: undefined,
     availableProviders: [],
     providers: [],
     flow: null,
     inputValue: "",
   });
+
+  function setAuthTab(tab: AuthTab): void {
+    state.authTab = tab;
+    state.error = "";
+  }
 
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let flowSeq = 0;
@@ -260,6 +295,11 @@ export function createAuthController(
     state.error = "";
     await loadStatus();
     if (initialProvider && initialProvider.trim()) {
+      const tabArg = parseAuthTabArg(initialProvider);
+      if (tabArg) {
+        state.authTab = tabArg;
+        return;
+      }
       const matched = findProviderMatch(state.providers, initialProvider);
       const targetId = matched?.id ?? initialProvider.trim();
       const available = matched
@@ -388,6 +428,7 @@ export function createAuthController(
 
   return {
     state,
+    setAuthTab,
     loadStatus,
     open,
     startProvider,
@@ -515,13 +556,47 @@ function onBackdropClick(event: MouseEvent) {
   }
 }
 
+const visibleProviders = computed(() =>
+  state.providers.filter((p) => providerSupportsTab(p, state.authTab)),
+);
+
+function isSameAuthTabConfigured(provider: AuthProviderInfo): boolean {
+  if (!provider.signed_in) return false;
+  return state.authTab === "api_key"
+    ? provider.credential_kind === "api_key"
+    : provider.credential_kind !== "api_key";
+}
+
+function crossAuthBadgeLabel(provider: AuthProviderInfo): string | null {
+  if (!provider.signed_in || isSameAuthTabConfigured(provider)) return null;
+  if (provider.credential_kind === "api_key") {
+    return t("API key configured");
+  }
+  return provider.is_subscription
+    ? t("Subscription configured")
+    : t("Account configured");
+}
+
+function rowPrimaryLabel(provider: AuthProviderInfo): string {
+  const configured = isSameAuthTabConfigured(provider);
+  if (state.authTab === "api_key") {
+    return configured ? t("Update key") : t("Set API key");
+  }
+  return configured ? t("Reconnect") : t("Sign in");
+}
+
 function startRow(provider: AuthProviderInfo) {
-  const available = provider.methods.filter((m) => m.available);
-  const singleMethod =
-    provider.methods.length === 1 && available.length === 1
+  if (state.authTab === "api_key") {
+    void ctrl.startProvider(provider.id, "api_key");
+    return;
+  }
+  const accountMethods = provider.methods.filter((m) => m.kind !== "api_key");
+  const available = accountMethods.filter((m) => m.available);
+  const method =
+    accountMethods.length === 1 && available.length === 1
       ? available[0].id
-      : undefined;
-  void ctrl.startProvider(provider.id, singleMethod);
+      : "account";
+  void ctrl.startProvider(provider.id, method);
 }
 
 function openExternalUrl(url: string | undefined) {
@@ -640,67 +715,105 @@ async function createSessionWithFlowProvider() {
           </button>
         </div>
 
-        <ul v-else class="provider-list">
-          <li
-            v-for="provider in state.providers"
-            :key="provider.id"
-            class="provider-card"
-            :data-provider="provider.id"
-          >
-            <div class="provider-info">
-              <div class="provider-top">
-                <strong class="provider-name">{{ provider.name }}</strong>
-                <span v-if="provider.signed_in" class="badge connected-badge">
-                  <i class="status-dot" />{{ t("Connected") }}
-                </span>
-                <span
-                  v-if="provider.configured_in_models_json"
-                  class="badge config-badge"
+        <div v-else class="provider-pane">
+          <div class="auth-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              class="auth-tab"
+              :class="{ active: state.authTab === 'account' }"
+              :aria-selected="state.authTab === 'account'"
+              @click="ctrl.setAuthTab('account')"
+            >
+              {{ t("Sign in with an account") }}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="auth-tab"
+              :class="{ active: state.authTab === 'api_key' }"
+              :aria-selected="state.authTab === 'api_key'"
+              @click="ctrl.setAuthTab('api_key')"
+            >
+              {{ t("Sign in with an API key") }}
+            </button>
+          </div>
+
+          <ul class="provider-list">
+            <li
+              v-for="provider in visibleProviders"
+              :key="provider.id"
+              class="provider-card"
+              :data-provider="provider.id"
+            >
+              <div class="provider-info">
+                <div class="provider-top">
+                  <strong class="provider-name">{{ provider.name }}</strong>
+                  <span
+                    v-if="isSameAuthTabConfigured(provider)"
+                    class="badge connected-badge"
+                  >
+                    <i class="status-dot" />{{ t("Connected") }}
+                  </span>
+                  <span
+                    v-else-if="crossAuthBadgeLabel(provider)"
+                    class="badge other-auth-badge"
+                  >
+                    {{ crossAuthBadgeLabel(provider) }}
+                  </span>
+                  <span
+                    v-if="provider.configured_in_models_json"
+                    class="badge config-badge"
+                  >
+                    models.json
+                  </span>
+                  <span
+                    v-if="state.activeProvider === provider.id"
+                    class="badge active-badge"
+                  >
+                    {{ t("Active") }}
+                  </span>
+                </div>
+                <p class="provider-desc">{{ provider.description }}</p>
+                <div
+                  v-if="isSameAuthTabConfigured(provider) && provider.account"
+                  class="provider-account"
                 >
-                  models.json
-                </span>
-                <span
-                  v-if="state.activeProvider === provider.id"
-                  class="badge active-badge"
+                  <code>{{ provider.account }}</code>
+                </div>
+              </div>
+              <div class="provider-actions">
+                <button
+                  type="button"
+                  :class="
+                    isSameAuthTabConfigured(provider)
+                      ? 'auth-secondary'
+                      : 'primary'
+                  "
+                  :disabled="state.busyProvider !== null"
+                  @click="startRow(provider)"
                 >
-                  {{ t("Active") }}
-                </span>
+                  <Loader2
+                    v-if="state.busyProvider === provider.id"
+                    :size="14"
+                    class="spin"
+                  />
+                  <LogIn v-else :size="14" />
+                  {{ rowPrimaryLabel(provider) }}
+                </button>
+                <button
+                  v-if="provider.signed_in"
+                  type="button"
+                  class="auth-danger"
+                  :disabled="state.busyProvider !== null"
+                  @click="ctrl.logoutProvider(provider)"
+                >
+                  <LogOut :size="14" />{{ t("Log out") }}
+                </button>
               </div>
-              <p class="provider-desc">{{ provider.description }}</p>
-              <div
-                v-if="provider.signed_in && provider.account"
-                class="provider-account"
-              >
-                <code>{{ provider.account }}</code>
-              </div>
-            </div>
-            <div class="provider-actions">
-              <button
-                type="button"
-                :class="provider.signed_in ? 'auth-secondary' : 'primary'"
-                :disabled="state.busyProvider !== null"
-                @click="startRow(provider)"
-              >
-                <Loader2
-                  v-if="state.busyProvider === provider.id"
-                  :size="14"
-                  class="spin"
-                />
-                <LogIn v-else :size="14" />
-                {{ provider.signed_in ? t("Reconnect") : t("Sign in") }}
-              </button>
-              <button
-                v-if="provider.signed_in"
-                type="button"
-                class="auth-danger"
-                :disabled="state.busyProvider !== null"
-                @click="ctrl.logoutProvider(provider)"
-              >
-                <LogOut :size="14" />{{ t("Log out") }}
-              </button>
-            </div>
-          </li>
-        </ul>
+            </li>
+          </ul>
+        </div>
       </div>
 
       <!-- Active flow views -->
@@ -1170,6 +1283,51 @@ async function createSessionWithFlowProvider() {
   font-size: 11px;
   font-weight: 560;
   line-height: 1;
+}
+
+.provider-pane {
+  display: grid;
+  gap: 10px;
+}
+
+.auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+}
+
+.auth-tab {
+  height: 32px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 580;
+  color: var(--muted);
+  background: transparent;
+  justify-content: center;
+  transition:
+    background-color 0.14s ease,
+    color 0.14s ease,
+    box-shadow 0.14s ease;
+}
+
+.auth-tab:hover {
+  color: var(--fg);
+}
+
+.auth-tab.active {
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: var(--shadow-xs);
+}
+
+.other-auth-badge {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--muted);
 }
 
 .connected-badge {

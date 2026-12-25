@@ -89,7 +89,7 @@ cargo build --release --locked
 | `/stop NAME`、`/close NAME` | 停止指定代理，或关闭并清除该代理的独立历史 |
 | `/approve NAME ID`、`/deny NAME ID` | 仅批准或拒绝指定子代理的一次待审批操作 |
 | `/tree` 或空闲时在空输入框连按两次 Esc | 在主对话输入框下方打开会话树面板，搜索、折叠或选择消息和工具节点 |
-| `/login [连接名]`、`/logout [连接名]` | 登录模型订阅或保存 API 密钥，或退出已保存的登录。支持浏览器回调、手动粘贴授权码与设备码 |
+| `/login [account \| api \| 连接名]`、`/logout [连接名]` | 按账号/订阅（Account）或 API 密钥（API key）登录服务商，或退出已保存的登录。支持浏览器回调、手动粘贴授权码与设备码 |
 | `/provider [连接名]` | 用所选服务商新建会话 |
 | `/skills` | 浏览可用技能并补全名称 |
 | 方向键 ↑ ↓ | 按可见行移动光标，包括自动折行。首行按 ↑ 或末行按 ↓ 先移到该行行首，已在行首则浏览当前会话的上一条或下一条文字提示词。越过最新一条时恢复原草稿并打开代理列表。浏览时按 Esc 恢复草稿，编辑选中的提示词会将它作为新草稿。菜单打开时方向键用于选择 |
@@ -245,7 +245,7 @@ Linux 本机优先用 `wl-copy`（Wayland）、`xclip` 或 `xsel`（X11）。Win
 
 ### 登录订阅或保存密钥
 
-在交互终端输入 `/login`、在 Web 侧栏点击钥匙图标（或输入 `/login`），或在命令行运行 `xh login`，即可按向导接入内置订阅与服务商。已登录的凭证以 `0600` 私有权限保存在 `$XH_HOME/auth.json`（Windows 使用当前用户私有 ACL），OAuth 访问令牌在过期前或收到 `401` 时自动刷新。
+在交互终端输入 `/login`、在 Web 侧栏点击钥匙图标（或输入 `/login`），或在命令行运行 `xh login`，会首先区分 **账号/订阅登录（`Sign in with an account`）** 与 **API 密钥配置（`Sign in with an API key`）**（也可用 `/login account` 或 `/login api` 直达对应列表）。已登录的凭证以 `0600` 私有权限保存在 `$XH_HOME/auth.json`（Windows 使用当前用户私有 ACL），OAuth 访问令牌在过期前或收到 `401` 时自动刷新。
 
 ```sh
 xh login                         # 交互选择服务商与登录方式
