@@ -287,9 +287,15 @@ def check(home, binary):
         assert turns['turn-cancel'] == 'cancelled' and turns['turn-next'] == 'completed'
 
         assert len(gateway.requests) == 6
-        assert conversation(gateway.requests[-1]['body']) == [
-            ('user', prompt1), ('assistant', answer1), ('user', prompt2),
-            ('assistant', answer2), ('user', '取消后的下一项')]
+        convo = conversation(gateway.requests[-1]['body'])
+        assert convo[:4] == [
+            ('user', prompt1), ('assistant', answer1), ('user', prompt2), ('assistant', answer2)]
+        assert convo[-1] == ('user', '取消后的下一项')
+        assert ('user', '触发断流') in convo and ('user', '触发取消') in convo, convo
+        assert any(role == 'assistant' and text.startswith('半截') and '[Turn interrupted' in text
+                   for role, text in convo), convo
+        assert any(role == 'assistant' and text.startswith('前半段') and '[Turn cancelled' in text
+                   for role, text in convo), convo
         gateway.configure('redirect')
         assert b'307' in fail('ask', '--session', session, 'redirect').stderr
         assert len(gateway.requests) == 7

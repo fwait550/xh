@@ -47,7 +47,7 @@ def check(h):
     # The simple gateway accepts only the default model. Inspect the selection on restart.
     h.run('server', 'start')
     state = request(h, op='watch', session=sid, after=None)['session']
-    assert state['choice'] == {'model': OTHER, 'effort': 'low'}
+    assert state['choice'] == {'provider': 'lab', 'model': OTHER, 'effort': 'low'}
     ready = request(h, op='watch', session=sid, after=state['seq'])
     assert ready['type'] == 'ready' and ready['model'] == OTHER and ready['effort'] == 'low', ready
     assert change(MODEL, 'low')['type'] == 'selected'

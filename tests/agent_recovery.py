@@ -235,9 +235,10 @@ def unacknowledged(h):
     h.run('server', 'stop')
     h.script = ['received', 'done']
     h.run('ask', '--session', sid, 'recover')
+    assert 'Recovered subagent report from reader' in str(h.requests[-1]['messages'])
     assert ids.group() in str(h.requests[-1]['messages']) and can_delegate(h.requests[-1])
     h.run('ask', '--session', sid, 'once more')
-    assert ids.group() not in str(h.requests[-1]['messages'])
+    assert 'Recovered subagent report' not in str(h.requests[-1]['messages'])
     print('PASS: a parent failure redelivers the same report ID until acknowledgement')
 
 

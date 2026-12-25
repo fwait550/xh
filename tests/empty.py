@@ -113,7 +113,7 @@ def check(h):
         assert fresh in {s['id'] for s in h.run('resume')['sessions']}
         turns = h.run('history', fresh)['turns']
         assert len(turns) == 1 and turns[0]['prompt'] == 'first-input'
-        assert turns[0]['choice'] == {'model': MODEL, 'effort': 'low'}
+        assert turns[0]['choice'] == {'provider': 'lab', 'model': MODEL, 'effort': 'low'}
         assert turns[0]['status'] in ('queued', 'running') and not turns[0]['output']
         assert db_rows(h, 'SELECT count(*) FROM sessions WHERE id=?', (fresh,)) == [(1,)]
         assert db_rows(h, 'SELECT prompt,status FROM turns WHERE session=?', (fresh,)) == [
