@@ -1,12 +1,11 @@
 <script lang="ts">
 export type ComposerSlashCommand =
   | { kind: "login"; provider?: string }
-  | { kind: "logout"; provider?: string }
-  | { kind: "provider"; provider?: string };
+  | { kind: "logout"; provider?: string };
 
 export function parseSlashCommand(raw: string): ComposerSlashCommand | null {
   const trimmed = raw.trim();
-  const match = /^\/(login|logout|provider)(?:\s+(\S+))?$/i.exec(trimmed);
+  const match = /^\/(login|logout)(?:\s+(\S+))?$/i.exec(trimmed);
   if (!match) return null;
   const kind = match[1].toLowerCase() as ComposerSlashCommand["kind"];
   const provider = match[2] || undefined;
@@ -32,25 +31,60 @@ import XSelect from "./components/XSelect.vue";
 const props = defineProps<{ sync: Sync; device: string }>(),
   emit = defineEmits<{
     "open-auth": [provider?: string];
-    "choose-provider": [provider: string];
     "auth-updated": [providers: string[]];
   }>(),
   session = props.sync.snapshot!.id;
 const running = computed(() =>
     props.sync.snapshot?.turns.find((t) => t.status === "running"),
   ),
-  model = computed(
-    () => props.sync.snapshot?.choice?.model || props.sync.ready?.model,
+  activeProvider = computed(
+    () =>
+      props.sync.snapshot?.choice?.provider || props.sync.ready?.provider || "",
   ),
+  model = computed(
+    () => props.sync.snapshot?.choice?.model || props.sync.ready?.model || "",
+  ),
+  sortedModels = computed(() =>
+    [...(props.sync.ready?.models || [])].sort((a, b) => {
+      const pa = (a.provider || "").toLowerCase();
+      const pb = (b.provider || "").toLowerCase();
+      if (pa !== pb) return pa.localeCompare(pb);
+      if ((a.provider || "") !== (b.provider || "")) {
+        return (a.provider || "").localeCompare(b.provider || "");
+      }
+      const ia = a.id.toLowerCase();
+      const ib = b.id.toLowerCase();
+      if (ia !== ib) return ia.localeCompare(ib);
+      return a.id.localeCompare(b.id);
+    }),
+  ),
+  modelKey = computed(() => {
+    const match = sortedModels.value.find(
+      (m) =>
+        m.id === model.value &&
+        (!m.provider || !activeProvider.value || m.provider === activeProvider.value),
+    );
+    if (match) {
+      return match.provider ? `${match.provider}\0${match.id}` : match.id;
+    }
+    return activeProvider.value && model.value
+      ? `${activeProvider.value}\0${model.value}`
+      : model.value;
+  }),
   options = computed(
     () =>
-      props.sync.ready?.models?.find((m) => m.id === model.value)?.efforts ||
-      [],
+      sortedModels.value.find(
+        (m) =>
+          m.id === model.value &&
+          (!m.provider ||
+            !activeProvider.value ||
+            m.provider === activeProvider.value),
+      )?.efforts || [],
   ),
   modelOptions = computed(() =>
-    (props.sync.ready?.models || []).map((m) => ({
-      value: m.id,
-      label: m.id,
+    sortedModels.value.map((m) => ({
+      value: m.provider ? `${m.provider}\0${m.id}` : m.id,
+      label: m.provider ? `[${m.provider}] ${m.id}` : m.id,
     })),
   ),
   effortOptions = computed(() => [
@@ -224,14 +258,6 @@ async function send(queue = false) {
         emit("open-auth", cmd.provider);
         return;
       }
-      if (cmd.kind === "provider") {
-        text.value = "";
-        retry = undefined;
-        save();
-        if (cmd.provider) emit("choose-provider", cmd.provider);
-        else emit("open-auth");
-        return;
-      }
       if (cmd.kind === "logout") {
         if (!cmd.provider) {
           text.value = "";
@@ -303,16 +329,27 @@ function key(e: KeyboardEvent) {
   }
 }
 function select(kind: "mode" | "model" | "effort", value: string) {
+  let choice: { provider?: string; model: string; effort?: string } | undefined;
+  if (kind === "model") {
+    const sep = value.indexOf("\0");
+    choice =
+      sep >= 0
+        ? { provider: value.slice(0, sep), model: value.slice(sep + 1) }
+        : { model: value };
+  } else if (kind === "effort") {
+    choice = {
+      ...(activeProvider.value ? { provider: activeProvider.value } : {}),
+      model: model.value,
+      effort: value || undefined,
+    };
+  }
   rpc(
     kind === "mode"
       ? { op: "set_tools", mode: value, seq: props.sync.snapshot?.seq, session }
       : {
           op: "select",
           session,
-          choice:
-            kind === "model"
-              ? { model: value }
-              : { model: model.value, effort: value || undefined },
+          choice,
         },
   ).catch(showError);
 }
@@ -377,19 +414,19 @@ function select(kind: "mode" | "model" | "effort", value: string) {
           <Cloud v-if="cloud" /><CloudOff v-else />
         </button>
         <button
-          v-if="sync.ready?.provider"
+          v-if="activeProvider"
           type="button"
           class="provider-badge"
           :title="t('Subscriptions & Providers')"
-          :aria-label="t('Provider: {name}', { name: sync.ready.provider })"
+          :aria-label="t('Provider: {name}', { name: activeProvider })"
           @click="emit('open-auth')"
         >
-          <KeyRound :size="12" /><span>{{ sync.ready.provider }}</span>
+          <KeyRound :size="12" /><span>{{ activeProvider }}</span>
         </button>
         <XSelect
           v-if="sync.ready?.models?.length"
           :aria-label="t('Model')"
-          :model-value="model || ''"
+          :model-value="modelKey"
           :options="modelOptions"
           @update:model-value="select('model', $event)"
         />

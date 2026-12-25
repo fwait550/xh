@@ -323,6 +323,7 @@ impl Roster {
                     },
                     context_window: None,
                     choice: crate::protocol::Choice {
+                        provider: None,
                         model: "test".into(),
                         effort: None,
                     },

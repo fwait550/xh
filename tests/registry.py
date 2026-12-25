@@ -245,33 +245,31 @@ def check_pty(h):
             t.send('original-private\r')
             t.wait('localresponse')
             lab_sid = status_id(t)
-            t.send('/provider other\r')
-            t.wait('other · demo/solver', absent=('localresponse',))
-            other_sid = status_id(t)
-            assert other_sid != lab_sid
+            t.send(f'/model [{OTHER}] {MODEL}\r')
+            t.wait('other · demo/solver', 'localresponse')
+            same_sid = status_id(t)
+            assert same_sid == lab_sid
             t.send('next\r')
             t.wait('otherresponse')
             t.send('/new\r')
             t.wait('New session started', 'other · demo/solver', absent=('otherresponse',))
             new_sid = status_id(t)
-            assert new_sid not in (lab_sid, other_sid)
+            assert new_sid != lab_sid
             t.send('after-new\r')
             t.wait('new-response')
             t.detach()
         finally:
             t.close()
         assert len(h.requests) == 1 and len(other.requests) == 2
-        assert 'original-private' not in str(other.requests) and 'otherresponse' not in str(other.requests[1])
-        assert {s['id'] for s in h.run('sessions')['sessions']} >= {lab_sid, other_sid, new_sid}
-        assert [t['prompt'] for t in h.run('history', lab_sid)['turns']] == ['original-private']
-        assert [t['prompt'] for t in h.run('history', other_sid)['turns']] == ['next']
+        assert 'original-private' in str(other.requests[0]) and 'otherresponse' not in str(other.requests[1])
+        assert {s['id'] for s in h.run('sessions')['sessions']} >= {lab_sid, new_sid}
+        assert [t['prompt'] for t in h.run('history', lab_sid)['turns']] == ['original-private', 'next']
         assert [t['prompt'] for t in h.run('history', new_sid)['turns']] == ['after-new']
         h.run('server', 'stop')
         h.requests.clear(); h.meta.clear(); other.requests.clear(); other.meta.clear()
-        assert h.run('ask', '--session', other_sid, 'other-again')['turn']['output'] == 'other-again-response'
-        assert h.run('ask', '--session', lab_sid, 'lab-again')['turn']['output'] == 'lab-again-response'
+        assert h.run('ask', '--session', lab_sid, 'other-again')['turn']['output'] == 'other-again-response'
         assert h.run('ask', '--session', new_sid, 'new-again')['turn']['output'] == 'new-again-response'
-        assert len(h.requests) == 1 and h.requests[0]['model'] == MODEL
+        assert len(h.requests) == 0
         assert len(other.requests) == 2 and all(r['model'] == MODEL for r in other.requests)
         assert [t['prompt'] for t in h.run('history', lab_sid)['turns']] == ['original-private', 'lab-again']
         assert [t['prompt'] for t in h.run('history', other_sid)['turns']] == ['next', 'other-again']

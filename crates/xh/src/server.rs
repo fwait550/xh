@@ -1060,15 +1060,20 @@ impl WatchStream {
                     let choice = self.sub.choice.take();
                     let effort_default = self.sub.effort.take();
                     let session_model = self.sub.model.take();
-                    let (model, effort) = if models.is_empty() {
-                        (None, None)
+                    let session_provider = self.sub.provider_name.take();
+                    let (provider, model, effort) = if models.is_empty() {
+                        (session_provider, None, None)
                     } else if let Some(choice) = choice {
-                        (Some(choice.model), choice.effort)
+                        (
+                            choice.provider.or(session_provider),
+                            Some(choice.model),
+                            choice.effort,
+                        )
                     } else {
-                        (session_model, effort_default)
+                        (session_provider, session_model, effort_default)
                     };
                     self.pending.push_back(Reply::Ready {
-                        provider: self.sub.provider_name.take(),
+                        provider,
                         providers: std::mem::take(&mut self.sub.providers),
                         views: true,
                         protocol: Some(crate::protocol::SERVICE_PROTOCOL),

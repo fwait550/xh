@@ -15,8 +15,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/new", "Start a new session here"),
     ("/resume", "Browse saved sessions"),
     ("/queue", "Recall a queued message · Alt+↑ recalls last"),
-    ("/model", "Choose a model · Ctrl+P cycles"),
-    ("/provider", "Choose connection · starts a new session"),
+    ("/model", "Choose provider & model · Ctrl+P cycles"),
     ("/login", "Connect a subscription or API key"),
     ("/logout", "Disconnect a saved provider login"),
     ("/mode", "Choose read/edit/full"),
@@ -46,6 +45,7 @@ pub(super) struct Menu {
     pub index: usize,
     pub dismissed: bool,
     pub models: Vec<Model>,
+    pub model_labels: Vec<String>,
     pub providers: Vec<String>,
     pub auth_providers: Vec<(String, String, bool, bool)>,
     pub auth_status_loaded: bool,
@@ -62,6 +62,7 @@ impl Default for Menu {
             index: 0,
             dismissed: false,
             models: Vec::new(),
+            model_labels: Vec::new(),
             providers: Vec::new(),
             auth_providers: crate::auth::PROVIDERS
                 .iter()
@@ -82,6 +83,19 @@ impl Menu {
         self.index = 0;
         self.dismissed = false;
         self.hint.clear();
+    }
+
+    pub fn set_models(&mut self, mut models: Vec<Model>) {
+        models.sort_by(|a, b| {
+            a.provider
+                .to_ascii_lowercase()
+                .cmp(&b.provider.to_ascii_lowercase())
+                .then_with(|| a.provider.cmp(&b.provider))
+                .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        self.model_labels = models.iter().map(Model::display_label).collect();
+        self.models = models;
     }
 
     pub fn set_auth_providers(&mut self, providers: &[xh_protocol::auth::AuthProviderInfo]) {
@@ -124,11 +138,17 @@ impl Menu {
 }
 
 impl State {
+    fn is_current_model(&self, model: &Model) -> bool {
+        Some(&model.id) == self.model.as_ref()
+            && (model.provider.is_empty()
+                || self.provider.is_none()
+                || self.provider.as_deref() == Some(model.provider.as_str()))
+    }
     fn levels(&self) -> &[String] {
         self.menu
             .models
             .iter()
-            .find(|m| Some(&m.id) == self.model.as_ref())
+            .find(|m| self.is_current_model(m))
             .map_or(&[], |m| &m.efforts)
     }
     fn entries(&self) -> Vec<(&str, &str)> {
@@ -153,7 +173,7 @@ impl State {
             }
             return matches;
         };
-        if pattern.contains(char::is_whitespace) {
+        if command != "/model" && pattern.contains(char::is_whitespace) {
             return vec![];
         }
         let matches = |s: &str| {
@@ -161,9 +181,7 @@ impl State {
                 .is_some_and(|p| p.eq_ignore_ascii_case(pattern))
         };
         match command {
-            "/model" | "/effort" | "/provider" | "/mode" | "/login" | "/logout"
-                if self.focus.is_some() =>
-            {
+            "/model" | "/effort" | "/mode" | "/login" | "/logout" if self.focus.is_some() => {
                 vec![]
             }
             "/mode" => ToolMode::CHOICES
@@ -182,22 +200,46 @@ impl State {
                     (mode.label(), desc)
                 })
                 .collect(),
-            "/model" => self
-                .menu
-                .models
-                .iter()
-                .filter(|m| matches(&m.id))
-                .map(|m| {
-                    (
-                        m.id.as_str(),
-                        if Some(&m.id) == self.model.as_ref() {
-                            "current"
-                        } else {
-                            ""
-                        },
-                    )
-                })
-                .collect(),
+            "/model" => {
+                let tokens: Vec<String> = pattern
+                    .split_whitespace()
+                    .map(str::to_ascii_lowercase)
+                    .collect();
+                self.menu
+                    .models
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, m)| {
+                        if tokens.is_empty() {
+                            return true;
+                        }
+                        let label = self
+                            .menu
+                            .model_labels
+                            .get(*idx)
+                            .map(String::as_str)
+                            .unwrap_or(m.id.as_str())
+                            .to_ascii_lowercase();
+                        tokens.iter().all(|tok| label.contains(tok))
+                    })
+                    .map(|(idx, m)| {
+                        let label = self
+                            .menu
+                            .model_labels
+                            .get(idx)
+                            .map(String::as_str)
+                            .unwrap_or(m.id.as_str());
+                        (
+                            label,
+                            if self.is_current_model(m) {
+                                "current"
+                            } else {
+                                ""
+                            },
+                        )
+                    })
+                    .collect()
+            }
             "/effort" => self
                 .levels()
                 .iter()
@@ -206,22 +248,6 @@ impl State {
                     (
                         s.as_str(),
                         if Some(s) == self.effort.as_ref() {
-                            "current"
-                        } else {
-                            ""
-                        },
-                    )
-                })
-                .collect(),
-            "/provider" => self
-                .menu
-                .providers
-                .iter()
-                .filter(|name| matches(name))
-                .map(|name| {
-                    (
-                        name.as_str(),
-                        if Some(name.as_str()) == self.provider.as_deref() {
                             "current"
                         } else {
                             ""
@@ -363,12 +389,11 @@ impl State {
             return Some(self.hint(FIXED_TOOLS));
         }
         let mode_command = command == "/mode";
+        let model_command = command == "/model";
         let needs_task = matches!(command, "/agent" | "/skill");
         let approval_arg = matches!(command, "/approve" | "/deny") && !insert.contains(' ');
-        let needs_arg = matches!(
-            command,
-            "/effort" | "/model" | "/provider" | "/mode" | "/stop" | "/close"
-        ) && !insert.contains(' ');
+        let needs_arg = matches!(command, "/effort" | "/model" | "/mode" | "/stop" | "/close")
+            && !insert.contains(' ');
         let fill = needs_task || needs_arg || approval_arg && !enter;
         let text = if fill { format!("{insert} ") } else { insert };
         self.menu.reset();
@@ -377,6 +402,13 @@ impl State {
             self.menu.index = ToolMode::CHOICES
                 .iter()
                 .position(|mode| self.workspace.as_ref().is_some_and(|ws| ws.mode == *mode))
+                .unwrap_or(0);
+        } else if model_command && fill {
+            self.menu.index = self
+                .menu
+                .models
+                .iter()
+                .position(|m| self.is_current_model(m))
                 .unwrap_or(0);
         }
         if enter && !fill {
@@ -401,17 +433,72 @@ impl State {
             .menu
             .models
             .iter()
-            .position(|m| Some(&m.id) == self.model.as_ref())
+            .position(|m| self.is_current_model(m))
             .map_or(0, |i| (i + 1) % self.menu.models.len());
         self.choose_model(&self.menu.models[index])
     }
     fn choose_model(&self, model: &Model) -> Action {
         // The service resolves unsupported or absent levels from the model's default.
         let effort = self.effort.clone().filter(|s| model.efforts.contains(s));
+        let provider = if model.provider.is_empty() {
+            self.provider.clone()
+        } else {
+            Some(model.provider.clone())
+        };
         Action::Select(Choice {
+            provider,
             model: model.id.clone(),
             effort,
         })
+    }
+    fn resolve_model_arg<'a>(&'a self, arg: &str) -> Result<&'a Model, &'static str> {
+        let trimmed = arg.trim();
+        // 1. Exact `[<provider-id>] <model-id>` format
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && let Some((prov, model_id)) = rest.split_once(']')
+        {
+            let prov = prov.trim();
+            let model_id = model_id.trim();
+            if let Some(m) = self
+                .menu
+                .models
+                .iter()
+                .find(|m| m.provider == prov && m.id == model_id)
+            {
+                return Ok(m);
+            }
+            return Err("Unknown model · use /model");
+        }
+        // 2. `<provider-id> <model-id>` two-token form
+        if let Some((prov, model_id)) = trimmed.split_once(char::is_whitespace) {
+            let prov = prov.trim();
+            let model_id = model_id.trim();
+            if let Some(m) = self
+                .menu
+                .models
+                .iter()
+                .find(|m| m.provider == prov && m.id == model_id)
+            {
+                return Ok(m);
+            }
+            return Err("Unknown model · use /model");
+        }
+        // 3. Bare `<model-id>`: prefer active provider, otherwise accept if unique across providers.
+        if let Some(active) = self.provider.as_deref()
+            && let Some(m) = self
+                .menu
+                .models
+                .iter()
+                .find(|m| m.provider == active && m.id == trimmed)
+        {
+            return Ok(m);
+        }
+        let mut matches = self.menu.models.iter().filter(|m| m.id == trimmed);
+        match (matches.next(), matches.next()) {
+            (Some(m), None) => Ok(m),
+            (Some(_), Some(_)) => Err("Ambiguous model · use /model [<provider-id>] <model-id>"),
+            (None, _) => Err("Unknown model · use /model"),
+        }
     }
     pub fn next_level(&mut self) -> Action {
         if self.focus.is_some() {
@@ -426,6 +513,7 @@ impl State {
             .position(|s| Some(s) == self.effort.as_ref())
             .map_or(0, |i| (i + 1) % levels.len());
         Action::Select(Choice {
+            provider: self.provider.clone(),
             model: self.model.clone().unwrap(),
             effort: Some(levels[index].clone()),
         })
@@ -516,7 +604,6 @@ impl State {
         };
         match command {
             "/model" | "/effort" if self.focus.is_some() => self.hint(FIXED_AGENT),
-            "/provider" if self.focus.is_some() => self.hint("Select main to change provider"),
             "/login" | "/logout" if self.focus.is_some() => {
                 self.hint("Select main to manage provider logins")
             }
@@ -602,36 +689,27 @@ impl State {
                     other => other,
                 };
                 self.editor.restore(format!("{key} "));
+                if command == "/model" {
+                    self.menu.index = self
+                        .menu
+                        .models
+                        .iter()
+                        .position(|m| self.is_current_model(m))
+                        .unwrap_or(0);
+                }
                 if self.entries().is_empty() {
                     self.hint("No matching entries")
                 } else {
                     Action::Redraw
                 }
             }
-            "/model" => match self.menu.models.iter().find(|m| m.id == arg) {
-                Some(m) => self.choose_model(m),
-                None => self.hint("Unknown model · use /model"),
-            },
-            "/provider" if arg.is_empty() => {
-                self.editor.restore(format!("{command} "));
-                if self.menu.providers.is_empty() {
-                    self.hint("No providers available")
-                } else {
-                    Action::Redraw
-                }
-            }
-            "/provider" if arg.split_whitespace().count() > 1 => {
-                self.editor.restore(text);
-                self.hint("Use /provider NAME")
-            }
-            "/provider" => {
-                if self.menu.providers.iter().any(|name| name == arg) {
-                    Action::Provider(arg.to_owned())
-                } else {
+            "/model" => match self.resolve_model_arg(arg) {
+                Ok(m) => self.choose_model(m),
+                Err(msg) => {
                     self.editor.restore(text);
-                    self.hint("Unknown provider · use /provider")
+                    self.hint(msg)
                 }
-            }
+            },
             "/mode" => match ToolMode::parse_label(arg) {
                 Some(mode) => Action::SetTools(mode),
                 None => {
@@ -642,6 +720,7 @@ impl State {
             "/effort" => {
                 if self.levels().iter().any(|s| s == arg) {
                     Action::Select(Choice {
+                        provider: self.provider.clone(),
                         model: self.model.clone().unwrap(),
                         effort: Some(arg.to_owned()),
                     })

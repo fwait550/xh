@@ -277,12 +277,19 @@ pub(crate) async fn attach(
                     Change::ToolsChanged { workspace } => {
                         writeln!(out, "[mode {}]", workspace.mode.label())?
                     }
-                    Change::Selected { choice } => writeln!(
-                        out,
-                        "[model {} · {}]",
-                        safe_text(&choice.model),
-                        safe_text(choice.effort.as_deref().unwrap_or("default"))
-                    )?,
+                    Change::Selected { choice } => {
+                        let label = match &choice.provider {
+                            Some(provider) if !provider.is_empty() => {
+                                format!("[{}] {}", safe_text(provider), safe_text(&choice.model))
+                            }
+                            _ => safe_text(&choice.model),
+                        };
+                        writeln!(
+                            out,
+                            "[model {label} · {}]",
+                            safe_text(choice.effort.as_deref().unwrap_or("default"))
+                        )?
+                    }
                     Change::Guided { .. } => (),
                     Change::Queued { agent, prompt, .. } => {
                         if let Some(agent) = agent {
@@ -456,7 +463,7 @@ pub(crate) async fn interactive(profile: &Profile, entry: Entry) -> Result<()> {
             let browser = resume::Browser::open(profile).await?;
             let mut terminal = Terminal::enter(display)?;
             match browser.choose(profile, &mut terminal, None).await? {
-                Selection::Open(next) => (terminal, next),
+                Selection::Open(next) => (terminal, *next),
                 _ => return Ok(()),
             }
         }
@@ -655,17 +662,13 @@ async fn conversation(
         match action {
             Action::Detach => break,
             Action::Redraw => (),
-            Action::New | Action::Provider(_) => {
-                let selected = match &action {
-                    Action::Provider(name) => Some(name.as_str()),
-                    _ => None,
-                };
+            Action::New => {
                 match resume::Attached::fresh(
                     profile,
                     terminal,
                     state,
                     peer.provider.as_deref(),
-                    selected,
+                    None,
                 )
                 .await
                 {
@@ -882,7 +885,7 @@ async fn conversation(
                 }
             },
             Action::Resume => match resume::choose(profile, terminal, Some(&session)).await {
-                Ok(Selection::Open(next)) => return Ok(Some(next)),
+                Ok(Selection::Open(next)) => return Ok(Some(*next)),
                 Ok(Selection::Exit) => break,
                 Ok(Selection::Cancel) => notice.clear(),
                 Err(error) => notice = error.to_string(),
@@ -1236,10 +1239,7 @@ async fn apply_auth_flow(
             .as_deref()
             .is_some_and(|current| current != flow.provider)
         {
-            *notice = format!(
-                "{completed_msg} · use /provider {} to switch",
-                flow.provider
-            );
+            *notice = format!("{completed_msg} · use /model to switch");
         } else {
             *notice = completed_msg;
         }
@@ -1282,7 +1282,12 @@ fn apply_frame(
         Reply::Event { event, .. } => {
             state.apply(&event)?;
             match event.change {
-                Change::Selected { choice } => terminal.select(&choice),
+                Change::Selected { choice } => {
+                    if let Some(provider) = &choice.provider {
+                        peer.provider = Some(provider.clone());
+                    }
+                    terminal.select(&choice);
+                }
                 Change::ToolsChanged { workspace } => terminal.tools_changed(workspace),
                 _ => (),
             }

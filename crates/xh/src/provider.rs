@@ -774,10 +774,24 @@ impl Provider {
         self.0.as_ref().is_some_and(|r| r.auto_compact)
     }
     pub fn models(&self) -> Vec<Model> {
-        self.0
-            .as_ref()
-            .map(|r| r.connection().definition.models(&r.route.model))
-            .unwrap_or_default()
+        let Some(remote) = self.0.as_ref() else {
+            return Vec::new();
+        };
+        let mut models: Vec<Model> = remote
+            .connections
+            .iter()
+            .filter(|(_, conn)| conn.headers.is_some() || conn.definition.auth_provider.is_some())
+            .flat_map(|(provider, conn)| conn.definition.models(provider))
+            .collect();
+        models.sort_by(|a, b| {
+            a.provider
+                .to_ascii_lowercase()
+                .cmp(&b.provider.to_ascii_lowercase())
+                .then_with(|| a.provider.cmp(&b.provider))
+                .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        models
     }
     pub fn names(&self) -> Vec<String> {
         self.0
@@ -789,34 +803,46 @@ impl Provider {
         self.0.as_ref()?.effort.as_deref()
     }
     pub fn resolve_choice(&self, choice: &Choice) -> Result<Choice> {
-        self.0
-            .as_ref()
-            .context(CONFIGURE_MODEL)?
-            .connection()
+        let remote = self.0.as_ref().context(CONFIGURE_MODEL)?;
+        let provider = choice
+            .provider
+            .as_deref()
+            .unwrap_or(remote.route.provider.as_str());
+        let conn = remote
+            .connections
+            .get(provider)
+            .context("unknown provider")?;
+        ensure!(
+            conn.headers.is_some() || conn.definition.auth_provider.is_some(),
+            "provider credentials unavailable, set the configured key and restart xh"
+        );
+        let mut resolved = conn
             .definition
-            .choose(&choice.model, choice.effort.as_deref())
+            .choose(&choice.model, choice.effort.as_deref())?;
+        resolved.provider = Some(provider.to_owned());
+        Ok(resolved)
     }
     pub fn resolve_choice_any(&self, choice: &Choice) -> Result<Choice> {
         let remote = self.0.as_ref().context(CONFIGURE_MODEL)?;
-        if let Ok(resolved) = remote
-            .connection()
-            .definition
-            .choose(&choice.model, choice.effort.as_deref())
-        {
+        if choice.provider.is_some() {
+            return self.resolve_choice(choice);
+        }
+        if let Ok(resolved) = self.resolve_choice(choice) {
             return Ok(resolved);
         }
-        for conn in remote.connections.values() {
-            if let Ok(resolved) = conn
+        for (provider, conn) in remote.connections.iter() {
+            if !(conn.headers.is_some() || conn.definition.auth_provider.is_some()) {
+                continue;
+            }
+            if let Ok(mut resolved) = conn
                 .definition
                 .choose(&choice.model, choice.effort.as_deref())
             {
+                resolved.provider = Some(provider.clone());
                 return Ok(resolved);
             }
         }
-        remote
-            .connection()
-            .definition
-            .choose(&choice.model, choice.effort.as_deref())
+        self.resolve_choice(choice)
     }
     pub fn check(&self, expected: Option<&Route>) -> Result<()> {
         ensure!(
@@ -866,7 +892,13 @@ impl Provider {
     pub fn target(&self, saved: Option<&Route>, choice: Option<&Choice>) -> Result<Arc<Remote>> {
         let remote = self.bound(saved)?;
         match choice {
-            Some(choice) => Ok(Arc::new(remote.select(&remote.route.provider, choice)?)),
+            Some(choice) => {
+                let name = choice
+                    .provider
+                    .as_deref()
+                    .unwrap_or(remote.route.provider.as_str());
+                Ok(Arc::new(remote.select(name, choice)?))
+            }
             None => Ok(Arc::clone(remote)),
         }
     }
@@ -1121,7 +1153,7 @@ mod tests {
         assert!(config.keys.is_empty());
         assert_eq!(config.route.model, "a/b");
         assert_eq!(
-            config.registry.providers["lab"].models("a/b")[0].context_window,
+            config.registry.providers["lab"].models("lab")[0].context_window,
             Some(131072)
         );
         assert_eq!(

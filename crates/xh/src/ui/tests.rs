@@ -707,61 +707,108 @@ fn new_command_never_becomes_a_model_prompt() {
 }
 
 #[test]
-fn provider_command_lists_completes_and_starts_a_new_session() {
+fn model_command_lists_sorted_cross_provider_models_and_switches_in_place() {
+    use crate::protocol::{Choice, Model};
     let snap = snapshot(vec![]);
-    let mut state = State::default();
-    state.menu.providers = vec!["local".into(), "work".into()];
-    state.provider = Some("work".into());
+    let mut state = State {
+        provider: Some("magpie".into()),
+        model: Some("group/deepseek-flash".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    state.menu.set_models(vec![
+        Model {
+            provider: "magpie".into(),
+            id: "group/gpt-6.3-astra".into(),
+            efforts: vec!["high".into()],
+            context_window: None,
+        },
+        Model {
+            provider: "google".into(),
+            id: "gemini-4-neon".into(),
+            efforts: vec!["medium".into(), "high".into()],
+            context_window: None,
+        },
+        Model {
+            provider: "magpie".into(),
+            id: "group/deepseek-flash".into(),
+            efforts: vec!["low".into(), "high".into()],
+            context_window: None,
+        },
+        Model {
+            provider: "google".into(),
+            id: "gemini-4-flash".into(),
+            efforts: vec!["low".into()],
+            context_window: None,
+        },
+    ]);
 
+    // /provider is removed from slash completions.
     state.editor.restore("/pro".into());
-    assert_eq!(state.handle_event(key(KeyCode::Tab)), Some(Action::Redraw));
-    assert_eq!(state.editor.text, "/provider ");
-    let frame = state.frame(&snap, 1, "", 100, 24);
-    assert_frame_safe(&frame, 100, 24);
-    let text = frame.text();
+    assert!(state.menu_lines(80, 6).is_empty());
+
+    // /model sorts by provider_id asc, then model_id asc, formatted `[<provider-id>] <model-id>`.
+    state.editor.restore("/model ".into());
+    let labels: Vec<String> = state
+        .menu_lines(100, 6)
+        .into_iter()
+        .map(|l| l.text)
+        .collect();
+    let g_flash = labels
+        .iter()
+        .position(|l| l.contains("[google] gemini-4-flash"))
+        .unwrap();
+    let g_neon = labels
+        .iter()
+        .position(|l| l.contains("[google] gemini-4-neon"))
+        .unwrap();
+    let m_flash = labels
+        .iter()
+        .position(|l| l.contains("[magpie] group/deepseek-flash"))
+        .unwrap();
+    let m_astra = labels
+        .iter()
+        .position(|l| l.contains("[magpie] group/gpt-6.3-astra"))
+        .unwrap();
     assert!(
-        text.contains("local") && text.contains("work") && text.contains("current"),
-        "{text}"
+        g_flash < g_neon && g_neon < m_flash && m_flash < m_astra,
+        "{labels:?}"
     );
-    assert_eq!(state.handle_event(key(KeyCode::Tab)), Some(Action::Redraw));
-    assert_eq!(state.editor.text, "/provider local");
+    assert!(labels[m_flash].contains("current"));
+
+    // Filtering by provider + model substring and pressing Enter switches provider + model in-place.
+    state.editor.restore("/model google neon".into());
     assert_eq!(
         state.handle_event(key(KeyCode::Enter)),
-        Some(Action::Provider("local".into()))
+        Some(Action::Select(Choice {
+            provider: Some("google".into()),
+            model: "gemini-4-neon".into(),
+            effort: Some("high".into()),
+        }))
     );
 
-    state.menu.reset();
-    state.editor.restore("/provider".into());
+    // Ctrl+P cycles across providers in the exact sorted order.
+    assert_eq!(
+        state.next_model(),
+        Action::Select(Choice {
+            provider: Some("magpie".into()),
+            model: "group/gpt-6.3-astra".into(),
+            effort: Some("high".into()),
+        })
+    );
+
+    // Unknown model keeps the draft and sets a hint.
+    state.editor.restore("/model missing".into());
     assert_eq!(
         state.handle_event(key(KeyCode::Enter)),
         Some(Action::Redraw)
     );
-    assert_eq!(state.editor.text, "/provider ");
-    assert_eq!(state.handle_event(key(KeyCode::Down)), Some(Action::Redraw));
-    assert_eq!(
-        state.handle_event(key(KeyCode::Enter)),
-        Some(Action::Provider("work".into()))
-    );
-    assert!(state.editor.text.is_empty());
+    assert_eq!(state.editor.text, "/model missing");
+    assert!(state.menu.hint.contains("Unknown model"));
 
-    state.editor.restore("/provider missing".into());
-    assert_eq!(
-        state.handle_event(key(KeyCode::Enter)),
-        Some(Action::Redraw)
-    );
-    assert_eq!(state.editor.text, "/provider missing");
-    assert!(state.menu.hint.contains("Unknown provider"));
-
-    state.editor.restore("/provider a b".into());
-    assert_eq!(
-        state.handle_event(key(KeyCode::Enter)),
-        Some(Action::Redraw)
-    );
-    assert_eq!(state.editor.text, "/provider a b");
-    assert!(state.menu.hint.contains("Use /provider NAME"));
-
+    // Focus on subagent blocks /model changes.
     state.focus = Some("worker".into());
-    state.editor.restore("/provider work".into());
+    state.editor.restore("/model [google] gemini-4-neon".into());
     assert_eq!(
         state.handle_event(key(KeyCode::Enter)),
         Some(Action::Redraw)
@@ -772,10 +819,7 @@ fn provider_command_lists_completes_and_starts_a_new_session() {
     state.menu.hint.clear();
     state.show_status = true;
     let status = state.frame(&snap, 1, "", 80, 24).text();
-    assert!(status.contains("1 connected  ·  work"), "{status}");
-    let mut empty = State::default();
-    assert_eq!(empty.slash("/provider".into()), Action::Redraw);
-    assert!(empty.menu.hint.contains("No providers"));
+    assert!(status.contains("1 connected  ·  magpie"), "{status}");
     for width in [1, 5, 10, 20, 40, 80] {
         for height in [1, 2, 3, 5, 10, 24] {
             let frame = state.frame(&snap, 1, "", width, height);
@@ -1788,18 +1832,20 @@ fn focused_agent_footer_and_context_use_actual_model_and_effort() {
         focus: Some("reviewer".into()),
         ..State::default()
     };
-    state.menu.models = vec![
+    state.menu.set_models(vec![
         Model {
+            provider: String::new(),
             id: "group/deepseek-flash".into(),
             efforts: vec!["persistent".into()],
             context_window: Some(100_000),
         },
         Model {
+            provider: String::new(),
             id: "group/example-2".into(),
             efforts: vec!["high".into()],
             context_window: Some(999_999),
         },
-    ];
+    ]);
     state.roster = vec![reviewer.clone()];
     let mut child = snapshot(vec![turn("t", "review", "done", Status::Completed)]);
     child.turns[0].context_tokens = Some(50_000);

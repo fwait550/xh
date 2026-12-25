@@ -565,11 +565,11 @@ def test_tui_unbound_upgrade_and_models_json_coexistence(gw: MockOAuthGateway):
             term.send('\r')
             # Active session remains on `lab-fixture`
             term.wait('Signed in to Anthropic', 'lab-fixture')
-            # `/provider` immediately shows `anthropic` without restarting server
-            term.send('/provider\r')
-            term.wait('anthropic', 'lab')
-            term.send('\r')
-            term.wait('claude-sonnet-5-5', absent=('lab-fixture',))
+            # `/model` immediately shows `[anthropic] ...` and `[lab] lab-fixture` sorted without restarting server
+            term.send('/model\r')
+            term.wait('[anthropic]', '[lab] lab-fixture')
+            term.send('anthropic claude-sonnet-5-5\r')
+            term.wait('anthropic · claude-sonnet-5-5')
             # `/logout anthropic` signs out cleanly
             term.send('/logout anthropic\r')
             term.wait('Signed out of anthropic')
@@ -578,7 +578,7 @@ def test_tui_unbound_upgrade_and_models_json_coexistence(gw: MockOAuthGateway):
             os.chdir(old_cwd)
             term.close()
             run_cli(env, project, 'server', 'stop', check=False)
-    print('PASS: TUI unbound live upgrade, masked secret input, models.json coexistence, and /provider hot-reload')
+    print('PASS: TUI unbound live upgrade, masked secret input, models.json coexistence, and /model hot-reload')
 
 
 def test_web_rpc_auth_and_view_only_rejection(gw: MockOAuthGateway):

@@ -292,6 +292,14 @@ impl Actor {
         let _ = self.compaction_tx.send(state);
     }
 
+    fn active_provider(&self) -> Option<&str> {
+        self.state
+            .choice
+            .as_ref()
+            .and_then(|choice| choice.provider.as_deref())
+            .or_else(|| self.route.as_ref().map(|route| route.provider.as_str()))
+    }
+
     fn active_model(&self) -> &str {
         self.state
             .choice
@@ -1001,6 +1009,7 @@ impl Actor {
         if self.provider.route().is_none() || self.provider.route() != self.route.as_ref() {
             return;
         }
+        let active_provider = self.active_provider().map(str::to_owned);
         let model = self.active_model().to_owned();
         // Without a configured model window there is nothing reliable to
         // compare usage against, so automatic compaction does not guess.
@@ -1008,7 +1017,12 @@ impl Actor {
             .provider
             .models()
             .iter()
-            .find(|model_meta| model_meta.id == model)
+            .find(|model_meta| {
+                model_meta.id == model
+                    && active_provider
+                        .as_deref()
+                        .is_none_or(|p| model_meta.provider == p)
+            })
             .and_then(|model_meta| model_meta.context_window)
             .filter(|window| *window > 0);
         let Some(window) = window else {
@@ -1018,11 +1032,19 @@ impl Actor {
             let Some(turn) = self.state.turns.iter().find(|t| t.id == turn_id) else {
                 return;
             };
+            let used_provider = turn
+                .choice
+                .as_ref()
+                .and_then(|c| c.provider.as_deref())
+                .or_else(|| self.route.as_ref().map(|r| r.provider.as_str()));
             let used_model = turn.choice.as_ref().map_or_else(
                 || self.route.as_ref().map(|r| r.model.as_str()),
                 |c| Some(c.model.as_str()),
             );
-            (turn.context_tokens, used_model == Some(model.as_str()))
+            (
+                turn.context_tokens,
+                used_provider == active_provider.as_deref() && used_model == Some(model.as_str()),
+            )
         };
         if !same_model {
             return;

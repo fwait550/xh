@@ -96,10 +96,12 @@ const activeModel = computed(() => {
 const modelLabel = computed(() => {
   const choice = activeModel.value;
   const ready = props.sync?.ready;
+  const provider = choice?.provider ?? ready?.provider ?? "";
   const model = choice?.model ?? choice?.id ?? ready?.model ?? "";
   const effort = choice?.effort ?? ready?.effort ?? "";
   if (!model) return "";
-  return effort ? `${model} · ${effort}` : String(model);
+  const base = provider ? `[${provider}] ${model}` : String(model);
+  return effort ? `${base} · ${effort}` : base;
 });
 
 const contextWindow = computed<number | null>(() => {
@@ -107,12 +109,14 @@ const contextWindow = computed<number | null>(() => {
   const choice = activeModel.value;
   const models = Array.isArray(ready?.models) ? ready.models : [];
   if (choice?.context_window != null) return Number(choice.context_window);
-  const match = models.find(
-    (item: any) =>
-      item?.id === choice?.model ||
-      item?.id === choice?.id ||
-      item?.id === ready?.model,
-  );
+  const provider = choice?.provider ?? ready?.provider ?? "";
+  const modelId = choice?.model ?? choice?.id ?? ready?.model;
+  const match =
+    models.find(
+      (item: any) =>
+        item?.id === modelId &&
+        (!item?.provider || !provider || item.provider === provider),
+    ) ?? models.find((item: any) => item?.id === modelId);
   if (match?.context_window != null) return Number(match.context_window);
   return null;
 });

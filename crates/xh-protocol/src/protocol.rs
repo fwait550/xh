@@ -28,6 +28,8 @@ pub struct Route {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -35,10 +37,22 @@ pub struct Choice {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Model {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
     pub id: String,
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+}
+
+impl Model {
+    pub fn display_label(&self) -> String {
+        if self.provider.is_empty() {
+            self.id.clone()
+        } else {
+            format!("[{}] {}", self.provider, self.id)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
@@ -1603,19 +1617,23 @@ mod tests {
         let plain: Model = serde_json::from_str(r#"{"id":"m","efforts":[]}"#).unwrap();
         assert_eq!(plain.context_window, None);
         let with_window = Model {
+            provider: "google".into(),
             id: "m".into(),
             efforts: vec![],
             context_window: Some(131072),
         };
+        assert_eq!(with_window.display_label(), "[google] m");
         assert_eq!(
             serde_json::to_value(&with_window).unwrap()["context_window"],
             131072
         );
         let without_window = Model {
+            provider: String::new(),
             id: "m".into(),
             efforts: vec![],
             context_window: None,
         };
+        assert_eq!(without_window.display_label(), "m");
         assert!(
             serde_json::to_value(&without_window)
                 .unwrap()

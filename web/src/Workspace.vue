@@ -188,18 +188,6 @@ function closeAuth() {
 function onAuthUpdated(providers: string[]) {
   knownProviders.value = providers;
 }
-function onChooseProvider(name: string) {
-  if (sync.ready?.provider === name) {
-    toast.info(t("Already using {name}", { name }));
-    return;
-  }
-  if (providerList.value.includes(name)) {
-    showNew(name);
-    toast.info(t("Create a new session to use {name}", { name }));
-    return;
-  }
-  openAuth(name);
-}
 function onNewSessionFromAuth(providerName: string) {
   closeAuth();
   showNew(providerName);
@@ -626,7 +614,6 @@ onUnmounted(() => {
             ref="composer"
             :key="session + '-composer'"
             @open-auth="openAuth"
-            @choose-provider="onChooseProvider"
             @auth-updated="onAuthUpdated"
           />
           <div v-else-if="!agent" class="view">

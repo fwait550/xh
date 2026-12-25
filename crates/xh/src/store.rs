@@ -1522,6 +1522,7 @@ mod tests {
         db.start(init.clone()).await?;
         assert!(db.reserve(init.clone()).await.is_err());
         let choice = Choice {
+            provider: None,
             model: "example".into(),
             effort: Some("high".into()),
         };
@@ -2343,6 +2344,7 @@ mod tests {
             })
             .await?;
         let choice = Choice {
+            provider: None,
             model: "demo".into(),
             effort: Some("high".into()),
         };

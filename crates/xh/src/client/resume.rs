@@ -22,7 +22,7 @@ impl Attached {
         active: Option<&str>,
         selected: Option<&str>,
     ) -> Result<Self> {
-        let route = match selected.or(active) {
+        let route = match selected {
             Some(name) => Some(crate::provider::named_route(&profile.dir, name)?),
             None => crate::provider::session_settings(&profile.dir)?.0,
         };
@@ -128,7 +128,7 @@ impl Attached {
 pub(super) enum Selection {
     Cancel,
     Exit,
-    Open(Attached),
+    Open(Box<Attached>),
 }
 
 pub(super) struct Browser {
@@ -177,7 +177,7 @@ impl Browser {
                 Pick::Exit => return Ok(Selection::Exit),
                 Pick::Open(id) if current == Some(id.as_str()) => return Ok(Selection::Cancel),
                 Pick::Open(id) => match Attached::open(profile, &id, None).await {
-                    Ok(next) => return Ok(Selection::Open(next)),
+                    Ok(next) => return Ok(Selection::Open(Box::new(next))),
                     Err(e) => picker.notice = e.to_string(),
                 },
                 Pick::Delete(session, seq) => {

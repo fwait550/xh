@@ -493,7 +493,12 @@ impl State {
             self.menu
                 .models
                 .iter()
-                .find(|m| m.id == model)?
+                .find(|m| {
+                    m.id == model
+                        && (m.provider.is_empty()
+                            || self.provider.is_none()
+                            || self.provider.as_deref() == Some(m.provider.as_str()))
+                })?
                 .context_window
         }
         .filter(|&window| window > 0)?;
@@ -504,12 +509,13 @@ impl State {
         let tokens = match previous {
             None => Some(0),
             Some(turn) => {
-                let used_model = turn
+                let used_model = turn.choice.as_ref().map(|c| c.model.as_str()).or(model);
+                let used_provider = turn
                     .choice
                     .as_ref()
-                    .map(|c| c.model.as_str())
-                    .or_else(|| self.menu.models.first().map(|m| m.id.as_str()));
-                if worker || used_model == model {
+                    .and_then(|c| c.provider.as_deref())
+                    .or(self.provider.as_deref());
+                if worker || (used_model == model && used_provider == self.provider.as_deref()) {
                     turn.context_tokens
                 } else {
                     None

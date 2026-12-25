@@ -39,11 +39,13 @@ export interface Anchor {
 }
 
 export interface Choice {
+  provider?: string;
   model: string;
   effort?: string;
 }
 
 export interface Model {
+  provider?: string;
   id: string;
   efforts: string[];
   context_window?: number;

@@ -524,17 +524,22 @@ impl Definition {
             .context("Model unavailable in this profile")
     }
 
-    pub fn models(&self, selected: &str) -> Vec<Model> {
+    pub fn models(&self, provider: &str) -> Vec<Model> {
         let mut models: Vec<_> = self
             .model_metadata
             .iter()
             .map(|(id, meta)| Model {
+                provider: provider.to_owned(),
                 id: id.clone(),
                 context_window: meta.context_window,
                 efforts: meta.levels(),
             })
             .collect();
-        models.sort_by_key(|m| m.id != selected);
+        models.sort_by(|a, b| {
+            a.id.to_ascii_lowercase()
+                .cmp(&b.id.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
         models
     }
 
@@ -550,6 +555,7 @@ impl Definition {
             anyhow::bail!("Unsupported thinking level for this model");
         }
         Ok(Choice {
+            provider: None,
             model: model.into(),
             effort: level.map(str::to_owned),
         })

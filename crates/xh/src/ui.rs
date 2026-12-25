@@ -82,7 +82,6 @@ pub(crate) enum Action {
     Navigate(u64, String),
     Select(crate::protocol::Choice),
     SetTools(crate::protocol::ToolMode),
-    Provider(String),
     Login(Option<String>),
     Logout(Option<String>),
     Auth(AuthCommand),
@@ -350,7 +349,7 @@ impl Terminal {
         }
         self.state.model = model;
         self.state.effort = effort;
-        self.state.menu.models = models;
+        self.state.menu.set_models(models);
         self.state.workspace = workspace;
         self.state.directory = directory;
     }
@@ -431,6 +430,9 @@ impl Terminal {
     }
 
     pub(crate) fn select(&mut self, choice: &crate::protocol::Choice) {
+        if let Some(provider) = &choice.provider {
+            self.state.provider = Some(provider.clone());
+        }
         self.state.model = Some(choice.model.clone());
         self.state.effort.clone_from(&choice.effort);
         self.state.menu.reset();
