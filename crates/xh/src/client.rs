@@ -533,6 +533,9 @@ async fn conversation(
     let mut load_fut: Option<
         std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + Send>>,
     > = None;
+    let mut usage_fut: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + Send>>,
+    > = None;
     loop {
         // Previously disabled sessions may first acquire tools through /mode.
         if let Some(ws) = terminal.workspace()
@@ -583,6 +586,9 @@ async fn conversation(
         } else {
             next_auth_poll = None;
         }
+        if !terminal.has_open_usage() {
+            usage_fut = None;
+        }
         let action = tokio::select! {
             count = rx.recv_many(&mut frames, 32) => {
                 if count == 0 { break; }
@@ -624,6 +630,15 @@ async fn conversation(
                         Ok(reply) => terminal.finish_load(&load, state, reply),
                         Err(_) => terminal.load_failed(&load),
                     }
+                }
+                continue;
+            }
+            result = async { usage_fut.as_mut().unwrap().as_mut().await }, if usage_fut.is_some() => {
+                usage_fut = None;
+                match result {
+                    Ok(Reply::Usage { report }) => terminal.apply_usage_report(report),
+                    Ok(_) => terminal.apply_usage_error("Unexpected usage response".into()),
+                    Err(error) => terminal.apply_usage_error(format!("{error:#}")),
                 }
                 continue;
             }
@@ -675,6 +690,14 @@ async fn conversation(
                     Ok(next) => return Ok(Some(next)),
                     Err(error) => notice = format!("{error:#}"),
                 }
+            }
+            Action::Usage(provider) => {
+                notice.clear();
+                terminal.open_usage(provider.clone());
+                let profile = profile.clone();
+                usage_fut = Some(Box::pin(async move {
+                    rpc(&profile, Request::Usage { provider }, true).await
+                }));
             }
             Action::Login(arg) => match rpc(
                 profile,

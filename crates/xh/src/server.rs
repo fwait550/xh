@@ -310,6 +310,7 @@ impl Hub {
             }
             Request::Web { .. } => unreachable!("web requests are dispatched by Service"),
             Request::Auth { .. } => unreachable!("auth requests are dispatched by Service"),
+            Request::Usage { .. } => unreachable!("usage requests are dispatched by Service"),
             Request::Status => Reply::Server {
                 protocol: Some(crate::protocol::SERVICE_PROTOCOL),
                 model: self.provider.route().map(|r| r.model.clone()),
@@ -790,6 +791,15 @@ impl Service {
         if let Request::Auth { action } = req {
             let data = self.dispatch_auth(action).await?;
             return Ok(ServiceOutput::Single(Box::new(Reply::Auth { data })));
+        }
+        if let Request::Usage { provider } = req {
+            {
+                let mut hub = self.hub.lock().await;
+                ensure!(!*hub.closing.borrow(), "server is shutting down");
+                hub.last_active = Instant::now();
+            }
+            let report = self.auth.usage(provider.as_deref()).await?;
+            return Ok(ServiceOutput::Single(Box::new(Reply::Usage { report })));
         }
         let response = self.hub.lock().await.dispatch(req, env).await?;
         Ok(match response {

@@ -3105,6 +3105,71 @@ fn login_and_logout_slash_completion_and_submission() {
         Some(Action::Logout(Some("anthropic".into())))
     );
 
+    // /usage completes only signed-in quota-capable providers and opens UsageModal cleanly.
+    state.editor.restore("/usage ".into());
+    let usage_menu = state
+        .menu_lines(100, 6)
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(usage_menu.contains("anthropic"));
+    assert!(!usage_menu.contains("magpie"));
+    assert!(!usage_menu.contains("openai-codex"));
+
+    state.editor.restore("/usage".into());
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Usage(None))
+    );
+    state.editor.restore("/usage google".into());
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Usage(Some("google".into())))
+    );
+    state.usage = Some(crate::ui::usage::UsageModal::loading(Some("google".into())));
+    state
+        .usage
+        .as_mut()
+        .unwrap()
+        .apply_report(xh_protocol::usage::UsageReport {
+            providers: vec![xh_protocol::usage::ProviderUsage {
+                provider: "google".into(),
+                provider_name: "Google (AI Plan & Gemini)".into(),
+                account: Some("dev@example.com".into()),
+                plan: Some("Google AI Plan".into()),
+                status: "ok".into(),
+                error: None,
+                credits: None,
+                windows: vec![xh_protocol::usage::UsageWindow {
+                    label: "Monthly allowance".into(),
+                    used_percent: Some(25.0),
+                    remaining_percent: Some(75.0),
+                    detail: None,
+                    resets_at_ms: None,
+                    limit_reached: false,
+                }],
+                breakdown: vec![xh_protocol::usage::UsageBreakdown {
+                    label: "gemini-4-neon".into(),
+                    value: "25%".into(),
+                }],
+                fetched_at_ms: 0,
+            }],
+            fetched_at_ms: 0,
+        });
+    let frame = state.frame(&snap, 1, "", 100, 24);
+    assert_frame_safe(&frame, 100, 24);
+    let rendered = frame.text();
+    assert!(rendered.contains("Usage · google"), "{rendered}");
+    assert!(rendered.contains("25% used (75% left)"), "{rendered}");
+    assert!(rendered.contains("gemini-4-neon 25%"), "{rendered}");
+    assert_eq!(
+        state.input(key(KeyCode::Char('r')), &snap),
+        Some(Action::Usage(Some("google".into())))
+    );
+    assert_eq!(state.input(key(KeyCode::Esc), &snap), Some(Action::Redraw));
+    assert!(state.usage.is_none());
+
     // Multiple arguments show usage hint and restore draft.
     state.editor.restore("/login foo bar".into());
     assert_eq!(

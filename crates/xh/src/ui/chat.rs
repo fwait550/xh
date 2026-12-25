@@ -110,6 +110,9 @@ impl State {
             let (lines, cur) = auth.page(width, height);
             auth_cursor = cur;
             lines
+        } else if let Some(usage) = &mut self.usage {
+            let height = max_menu.min(usage.preferred_height());
+            usage.page(width, height)
         } else if let Some(tree) = &mut self.tree {
             let height = max_menu
                 .min(agents::MAX_MENU_HEIGHT)
@@ -216,6 +219,7 @@ impl State {
             && !self.switcher.is_open()
             && self.tree.is_none()
             && self.auth.is_none()
+            && self.usage.is_none()
         {
             let label = [
                 JUMP_HINT,
@@ -343,7 +347,8 @@ impl State {
             && !self.switcher.is_open()
             && !self.queue.is_open()
             && self.tree.is_none()
-            && self.auth.is_none();
+            && self.auth.is_none()
+            && self.usage.is_none();
         let menu_top = lines.len();
         lines.extend(menu);
         if let Some(auth) = &mut self.auth {
@@ -368,7 +373,11 @@ impl State {
         }
         let frame_cursor = if self.auth.is_some() {
             auth_cursor.map(|(col, row)| ((padding + col) as u16, (menu_top + row) as u16))
-        } else if !self.switcher.is_open() && !self.queue.is_open() && self.tree.is_none() {
+        } else if !self.switcher.is_open()
+            && !self.queue.is_open()
+            && self.tree.is_none()
+            && self.usage.is_none()
+        {
             Some(cursor)
         } else {
             None

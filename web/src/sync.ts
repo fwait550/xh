@@ -383,6 +383,43 @@ export interface AuthRpcReply {
   data: AuthReply;
 }
 
+export interface UsageWindow {
+  label: string;
+  used_percent?: number;
+  remaining_percent?: number;
+  detail?: string;
+  resets_at_ms?: number;
+  limit_reached?: boolean;
+}
+
+export interface UsageBreakdown {
+  label: string;
+  value: string;
+}
+
+export interface ProviderUsage {
+  provider: string;
+  provider_name: string;
+  account?: string;
+  plan?: string;
+  status: "ok" | "error" | "unsupported" | "not_signed_in" | string;
+  error?: string;
+  credits?: string;
+  windows: UsageWindow[];
+  breakdown: UsageBreakdown[];
+  fetched_at_ms: number;
+}
+
+export interface UsageReport {
+  providers: ProviderUsage[];
+  fetched_at_ms: number;
+}
+
+export interface UsageRpcReply {
+  type: "usage";
+  report: UsageReport;
+}
+
 export type Reply =
   | { type: "sessions"; sessions: Summary[] }
   | { type: "snapshot"; session: Snapshot }
@@ -401,6 +438,7 @@ export type Reply =
   | { type: "error"; message: string }
   | { type: "history"; session: string; turns: Turn[] }
   | AuthRpcReply
+  | UsageRpcReply
   | { type: string; [key: string]: unknown };
 
 export type RpcRequest = {

@@ -39,6 +39,7 @@ import DirectoryField from "./DirectoryField.vue";
 import XInput from "./components/XInput.vue";
 import XSelect from "./components/XSelect.vue";
 import AuthModal from "./components/AuthModal.vue";
+import UsageModal from "./components/UsageModal.vue";
 import AgentConversation from "./AgentConversation.vue";
 import Timeline from "./Timeline.vue";
 import Inspector from "./Inspector.vue";
@@ -103,6 +104,8 @@ const mobile = matchMedia("(max-width: 900px)"),
   creating = ref(false),
   authOpen = ref(false),
   authInitialProvider = ref<string | undefined>(undefined),
+  usageOpen = ref(false),
+  usageProvider = ref<string | undefined>(undefined),
   knownProviders = ref<string[]>([]),
   user = ref<{
     id: string;
@@ -184,6 +187,15 @@ function openAuth(provider?: string) {
 function closeAuth() {
   authOpen.value = false;
   authInitialProvider.value = undefined;
+}
+function openUsage(provider?: string) {
+  usageProvider.value = provider;
+  usageOpen.value = true;
+  if (small.value) left.value = false;
+}
+function closeUsage() {
+  usageOpen.value = false;
+  usageProvider.value = undefined;
 }
 function onAuthUpdated(providers: string[]) {
   knownProviders.value = providers;
@@ -614,6 +626,7 @@ onUnmounted(() => {
             ref="composer"
             :key="session + '-composer'"
             @open-auth="openAuth"
+            @open-usage="openUsage"
             @auth-updated="onAuthUpdated"
           />
           <div v-else-if="!agent" class="view">
@@ -737,6 +750,11 @@ onUnmounted(() => {
       @close="closeAuth"
       @updated="onAuthUpdated"
       @new-session="onNewSessionFromAuth"
+    />
+    <UsageModal
+      :open="usageOpen"
+      :provider="usageProvider"
+      @close="closeUsage"
     />
   </main>
   <div class="empty" v-else-if="offline">

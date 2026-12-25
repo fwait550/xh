@@ -201,6 +201,13 @@ impl AuthManager {
         OAuthEndpoints::load()
     }
 
+    pub(crate) async fn usage(
+        &self,
+        provider: Option<&str>,
+    ) -> Result<xh_protocol::usage::UsageReport> {
+        super::usage::fetch_usage(&self.profile_dir, &self.client, provider).await
+    }
+
     pub(crate) fn status(
         &self,
         active_provider: Option<String>,

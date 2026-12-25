@@ -23,6 +23,7 @@ mod text;
 mod tool_card;
 mod transcript;
 mod tree;
+pub(crate) mod usage;
 #[cfg(windows)]
 mod windows;
 
@@ -84,6 +85,7 @@ pub(crate) enum Action {
     SetTools(crate::protocol::ToolMode),
     Login(Option<String>),
     Logout(Option<String>),
+    Usage(Option<String>),
     Auth(AuthCommand),
     Agents(crate::protocol::AgentOp),
     Compact,
@@ -412,6 +414,30 @@ impl Terminal {
     pub(crate) fn close_auth(&mut self) {
         self.state.auth = None;
     }
+    pub(crate) fn open_usage(&mut self, filter: Option<String>) {
+        self.state.show_status = false;
+        self.state.menu.reset();
+        self.state.auth = None;
+        self.state.tree = None;
+        if let Some(modal) = &mut self.state.usage {
+            modal.set_loading(filter);
+        } else {
+            self.state.usage = Some(usage::UsageModal::loading(filter));
+        }
+    }
+    pub(crate) fn apply_usage_report(&mut self, report: xh_protocol::usage::UsageReport) {
+        if let Some(modal) = &mut self.state.usage {
+            modal.apply_report(report);
+        }
+    }
+    pub(crate) fn apply_usage_error(&mut self, error: String) {
+        if let Some(modal) = &mut self.state.usage {
+            modal.apply_error(error);
+        }
+    }
+    pub(crate) fn has_open_usage(&self) -> bool {
+        self.state.usage.is_some()
+    }
     pub(crate) fn active_auth_poll_id(&self) -> Option<String> {
         self.state
             .auth
@@ -622,6 +648,7 @@ struct State {
     switcher: agents::Agents,
     tree: Option<tree::Tree>,
     auth: Option<auth::AuthModal>,
+    usage: Option<usage::UsageModal>,
     roster: Vec<crate::protocol::AgentInfo>,
     parent_waiting: bool,
     approval_hint: String,
@@ -677,6 +704,7 @@ impl State {
             switcher: agents::Agents::default(),
             tree: None,
             auth: None,
+            usage: None,
             roster: vec![],
             parent_waiting: false,
             approval_hint: String::new(),

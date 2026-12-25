@@ -989,6 +989,10 @@ pub enum Request {
         choice: Choice,
     },
     Status,
+    Usage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
     RefreshModels,
     Stop,
     Create(NewSession),
@@ -1122,6 +1126,12 @@ impl Request {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Status | Self::RefreshModels | Self::Stop | Self::List | Self::Browse => Ok(()),
+            Self::Usage { provider } => {
+                if let Some(p) = provider {
+                    validate_id(p)?;
+                }
+                Ok(())
+            }
             Self::Export { session } => validate_id(session),
             Self::Create(start) | Self::Start(start) | Self::Import { init: start, .. } => {
                 let NewSession {
@@ -1328,6 +1338,9 @@ pub enum Reply {
     },
     Auth {
         data: crate::auth::AuthReply,
+    },
+    Usage {
+        report: crate::usage::UsageReport,
     },
     Drafts {
         data: serde_json::Value,

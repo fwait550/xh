@@ -158,6 +158,10 @@ enum ClientOp {
     Auth {
         action: AuthOp,
     },
+    Usage {
+        #[serde(default)]
+        provider: Option<String>,
+    },
 }
 
 impl ClientOp {
@@ -166,6 +170,7 @@ impl ClientOp {
             self,
             Self::List {}
                 | Self::Status {}
+                | Self::Usage { .. }
                 | Self::History { .. }
                 | Self::Details { .. }
                 | Self::Get { .. }
@@ -338,6 +343,7 @@ pub(super) async fn request(profile: &Profile, input: Value, view: bool) -> Resu
             target,
         },
         ClientOp::Auth { action } => Request::Auth { action },
+        ClientOp::Usage { provider } => Request::Usage { provider },
     };
 
     if view {
@@ -355,6 +361,7 @@ fn is_read_only(request: &Request) -> bool {
     match request {
         Request::List
         | Request::Status
+        | Request::Usage { .. }
         | Request::History { .. }
         | Request::Details { .. }
         | Request::Get { .. }

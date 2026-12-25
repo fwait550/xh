@@ -178,6 +178,12 @@ const messages = {
   Refresh: "刷新",
   "Already using {name}": "当前会话已在使用 {name}",
   "Create a new session to use {name}": "请新建会话以使用 {name}",
+  Usage: "用量",
+  "Account Usage & Quota": "账号用量与额度",
+  "Loading remote quota from signed-in accounts…": "正在从已登录账号查询远端额度…",
+  "No signed-in accounts with remote quota reporting. Sign in with an account first.":
+    "暂无支持远端额度查询的已登录账号，请先使用账号登录。",
+  "resets soon": "即将重置",
 } as const;
 
 type Locale = "zh-CN" | "en";

@@ -1,11 +1,12 @@
 <script lang="ts">
 export type ComposerSlashCommand =
   | { kind: "login"; provider?: string }
-  | { kind: "logout"; provider?: string };
+  | { kind: "logout"; provider?: string }
+  | { kind: "usage"; provider?: string };
 
 export function parseSlashCommand(raw: string): ComposerSlashCommand | null {
   const trimmed = raw.trim();
-  const match = /^\/(login|logout)(?:\s+(\S+))?$/i.exec(trimmed);
+  const match = /^\/(login|logout|usage)(?:\s+(\S+))?$/i.exec(trimmed);
   if (!match) return null;
   const kind = match[1].toLowerCase() as ComposerSlashCommand["kind"];
   const provider = match[2] || undefined;
@@ -23,6 +24,7 @@ import {
   Cloud,
   CloudOff,
   KeyRound,
+  Gauge,
 } from "lucide-vue-next";
 import { toast } from "vue-sonner";
 import { t, label } from "./i18n";
@@ -31,6 +33,7 @@ import XSelect from "./components/XSelect.vue";
 const props = defineProps<{ sync: Sync; device: string }>(),
   emit = defineEmits<{
     "open-auth": [provider?: string];
+    "open-usage": [provider?: string];
     "auth-updated": [providers: string[]];
   }>(),
   session = props.sync.snapshot!.id;
@@ -258,6 +261,13 @@ async function send(queue = false) {
         emit("open-auth", cmd.provider);
         return;
       }
+      if (cmd.kind === "usage") {
+        text.value = "";
+        retry = undefined;
+        save();
+        emit("open-usage", cmd.provider);
+        return;
+      }
       if (cmd.kind === "logout") {
         if (!cmd.provider) {
           text.value = "";
@@ -422,6 +432,14 @@ function select(kind: "mode" | "model" | "effort", value: string) {
           @click="emit('open-auth')"
         >
           <KeyRound :size="12" /><span>{{ activeProvider }}</span>
+        </button>
+        <button
+          type="button"
+          :title="t('Account Usage & Quota')"
+          :aria-label="t('Account Usage & Quota')"
+          @click="emit('open-usage')"
+        >
+          <Gauge :size="15" />
         </button>
         <XSelect
           v-if="sync.ready?.models?.length"

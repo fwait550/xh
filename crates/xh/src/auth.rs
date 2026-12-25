@@ -6,6 +6,7 @@ pub(crate) mod flow;
 pub(crate) mod models;
 pub(crate) mod pkce;
 pub(crate) mod store;
+pub(crate) mod usage;
 
 pub(crate) use catalog::PROVIDERS;
 pub(crate) use flow::AuthManager;

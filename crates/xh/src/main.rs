@@ -135,6 +135,11 @@ enum Command {
         /// Provider ID or alias (omit in an interactive terminal to choose).
         provider: Option<String>,
     },
+    /// Show remote quota and usage limits for signed-in accounts.
+    Usage {
+        /// Optional provider ID or alias (omit to show all signed-in quota accounts).
+        provider: Option<String>,
+    },
     /// List models, or explicitly refresh a provider's model catalog.
     Models(provider::manage::ModelsArgs),
     /// Check local configuration without making a model request.
@@ -320,6 +325,18 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
         }
         Command::Logout { provider } => {
             return run_logout(&profile, provider, interactive, json).await;
+        }
+        Command::Usage { provider } => {
+            profile.prepare(false)?;
+            let mgr = auth::AuthManager::new(profile.dir.clone());
+            let report = mgr.usage(provider.as_deref()).await?;
+            let mut out = io::stdout().lock();
+            if json {
+                writeln!(out, "{}", serde_json::to_string(&report)?)?;
+            } else {
+                write!(out, "{}", auth::usage::format_cli_report(&report))?;
+            }
+            return Ok(());
         }
         Command::Providers | Command::Models(_) | Command::Doctor { .. } => {
             use provider::manage::{Action, run};

@@ -2,7 +2,7 @@
 use super::{
     Action, EXIT_CONFIRMATION, Editor, PromptHistory, SCROLL_STEP, State, auth, ctrl_char,
     draft_rows, is_draft_command, plain_ctrl_c, plain_key, sanitize_input, terminal_size, text_key,
-    tree,
+    tree, usage,
 };
 use crate::protocol::{ImageData, MAX_IMAGES, MAX_PROMPT_BYTES, Snapshot, image_label};
 use anyhow::Result;
@@ -36,6 +36,26 @@ impl State {
                     }
                     Some(Action::Auth(cmd))
                 }
+            };
+        }
+        if self.usage.is_some() {
+            if let Event::Key(key) = &event
+                && ctrl_char(*key, 'd')
+            {
+                if key.kind != KeyEventKind::Press {
+                    return None;
+                }
+                self.usage = None;
+                return Some(Action::Detach);
+            }
+            return match self.usage.as_mut().unwrap().handle(event) {
+                None => None,
+                Some(usage::Outcome::Redraw) => Some(Action::Redraw),
+                Some(usage::Outcome::Close) => {
+                    self.usage = None;
+                    Some(Action::Redraw)
+                }
+                Some(usage::Outcome::Refresh(provider)) => Some(Action::Usage(provider)),
             };
         }
         if self.tree.is_some() {

@@ -18,6 +18,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/model", "Choose provider & model · Ctrl+P cycles"),
     ("/login", "Connect a subscription or API key"),
     ("/logout", "Disconnect a saved provider login"),
+    (
+        "/usage",
+        "Show remote account quota & limits · [provider-id]",
+    ),
     ("/mode", "Choose read/edit/full"),
     ("/effort", "Set thinking level · Shift+Tab cycles"),
     ("/agent", "Send a task to a named agent"),
@@ -181,7 +185,9 @@ impl State {
                 .is_some_and(|p| p.eq_ignore_ascii_case(pattern))
         };
         match command {
-            "/model" | "/effort" | "/mode" | "/login" | "/logout" if self.focus.is_some() => {
+            "/model" | "/effort" | "/mode" | "/login" | "/logout" | "/usage"
+                if self.focus.is_some() =>
+            {
                 vec![]
             }
             "/mode" => ToolMode::CHOICES
@@ -275,6 +281,17 @@ impl State {
                 .iter()
                 .filter(|(id, _, signed_in, _)| {
                     (!self.menu.auth_status_loaded || *signed_in) && matches(id)
+                })
+                .map(|(id, desc, _, _)| (id.as_str(), desc.as_str()))
+                .collect(),
+            "/usage" => self
+                .menu
+                .auth_providers
+                .iter()
+                .filter(|(id, _, signed_in, _)| {
+                    crate::auth::usage::QUOTA_PROVIDERS.contains(&id.as_str())
+                        && (!self.menu.auth_status_loaded || *signed_in)
+                        && matches(id)
                 })
                 .map(|(id, desc, _, _)| (id.as_str(), desc.as_str()))
                 .collect(),
@@ -607,6 +624,13 @@ impl State {
             "/login" | "/logout" if self.focus.is_some() => {
                 self.hint("Select main to manage provider logins")
             }
+            "/usage" if self.focus.is_some() => self.hint("Select main to inspect provider usage"),
+            "/usage" if arg.is_empty() => Action::Usage(None),
+            "/usage" if arg.split_whitespace().count() > 1 => {
+                self.editor.restore(text);
+                self.hint("Usage: /usage [PROVIDER]")
+            }
+            "/usage" => Action::Usage(Some(arg.to_owned())),
             "/login" if arg.is_empty() => Action::Login(None),
             "/login" if arg.split_whitespace().count() > 1 => {
                 self.editor.restore(text);

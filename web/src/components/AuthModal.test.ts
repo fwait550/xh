@@ -958,7 +958,7 @@ describe("AuthModal logout, cancellation, and failure retry", () => {
 });
 
 describe("Composer slash command parsing", () => {
-  it("parses /login and /logout with optional provider arguments and rejects /provider", () => {
+  it("parses /login, /logout, and /usage with optional provider arguments and rejects /provider", () => {
     expect(parseSlashCommand("/login")).toEqual({ kind: "login" });
     expect(parseSlashCommand("  /login openai-codex  ")).toEqual({
       kind: "login",
@@ -968,6 +968,11 @@ describe("Composer slash command parsing", () => {
     expect(parseSlashCommand("/logout anthropic")).toEqual({
       kind: "logout",
       provider: "anthropic",
+    });
+    expect(parseSlashCommand("/usage")).toEqual({ kind: "usage" });
+    expect(parseSlashCommand("/usage google")).toEqual({
+      kind: "usage",
+      provider: "google",
     });
     expect(parseSlashCommand("/provider")).toBeNull();
     expect(parseSlashCommand("/provider github-copilot")).toBeNull();
