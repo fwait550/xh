@@ -14,10 +14,22 @@ pub(super) fn encode(
     max: Option<u64>,
     send_choice: bool,
 ) -> Result<Value, &'static str> {
+    encode_with_options(model, messages, tools, max, send_choice, false)
+}
+
+pub(super) fn encode_with_options(
+    model: &str,
+    messages: &[Message],
+    tools: &[Tool],
+    max: Option<u64>,
+    send_choice: bool,
+    codex_mode: bool,
+) -> Result<Value, &'static str> {
     let mut input = Vec::new();
+    let system_role = if codex_mode { "developer" } else { "system" };
     for message in messages {
         match message {
-            Message::System(text) => input.push(json!({"role": "system", "content": text})),
+            Message::System(text) => input.push(json!({"role": system_role, "content": text})),
             Message::User(parts) => {
                 let content: Vec<Value> = parts
                     .iter()
@@ -61,7 +73,7 @@ pub(super) fn encode(
         }
     }
     let mut body = json!({"model": model, "input": input, "stream": true, "store": false, "include": ["reasoning.encrypted_content"]});
-    if let Some(max) = max {
+    if !codex_mode && let Some(max) = max {
         body["max_output_tokens"] = json!(max);
     }
     if !tools.is_empty() {
@@ -82,6 +94,9 @@ pub(super) fn encode(
         body["tools"] = Value::Array(encoded);
         if send_choice {
             body["tool_choice"] = json!("auto");
+        }
+        if codex_mode {
+            body["parallel_tool_calls"] = json!(true);
         }
     }
     Ok(body)
@@ -196,7 +211,7 @@ impl Decoder {
                     .insert(index(event, "output_index"), item.clone());
                 Ok(())
             }
-            Some("response.completed") => {
+            Some("response.completed" | "response.done") => {
                 let response = obj.get("response").ok_or("Invalid model response")?;
                 self.finish_response(response, true, out)
             }
@@ -747,5 +762,108 @@ mod tests {
         let encoded = serde_json::to_string(input).unwrap();
         assert!(!encoded.contains("reasoning"));
         assert!(!encoded.contains("encrypted_content"));
+    }
+
+    #[test]
+    fn codex_mode_encodes_developer_role_omits_max_tokens_and_decodes_response_done() {
+        let messages = [
+            Message::System("instructions".into()),
+            Message::user("hello"),
+        ];
+        let tools = [Tool {
+            name: "read".into(),
+            description: "Read".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let body = encode_with_options("gpt-5.3-codex", &messages, &tools, Some(4096), true, true)
+            .unwrap();
+        assert_eq!(
+            body["input"][0],
+            json!({"role": "developer", "content": "instructions"})
+        );
+        assert!(body.get("max_output_tokens").is_none());
+        assert_eq!(body["parallel_tool_calls"], true);
+        assert_eq!(body["tool_choice"], "auto");
+
+        // Without tools, parallel_tool_calls is omitted.
+        let bare =
+            encode_with_options("gpt-5.3-codex", &messages, &[], Some(4096), true, true).unwrap();
+        assert!(bare.get("max_output_tokens").is_none());
+        assert!(bare.get("parallel_tool_calls").is_none());
+        assert!(bare.get("tools").is_none());
+
+        // Non-codex mode keeps system role and max_output_tokens.
+        let standard =
+            encode_with_options("gpt-5.3", &messages, &tools, Some(4096), true, false).unwrap();
+        assert_eq!(
+            standard["input"][0],
+            json!({"role": "system", "content": "instructions"})
+        );
+        assert_eq!(standard["max_output_tokens"], 4096);
+        assert!(standard.get("parallel_tool_calls").is_none());
+
+        // response.done terminates streams identically to response.completed.
+        let call_item = json!({
+            "id": "fc_1",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": "call-codex",
+            "name": "read",
+            "arguments": r#"{"path":"a"}"#,
+        });
+        let mut d = Decoder::default();
+        let mut out = Output::default();
+        app!(
+            d,
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "hi"}),
+            true,
+            out
+        );
+        app!(
+            d,
+            json!({"type": "response.output_item.done", "output_index": 1, "item": call_item.clone()}),
+            true,
+            out
+        );
+        assert!(out.calls.is_empty() && !out.is_done());
+        app!(
+            d,
+            json!({
+                "type": "response.done",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {"id": "msg_1", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]},
+                        call_item,
+                    ],
+                    "usage": {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+                }
+            }),
+            true,
+            out
+        );
+        assert!(out.is_done());
+        assert_eq!(out.text, "hi");
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].id, "call-codex");
+        assert_eq!(out.context_tokens, Some(30));
+
+        // response.done with incomplete status still rejects without admitting calls.
+        let mut d = Decoder::default();
+        let mut out = Output::default();
+        reject!(
+            d,
+            json!({
+                "type": "response.done",
+                "response": {
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                }
+            }),
+            true,
+            out,
+            "Model reached its output limit"
+        );
+        assert!(!out.is_done());
     }
 }

@@ -1,7 +1,8 @@
 //! Keyboard, mouse, paste, attachment, prompt-history, and scroll dispatch for `State`.
 use super::{
-    Action, EXIT_CONFIRMATION, Editor, PromptHistory, SCROLL_STEP, State, ctrl_char, draft_rows,
-    is_draft_command, plain_ctrl_c, plain_key, sanitize_input, terminal_size, text_key, tree,
+    Action, EXIT_CONFIRMATION, Editor, PromptHistory, SCROLL_STEP, State, auth, ctrl_char,
+    draft_rows, is_draft_command, plain_ctrl_c, plain_key, sanitize_input, terminal_size, text_key,
+    tree,
 };
 use crate::protocol::{ImageData, MAX_IMAGES, MAX_PROMPT_BYTES, Snapshot, image_label};
 use anyhow::Result;
@@ -9,6 +10,34 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 
 impl State {
     pub(super) fn input(&mut self, event: Event, main: &Snapshot) -> Option<Action> {
+        if self.auth.is_some() {
+            if let Event::Key(key) = &event
+                && ctrl_char(*key, 'd')
+            {
+                if key.kind != KeyEventKind::Press {
+                    return None;
+                }
+                self.auth = None;
+                return Some(Action::Detach);
+            }
+            return match self.auth.as_mut().unwrap().handle(event) {
+                None => None,
+                Some(auth::Outcome::Redraw) => Some(Action::Redraw),
+                Some(auth::Outcome::Close) => {
+                    self.auth = None;
+                    Some(Action::Redraw)
+                }
+                Some(auth::Outcome::Command(cmd)) => {
+                    if matches!(
+                        cmd,
+                        auth::AuthCommand::Cancel { .. } | auth::AuthCommand::Logout { .. }
+                    ) {
+                        self.auth = None;
+                    }
+                    Some(Action::Auth(cmd))
+                }
+            };
+        }
         if self.tree.is_some() {
             if let Event::Key(key) = &event
                 && ctrl_char(*key, 'd')

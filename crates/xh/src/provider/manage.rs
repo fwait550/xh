@@ -194,7 +194,7 @@ async fn refresh(dir: &Path, filter: Option<&str>, json: bool) -> Result<()> {
         let Catalog {
             models,
             reasoning_levels,
-        } = fetch_models(name, def).await?;
+        } = fetch_models(dir, name, def).await?;
         let added = models
             .iter()
             .filter(|id| !def.model_metadata.contains_key(*id))
@@ -264,10 +264,21 @@ struct Catalog {
     reasoning_levels: BTreeMap<String, Vec<String>>,
 }
 
-async fn fetch_models(name: &str, def: &Definition) -> Result<Catalog> {
-    let client = super::http_client(super::is_loopback_http(&def.base_url))?;
+async fn fetch_models(dir: &Path, name: &str, def: &Definition) -> Result<Catalog> {
+    let client = if super::is_loopback_http(&def.base_url) {
+        super::http_client(false).or_else(|_| super::http_client(true))?
+    } else {
+        super::http_client(false)?
+    };
     let url = format!("{}/models", def.base_url.trim_end_matches('/'));
-    let headers = def.headers()?;
+    let headers = if let Some(auth_id) = def.auth_provider.as_deref() {
+        let cred = crate::auth::AuthManager::ensure_fresh_credential(dir, &client, auth_id, None)
+            .await?
+            .with_context(|| format!("provider {name}: missing stored credentials"))?;
+        crate::auth::build_request_headers(auth_id, &cred, None)?
+    } else {
+        def.headers()?
+    };
     let mut response = client
         .get(&url)
         .headers(headers)
@@ -301,7 +312,7 @@ async fn fetch_models(name: &str, def: &Definition) -> Result<Catalog> {
     let value: Value = serde_json::from_slice(&body)
         .map_err(|_| anyhow!("provider {name}: invalid model list"))?;
     let items = match def.protocol {
-        Protocol::Gemini => value
+        Protocol::Gemini | Protocol::GoogleInteractions => value
             .get("models")
             .and_then(Value::as_array)
             .ok_or_else(|| anyhow!("provider {name}: missing models list"))?,
@@ -314,7 +325,7 @@ async fn fetch_models(name: &str, def: &Definition) -> Result<Catalog> {
     let mut levels = BTreeMap::new();
     for item in items {
         let id = match def.protocol {
-            Protocol::Gemini => item
+            Protocol::Gemini | Protocol::GoogleInteractions => item
                 .get("name")
                 .and_then(Value::as_str)
                 .map(|name| name.strip_prefix("models/").unwrap_or(name)),

@@ -1,13 +1,16 @@
 //! One bounded HTTP exchange shared by the agent, workers and compactor.
 use super::{
-    Output, Remote, anthropic, completion, gemini,
+    Output, Remote, anthropic, completion, gemini, interactions,
     message::{Message, Tool},
-    registry::Protocol,
+    registry::{Definition, Protocol},
     responses,
     sse::Decoder,
     stream::{Completion, Round, Segment},
 };
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::{
+    StatusCode,
+    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -41,18 +44,50 @@ impl Remote {
         meter: Option<&crate::metrics::Meter>,
     ) -> Result<Completion, String> {
         let connection = self.connection();
+        let protocol = connection.definition.protocol_for(&self.route.model);
         let body = self.request_body(messages, tools)?;
         let encoded = serde_json::to_vec(&body).map_err(|_| "Cannot encode model request")?;
         let bytes = encoded.len();
+        let mut auth_oauth_retry: Option<(String, String)> = None;
+        let (endpoint_url, headers) =
+            if let Some(auth_id) = connection.definition.auth_provider.as_deref() {
+                let cred = crate::auth::AuthManager::ensure_fresh_credential(
+                    &self.profile,
+                    &self.client,
+                    auth_id,
+                    None,
+                )
+                .await
+                .map_err(|_| "Missing or expired provider credentials; sign in again with /login")?
+                .ok_or("Missing provider credentials; sign in again with /login")?;
+                if let crate::auth::StoredCredential::Oauth {
+                    access, refresh, ..
+                } = &cred
+                    && !refresh.is_empty()
+                {
+                    auth_oauth_retry = Some((auth_id.to_owned(), access.clone()));
+                }
+                build_auth_request_target(
+                    auth_id,
+                    &connection.definition,
+                    &self.route.model,
+                    &cred,
+                    messages,
+                )?
+            } else {
+                (
+                    self.route.endpoint.clone(),
+                    connection
+                        .headers
+                        .clone()
+                        .ok_or("Missing provider credentials")?,
+                )
+            };
+        let retry_body = auth_oauth_retry.as_ref().map(|_| encoded.clone());
         let request = self
             .client
-            .post(&self.route.endpoint)
-            .headers(
-                connection
-                    .headers
-                    .clone()
-                    .ok_or("Missing provider credentials")?,
-            )
+            .post(&endpoint_url)
+            .headers(headers)
             .header(ACCEPT, "text/event-stream, application/json")
             .header(CONTENT_TYPE, "application/json")
             .body(encoded);
@@ -61,6 +96,34 @@ impl Remote {
             .map(|m| m.request(matches!(tx, Destination::Child(_)), bytes))
             .transpose()?;
         let mut response = request.send().await.map_err(network_error)?;
+        if response.status() == StatusCode::UNAUTHORIZED
+            && let Some((auth_id, failed_access)) = auth_oauth_retry
+            && let Ok(Some(refreshed)) = crate::auth::AuthManager::ensure_fresh_credential(
+                &self.profile,
+                &self.client,
+                &auth_id,
+                Some(&failed_access),
+            )
+            .await
+            && let Ok((retry_url, retry_headers)) = build_auth_request_target(
+                &auth_id,
+                &connection.definition,
+                &self.route.model,
+                &refreshed,
+                messages,
+            )
+        {
+            response = self
+                .client
+                .post(&retry_url)
+                .headers(retry_headers)
+                .header(ACCEPT, "text/event-stream, application/json")
+                .header(CONTENT_TYPE, "application/json")
+                .body(retry_body.unwrap_or_default())
+                .send()
+                .await
+                .map_err(network_error)?;
+        }
         let code = response.status();
         if !code.is_success() {
             // A provider's URL, error body or custom status text may contain secrets.
@@ -82,7 +145,12 @@ impl Remote {
                     .next()
                     .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
             });
-        let mut answer = Round::new(connection.definition.protocol, *budget);
+        let mut answer =
+            if protocol == Protocol::Anthropic && connection.definition.claude_code_oauth {
+                Round::new_with_tools(protocol, *budget, Some(tools))
+            } else {
+                Round::new(protocol, *budget)
+            };
         if json {
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(network_error)? {
@@ -141,13 +209,29 @@ impl Remote {
         }
         let max = meta.max_output_tokens;
         let choice = def.send_tool_choice;
-        let mut body = match def.protocol {
+        let protocol = def.protocol_for(model);
+        let mut body = match protocol {
             Protocol::Completion => {
                 completion::encode(model, messages, tools, max, choice, def.stream_usage)
             }
-            Protocol::Responses => responses::encode(model, messages, tools, max, choice)?,
-            Protocol::Anthropic => anthropic::encode(model, messages, tools, max, choice)?,
+            Protocol::Responses => {
+                if def.codex_mode {
+                    responses::encode_with_options(model, messages, tools, max, choice, true)?
+                } else {
+                    responses::encode(model, messages, tools, max, choice)?
+                }
+            }
+            Protocol::Anthropic => {
+                if def.claude_code_oauth {
+                    anthropic::encode_with_options(model, messages, tools, max, choice, true)?
+                } else {
+                    anthropic::encode(model, messages, tools, max, choice)?
+                }
+            }
             Protocol::Gemini => gemini::encode(model, messages, tools, max, choice)?,
+            Protocol::GoogleInteractions => {
+                interactions::encode(model, messages, tools, max, choice)?
+            }
         };
         if let Some(level) = &self.effort {
             let fields = meta
@@ -157,6 +241,66 @@ impl Remote {
         }
         Ok(body)
     }
+}
+
+fn build_auth_request_target(
+    auth_id: &str,
+    def: &Definition,
+    model: &str,
+    cred: &crate::auth::StoredCredential,
+    messages: &[Message],
+) -> Result<(String, HeaderMap), String> {
+    let mut headers = crate::auth::build_request_headers(auth_id, cred, Some(model))
+        .map_err(|_| "Invalid provider credentials")?;
+    let mut url = def.endpoint(model);
+    if auth_id == "github-copilot" {
+        let initiator = if messages
+            .last()
+            .is_some_and(|m| matches!(m, Message::Assistant { .. } | Message::Tool { .. }))
+        {
+            "agent"
+        } else {
+            "user"
+        };
+        headers.insert(
+            HeaderName::from_static("x-initiator"),
+            HeaderValue::from_static(initiator),
+        );
+        headers.insert(
+            HeaderName::from_static("openai-intent"),
+            HeaderValue::from_static("conversation-edits"),
+        );
+        if messages.iter().any(Message::has_image) {
+            headers.insert(
+                HeaderName::from_static("copilot-vision-request"),
+                HeaderValue::from_static("true"),
+            );
+        }
+        let test_oauth_active = crate::auth::pkce::test_oauth_base_url()
+            .ok()
+            .flatten()
+            .is_some();
+        if !test_oauth_active
+            && !super::is_loopback_http(&def.base_url)
+            && let crate::auth::StoredCredential::Oauth {
+                access,
+                enterprise_domain,
+                base_url,
+                ..
+            } = cred
+        {
+            let dynamic_base = base_url.clone().unwrap_or_else(|| {
+                crate::auth::catalog::copilot_base_url_from_token(
+                    access,
+                    enterprise_domain.as_deref(),
+                )
+            });
+            if let Ok(validated) = super::registry::base_url(&dynamic_base) {
+                url = def.endpoint_with_base(&validated, model);
+            }
+        }
+    }
+    Ok((url, headers))
 }
 
 // Only validated reasoning fields reach here. Preserve sibling keys such as
@@ -361,5 +505,244 @@ mod tests {
             .unwrap();
         assert!(answer.ended());
         assert_eq!(answer.finish().unwrap().context_tokens, Some(5));
+    }
+
+    #[test]
+    fn google_interactions_and_copilot_multi_protocol_build_expected_requests() {
+        use super::super::Provider;
+        let dir = tempfile::tempdir().unwrap();
+        let oauth = crate::auth::StoredCredential::Oauth {
+            access: "tid=1;proxy-ep=proxy.business.githubcopilot.com".into(),
+            refresh: "gho-ref".into(),
+            expires: i64::MAX / 2,
+            account_id: None,
+            email: None,
+            client_id: None,
+            enterprise_domain: None,
+            issuer: None,
+            base_url: None,
+            dpop_key: None,
+            dpop_nonce: None,
+            available_models: vec![],
+        };
+        crate::auth::AuthStore::mutate(dir.path(), |map| {
+            map.insert("google".into(), oauth.clone());
+            map.insert("github-copilot".into(), oauth.clone());
+            Ok(())
+        })
+        .unwrap();
+
+        // Google Interactions request body merges thinking_level + max_output_tokens.
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"provider":"google","model":"gemini-4-neon","effort":"high"}"#,
+        )
+        .unwrap();
+        let provider = Provider::load(dir.path(), false).unwrap();
+        let remote = provider.bound(provider.route()).unwrap();
+        let body = remote.request_body(&[Message::user("hello")], &[]).unwrap();
+        assert_eq!(body["model"], "gemini-4-neon");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["generation_config"]["thinking_level"], "high");
+        assert_eq!(body["generation_config"]["thinking_summaries"], "auto");
+        assert_eq!(body["generation_config"]["max_output_tokens"], 65_536);
+
+        // GitHub Copilot multi-protocol routing + headers.
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"provider":"github-copilot","model":"claude-sonnet-5.5"}"#,
+        )
+        .unwrap();
+        let provider = Provider::load(dir.path(), false).unwrap();
+        let remote = provider.bound(provider.route()).unwrap();
+        let def = &remote.connection().definition;
+
+        let user_msg = [Message::User(vec![
+            super::super::message::Part::Text("look".into()),
+            super::super::message::Part::Image {
+                mime: "image/png".into(),
+                data: "AAAA".into(),
+            },
+        ])];
+        let (url, headers) = build_auth_request_target(
+            "github-copilot",
+            def,
+            "claude-sonnet-5.5",
+            &oauth,
+            &user_msg,
+        )
+        .unwrap();
+        assert_eq!(url, "https://api.business.githubcopilot.com/v1/messages");
+        assert_eq!(headers["x-initiator"], "user");
+        assert_eq!(headers["openai-intent"], "conversation-edits");
+        assert_eq!(headers["copilot-vision-request"], "true");
+        assert_eq!(headers["anthropic-version"], "2023-06-01");
+
+        let agent_msg = [
+            Message::user("hi"),
+            Message::Tool {
+                id: "call_1".into(),
+                name: "read".into(),
+                content: "ok".into(),
+                is_error: false,
+            },
+        ];
+        let (url, headers) =
+            build_auth_request_target("github-copilot", def, "gpt-6.2-astra", &oauth, &agent_msg)
+                .unwrap();
+        assert_eq!(url, "https://api.business.githubcopilot.com/responses");
+        assert_eq!(headers["x-initiator"], "agent");
+        assert!(headers.get("copilot-vision-request").is_none());
+        assert!(headers.get("anthropic-version").is_none());
+
+        let (url, _) =
+            build_auth_request_target("github-copilot", def, "gemini-4-neon", &oauth, &agent_msg)
+                .unwrap();
+        assert_eq!(
+            url,
+            "https://api.business.githubcopilot.com/chat/completions"
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_401_retries_once_with_refreshed_token_and_preserves_meter_budget() {
+        use axum::{Router, extract::State, http::HeaderMap as AxumHeaders, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile_dir = dir.path().to_path_buf();
+        let make_oauth = |access: &str| crate::auth::StoredCredential::Oauth {
+            access: access.into(),
+            refresh: "ref-token".into(),
+            expires: i64::MAX / 2,
+            account_id: Some("acct-1".into()),
+            email: None,
+            client_id: None,
+            enterprise_domain: None,
+            issuer: None,
+            base_url: None,
+            dpop_key: None,
+            dpop_nonce: None,
+            available_models: vec![],
+        };
+        crate::auth::AuthStore::mutate(&profile_dir, |map| {
+            map.insert("openai-codex".into(), make_oauth("stale-token"));
+            Ok(())
+        })
+        .unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let state = (profile_dir.clone(), hits.clone());
+        let app = Router::new()
+            .route(
+                "/responses",
+                post(
+                    |State((dir, hits)): State<(std::path::PathBuf, Arc<AtomicUsize>)>,
+                     headers: AxumHeaders| async move {
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        let auth = headers
+                            .get(reqwest::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if n == 0 {
+                            assert_eq!(auth, "Bearer stale-token");
+                            // Simulate rotated token persisted in auth.json so ensure_fresh_credential returns fresh-token.
+                            crate::auth::AuthStore::mutate(&dir, |map| {
+                                map.insert(
+                                    "openai-codex".into(),
+                                    crate::auth::StoredCredential::Oauth {
+                                        access: "fresh-token".into(),
+                                        refresh: "ref-token-2".into(),
+                                        expires: i64::MAX / 2,
+                                        account_id: Some("acct-1".into()),
+                                        email: None,
+                                        client_id: None,
+                                        enterprise_domain: None,
+                                        issuer: None,
+                                        base_url: None,
+                                        dpop_key: None,
+                                        dpop_nonce: None,
+                                        available_models: vec![],
+                                    },
+                                );
+                                Ok(())
+                            })
+                            .unwrap();
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                [(CONTENT_TYPE, "application/json")],
+                                r#"{"error":"expired"}"#.to_owned(),
+                            );
+                        }
+                        assert_eq!(auth, "Bearer fresh-token");
+                        (
+                            StatusCode::OK,
+                            [(CONTENT_TYPE, "application/json")],
+                            json!({
+                                "status": "completed",
+                                "output": [{
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [{"type": "output_text", "text": "retried ok"}]
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    },
+                ),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // models.json entry for openai-codex with no api_key_env uses auth.json credentials dynamically.
+        std::fs::write(
+            profile_dir.join("models.json"),
+            json!({
+                "providers": {
+                    "openai-codex": {
+                        "protocol": "openai-responses",
+                        "base_url": format!("http://{addr}"),
+                        "model_metadata": {"gpt-6.3-astra": {}}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            profile_dir.join("settings.json"),
+            json!({"provider": "openai-codex", "model": "gpt-6.3-astra"}).to_string(),
+        )
+        .unwrap();
+
+        let provider = super::super::Provider::load(&profile_dir, false).unwrap();
+        let remote = provider.bound(provider.route()).unwrap();
+        let meter = crate::metrics::Meter::new(Some(1));
+        let mut budget = 64 * 1024;
+        let completion = remote
+            .request(
+                &[Message::user("hi")],
+                &[],
+                Destination::Silent,
+                &mut budget,
+                Some(&meter),
+            )
+            .await
+            .unwrap();
+        assert_eq!(completion.assistant.text(), "retried ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(meter.final_stats().requests, 1);
+
+        server.abort();
     }
 }

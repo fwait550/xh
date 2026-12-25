@@ -12,6 +12,7 @@ pub(super) struct Attached {
     pub created: bool,
     pub rx: mpsc::Receiver<Result<Reply>>,
     pub initial: Vec<Reply>,
+    pub notice: Option<String>,
 }
 impl Attached {
     pub async fn fresh(
@@ -51,6 +52,55 @@ impl Attached {
         Self::open(profile, &session, Some(start)).await
     }
 
+    /// Upgrade an empty unbound session after the first login so the user can
+    /// immediately start chatting with the default tool mode on the project folder.
+    pub async fn upgrade_unbound(
+        profile: &Profile,
+        terminal: &Terminal,
+        selected: Option<&str>,
+    ) -> Result<Self> {
+        let (default_route, default_mode) = crate::provider::session_settings(&profile.dir)?;
+        let route = match selected {
+            Some(name) => crate::provider::named_route(&profile.dir, name)
+                .ok()
+                .or(default_route),
+            None => default_route,
+        };
+        let workspace = if let Some(ws) = terminal.workspace() {
+            Some(ws.clone())
+        } else if route.is_some() && default_mode != crate::protocol::ToolMode::Off {
+            if let Some(dir) = terminal.directory() {
+                dir.canonicalize()
+                    .ok()
+                    .and_then(|root| crate::protocol::Workspace::at(root, default_mode).ok())
+            } else {
+                crate::protocol::Workspace::current(default_mode)
+                    .ok()
+                    .flatten()
+            }
+        } else {
+            None
+        };
+        let directory = if workspace.is_none() {
+            terminal
+                .directory()
+                .map(ToOwned::to_owned)
+                .or_else(|| std::env::current_dir().ok())
+        } else {
+            None
+        };
+        let session = crate::new_id();
+        let start = NewSession {
+            session: session.clone(),
+            title: crate::protocol::DEFAULT_TITLE.into(),
+            route,
+            workspace,
+            directory,
+            choice: None,
+        };
+        Self::open(profile, &session, Some(start)).await
+    }
+
     pub async fn open(profile: &Profile, id: &str, start: Option<NewSession>) -> Result<Self> {
         let created = start.is_some();
         let mut rx = watch(profile, id, None, true, start);
@@ -68,6 +118,7 @@ impl Attached {
                     state,
                     initial,
                     created,
+                    notice: None,
                 });
             }
         }

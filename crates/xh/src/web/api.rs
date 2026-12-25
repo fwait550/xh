@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
+use xh_protocol::auth::AuthOp;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +23,7 @@ struct CreateInput {
     directory: Option<String>,
     title: Option<String>,
     mode: Option<ToolMode>,
+    provider: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +154,9 @@ enum ClientOp {
         session: String,
         seq: u64,
         target: String,
+    },
+    Auth {
+        action: AuthOp,
     },
 }
 
@@ -300,7 +305,7 @@ pub(super) async fn request(profile: &Profile, input: Value, view: bool) -> Resu
             let resolved = choice.clone();
             let route = tokio::task::spawn_blocking(move || {
                 let provider = crate::provider::Provider::load(&profile_dir, false)?;
-                provider.resolve_choice(&resolved)?;
+                provider.resolve_choice_any(&resolved)?;
                 provider.route().cloned().context(CONFIGURE_MODEL)
             })
             .await??;
@@ -332,6 +337,7 @@ pub(super) async fn request(profile: &Profile, input: Value, view: bool) -> Resu
             seq,
             target,
         },
+        ClientOp::Auth { action } => Request::Auth { action },
     };
 
     if view {
@@ -365,7 +371,14 @@ fn trusted_route(profile: &Profile) -> Result<Option<crate::protocol::Route>> {
 }
 
 fn create_init(profile: &Profile, input: CreateInput) -> Result<NewSession> {
-    let (route, default_mode) = session_settings(&profile.dir)?;
+    let (default_route, default_mode) = session_settings(&profile.dir)?;
+    let route = match input.provider {
+        Some(provider) => {
+            validate_id(&provider)?;
+            Some(crate::provider::named_route(&profile.dir, &provider)?)
+        }
+        None => default_route,
+    };
     ensure!(route.is_some() || input.mode.is_none(), "{CONFIGURE_MODEL}");
     // A host without a configured provider can still import text history in off mode.
     let mode = match input.mode {
@@ -1055,6 +1068,98 @@ mod tests {
                 &profile,
                 json!({"op": "select", "session": "s1", "choice": {"model": "m"}}),
                 false
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_op_requires_control_device_and_create_accepts_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        let project = tempfile::tempdir().unwrap();
+
+        // View-only device is rejected for auth.
+        let err = request(
+            &profile,
+            json!({"op": "auth", "action": {"kind": "status"}}),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("view-only devices cannot use operation: auth"),
+            "{err}"
+        );
+
+        // Control device maps auth op cleanly.
+        assert_eq!(
+            request(
+                &profile,
+                json!({"op": "auth", "action": {"kind": "status"}}),
+                false,
+            )
+            .await
+            .unwrap(),
+            Request::Auth {
+                action: AuthOp::Status,
+            }
+        );
+
+        // Create with explicit non-default provider resolves named_route with selected_from.
+        std::fs::write(
+            dir.path().join("models.json"),
+            json!({
+                "providers": {
+                    "primary": {
+                        "base_url": "https://primary.example/v1",
+                        "model_metadata": {"m1": {}}
+                    },
+                    "secondary": {
+                        "protocol": "openai-responses",
+                        "base_url": "https://secondary.example/v1",
+                        "model_metadata": {"m2": {}}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            json!({"provider": "primary", "mode": "read"}).to_string(),
+        )
+        .unwrap();
+
+        let created = request(
+            &profile,
+            json!({
+                "op": "create",
+                "directory": project.path(),
+                "provider": "secondary",
+                "mode": "read"
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        let Request::Create(init) = created else {
+            panic!("expected create");
+        };
+        let route = init.route.unwrap();
+        assert_eq!(route.provider, "secondary");
+        assert_eq!(route.selected_from.as_deref(), Some("primary"));
+        assert_eq!(route.model, "m2");
+        assert_eq!(route.endpoint, "https://secondary.example/v1/responses");
+
+        // Invalid provider ID is rejected.
+        assert!(
+            request(
+                &profile,
+                json!({"op": "create", "provider": "../bad"}),
+                false,
             )
             .await
             .is_err()

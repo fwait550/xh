@@ -104,7 +104,13 @@ impl State {
             .clamp(1, MAX_COMPOSER_LINES)
             .min(space.saturating_sub(1).max(1));
         let max_menu = (space - composer_h).saturating_sub(1);
-        let menu = if let Some(tree) = &mut self.tree {
+        let mut auth_cursor = None;
+        let menu = if let Some(auth) = &mut self.auth {
+            let height = max_menu.min(auth.preferred_height());
+            let (lines, cur) = auth.page(width, height);
+            auth_cursor = cur;
+            lines
+        } else if let Some(tree) = &mut self.tree {
             let height = max_menu
                 .min(agents::MAX_MENU_HEIGHT)
                 .min(tree.row_count() + 4);
@@ -205,7 +211,12 @@ impl State {
             }
         }
         lines.resize_with(body, Line::default);
-        if page < body && self.scroll_back > 0 && !self.switcher.is_open() && self.tree.is_none() {
+        if page < body
+            && self.scroll_back > 0
+            && !self.switcher.is_open()
+            && self.tree.is_none()
+            && self.auth.is_none()
+        {
             let label = [
                 JUMP_HINT,
                 " ↓ Jump to latest · Ctrl+End ",
@@ -331,9 +342,13 @@ impl State {
         let has_menu = !menu.is_empty()
             && !self.switcher.is_open()
             && !self.queue.is_open()
-            && self.tree.is_none();
+            && self.tree.is_none()
+            && self.auth.is_none();
         let menu_top = lines.len();
         lines.extend(menu);
+        if let Some(auth) = &mut self.auth {
+            auth.set_origin(menu_top, padding);
+        }
         if let Some(tree) = &mut self.tree {
             tree.set_origin(menu_top, padding);
         }
@@ -351,11 +366,17 @@ impl State {
         for line in &mut lines {
             line.inset(padding);
         }
+        let frame_cursor = if self.auth.is_some() {
+            auth_cursor.map(|(col, row)| ((padding + col) as u16, (menu_top + row) as u16))
+        } else if !self.switcher.is_open() && !self.queue.is_open() && self.tree.is_none() {
+            Some(cursor)
+        } else {
+            None
+        };
         Frame {
             lines,
             dot,
-            cursor: (!self.switcher.is_open() && !self.queue.is_open() && self.tree.is_none())
-                .then_some(cursor),
+            cursor: frame_cursor,
         }
     }
 }

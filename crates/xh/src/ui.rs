@@ -1,4 +1,5 @@
 mod agents;
+pub(crate) mod auth;
 mod chat;
 mod compaction;
 mod drafts;
@@ -25,6 +26,7 @@ mod tree;
 #[cfg(windows)]
 mod windows;
 
+pub(crate) use auth::AuthCommand;
 pub(crate) use loads::Load;
 pub(crate) use picker::{Pick, Picker};
 pub(crate) use screen::ensure_interactive;
@@ -81,6 +83,9 @@ pub(crate) enum Action {
     Select(crate::protocol::Choice),
     SetTools(crate::protocol::ToolMode),
     Provider(String),
+    Login(Option<String>),
+    Logout(Option<String>),
+    Auth(AuthCommand),
     Agents(crate::protocol::AgentOp),
     Compact,
     Cancel,
@@ -133,7 +138,13 @@ impl Terminal {
                 || transcript.ticking()
                 || self.state.switcher.is_open()
                     && self.state.roster.iter().any(|agent| agent.running);
-            let allow_paste = !self.state.queue.is_open() && !self.state.switcher.is_open();
+            let allow_paste = !self.state.queue.is_open()
+                && !self.state.switcher.is_open()
+                && self
+                    .state
+                    .auth
+                    .as_ref()
+                    .is_none_or(auth::AuthModal::accepts_paste);
             let next = tokio::select! {
                 result=self.screen.next_event(allow_paste)=>result?,
                 _=input::wait_until(self.state.exit_until)=>{
@@ -168,6 +179,7 @@ impl Terminal {
                         Ok(None)
                             if self.state.focus.is_none()
                                 && self.state.tree.is_none()
+                                && self.state.auth.is_none()
                                 && allow_paste =>
                         {
                             return Ok(Action::PasteImage(crate::clipboard::Source::Clipboard));
@@ -179,6 +191,7 @@ impl Terminal {
                 input::InputEvent::Image(bytes) => {
                     if !std::mem::take(&mut self.expecting_paste)
                         || self.state.tree.is_some()
+                        || self.state.auth.is_some()
                         || !allow_paste
                     {
                         continue;
@@ -223,6 +236,20 @@ impl Terminal {
             {
                 self.state.exit_until = None;
                 self.state.last_escape = None;
+                if self.state.auth.is_some() {
+                    if self.screen.input.is_remote() {
+                        self.expecting_paste |= self.screen.begin_paste(true)?;
+                        return Ok(Action::Redraw);
+                    }
+                    return match crate::clipboard::read_text().await {
+                        Ok(Some(text)) => Ok(self
+                            .state
+                            .input(Event::Paste(text), main)
+                            .unwrap_or(Action::Redraw)),
+                        Ok(None) => Ok(self.state.hint("No clipboard text available")),
+                        Err(e) => Ok(self.state.hint(&e.to_string())),
+                    };
+                }
                 let prefer_text = shifted_ctrl(*key, 'v');
                 if self.state.focus.is_some() && !prefer_text {
                     return Ok(self.state.hint("Images are not supported in agent view"));
@@ -251,6 +278,11 @@ impl Terminal {
                 if !matches!(action, Action::Redraw)
                     || self.state.switcher.is_open()
                     || self.state.queue.is_open()
+                    || self
+                        .state
+                        .auth
+                        .as_ref()
+                        .is_some_and(|modal| !modal.accepts_paste())
                 {
                     self.expecting_paste = false;
                 }
@@ -263,12 +295,16 @@ impl Terminal {
         // Only local drafts and viewport offsets survive a switch. All model,
         // catalog, tool, and agent state comes from the destination subscription.
         let providers = std::mem::take(&mut self.state.menu.providers);
+        let auth_providers = std::mem::take(&mut self.state.menu.auth_providers);
+        let auth_status_loaded = self.state.menu.auth_status_loaded;
         let provider = self.state.provider.take();
         let generation = self.state.load_generation.wrapping_add(1);
         let mut next = State::new(self.state.padding, self.state.thinking_display);
         next.load_generation = generation;
         let mut state = std::mem::replace(&mut self.state, next);
         self.state.menu.providers = providers;
+        self.state.menu.auth_providers = auth_providers;
+        self.state.menu.auth_status_loaded = auth_status_loaded;
         self.state.provider = provider;
         self.state.just_created = created;
         state.drafts.insert(
@@ -322,6 +358,59 @@ impl Terminal {
     pub(crate) fn set_providers(&mut self, providers: Vec<String>, active: Option<String>) {
         self.state.menu.providers = providers;
         self.state.provider = active.filter(|name| !name.is_empty());
+    }
+    pub(crate) fn set_available_providers(&mut self, providers: Vec<String>) {
+        self.state.menu.providers = providers;
+    }
+    pub(crate) fn set_auth_providers(&mut self, providers: &[xh_protocol::auth::AuthProviderInfo]) {
+        self.state.menu.set_auth_providers(providers);
+    }
+    pub(crate) fn mark_auth_signed_in(&mut self, provider: &str, signed_in: bool) {
+        self.state.menu.mark_auth_signed_in(provider, signed_in);
+    }
+    pub(crate) fn open_auth_picker(
+        &mut self,
+        active_provider: Option<String>,
+        providers: Vec<xh_protocol::auth::AuthProviderInfo>,
+    ) {
+        self.state.show_status = false;
+        self.state.menu.reset();
+        self.state.auth = Some(auth::AuthModal::provider_picker(active_provider, providers));
+    }
+    pub(crate) fn open_logout_picker(
+        &mut self,
+        active_provider: Option<String>,
+        providers: Vec<xh_protocol::auth::AuthProviderInfo>,
+    ) {
+        self.state.show_status = false;
+        self.state.menu.reset();
+        self.state.auth = Some(auth::AuthModal::logout_picker(active_provider, providers));
+    }
+    pub(crate) fn apply_auth_flow(&mut self, flow: xh_protocol::auth::AuthFlowView) {
+        self.state.show_status = false;
+        self.state.menu.reset();
+        if let Some(modal) = &mut self.state.auth {
+            modal.apply_flow(flow);
+        } else {
+            self.state.auth = Some(auth::AuthModal::from_flow(flow));
+        }
+    }
+    pub(crate) fn auth_feedback(&mut self, message: &str) {
+        if let Some(modal) = &mut self.state.auth {
+            modal.set_feedback(message);
+        }
+    }
+    pub(crate) fn close_auth(&mut self) {
+        self.state.auth = None;
+    }
+    pub(crate) fn active_auth_poll_id(&self) -> Option<String> {
+        self.state
+            .auth
+            .as_ref()
+            .and_then(auth::AuthModal::poll_flow_id)
+    }
+    pub(crate) fn has_open_auth(&self) -> bool {
+        self.state.auth.is_some()
     }
     pub(crate) fn tools_changed(&mut self, workspace: crate::protocol::Workspace) {
         if self.state.focus.is_none() {
@@ -520,6 +609,7 @@ struct State {
     queue: queue::Queue,
     switcher: agents::Agents,
     tree: Option<tree::Tree>,
+    auth: Option<auth::AuthModal>,
     roster: Vec<crate::protocol::AgentInfo>,
     parent_waiting: bool,
     approval_hint: String,
@@ -574,6 +664,7 @@ impl State {
             queue: Default::default(),
             switcher: agents::Agents::default(),
             tree: None,
+            auth: None,
             roster: vec![],
             parent_waiting: false,
             approval_hint: String::new(),

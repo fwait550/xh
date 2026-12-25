@@ -4,6 +4,7 @@ mod anthropic;
 mod compact;
 mod completion;
 mod gemini;
+mod interactions;
 pub(crate) mod manage;
 pub(crate) mod message;
 mod registry;
@@ -23,9 +24,9 @@ use reqwest::{Client, header::HeaderMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
     sync::Arc,
     time::Duration,
@@ -70,18 +71,7 @@ fn settings(dir: &Path) -> Result<Option<Settings>> {
         "invalid settings.json at line {}, column {}. Use a provider name from models.json. Theme colors use #RRGGBB.",e.line(),e.column()
     ))?;
     ensure!(
-        settings.provider.is_some()
-            || (settings.model.is_none()
-                && settings.effort.is_none()
-                && (settings.padding.is_some()
-                    || settings.thinking_display.is_some()
-                    || settings.theme.is_some()
-                    || settings.theme_mode.is_some()
-                    || settings.dark_theme.is_some()
-                    || settings.light_theme.is_some()
-                    || settings.theme_accent.is_some())
-                && matches!(settings.mode, ToolMode::Read | ToolMode::Off)
-                && settings.mcp_servers.is_empty()),
+        settings.provider.is_some() || (settings.model.is_none() && settings.effort.is_none()),
         "invalid settings.json, expected a provider"
     );
     ensure!(
@@ -162,6 +152,131 @@ pub(crate) fn named_route(dir: &Path, name: &str) -> Result<Route> {
         .route(&Registry::load(dir)?, Some(name))
 }
 
+pub(crate) fn models_json_provider_ids(dir: &Path) -> Result<BTreeSet<String>> {
+    Ok(Registry::configured_models_json(dir)?
+        .map(|reg| reg.providers.into_keys().collect())
+        .unwrap_or_default())
+}
+
+fn write_settings_atomic(dir: &Path, map: &serde_json::Map<String, Value>) -> Result<()> {
+    if !dir.exists() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .recursive(true)
+            .create(dir)
+            .context("cannot create profile directory")?;
+    }
+    let path = dir.join("settings.json");
+    let encoded = serde_json::to_vec_pretty(&Value::Object(map.clone()))?;
+    let mut temp =
+        tempfile::NamedTempFile::new_in(dir).context("cannot create temporary settings.json")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .context("cannot set permissions on settings.json")?;
+    }
+    temp.as_file_mut()
+        .write_all(&encoded)
+        .context("cannot write settings.json")?;
+    temp.as_file()
+        .sync_all()
+        .context("cannot sync settings.json")?;
+    temp.persist(&path)
+        .map_err(|err| err.error)
+        .context("cannot update settings.json")?;
+    Ok(())
+}
+
+pub(crate) fn sync_settings_after_auth_change(
+    dir: &Path,
+    logged_in_provider: Option<&str>,
+) -> Result<Option<String>> {
+    let registry = Registry::configured_optional(dir, None)?;
+    let path = dir.join("settings.json");
+    let (existed, mut map) = match fs::read(&path) {
+        Ok(data) => {
+            let value: Value = serde_json::from_slice(&data).context("invalid settings.json")?;
+            let obj = value
+                .as_object()
+                .cloned()
+                .context("invalid settings.json")?;
+            (true, obj)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (false, serde_json::Map::new()),
+        Err(err) => return Err(err).context("cannot read xh settings.json"),
+    };
+    let current_provider = map
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let current_valid = current_provider.as_deref().is_some_and(|p| {
+        registry
+            .as_ref()
+            .is_some_and(|reg| reg.providers.contains_key(p))
+    });
+    match logged_in_provider {
+        Some(new_id) => {
+            if current_valid {
+                return Ok(current_provider);
+            }
+            if registry
+                .as_ref()
+                .is_some_and(|reg| reg.providers.contains_key(new_id))
+            {
+                map.insert("provider".into(), Value::String(new_id.to_owned()));
+                map.remove("model");
+                map.remove("effort");
+                if !existed && !map.contains_key("mode") {
+                    map.insert("mode".into(), Value::String("read".into()));
+                }
+                write_settings_atomic(dir, &map)?;
+                Ok(Some(new_id.to_owned()))
+            } else {
+                Ok(current_provider)
+            }
+        }
+        None => {
+            if current_valid {
+                return Ok(current_provider);
+            }
+            if current_provider.is_none() {
+                return Ok(None);
+            }
+            if let Some(next_id) = registry
+                .as_ref()
+                .and_then(|reg| reg.providers.keys().next().cloned())
+            {
+                map.insert("provider".into(), Value::String(next_id.clone()));
+                map.remove("model");
+                map.remove("effort");
+                write_settings_atomic(dir, &map)?;
+                Ok(Some(next_id))
+            } else {
+                map.remove("provider");
+                map.remove("model");
+                map.remove("effort");
+                if map.is_empty() {
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err).context("cannot remove settings.json"),
+                    }
+                } else {
+                    write_settings_atomic(dir, &map)?;
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
 impl Settings {
     fn route(&self, registry: &Registry, name: Option<&str>) -> Result<Route> {
         let selected = self.provider.as_deref().context(CONFIGURE_MODEL)?;
@@ -181,12 +296,23 @@ impl Settings {
     }
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct LaunchAuthMeta {
+    auth_provider: Option<String>,
+    codex_mode: bool,
+    claude_code_oauth: bool,
+    #[serde(default)]
+    model_protocols: BTreeMap<String, Protocol>,
+}
+
 // The launching client freezes the normalized configured registry, cache
 // snapshot and matching keys together. Only the private child pipe carries
 // secrets, never a session, RPC, or command line.
 #[derive(Serialize, Deserialize)]
 struct Launch {
     registry: Registry,
+    #[serde(default)]
+    auth_meta: BTreeMap<String, LaunchAuthMeta>,
     #[serde(default)]
     cache: Value,
     route: Route,
@@ -199,11 +325,54 @@ struct Launch {
     keys: BTreeMap<String, String>,
 }
 
+fn extract_auth_meta(registry: &Registry) -> BTreeMap<String, LaunchAuthMeta> {
+    let mut out = BTreeMap::new();
+    for (id, def) in &registry.providers {
+        let model_protocols: BTreeMap<String, Protocol> = def
+            .model_metadata
+            .iter()
+            .filter_map(|(model, meta)| meta.protocol_override.map(|proto| (model.clone(), proto)))
+            .collect();
+        if def.auth_provider.is_some()
+            || def.codex_mode
+            || def.claude_code_oauth
+            || !model_protocols.is_empty()
+        {
+            out.insert(
+                id.clone(),
+                LaunchAuthMeta {
+                    auth_provider: def.auth_provider.clone(),
+                    codex_mode: def.codex_mode,
+                    claude_code_oauth: def.claude_code_oauth,
+                    model_protocols,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn apply_auth_meta(registry: &mut Registry, auth_meta: &BTreeMap<String, LaunchAuthMeta>) {
+    for (id, meta) in auth_meta {
+        if let Some(def) = registry.providers.get_mut(id) {
+            def.auth_provider = meta.auth_provider.clone();
+            def.codex_mode = meta.codex_mode;
+            def.claude_code_oauth = meta.claude_code_oauth;
+            for (model, proto) in &meta.model_protocols {
+                if let Some(model_meta) = def.model_metadata.get_mut(model) {
+                    model_meta.protocol_override = Some(*proto);
+                }
+            }
+        }
+    }
+}
+
 fn resolve(dir: &Path) -> Result<Option<Launch>> {
     let Some(settings) = settings(dir)?.filter(|s| s.provider.is_some()) else {
         return Ok(None);
     };
     let registry = Registry::configured(dir)?;
+    let auth_meta = extract_auth_meta(&registry);
     let cache = Registry::cache(dir, &registry)?;
     let mut loaded = registry.clone();
     loaded.apply_cache(&cache)?;
@@ -231,6 +400,7 @@ fn resolve(dir: &Path) -> Result<Option<Launch>> {
     }
     Ok(Some(Launch {
         registry,
+        auth_meta,
         cache,
         route,
         effort: choice.effort,
@@ -287,6 +457,7 @@ struct Connection {
 #[derive(Clone)]
 pub(crate) struct Remote {
     snapshot: Arc<Registry>,
+    env_keys: Arc<BTreeMap<String, String>>,
     configured_model: Option<String>,
     configured_effort: Option<String>,
     auto_compact: bool,
@@ -312,14 +483,14 @@ impl Remote {
     pub(crate) fn producer(&self) -> crate::store::execution::Producer {
         crate::store::execution::Producer {
             provider: self.route.provider.clone(),
-            protocol: self.connection().definition.protocol,
+            protocol: self.connection().definition.protocol_for(&self.route.model),
             model: self.route.model.clone(),
         }
     }
     fn select(&self, name: &str, choice: &Choice) -> Result<Self> {
         let conn = self.connections.get(name).context("unknown provider")?;
         ensure!(
-            conn.headers.is_some(),
+            conn.headers.is_some() || conn.definition.auth_provider.is_some(),
             "provider credentials unavailable, set the configured key and restart xh"
         );
         let selected = conn
@@ -359,7 +530,8 @@ impl Provider {
             resolve(dir)?
         };
         let Some(Launch {
-            registry,
+            mut registry,
+            auth_meta,
             cache,
             route,
             effort,
@@ -373,6 +545,7 @@ impl Provider {
         else {
             return Ok(Self::default());
         };
+        apply_auth_meta(&mut registry, &auth_meta);
         let snapshot = Arc::new(registry);
         let mut runtime = (*snapshot).clone();
         runtime.apply_cache(&cache)?;
@@ -392,19 +565,102 @@ impl Provider {
                 )
             })
             .collect();
-        let without_system_ca = connections
+        let all_loopback = connections
             .values()
             .all(|connection| is_loopback_http(&connection.definition.base_url));
+        let client = if all_loopback {
+            http_client(false).or_else(|_| http_client(true))?
+        } else {
+            http_client(false)?
+        };
         Ok(Self(Some(Arc::new(Remote {
             snapshot,
+            env_keys: Arc::new(keys),
             configured_model,
             configured_effort,
             auto_compact,
             max_requests,
             profile: dir.to_owned(),
-            client: http_client(without_system_ca)?,
+            client,
             route,
             effort,
+            subagent,
+            connections: Arc::new(connections),
+        }))))
+    }
+
+    pub fn reload_after_auth(&self, dir: &Path) -> Result<Self> {
+        let mut keys = self
+            .0
+            .as_ref()
+            .map(|remote| (*remote.env_keys).clone())
+            .unwrap_or_default();
+        let Some(settings) = settings(dir)?.filter(|s| s.provider.is_some()) else {
+            return Ok(Self::default());
+        };
+        let Some(registry) = Registry::configured_optional(dir, Some(&keys))? else {
+            return Ok(Self::default());
+        };
+        let cache = Registry::cache(dir, &registry)?;
+        let mut loaded = registry.clone();
+        loaded.apply_cache(&cache)?;
+        for (name, def) in &loaded.providers {
+            if !keys.contains_key(name)
+                && let Some(var) = &def.api_key_env
+                && let Ok(value) = env::var(var)
+            {
+                keys.insert(name.clone(), value);
+            }
+        }
+        let route = settings.route(&loaded, None)?;
+        let def = &loaded.providers[&route.provider];
+        let choice = def.choose(&route.model, settings.effort.as_deref())?;
+        let subagent = settings.subagent;
+        let worker = subagent.provider.as_deref().unwrap_or(&route.provider);
+        let worker_def = loaded
+            .providers
+            .get(worker)
+            .context("unknown subagent.provider")?;
+        let worker_model = subagent.model_for(&route, worker_def)?;
+        worker_def.choose(worker_model, subagent.effort.as_deref())?;
+        for name in [route.provider.as_str(), worker] {
+            loaded.providers[name].headers_for(keys.get(name).map(String::as_str))?;
+        }
+        let connections: BTreeMap<_, _> = loaded
+            .providers
+            .into_iter()
+            .map(|(id, definition)| {
+                let headers = definition
+                    .headers_for(keys.get(&id).map(String::as_str))
+                    .ok();
+                (
+                    id,
+                    Connection {
+                        definition,
+                        headers,
+                    },
+                )
+            })
+            .collect();
+        let all_loopback = connections
+            .values()
+            .all(|connection| is_loopback_http(&connection.definition.base_url));
+        let client = if all_loopback {
+            http_client(false).or_else(|_| http_client(true))?
+        } else {
+            http_client(false)?
+        };
+        Ok(Self(Some(Arc::new(Remote {
+            snapshot: Arc::new(registry),
+            env_keys: Arc::new(keys),
+            configured_model: settings.model,
+            configured_effort: settings.effort,
+            auto_compact: settings.auto_compact.unwrap_or(true),
+            max_requests: settings.max_requests,
+            profile: dir.to_owned(),
+            client,
+            route,
+            effort: choice.effort,
             subagent,
             connections: Arc::new(connections),
         }))))
@@ -422,7 +678,7 @@ impl Provider {
         let disk = settings(dir)?
             .filter(|settings| settings.provider.is_some())
             .context(changed)?;
-        let mut registry = Registry::configured(dir)?;
+        let mut registry = Registry::configured_with_keys(dir, Some(&remote.env_keys))?;
         ensure!(*remote.snapshot == registry, "{changed}");
         ensure!(
             disk.provider.as_deref() == Some(remote.route.provider.as_str())
@@ -522,6 +778,28 @@ impl Provider {
             .definition
             .choose(&choice.model, choice.effort.as_deref())
     }
+    pub fn resolve_choice_any(&self, choice: &Choice) -> Result<Choice> {
+        let remote = self.0.as_ref().context(CONFIGURE_MODEL)?;
+        if let Ok(resolved) = remote
+            .connection()
+            .definition
+            .choose(&choice.model, choice.effort.as_deref())
+        {
+            return Ok(resolved);
+        }
+        for conn in remote.connections.values() {
+            if let Ok(resolved) = conn
+                .definition
+                .choose(&choice.model, choice.effort.as_deref())
+            {
+                return Ok(resolved);
+            }
+        }
+        remote
+            .connection()
+            .definition
+            .choose(&choice.model, choice.effort.as_deref())
+    }
     pub fn check(&self, expected: Option<&Route>) -> Result<()> {
         ensure!(
             self.route() == expected,
@@ -533,22 +811,28 @@ impl Provider {
         if self.route() == route {
             return Ok(self.clone());
         }
-        let route = route.context(CONFIGURE_MODEL)?;
-        let remote = self.0.as_ref().context(CONFIGURE_MODEL)?;
+        let Some(route) = route else {
+            bail!("provider settings changed, run 'xh server stop' before using the new settings");
+        };
+        let Some(remote) = self.0.as_ref() else {
+            bail!("provider settings changed, run 'xh server stop' before using the new settings");
+        };
+        ensure!(
+            route.selected_from.is_some(),
+            "provider settings changed, run 'xh server stop' before using the new settings"
+        );
         let def = &remote
             .connections
             .get(&route.provider)
             .context("unknown provider")?
             .definition;
-        let mut expected = def.route(&route.provider, None)?;
-        expected.selected_from = Some(remote.route.provider.clone());
         ensure!(
-            route.provider != remote.route.provider && expected == *route,
+            def.metadata(&route.model).is_ok() && def.endpoint(&route.model) == route.endpoint,
             "provider settings changed, run 'xh server stop' before using the new settings"
         );
         let choice = def.choose(&route.model, None)?;
         let mut selected = remote.select(&route.provider, &choice)?;
-        selected.route = expected;
+        selected.route = route.clone();
         Ok(Self(Some(Arc::new(selected))))
     }
     pub fn bound(&self, saved: Option<&Route>) -> Result<&Arc<Remote>> {
@@ -860,5 +1144,280 @@ mod tests {
             fs::write(dir.path().join("settings.json"), bad).unwrap();
             assert!(display_settings(dir.path()).is_err(), "{bad}");
         }
+    }
+
+    fn oauth_cred(access: &str) -> crate::auth::StoredCredential {
+        crate::auth::StoredCredential::Oauth {
+            access: access.into(),
+            refresh: "ref-token".into(),
+            expires: i64::MAX / 2,
+            account_id: Some("acct-1".into()),
+            email: Some("dev@example.com".into()),
+            client_id: None,
+            enterprise_domain: None,
+            issuer: None,
+            base_url: None,
+            dpop_key: None,
+            dpop_nonce: None,
+            available_models: vec![],
+        }
+    }
+
+    #[test]
+    fn merged_registry_loads_auth_only_and_coexists_with_models_json() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::auth::AuthStore::mutate(dir.path(), |map| {
+            map.insert("anthropic".into(), oauth_cred("ant-tok"));
+            map.insert("openai-codex".into(), oauth_cred("codex-tok"));
+            map.insert("google".into(), oauth_cred("goog-tok"));
+            map.insert("github-copilot".into(), oauth_cred("gh-tok"));
+            Ok(())
+        })
+        .unwrap();
+
+        // Works with auth.json alone (no models.json).
+        assert!(models_json_provider_ids(dir.path()).unwrap().is_empty());
+        let reg = Registry::configured(dir.path()).unwrap();
+        assert_eq!(
+            reg.providers.keys().cloned().collect::<Vec<_>>(),
+            vec!["anthropic", "github-copilot", "google", "openai-codex"]
+        );
+
+        let ant = &reg.providers["anthropic"];
+        assert!(ant.claude_code_oauth);
+        assert_eq!(ant.auth_provider.as_deref(), Some("anthropic"));
+        assert_eq!(
+            ant.endpoint("claude-sonnet-5-5"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert!(
+            ant.model_metadata["claude-sonnet-5-5"]
+                .effort_fields("high")
+                .is_some()
+        );
+        assert!(ant.model_metadata["claude-haiku-4-5"].levels().is_empty());
+        assert_eq!(ant.model_metadata["claude-haiku-4-5"].default_effort, None);
+        assert!(ant.model_metadata["claude-opus-4-5"].levels().is_empty());
+        assert_eq!(ant.model_metadata["claude-opus-4-5"].default_effort, None);
+
+        let codex = &reg.providers["openai-codex"];
+        assert!(codex.codex_mode);
+        assert_eq!(
+            codex.model_metadata["gpt-6.3-astra"].max_output_tokens,
+            None
+        );
+
+        let google = &reg.providers["google"];
+        assert_eq!(google.protocol, Protocol::GoogleInteractions);
+        assert_eq!(
+            google.endpoint("gemini-4-neon"),
+            "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota"
+        );
+        assert_eq!(
+            google.model_metadata["gemini-4-neon"].effort_fields("high"),
+            Some(&serde_json::json!({
+                "generation_config": {
+                    "thinking_level": "high",
+                    "thinking_summaries": "auto",
+                }
+            }))
+        );
+
+        let copilot = &reg.providers["github-copilot"];
+        assert_eq!(
+            copilot.protocol_for("claude-sonnet-5.5"),
+            Protocol::Anthropic
+        );
+        assert_eq!(
+            copilot.endpoint("claude-sonnet-5.5"),
+            "https://api.individual.githubcopilot.com/v1/messages"
+        );
+        assert_eq!(copilot.protocol_for("gpt-6.2-astra"), Protocol::Responses);
+        assert_eq!(
+            copilot.endpoint("gpt-6.2-astra"),
+            "https://api.individual.githubcopilot.com/responses"
+        );
+        assert_eq!(copilot.protocol_for("gemini-4-neon"), Protocol::Completion);
+        assert_eq!(
+            copilot.endpoint("gemini-4-neon"),
+            "https://api.individual.githubcopilot.com/chat/completions"
+        );
+
+        // Coexistence: models.json keeps custom definitions and gets auth_provider fallback when no api_key_env.
+        fs::write(
+            dir.path().join("models.json"),
+            r#"{"providers":{"magpie":{"base_url":"https://magpie.example/v1","model_metadata":{"m1":{}}},"anthropic":{"protocol":"anthropic-messages","base_url":"https://custom-ant.example/v1","model_metadata":{"custom-claude":{}}}}}"#,
+        )
+        .unwrap();
+        let ids = models_json_provider_ids(dir.path()).unwrap();
+        assert_eq!(
+            ids.into_iter().collect::<Vec<_>>(),
+            vec!["anthropic", "magpie"]
+        );
+        let merged = Registry::configured(dir.path()).unwrap();
+        assert_eq!(merged.providers["magpie"].auth_provider, None);
+        assert_eq!(
+            merged.providers["anthropic"].base_url,
+            "https://custom-ant.example/v1"
+        );
+        assert_eq!(
+            merged.providers["anthropic"].auth_provider.as_deref(),
+            Some("anthropic")
+        );
+        assert!(merged.providers.contains_key("openai-codex"));
+
+        // Detached Launch round-trip preserves internal auth_provider / codex_mode / protocol_override.
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"provider":"github-copilot","mode":"read"}"#,
+        )
+        .unwrap();
+        let bytes = launch_config(dir.path()).unwrap();
+        let mut launch: Launch = serde_json::from_slice(&bytes).unwrap();
+        apply_auth_meta(&mut launch.registry, &launch.auth_meta);
+        assert_eq!(
+            launch.registry.providers["github-copilot"]
+                .auth_provider
+                .as_deref(),
+            Some("github-copilot")
+        );
+        assert_eq!(
+            launch.registry.providers["github-copilot"].protocol_for("gpt-6.2-astra"),
+            Protocol::Responses
+        );
+        assert!(launch.registry.providers["openai-codex"].codex_mode);
+    }
+
+    #[test]
+    fn sync_settings_after_auth_change_auto_activates_preserves_and_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Empty profile: signing in activates provider and creates settings.json with mode=read.
+        crate::auth::AuthStore::mutate(dir.path(), |map| {
+            map.insert("openai-codex".into(), oauth_cred("tok-1"));
+            Ok(())
+        })
+        .unwrap();
+        let active = sync_settings_after_auth_change(dir.path(), Some("openai-codex")).unwrap();
+        assert_eq!(active.as_deref(), Some("openai-codex"));
+        let raw: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(raw["provider"], "openai-codex");
+        assert_eq!(raw["mode"], "read");
+        assert!(raw.get("model").is_none());
+
+        // 2. Existing valid provider + user theme/mode: signing in to another provider preserves active default.
+        fs::write(
+            dir.path().join("models.json"),
+            r#"{"providers":{"magpie":{"base_url":"https://magpie.example/v1","model_metadata":{"m1":{}}}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"provider":"magpie","mode":"full","theme_mode":"dark"}"#,
+        )
+        .unwrap();
+        crate::auth::AuthStore::mutate(dir.path(), |map| {
+            map.insert("anthropic".into(), oauth_cred("tok-2"));
+            Ok(())
+        })
+        .unwrap();
+        let active = sync_settings_after_auth_change(dir.path(), Some("anthropic")).unwrap();
+        assert_eq!(active.as_deref(), Some("magpie"));
+        let raw: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(raw["provider"], "magpie");
+        assert_eq!(raw["theme_mode"], "dark");
+        assert_eq!(raw["mode"], "full");
+
+        // 3. Logging out of active provider falls back to another remaining provider and clears model/effort.
+        fs::remove_file(dir.path().join("models.json")).unwrap();
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"provider":"anthropic","model":"claude-sonnet-5-5","effort":"high","mode":"full","theme_mode":"dark"}"#,
+        )
+        .unwrap();
+        crate::auth::AuthStore::mutate(dir.path(), |map| {
+            map.remove("anthropic");
+            Ok(())
+        })
+        .unwrap();
+        let active = sync_settings_after_auth_change(dir.path(), None).unwrap();
+        assert_eq!(active.as_deref(), Some("openai-codex"));
+        let raw: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(raw["provider"], "openai-codex");
+        assert!(raw.get("model").is_none());
+        assert!(raw.get("effort").is_none());
+        assert_eq!(raw["mode"], "full");
+        assert_eq!(raw["theme_mode"], "dark");
+
+        // 4. Logging out of the last provider while user settings remain keeps settings.json valid and unconfigured.
+        crate::auth::AuthStore::mutate(dir.path(), |map| {
+            map.remove("openai-codex");
+            Ok(())
+        })
+        .unwrap();
+        let active = sync_settings_after_auth_change(dir.path(), None).unwrap();
+        assert_eq!(active, None);
+        let raw: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+        assert!(raw.get("provider").is_none());
+        assert_eq!(raw["mode"], "full");
+        assert_eq!(raw["theme_mode"], "dark");
+        assert_eq!(session_settings(dir.path()).unwrap(), (None, ToolMode::Off));
+
+        // 5. Logging out of the last provider when settings.json only had provider removes settings.json.
+        crate::auth::AuthStore::mutate(dir.path(), |map| {
+            map.insert("openai-codex".into(), oauth_cred("tok-3"));
+            Ok(())
+        })
+        .unwrap();
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"provider":"openai-codex"}"#,
+        )
+        .unwrap();
+        crate::auth::AuthStore::mutate(dir.path(), |map| {
+            map.remove("openai-codex");
+            Ok(())
+        })
+        .unwrap();
+        let active = sync_settings_after_auth_change(dir.path(), None).unwrap();
+        assert_eq!(active, None);
+        assert!(!dir.path().join("settings.json").exists());
+    }
+
+    #[test]
+    fn reload_after_auth_updates_live_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Provider::load(dir.path(), false).unwrap();
+        assert!(empty.route().is_none());
+        assert!(empty.names().is_empty());
+
+        crate::auth::AuthStore::mutate(dir.path(), |map| {
+            map.insert("openai-codex".into(), oauth_cred("tok-1"));
+            Ok(())
+        })
+        .unwrap();
+        sync_settings_after_auth_change(dir.path(), Some("openai-codex")).unwrap();
+
+        let loaded = empty.reload_after_auth(dir.path()).unwrap();
+        assert_eq!(
+            loaded.route().map(|r| r.provider.as_str()),
+            Some("openai-codex")
+        );
+        assert_eq!(loaded.names(), vec!["openai-codex"]);
+
+        crate::auth::AuthStore::mutate(dir.path(), |map| {
+            map.remove("openai-codex");
+            Ok(())
+        })
+        .unwrap();
+        sync_settings_after_auth_change(dir.path(), None).unwrap();
+
+        let cleared = loaded.reload_after_auth(dir.path()).unwrap();
+        assert!(cleared.route().is_none());
+        assert!(cleared.names().is_empty());
     }
 }

@@ -1,7 +1,7 @@
 //! Shared stream accounting and tool admission for all model protocols.
 use super::{
-    anthropic, completion, gemini,
-    message::{Call, Message},
+    anthropic, completion, gemini, interactions,
+    message::{Call, Message, Tool},
     registry::Protocol,
     responses,
 };
@@ -167,6 +167,7 @@ enum Decoder {
     Responses(responses::Decoder),
     Anthropic(anthropic::Decoder),
     Gemini(gemini::Decoder),
+    Interactions(interactions::Decoder),
 }
 
 pub(super) struct Round {
@@ -177,11 +178,23 @@ pub(super) struct Round {
 
 impl Round {
     pub fn new(protocol: Protocol, budget: usize) -> Self {
+        Self::new_with_tools(protocol, budget, None)
+    }
+
+    pub fn new_with_tools(
+        protocol: Protocol,
+        budget: usize,
+        claude_code_tools: Option<&[Tool]>,
+    ) -> Self {
         let decoder = match protocol {
             Protocol::Completion => Decoder::Completion(Default::default()),
             Protocol::Responses => Decoder::Responses(Default::default()),
-            Protocol::Anthropic => Decoder::Anthropic(Default::default()),
+            Protocol::Anthropic => match claude_code_tools {
+                Some(tools) => Decoder::Anthropic(anthropic::Decoder::with_declared_tools(tools)),
+                None => Decoder::Anthropic(Default::default()),
+            },
             Protocol::Gemini => Decoder::Gemini(Default::default()),
+            Protocol::GoogleInteractions => Decoder::Interactions(Default::default()),
         };
         Self {
             decoder,
@@ -213,6 +226,7 @@ impl Round {
             Decoder::Responses(decoder) => decoder.append(&value, stream, &mut self.out),
             Decoder::Anthropic(decoder) => decoder.append(&value, stream, &mut self.out),
             Decoder::Gemini(decoder) => decoder.append(&value, stream, &mut self.out),
+            Decoder::Interactions(decoder) => decoder.append(&value, stream, &mut self.out),
             Decoder::Completion(_) => unreachable!(),
         }
     }
@@ -315,6 +329,13 @@ mod tests {
                     {"functionCall":{"id":"same","name":"read","args":{}}},
                     {"functionCall":{"id":"same","name":"edit","args":{}}}
                 ]}}]}),
+            ),
+            (
+                Protocol::GoogleInteractions,
+                json!({"status":"requires_action","steps":[
+                    {"type":"function_call","id":"same","name":"read","arguments":{}},
+                    {"type":"function_call","id":"same","name":"edit","arguments":{}}
+                ]}),
             ),
         ];
         for (protocol, payload) in payloads {

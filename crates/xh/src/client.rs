@@ -5,7 +5,7 @@ use crate::{
         Change, Choice, ImageData, NewSession, Reply, Request, Snapshot, Status, Turn, safe_text,
     },
     transport::{self, Profile, rpc},
-    ui::{Action, Load, Terminal},
+    ui::{Action, AuthCommand, Load, Terminal},
 };
 use anyhow::{Context, Result, bail, ensure};
 use resume::Selection;
@@ -17,6 +17,7 @@ use tokio::{
     sync::mpsc,
     time::{sleep, timeout},
 };
+use xh_protocol::auth::{AuthFlowPhase, AuthFlowView, AuthOp, AuthReply};
 
 pub(crate) async fn create(profile: &Profile, start: NewSession) -> Result<String> {
     let session = start.session.clone();
@@ -501,7 +502,11 @@ async fn conversation(
     pending: &mut Option<Pending>,
 ) -> Result<Option<resume::Attached>> {
     let resume::Attached {
-        state, rx, initial, ..
+        state,
+        rx,
+        initial,
+        notice: initial_notice,
+        ..
     } = attached;
     let session = state.id.clone();
     let mut peer = Peer::default();
@@ -511,7 +516,8 @@ async fn conversation(
     let (catalog_tx, mut catalog_rx) = mpsc::channel(1);
     let mut catalog_tx = Some(catalog_tx);
     let mut catalog_pending = true;
-    let mut notice = String::new();
+    let mut notice = initial_notice.take().unwrap_or_default();
+    let mut next_auth_poll: Option<tokio::time::Instant> = None;
     let mut frames = Vec::new();
     let mut focus = None;
     let mut preview = None;
@@ -564,6 +570,12 @@ async fn conversation(
             load_meta = Some(next);
             load_fut = Some(Box::pin(async move { rpc(&profile, request, true).await }));
         }
+        if terminal.active_auth_poll_id().is_some() {
+            next_auth_poll
+                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(800));
+        } else {
+            next_auth_poll = None;
+        }
         let action = tokio::select! {
             count = rx.recv_many(&mut frames, 32) => {
                 if count == 0 { break; }
@@ -608,6 +620,31 @@ async fn conversation(
                 }
                 continue;
             }
+            _ = async { tokio::time::sleep_until(next_auth_poll.unwrap()).await }, if next_auth_poll.is_some() => {
+                next_auth_poll = None;
+                if let Some(flow_id) = terminal.active_auth_poll_id() {
+                    match rpc(profile, Request::Auth { action: AuthOp::Poll { flow_id } }, true).await {
+                        Ok(Reply::Auth { data: AuthReply::Flow { flow } }) => {
+                            if let Some(next) = apply_auth_flow(profile, terminal, state, &peer, *flow, &mut notice).await? {
+                                return Ok(Some(next));
+                            }
+                        }
+                        Ok(Reply::Error { message }) => {
+                            terminal.close_auth();
+                            notice = message;
+                        }
+                        Ok(_) => {
+                            terminal.close_auth();
+                            notice = "Unexpected auth response".into();
+                        }
+                        Err(error) => {
+                            terminal.close_auth();
+                            notice = error.to_string();
+                        }
+                    }
+                }
+                continue;
+            }
             action = terminal.next_action(state, &mut notice) => action?,
         };
         let live = peer.steering
@@ -636,6 +673,203 @@ async fn conversation(
                     Err(error) => notice = format!("{error:#}"),
                 }
             }
+            Action::Login(provider) => match provider {
+                None => match rpc(
+                    profile,
+                    Request::Auth {
+                        action: AuthOp::Status,
+                    },
+                    true,
+                )
+                .await
+                {
+                    Ok(Reply::Auth {
+                        data:
+                            AuthReply::Status {
+                                active_provider,
+                                available_providers,
+                                providers,
+                            },
+                    }) => {
+                        terminal.set_available_providers(available_providers);
+                        terminal.set_auth_providers(&providers);
+                        terminal.open_auth_picker(active_provider, providers);
+                        notice.clear();
+                    }
+                    Ok(_) => notice = "Unexpected auth status response".into(),
+                    Err(error) => notice = format!("{error:#}"),
+                },
+                Some(provider) => match rpc(
+                    profile,
+                    Request::Auth {
+                        action: AuthOp::Start {
+                            provider,
+                            method: None,
+                            domain: None,
+                        },
+                    },
+                    true,
+                )
+                .await
+                {
+                    Ok(Reply::Auth {
+                        data: AuthReply::Flow { flow },
+                    }) => {
+                        if let Some(next) =
+                            apply_auth_flow(profile, terminal, state, &peer, *flow, &mut notice)
+                                .await?
+                        {
+                            return Ok(Some(next));
+                        }
+                    }
+                    Ok(_) => notice = "Unexpected auth response".into(),
+                    Err(error) => notice = format!("{error:#}"),
+                },
+            },
+            Action::Logout(provider) => match provider {
+                None => match rpc(
+                    profile,
+                    Request::Auth {
+                        action: AuthOp::Status,
+                    },
+                    true,
+                )
+                .await
+                {
+                    Ok(Reply::Auth {
+                        data:
+                            AuthReply::Status {
+                                active_provider,
+                                available_providers,
+                                providers,
+                            },
+                    }) => {
+                        terminal.set_available_providers(available_providers);
+                        terminal.set_auth_providers(&providers);
+                        if providers.iter().any(|p| p.signed_in) {
+                            terminal.open_logout_picker(active_provider, providers);
+                            notice.clear();
+                        } else {
+                            notice = "No saved subscription logins".into();
+                        }
+                    }
+                    Ok(_) => notice = "Unexpected auth status response".into(),
+                    Err(error) => notice = format!("{error:#}"),
+                },
+                Some(provider) => {
+                    perform_logout(profile, terminal, provider, &mut notice).await;
+                }
+            },
+            Action::Auth(command) => match command {
+                AuthCommand::Start {
+                    provider,
+                    method,
+                    domain,
+                } => match rpc(
+                    profile,
+                    Request::Auth {
+                        action: AuthOp::Start {
+                            provider,
+                            method,
+                            domain,
+                        },
+                    },
+                    true,
+                )
+                .await
+                {
+                    Ok(Reply::Auth {
+                        data: AuthReply::Flow { flow },
+                    }) => {
+                        if let Some(next) =
+                            apply_auth_flow(profile, terminal, state, &peer, *flow, &mut notice)
+                                .await?
+                        {
+                            return Ok(Some(next));
+                        }
+                    }
+                    Ok(_) => {
+                        terminal.close_auth();
+                        notice = "Unexpected auth response".into();
+                    }
+                    Err(error) => {
+                        let msg = format!("{error:#}");
+                        if terminal.has_open_auth() {
+                            terminal.auth_feedback(&msg);
+                        } else {
+                            notice = msg;
+                        }
+                    }
+                },
+                AuthCommand::Input { flow_id, input } => match rpc(
+                    profile,
+                    Request::Auth {
+                        action: AuthOp::Input { flow_id, input },
+                    },
+                    true,
+                )
+                .await
+                {
+                    Ok(Reply::Auth {
+                        data: AuthReply::Flow { flow },
+                    }) => {
+                        if let Some(next) =
+                            apply_auth_flow(profile, terminal, state, &peer, *flow, &mut notice)
+                                .await?
+                        {
+                            return Ok(Some(next));
+                        }
+                    }
+                    Ok(_) => {
+                        terminal.close_auth();
+                        notice = "Unexpected auth response".into();
+                    }
+                    Err(error) => {
+                        let msg = format!("{error:#}");
+                        if terminal.has_open_auth() {
+                            terminal.auth_feedback(&msg);
+                        } else {
+                            notice = msg;
+                        }
+                    }
+                },
+                AuthCommand::Cancel { flow_id } => {
+                    let _ = rpc(
+                        profile,
+                        Request::Auth {
+                            action: AuthOp::Cancel { flow_id },
+                        },
+                        false,
+                    )
+                    .await;
+                    terminal.close_auth();
+                    notice = "Sign-in cancelled".into();
+                }
+                AuthCommand::Logout { provider } => {
+                    perform_logout(profile, terminal, provider, &mut notice).await;
+                }
+                AuthCommand::OpenBrowser {
+                    url,
+                    copy_text,
+                    copied_label,
+                } => {
+                    let copied = if copy_text.is_empty() {
+                        false
+                    } else {
+                        crate::clipboard::copy_text(&copy_text).await
+                    };
+                    let opened = crate::ui::auth::open_browser_url(&url);
+                    if copied {
+                        terminal.auth_feedback(&copied_label);
+                    } else if opened {
+                        terminal.auth_feedback("Opened browser · waiting for verification…");
+                    } else {
+                        terminal.auth_feedback(
+                            "Open the URL above in your browser · waiting for verification…",
+                        );
+                    }
+                }
+            },
             Action::Resume => match resume::choose(profile, terminal, Some(&session)).await {
                 Ok(Selection::Open(next)) => return Ok(Some(next)),
                 Ok(Selection::Exit) => break,
@@ -916,6 +1150,92 @@ async fn conversation(
             }
         }
     }
+    Ok(None)
+}
+
+async fn perform_logout(
+    profile: &Profile,
+    terminal: &mut Terminal,
+    provider: String,
+    notice: &mut String,
+) {
+    match rpc(
+        profile,
+        Request::Auth {
+            action: AuthOp::Logout { provider },
+        },
+        true,
+    )
+    .await
+    {
+        Ok(Reply::Auth {
+            data:
+                AuthReply::LoggedOut {
+                    provider,
+                    removed,
+                    revoked,
+                    available_providers,
+                    ..
+                },
+        }) => {
+            terminal.set_available_providers(available_providers);
+            terminal.mark_auth_signed_in(&provider, false);
+            *notice = if removed && revoked {
+                format!("Signed out of {provider} · token revoked")
+            } else if removed {
+                format!("Signed out of {provider}")
+            } else {
+                format!("No saved login for {provider}")
+            };
+        }
+        Ok(_) => *notice = "Unexpected logout response".into(),
+        Err(error) => *notice = format!("{error:#}"),
+    }
+}
+
+async fn apply_auth_flow(
+    profile: &Profile,
+    terminal: &mut Terminal,
+    state: &Snapshot,
+    peer: &Peer,
+    flow: AuthFlowView,
+    notice: &mut String,
+) -> Result<Option<resume::Attached>> {
+    if flow.phase == AuthFlowPhase::Completed {
+        terminal.close_auth();
+        if !flow.available_providers.is_empty() {
+            terminal.set_available_providers(flow.available_providers.clone());
+        }
+        terminal.mark_auth_signed_in(&flow.provider, true);
+        let completed_msg = match flow.account.as_deref().filter(|a| !a.is_empty()) {
+            Some(acc) => format!("Signed in to {} ({acc})", flow.provider_name),
+            None => format!("Signed in to {}", flow.provider_name),
+        };
+        if peer.provider.is_none()
+            && state.turns.is_empty()
+            && let Some(new_prov) = flow.active_provider.as_deref()
+            && let Ok(mut next) =
+                resume::Attached::upgrade_unbound(profile, terminal, Some(new_prov)).await
+        {
+            next.notice = Some(completed_msg);
+            return Ok(Some(next));
+        }
+        if peer
+            .provider
+            .as_deref()
+            .is_some_and(|current| current != flow.provider)
+        {
+            *notice = format!(
+                "{completed_msg} · use /provider {} to switch",
+                flow.provider
+            );
+        } else {
+            *notice = completed_msg;
+        }
+        return Ok(None);
+    }
+    terminal.apply_auth_flow(flow);
+    notice.clear();
     Ok(None)
 }
 

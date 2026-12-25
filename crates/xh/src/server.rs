@@ -26,7 +26,7 @@ use futures_util::SinkExt;
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -34,6 +34,7 @@ use tokio::{
     sync::{Mutex, Semaphore, broadcast, mpsc, watch},
     time::{Instant, interval, timeout},
 };
+use xh_protocol::auth::{AuthFlowPhase, AuthFlowView, AuthOp, AuthReply};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -221,6 +222,31 @@ impl Hub {
             .map(|ws| ws.root))
     }
 
+    fn auth_snapshot(&self) -> (PathBuf, Option<String>, Vec<String>) {
+        (
+            self.profile_dir.clone(),
+            self.provider.route().map(|r| r.provider.clone()),
+            self.provider.names(),
+        )
+    }
+
+    async fn reload_auth_providers(&mut self) -> Result<(Option<String>, Vec<String>)> {
+        let previous = self.provider.clone();
+        let dir = self.profile_dir.clone();
+        let provider =
+            tokio::task::spawn_blocking(move || previous.reload_after_auth(&dir)).await??;
+        self.provider = provider.clone();
+        for live in self.live.values() {
+            if !live.session.is_closed() {
+                let _ = live.session.refresh_models(provider.clone()).await;
+            }
+        }
+        Ok((
+            self.provider.route().map(|r| r.provider.clone()),
+            self.provider.names(),
+        ))
+    }
+
     async fn dispatch(
         &mut self,
         req: Request,
@@ -283,6 +309,7 @@ impl Hub {
                 Reply::ModelsRefreshed
             }
             Request::Web { .. } => unreachable!("web requests are dispatched by Service"),
+            Request::Auth { .. } => unreachable!("auth requests are dispatched by Service"),
             Request::Status => Reply::Server {
                 protocol: Some(crate::protocol::SERVICE_PROTOCOL),
                 model: self.provider.route().map(|r| r.model.clone()),
@@ -335,7 +362,7 @@ impl Hub {
                 Reply::Created { session }
             }
             Request::Create(init) => {
-                self.provider.check(init.route.as_ref())?;
+                self.provider.for_route(init.route.as_ref())?;
                 let session = init.session.clone();
                 self.store.reserve(init).await?;
                 self.shells.bind(&session, env);
@@ -598,6 +625,7 @@ impl Hub {
 pub(crate) struct Service {
     hub: Arc<Mutex<Hub>>,
     store: Store,
+    auth: Arc<crate::auth::AuthManager>,
     web: Arc<Mutex<crate::web::Gateway>>,
     closing: watch::Receiver<bool>,
 }
@@ -611,11 +639,109 @@ pub(crate) enum ServiceOutput {
 impl Service {
     fn new(hub: Hub, web: crate::web::Gateway, closing: watch::Receiver<bool>) -> Self {
         let store = hub.store.clone();
+        let auth = Arc::new(crate::auth::AuthManager::new(hub.profile_dir.clone()));
         Self {
             hub: Arc::new(Mutex::new(hub)),
             store,
+            auth,
             web: Arc::new(Mutex::new(web)),
             closing,
+        }
+    }
+
+    async fn sync_after_flow(&self, profile_dir: &Path, flow: &mut AuthFlowView) -> Result<()> {
+        if flow.phase == AuthFlowPhase::Completed {
+            let lock = self.auth.sync_lock(&flow.flow_id).await;
+            let mut synced = lock.lock().await;
+            if !*synced {
+                let dir = profile_dir.to_owned();
+                let provider_id = flow.provider.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::provider::sync_settings_after_auth_change(&dir, Some(&provider_id))
+                })
+                .await??;
+                let (active, available) = self.hub.lock().await.reload_auth_providers().await?;
+                *synced = true;
+                flow.active_provider = active;
+                flow.available_providers = available;
+                return Ok(());
+            }
+        }
+        let (_, active, available) = self.hub.lock().await.auth_snapshot();
+        flow.active_provider = active;
+        flow.available_providers = available;
+        Ok(())
+    }
+
+    async fn dispatch_auth(&self, action: AuthOp) -> Result<AuthReply> {
+        let (profile_dir, active_provider, available_providers) = {
+            let mut hub = self.hub.lock().await;
+            ensure!(!*hub.closing.borrow(), "server is shutting down");
+            hub.last_active = Instant::now();
+            hub.auth_snapshot()
+        };
+        match action {
+            AuthOp::Status => {
+                let dir = profile_dir.clone();
+                let configured_in_models_json = tokio::task::spawn_blocking(move || {
+                    crate::provider::models_json_provider_ids(&dir)
+                })
+                .await??;
+                self.auth.status(
+                    active_provider,
+                    available_providers,
+                    &configured_in_models_json,
+                )
+            }
+            AuthOp::Start {
+                provider,
+                method,
+                domain,
+            } => {
+                let mut flow = self
+                    .auth
+                    .start(&provider, method.as_deref(), domain.as_deref())
+                    .await?;
+                self.sync_after_flow(&profile_dir, &mut flow).await?;
+                Ok(AuthReply::Flow {
+                    flow: Box::new(flow),
+                })
+            }
+            AuthOp::Poll { flow_id } => {
+                let mut flow = self.auth.poll(&flow_id).await?;
+                self.sync_after_flow(&profile_dir, &mut flow).await?;
+                Ok(AuthReply::Flow {
+                    flow: Box::new(flow),
+                })
+            }
+            AuthOp::Input { flow_id, input } => {
+                let mut flow = self.auth.input(&flow_id, &input).await?;
+                self.sync_after_flow(&profile_dir, &mut flow).await?;
+                Ok(AuthReply::Flow {
+                    flow: Box::new(flow),
+                })
+            }
+            AuthOp::Cancel { flow_id } => self.auth.cancel(&flow_id).await,
+            AuthOp::Logout { provider } => {
+                let (canonical, removed, revoked) = self.auth.logout(&provider).await?;
+                let (active, available) = if removed {
+                    let dir = profile_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::provider::sync_settings_after_auth_change(&dir, None)
+                    })
+                    .await??;
+                    self.hub.lock().await.reload_auth_providers().await?
+                } else {
+                    (active_provider, available_providers)
+                };
+                Ok(AuthReply::LoggedOut {
+                    provider: canonical,
+                    removed,
+                    revoked,
+                    active_provider: active,
+                    available_providers: available,
+                })
+            }
         }
     }
 
@@ -661,6 +787,10 @@ impl Service {
             !matches!(req, Request::Web { .. }),
             "operation not allowed: web"
         );
+        if let Request::Auth { action } = req {
+            let data = self.dispatch_auth(action).await?;
+            return Ok(ServiceOutput::Single(Box::new(Reply::Auth { data })));
+        }
         let response = self.hub.lock().await.dispatch(req, env).await?;
         Ok(match response {
             Response::Stop => ServiceOutput::Stop,
@@ -929,16 +1059,17 @@ impl WatchStream {
                     let models = std::mem::take(&mut self.sub.models);
                     let choice = self.sub.choice.take();
                     let effort_default = self.sub.effort.take();
+                    let session_model = self.sub.model.take();
                     let (model, effort) = if models.is_empty() {
                         (None, None)
                     } else if let Some(choice) = choice {
                         (Some(choice.model), choice.effort)
                     } else {
-                        (viewer.session.model.clone(), effort_default)
+                        (session_model, effort_default)
                     };
                     self.pending.push_back(Reply::Ready {
-                        provider: viewer.session.provider_name.clone(),
-                        providers: viewer.session.providers.clone(),
+                        provider: self.sub.provider_name.take(),
+                        providers: std::mem::take(&mut self.sub.providers),
                         views: true,
                         protocol: Some(crate::protocol::SERVICE_PROTOCOL),
                         steering: true,
@@ -1472,6 +1603,132 @@ mod tests {
         drop(held);
 
         task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_auth_login_and_logout_updates_live_session_providers() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let profile = Profile {
+            dir: tmp.path().to_owned(),
+        };
+        let provider = Provider::load(&profile.dir, false)?;
+        let (stop, closing) = watch::channel(false);
+        let hub = Hub::open(&profile, stop.clone(), provider).await?;
+        let service = Service::new(hub, crate::web::Gateway::new(profile.clone()), closing);
+
+        // Start a watch stream on an empty profile with no providers.
+        let init = crate::protocol::NewSession {
+            session: "auth-live".into(),
+            title: "Draft".into(),
+            route: None,
+            workspace: None,
+            directory: None,
+            choice: None,
+        };
+        let ServiceOutput::Stream(mut stream) =
+            service.dispatch(Request::Start(init), None).await?
+        else {
+            panic!("expected watch stream");
+        };
+        while let Some(reply) = stream.next().await? {
+            if let Reply::Ready { providers, .. } = reply {
+                assert!(providers.is_empty());
+                break;
+            }
+        }
+
+        // Sign in via API key through Service::rpc (same path used by Web UI & CLI).
+        let Reply::Auth {
+            data: AuthReply::Flow { flow },
+        } = service
+            .rpc(
+                Request::Auth {
+                    action: AuthOp::Start {
+                        provider: "anthropic".into(),
+                        method: Some("api_key".into()),
+                        domain: None,
+                    },
+                },
+                None,
+            )
+            .await?
+        else {
+            panic!("expected auth flow");
+        };
+        assert_eq!(flow.phase, AuthFlowPhase::PromptSecret);
+
+        let Reply::Auth {
+            data: AuthReply::Flow { flow },
+        } = service
+            .rpc(
+                Request::Auth {
+                    action: AuthOp::Input {
+                        flow_id: flow.flow_id,
+                        input: "sk-ant-test-key".into(),
+                    },
+                },
+                None,
+            )
+            .await?
+        else {
+            panic!("expected completed auth flow");
+        };
+        assert_eq!(flow.phase, AuthFlowPhase::Completed);
+        assert_eq!(flow.active_provider.as_deref(), Some("anthropic"));
+        assert_eq!(flow.available_providers, vec!["anthropic"]);
+
+        // Live watch stream receives an updated Ready with providers=["anthropic"].
+        let mut saw_updated = false;
+        while let Some(reply) = stream.next().await? {
+            if let Reply::Ready { providers, .. } = reply {
+                assert_eq!(providers, vec!["anthropic"]);
+                saw_updated = true;
+                break;
+            }
+        }
+        assert!(saw_updated);
+
+        // Logout clears active provider and broadcasts empty providers list.
+        let Reply::Auth {
+            data:
+                AuthReply::LoggedOut {
+                    provider,
+                    removed,
+                    active_provider,
+                    available_providers,
+                    ..
+                },
+        } = service
+            .rpc(
+                Request::Auth {
+                    action: AuthOp::Logout {
+                        provider: "claude".into(),
+                    },
+                },
+                None,
+            )
+            .await?
+        else {
+            panic!("expected logged out reply");
+        };
+        assert_eq!(provider, "anthropic");
+        assert!(removed);
+        assert_eq!(active_provider, None);
+        assert!(available_providers.is_empty());
+
+        let mut saw_cleared = false;
+        while let Some(reply) = stream.next().await? {
+            if let Reply::Ready { providers, .. } = reply {
+                assert!(providers.is_empty());
+                saw_cleared = true;
+                break;
+            }
+        }
+        assert!(saw_cleared);
+
+        stream.close().await;
+        stop.send_replace(true);
         Ok(())
     }
 }

@@ -9,7 +9,7 @@ use std::{fmt, path::PathBuf};
 
 /// Bump when clients can no longer use the server's message or tool contract.
 /// Binary versions can be identical across local development builds.
-pub const SERVICE_PROTOCOL: u32 = 6;
+pub const SERVICE_PROTOCOL: u32 = 7;
 pub const RESTART_SERVER: &str = "Incompatible xh server. Let tasks finish, save drafts, detach, run xh server stop, then reopen xh";
 
 /// A session is bound to a destination, never to credentials.
@@ -1052,6 +1052,9 @@ pub enum Request {
         action: String,
         id: Option<String>,
     },
+    Auth {
+        action: crate::auth::AuthOp,
+    },
     Draft {
         session: String,
         text: Option<String>,
@@ -1188,6 +1191,7 @@ impl Request {
                 }
                 Ok(())
             }
+            Self::Auth { action } => action.validate(),
             Self::Delete { session, .. }
             | Self::Draft { session, .. }
             | Self::Tree { session }
@@ -1307,6 +1311,9 @@ pub enum Reply {
     },
     Web {
         data: serde_json::Value,
+    },
+    Auth {
+        data: crate::auth::AuthReply,
     },
     Drafts {
         data: serde_json::Value,
@@ -2278,5 +2285,63 @@ mod tests {
             })
             .unwrap();
         assert_eq!(model.turns[0].agent.as_deref(), Some("worker"));
+    }
+
+    #[test]
+    fn auth_requests_and_replies_round_trip_and_validate() {
+        assert_eq!(SERVICE_PROTOCOL, 7);
+        let req = Request::Auth {
+            action: crate::auth::AuthOp::Start {
+                provider: "anthropic".into(),
+                method: Some("browser".into()),
+                domain: None,
+            },
+        };
+        req.validate().unwrap();
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "op": "auth",
+                "action": {
+                    "kind": "start",
+                    "provider": "anthropic",
+                    "method": "browser"
+                }
+            })
+        );
+        let decoded: Request = serde_json::from_value(json).unwrap();
+        decoded.validate().unwrap();
+
+        let bad = Request::Auth {
+            action: crate::auth::AuthOp::Poll {
+                flow_id: "../bad".into(),
+            },
+        };
+        assert!(bad.validate().is_err());
+
+        let reply = Reply::Auth {
+            data: crate::auth::AuthReply::Cancelled {
+                flow_id: "flow-1".into(),
+            },
+        };
+        let encoded = serde_json::to_value(&reply).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "type": "auth",
+                "data": {
+                    "kind": "cancelled",
+                    "flow_id": "flow-1"
+                }
+            })
+        );
+        let decoded: Reply = serde_json::from_value(encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            Reply::Auth {
+                data: crate::auth::AuthReply::Cancelled { ref flow_id }
+            } if flow_id == "flow-1"
+        ));
     }
 }

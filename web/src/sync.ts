@@ -294,6 +294,93 @@ export interface HistoryReply {
   turns: Turn[];
 }
 
+export type AuthOp =
+  | { kind: "status" }
+  | { kind: "start"; provider: string; method?: string; domain?: string }
+  | { kind: "poll"; flow_id: string }
+  | { kind: "input"; flow_id: string; input: string }
+  | { kind: "cancel"; flow_id: string }
+  | { kind: "logout"; provider: string };
+
+export interface AuthMethodInfo {
+  id: string;
+  label: string;
+  description: string;
+  kind:
+    | "browser_oauth"
+    | "copy_code_oauth"
+    | "device_code"
+    | "api_key"
+    | string;
+  available: boolean;
+  unavailable_reason?: string;
+}
+
+export interface AuthProviderInfo {
+  id: string;
+  aliases?: string[];
+  name: string;
+  description: string;
+  auth_source: "pi" | "fx" | string;
+  signed_in: boolean;
+  credential_kind?: "oauth" | "api_key" | string;
+  account?: string;
+  configured_in_models_json: boolean;
+  methods: AuthMethodInfo[];
+}
+
+export type AuthFlowPhase =
+  | "choose_method"
+  | "prompt_text"
+  | "prompt_secret"
+  | "browser"
+  | "device_code"
+  | "exchanging"
+  | "completed"
+  | "failed";
+
+export interface AuthFlowView {
+  flow_id: string;
+  provider: string;
+  provider_name: string;
+  method: string;
+  phase: AuthFlowPhase;
+  methods?: AuthMethodInfo[];
+  auth_url?: string;
+  user_code?: string;
+  instructions?: string;
+  prompt_label?: string;
+  prompt_placeholder?: string;
+  secret_input: boolean;
+  error?: string;
+  account?: string;
+  active_provider?: string;
+  available_providers?: string[];
+}
+
+export type AuthReply =
+  | {
+      kind: "status";
+      active_provider?: string;
+      available_providers: string[];
+      providers: AuthProviderInfo[];
+    }
+  | { kind: "flow"; flow: AuthFlowView }
+  | {
+      kind: "logged_out";
+      provider: string;
+      removed: boolean;
+      revoked: boolean;
+      active_provider?: string;
+      available_providers: string[];
+    }
+  | { kind: "cancelled"; flow_id: string };
+
+export interface AuthRpcReply {
+  type: "auth";
+  data: AuthReply;
+}
+
 export type Reply =
   | { type: "sessions"; sessions: Summary[] }
   | { type: "snapshot"; session: Snapshot }
@@ -311,6 +398,7 @@ export type Reply =
   | { type: "closing" }
   | { type: "error"; message: string }
   | { type: "history"; session: string; turns: Turn[] }
+  | AuthRpcReply
   | { type: string; [key: string]: unknown };
 
 export type RpcRequest = {

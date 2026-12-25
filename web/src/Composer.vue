@@ -1,3 +1,18 @@
+<script lang="ts">
+export type ComposerSlashCommand =
+  | { kind: "login"; provider?: string }
+  | { kind: "logout"; provider?: string }
+  | { kind: "provider"; provider?: string };
+
+export function parseSlashCommand(raw: string): ComposerSlashCommand | null {
+  const trimmed = raw.trim();
+  const match = /^\/(login|logout|provider)(?:\s+(\S+))?$/i.exec(trimmed);
+  if (!match) return null;
+  const kind = match[1].toLowerCase() as ComposerSlashCommand["kind"];
+  const provider = match[2] || undefined;
+  return provider ? { kind, provider } : { kind };
+}
+</script>
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import {
@@ -8,12 +23,18 @@ import {
   X,
   Cloud,
   CloudOff,
+  KeyRound,
 } from "lucide-vue-next";
 import { toast } from "vue-sonner";
 import { t, label } from "./i18n";
-import { rpc, type Sync } from "./sync";
+import { rpc, type AuthRpcReply, type Sync } from "./sync";
 import XSelect from "./components/XSelect.vue";
 const props = defineProps<{ sync: Sync; device: string }>(),
+  emit = defineEmits<{
+    "open-auth": [provider?: string];
+    "choose-provider": [provider: string];
+    "auth-updated": [providers: string[]];
+  }>(),
   session = props.sync.snapshot!.id;
 const running = computed(() =>
     props.sync.snapshot?.turns.find((t) => t.status === "running"),
@@ -193,6 +214,63 @@ async function attach(items: FileList | null) {
 }
 async function send(queue = false) {
   if (!enabled.value) return;
+  if (!images.value.length) {
+    const cmd = parseSlashCommand(text.value);
+    if (cmd) {
+      if (cmd.kind === "login") {
+        text.value = "";
+        retry = undefined;
+        save();
+        emit("open-auth", cmd.provider);
+        return;
+      }
+      if (cmd.kind === "provider") {
+        text.value = "";
+        retry = undefined;
+        save();
+        if (cmd.provider) emit("choose-provider", cmd.provider);
+        else emit("open-auth");
+        return;
+      }
+      if (cmd.kind === "logout") {
+        if (!cmd.provider) {
+          text.value = "";
+          retry = undefined;
+          save();
+          emit("open-auth");
+          return;
+        }
+        busy.value = true;
+        try {
+          const reply = await rpc<AuthRpcReply>({
+            op: "auth",
+            action: { kind: "logout", provider: cmd.provider },
+          });
+          text.value = "";
+          retry = undefined;
+          save();
+          if (reply?.type === "auth" && reply.data?.kind === "logged_out") {
+            emit("auth-updated", reply.data.available_providers);
+            if (reply.data.removed) {
+              toast.success(t("Logged out of {name}", { name: cmd.provider }));
+            } else {
+              toast.info(
+                t("No saved credentials for {name}", { name: cmd.provider }),
+              );
+            }
+          } else {
+            toast.success(t("Logged out of {name}", { name: cmd.provider }));
+          }
+        } catch (e) {
+          showError(e);
+        } finally {
+          busy.value = false;
+          input.value?.focus();
+        }
+        return;
+      }
+    }
+  }
   const request = {
     session,
     prompt: text.value,
@@ -297,6 +375,16 @@ function select(kind: "mode" | "model" | "effort", value: string) {
           @click="toggle"
         >
           <Cloud v-if="cloud" /><CloudOff v-else />
+        </button>
+        <button
+          v-if="sync.ready?.provider"
+          type="button"
+          class="provider-badge"
+          :title="t('Subscriptions & Providers')"
+          :aria-label="t('Provider: {name}', { name: sync.ready.provider })"
+          @click="emit('open-auth')"
+        >
+          <KeyRound :size="12" /><span>{{ sync.ready.provider }}</span>
         </button>
         <XSelect
           v-if="sync.ready?.models?.length"
@@ -471,6 +559,40 @@ textarea {
   background: var(--soft);
 }
 
+.bar > button.provider-badge {
+  width: auto;
+  height: 28px;
+  max-width: 150px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+  font-size: 11.5px;
+  font-weight: 550;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.bar > button.provider-badge:enabled:hover {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--fg);
+}
+
+.bar > button.provider-badge svg {
+  width: 12px;
+  height: 12px;
+  color: var(--accent);
+}
+
+.bar > button.provider-badge span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .actions {
   margin-left: auto;
   gap: 6px;
@@ -559,6 +681,13 @@ textarea {
   .bar > button {
     width: 28px;
     height: 28px;
+  }
+
+  .bar > button.provider-badge {
+    width: auto;
+    height: 28px;
+    max-width: 110px;
+    padding: 2px 6px;
   }
 
   .bar :deep(.xselect) {

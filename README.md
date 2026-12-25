@@ -2,7 +2,7 @@
 
 在同一台机器上，多个终端可以一起操作一个会话。任一终端都能提交和取消任务，其他终端会实时看到队列、输出和执行结果。所有终端断开后，后台继续处理已接收的任务。
 
-xh 支持 `openai-completion`、`openai-responses`、`anthropic-messages` 和 `google-gemini`。发送消息前请先[接入模型](#接入模型)。接入后可以按会话启用文件工具、Shell、MCP、技能和子代理。
+xh 支持通过 `/login` 或 `xh login` 直接接入常见模型订阅与服务商，也支持在 `models.json` 中自定义 `openai-completion`、`openai-responses`、`anthropic-messages`、`google-gemini` 和 `google-interactions` 连接。发送消息前请先[接入模型](#接入模型)。接入后可以按会话启用文件工具、Shell、MCP、技能和子代理。
 
 ## 安装
 
@@ -89,6 +89,8 @@ cargo build --release --locked
 | `/stop NAME`、`/close NAME` | 停止指定代理，或关闭并清除该代理的独立历史 |
 | `/approve NAME ID`、`/deny NAME ID` | 仅批准或拒绝指定子代理的一次待审批操作 |
 | `/tree` 或空闲时在空输入框连按两次 Esc | 在主对话输入框下方打开会话树面板，搜索、折叠或选择消息和工具节点 |
+| `/login [连接名]`、`/logout [连接名]` | 登录模型订阅或保存 API 密钥，或退出已保存的登录。支持浏览器回调、手动粘贴授权码与设备码 |
+| `/provider [连接名]` | 用所选服务商新建会话 |
 | `/skills` | 浏览可用技能并补全名称 |
 | 方向键 ↑ ↓ | 按可见行移动光标，包括自动折行。首行按 ↑ 或末行按 ↓ 先移到该行行首，已在行首则浏览当前会话的上一条或下一条文字提示词。越过最新一条时恢复原草稿并打开代理列表。浏览时按 Esc 恢复草稿，编辑选中的提示词会将它作为新草稿。菜单打开时方向键用于选择 |
 | Page Up、Page Down 或滚轮 | 在当前终端滚动记录 |
@@ -239,7 +241,25 @@ Linux 本机优先用 `wl-copy`（Wayland）、`xclip` 或 `xsel`（X11）。Win
 
 把配置保存到 `~/.xh/settings.json`。如果已设置 `XH_HOME`，使用 `$XH_HOME/settings.json`。一个目录共用一个后台服务和一套模型配置。想单独试用时，在两个终端都设置 `export XH_HOME="$HOME/.xh-test"`，再用 `mkdir -p -m 700 "$XH_HOME"` 创建私有目录。
 
-如果没有配置模型，底栏显示 `No model configured`。你仍可以浏览历史和编辑草稿。按 Enter 或 Alt+Enter 时，xh 会提示你配置模型，保留草稿和图片，消息不会入队。`xh ask` 会返回错误。保存配置后，先另存未发送的草稿，退出旧客户端，运行 `xh server stop`，再用 `xh new` 创建会话。
+如果没有配置模型，底栏显示 `No model configured`。你仍可以浏览历史和编辑草稿。按 Enter 或 Alt+Enter 时，xh 会提示你配置模型，保留草稿和图片，消息不会入队。`xh ask` 会返回错误。你可以直接在会话中输入 `/login`（或运行 `xh login`）登录订阅并立即生效，无需重启后台；手工修改 `models.json` 或环境变量时，先另存未发送的草稿，退出旧客户端，运行 `xh server stop`，再用 `xh new` 创建会话。
+
+### 登录订阅或保存密钥
+
+在交互终端输入 `/login`、在 Web 侧栏点击钥匙图标（或输入 `/login`），或在命令行运行 `xh login`，即可按向导接入内置订阅与服务商。已登录的凭证以 `0600` 私有权限保存在 `$XH_HOME/auth.json`（Windows 使用当前用户私有 ACL），OAuth 访问令牌在过期前或收到 `401` 时自动刷新。
+
+```sh
+xh login                         # 交互选择服务商与登录方式
+xh login anthropic               # Claude Pro/Max 订阅（浏览器 PKCE / 粘贴授权码 / API Key）
+xh login codex --method device   # ChatGPT Plus/Pro Codex 订阅（浏览器 PKCE / 设备码）
+xh login copilot                 # GitHub Copilot / Enterprise 设备码
+xh login kimi                    # Kimi Code 订阅设备码或 API Key
+xh login anthropic --api-key     # 从终端掩码输入或标准输入管道读取 API Key
+xh logout codex                  # 移除本机凭证并尝试向服务端吊销令牌
+```
+
+内置支持 `anthropic`（别名 `claude`）、`openai-codex`（`codex`、`chatgpt`）、`openai`、`github-copilot`（`copilot`）、`kimi-coding`（`kimi`）、`xai`（`grok`）、`openrouter`、`meta`（`muse`）、`vercel-gateway`（`gateway`、`vercel`）和 `google`（`gemini`，Google AI OAuth 订阅需在环境中提供 `XH_GOOGLE_OAUTH_CLIENT_SECRET`，或直接保存 Gemini API Key）。远程 SSH 环境下可用 `--no-browser`（或 `XH_NO_BROWSER=1`），选择设备码、复制授权码（`code#state`）或直接将浏览器重定向后的回调链接粘贴回输入框完成验证。
+
+`auth.json` 与 `models.json` 可以同时使用：首次在未配置默认连接的环境完成登录时，xh 会自动将其设为默认连接并升级当前空白草稿会话；已有默认连接（例如 `models.json` 中的自定义网关）时，新登录的服务商不会打断正在进行的会话，随时可通过 `/provider` 或 Web 新建会话弹窗切换，无需执行 `xh server stop`。Web 端仅控制设备可执行登录与退出，只读设备（`--view`）会被拒绝。
 
 ### 配置连接和模型
 
@@ -669,6 +689,7 @@ cargo test --workspace --all-targets --locked
 cargo build --release --locked
 python3 -B tests/terminal.py target/release/xh
 python3 -B tests/provider.py target/release/xh
+python3 -B tests/login.py target/release/xh
 python3 -B tests/connections.py target/release/xh
 python3 -B tests/service_ipc.py target/release/xh
 npm --prefix web test

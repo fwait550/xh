@@ -1,3 +1,4 @@
+mod auth;
 mod client;
 mod clipboard;
 mod compaction;
@@ -26,11 +27,12 @@ use protocol::{
     validate_prompt,
 };
 use std::{
-    io::{self, IsTerminal, Write},
+    io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
 };
 use transport::{Profile, rpc};
 use uuid::Uuid;
+use xh_protocol::auth::{AuthFlowPhase, AuthFlowView, AuthOp, AuthReply};
 
 #[derive(Parser)]
 #[command(
@@ -109,8 +111,30 @@ enum Command {
     Skills,
     /// List named subagent profiles in this directory and the user profile.
     Agents,
-    /// List named connections from models.json.
+    /// List configured model providers.
     Providers,
+    /// Sign in to a model subscription or save a provider API key.
+    Login {
+        /// Provider ID or alias (e.g. anthropic, codex, copilot, kimi, grok, openrouter, meta, gateway, google).
+        provider: Option<String>,
+        /// Sign-in method (e.g. browser, device, copy_code, enterprise, api_key).
+        #[arg(long)]
+        method: Option<String>,
+        /// Read an API key from stdin or prompt instead of OAuth.
+        #[arg(long, conflicts_with = "method")]
+        api_key: bool,
+        /// Enterprise domain (for GitHub Copilot Enterprise).
+        #[arg(long)]
+        domain: Option<String>,
+        /// Do not automatically open a local browser window.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Sign out of a provider and remove its saved credentials.
+    Logout {
+        /// Provider ID or alias (omit in an interactive terminal to choose).
+        provider: Option<String>,
+    },
     /// List models, or explicitly refresh a provider's model catalog.
     Models(provider::manage::ModelsArgs),
     /// Check local configuration without making a model request.
@@ -254,8 +278,10 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
     );
     // A pre-upgrade server may accept the same request with different tool
     // semantics. Check before creating a draft or handing over any user input.
-    if matches!(&command, Command::New { .. } | Command::Ask { .. })
-        || (interactive && matches!(&command, Command::Attach { .. } | Command::Resume { .. }))
+    if matches!(
+        &command,
+        Command::New { .. } | Command::Ask { .. } | Command::Login { .. } | Command::Logout { .. }
+    ) || (interactive && matches!(&command, Command::Attach { .. } | Command::Resume { .. }))
     {
         let Reply::Server {
             running, protocol, ..
@@ -270,6 +296,31 @@ async fn execute(cli: Cli, profile: Profile, interactive: bool) -> Result<()> {
     }
     let history_stats = matches!(&command, Command::History { stats: true, .. });
     let reply = match command {
+        Command::Login {
+            provider,
+            method,
+            api_key,
+            domain,
+            no_browser,
+        } => {
+            return run_login(
+                &profile,
+                provider,
+                if api_key {
+                    Some("api_key".into())
+                } else {
+                    method
+                },
+                domain,
+                no_browser,
+                interactive,
+                json,
+            )
+            .await;
+        }
+        Command::Logout { provider } => {
+            return run_logout(&profile, provider, interactive, json).await;
+        }
         Command::Providers | Command::Models(_) | Command::Doctor { .. } => {
             use provider::manage::{Action, run};
             profile.prepare(false)?;
@@ -540,10 +591,679 @@ fn print_reply(reply: &Reply, json: bool, stats: bool) -> Result<()> {
                     }
                 }
             }
+            Reply::Auth { data } => match data {
+                AuthReply::LoggedOut {
+                    provider,
+                    removed,
+                    revoked,
+                    ..
+                } => {
+                    if *removed && *revoked {
+                        writeln!(
+                            out,
+                            "Signed out of {} (token revoked).",
+                            safe_text(provider)
+                        )?;
+                    } else if *removed {
+                        writeln!(out, "Signed out of {}.", safe_text(provider))?;
+                    } else {
+                        writeln!(out, "No saved login for {}.", safe_text(provider))?;
+                    }
+                }
+                AuthReply::Flow { flow } => match flow.phase {
+                    AuthFlowPhase::Completed => {
+                        if let Some(acc) = flow.account.as_deref().filter(|a| !a.is_empty()) {
+                            writeln!(
+                                out,
+                                "Signed in to {} ({}).",
+                                safe_text(&flow.provider_name),
+                                safe_text(acc)
+                            )?;
+                        } else {
+                            writeln!(out, "Signed in to {}.", safe_text(&flow.provider_name))?;
+                        }
+                    }
+                    AuthFlowPhase::Failed => {
+                        writeln!(
+                            out,
+                            "Sign-in failed: {}",
+                            safe_text(flow.error.as_deref().unwrap_or("unknown error"))
+                        )?;
+                    }
+                    _ => writeln!(
+                        out,
+                        "Auth flow {} ({:?})",
+                        safe_text(&flow.flow_id),
+                        flow.phase
+                    )?,
+                },
+                AuthReply::Status { providers, .. } => {
+                    for p in providers {
+                        let state = if p.signed_in {
+                            "connected"
+                        } else {
+                            "not signed in"
+                        };
+                        writeln!(
+                            out,
+                            "{:<16} {:<14} {}",
+                            safe_text(&p.id),
+                            state,
+                            safe_text(&p.name)
+                        )?;
+                    }
+                }
+                AuthReply::Cancelled { .. } => writeln!(out, "Sign-in cancelled.")?,
+            },
             _ => bail!("unexpected response"),
         }
     }
     Ok(())
+}
+
+async fn auth_rpc(profile: &Profile, action: AuthOp) -> Result<AuthReply> {
+    match rpc(profile, Request::Auth { action }, true).await? {
+        Reply::Auth { data } => Ok(data),
+        _ => bail!("unexpected auth response"),
+    }
+}
+
+async fn auth_flow_rpc(profile: &Profile, action: AuthOp) -> Result<Box<AuthFlowView>> {
+    match auth_rpc(profile, action).await? {
+        AuthReply::Flow { flow } => Ok(flow),
+        _ => bail!("expected auth flow response"),
+    }
+}
+
+async fn cancel_auth_flow(profile: &Profile, flow_id: &str) {
+    let _ = rpc(
+        profile,
+        Request::Auth {
+            action: AuthOp::Cancel {
+                flow_id: flow_id.to_owned(),
+            },
+        },
+        false,
+    )
+    .await;
+}
+
+fn spawn_stdin_lines() -> tokio::sync::mpsc::Receiver<String> {
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut lock = stdin.lock();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match lock.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.blocking_send(line.clone()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+async fn read_line_cancellable(prompt: Option<&str>) -> Result<Option<String>> {
+    if let Some(prompt) = prompt {
+        let mut err = io::stderr().lock();
+        write!(err, "{prompt}")?;
+        err.flush()?;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let res = io::stdin().lock().read_line(&mut line).map(|n| (n, line));
+        let _ = tx.send(res);
+    });
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!();
+            Ok(None)
+        }
+        res = rx => match res {
+            Ok(Ok((0, _))) => Ok(None),
+            Ok(Ok((_, line))) => Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned())),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+struct CliRawModeGuard;
+
+impl Drop for CliRawModeGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+async fn read_secret_interactive(prompt: &str) -> Result<Option<String>> {
+    let prompt = prompt.to_owned();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let result = (|| -> Result<Option<String>> {
+            let mut err = io::stderr();
+            write!(err, "{prompt}")?;
+            err.flush()?;
+            crossterm::terminal::enable_raw_mode().context("enable raw mode for secret input")?;
+            let _guard = CliRawModeGuard;
+            let mut secret = String::new();
+            loop {
+                match crossterm::event::read()? {
+                    crossterm::event::Event::Key(key)
+                        if key.kind != crossterm::event::KeyEventKind::Release =>
+                    {
+                        match key.code {
+                            crossterm::event::KeyCode::Enter => {
+                                write!(err, "\r\n")?;
+                                err.flush()?;
+                                return Ok(Some(secret));
+                            }
+                            crossterm::event::KeyCode::Esc => {
+                                write!(err, "\r\n")?;
+                                err.flush()?;
+                                return Ok(None);
+                            }
+                            crossterm::event::KeyCode::Char('c')
+                                if key.modifiers == crossterm::event::KeyModifiers::CONTROL =>
+                            {
+                                write!(err, "\r\n")?;
+                                err.flush()?;
+                                return Ok(None);
+                            }
+                            crossterm::event::KeyCode::Char('u')
+                                if key.modifiers == crossterm::event::KeyModifiers::CONTROL =>
+                            {
+                                for _ in 0..secret.chars().count() {
+                                    write!(err, "\x08 \x08")?;
+                                }
+                                secret.clear();
+                                err.flush()?;
+                            }
+                            crossterm::event::KeyCode::Backspace => {
+                                if secret.pop().is_some() {
+                                    write!(err, "\x08 \x08")?;
+                                    err.flush()?;
+                                }
+                            }
+                            crossterm::event::KeyCode::Char(c)
+                                if !c.is_control()
+                                    && (key.modifiers.is_empty()
+                                        || key.modifiers
+                                            == crossterm::event::KeyModifiers::SHIFT) =>
+                            {
+                                secret.push(c);
+                                write!(err, "*")?;
+                                err.flush()?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    crossterm::event::Event::Paste(text) => {
+                        for c in text.chars().filter(|c| !c.is_control()) {
+                            secret.push(c);
+                            write!(err, "*")?;
+                        }
+                        err.flush()?;
+                    }
+                    _ => {}
+                }
+            }
+        })();
+        let _ = tx.send(result);
+    });
+    rx.await.context("secret prompt cancelled")?
+}
+
+async fn run_login(
+    profile: &Profile,
+    provider: Option<String>,
+    method: Option<String>,
+    domain: Option<String>,
+    no_browser: bool,
+    interactive: bool,
+    json: bool,
+) -> Result<()> {
+    let provider = match provider {
+        Some(p) => p,
+        None => {
+            ensure!(
+                interactive,
+                "xh login requires a provider argument in non-interactive mode"
+            );
+            let AuthReply::Status {
+                active_provider,
+                providers,
+                ..
+            } = auth_rpc(profile, AuthOp::Status).await?
+            else {
+                bail!("unexpected auth status response");
+            };
+            eprintln!("Sign in to a subscription or provider:");
+            for (i, p) in providers.iter().enumerate() {
+                let mut tags = Vec::new();
+                if active_provider.as_deref() == Some(p.id.as_str()) {
+                    tags.push("active".to_owned());
+                }
+                if p.signed_in {
+                    match p.account.as_deref().filter(|a| !a.is_empty()) {
+                        Some(acc) => tags.push(format!("connected · {}", safe_text(acc))),
+                        None => tags.push("connected".to_owned()),
+                    }
+                }
+                let tag_str = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tags.join(", "))
+                };
+                eprintln!(
+                    "  {:>2}. {:<15} {}{tag_str}",
+                    i + 1,
+                    safe_text(&p.id),
+                    safe_text(&p.name)
+                );
+            }
+            loop {
+                let Some(answer) = read_line_cancellable(Some(&format!(
+                    "Select provider (1-{} or name): ",
+                    providers.len()
+                )))
+                .await?
+                else {
+                    bail!("Sign-in cancelled");
+                };
+                let trimmed = answer.trim();
+                if let Ok(idx) = trimmed.parse::<usize>()
+                    && (1..=providers.len()).contains(&idx)
+                {
+                    break providers[idx - 1].id.clone();
+                }
+                if let Some(found) = providers.iter().find(|p| {
+                    p.id.eq_ignore_ascii_case(trimmed)
+                        || p.aliases.iter().any(|a| a.eq_ignore_ascii_case(trimmed))
+                }) {
+                    break found.id.clone();
+                }
+                eprintln!(
+                    "Enter a number from 1 to {} or a provider name.",
+                    providers.len()
+                );
+            }
+        }
+    };
+
+    let mut flow = auth_flow_rpc(
+        profile,
+        AuthOp::Start {
+            provider,
+            method,
+            domain,
+        },
+    )
+    .await?;
+
+    loop {
+        match flow.phase {
+            AuthFlowPhase::ChooseMethod => {
+                let available: Vec<_> = flow.methods.iter().filter(|m| m.available).collect();
+                if available.is_empty() {
+                    cancel_auth_flow(profile, &flow.flow_id).await;
+                    bail!(
+                        "no available sign-in methods for {}",
+                        safe_text(&flow.provider_name)
+                    );
+                }
+                let chosen = if available.len() == 1 {
+                    available[0].id.clone()
+                } else if !interactive {
+                    let ids: Vec<_> = available.iter().map(|m| m.id.as_str()).collect();
+                    cancel_auth_flow(profile, &flow.flow_id).await;
+                    bail!(
+                        "provider '{}' has multiple sign-in methods ({}); pass --method <id> or --api-key",
+                        safe_text(&flow.provider),
+                        ids.join(", ")
+                    );
+                } else {
+                    eprintln!("Sign in to {}:", safe_text(&flow.provider_name));
+                    for (i, m) in flow.methods.iter().enumerate() {
+                        if m.available {
+                            eprintln!(
+                                "  {}. {} — {}",
+                                i + 1,
+                                safe_text(&m.label),
+                                safe_text(&m.description)
+                            );
+                        } else {
+                            let reason = m.unavailable_reason.as_deref().unwrap_or("unavailable");
+                            eprintln!(
+                                "  {}. {} (unavailable: {})",
+                                i + 1,
+                                safe_text(&m.label),
+                                safe_text(reason)
+                            );
+                        }
+                    }
+                    loop {
+                        let Some(answer) = read_line_cancellable(Some(&format!(
+                            "Select method (1-{}): ",
+                            flow.methods.len()
+                        )))
+                        .await?
+                        else {
+                            cancel_auth_flow(profile, &flow.flow_id).await;
+                            bail!("Sign-in cancelled");
+                        };
+                        let trimmed = answer.trim();
+                        let picked = if let Ok(idx) = trimmed.parse::<usize>() {
+                            idx.checked_sub(1).and_then(|i| flow.methods.get(i))
+                        } else {
+                            flow.methods
+                                .iter()
+                                .find(|m| m.id.eq_ignore_ascii_case(trimmed))
+                        };
+                        match picked {
+                            Some(m) if m.available => break m.id.clone(),
+                            Some(m) => {
+                                eprintln!(
+                                    "{}",
+                                    safe_text(
+                                        m.unavailable_reason
+                                            .as_deref()
+                                            .unwrap_or("That method is unavailable.")
+                                    )
+                                );
+                            }
+                            None => eprintln!("Enter a number from 1 to {}.", flow.methods.len()),
+                        }
+                    }
+                };
+                flow = auth_flow_rpc(
+                    profile,
+                    AuthOp::Input {
+                        flow_id: flow.flow_id.clone(),
+                        input: chosen,
+                    },
+                )
+                .await?;
+            }
+            AuthFlowPhase::PromptText => {
+                let value = if interactive {
+                    if let Some(inst) = flow.instructions.as_deref() {
+                        eprintln!("{}", safe_text(inst));
+                    }
+                    let label = flow.prompt_label.as_deref().unwrap_or("Value");
+                    let prompt = match flow.prompt_placeholder.as_deref() {
+                        Some(ph) if !ph.is_empty() => {
+                            format!("{} ({}): ", safe_text(label), safe_text(ph))
+                        }
+                        _ => format!("{}: ", safe_text(label)),
+                    };
+                    let Some(line) = read_line_cancellable(Some(&prompt)).await? else {
+                        cancel_auth_flow(profile, &flow.flow_id).await;
+                        bail!("Sign-in cancelled");
+                    };
+                    line.trim().to_owned()
+                } else {
+                    let mut line = String::new();
+                    let _ = io::stdin().lock().read_line(&mut line)?;
+                    line.trim().to_owned()
+                };
+                flow = auth_flow_rpc(
+                    profile,
+                    AuthOp::Input {
+                        flow_id: flow.flow_id.clone(),
+                        input: value,
+                    },
+                )
+                .await?;
+            }
+            AuthFlowPhase::PromptSecret => {
+                let value = if interactive {
+                    if let Some(inst) = flow.instructions.as_deref() {
+                        eprintln!("{}", safe_text(inst));
+                    }
+                    let label = flow.prompt_label.as_deref().unwrap_or("API key");
+                    let prompt = format!("{}: ", safe_text(label));
+                    let Some(secret) = read_secret_interactive(&prompt).await? else {
+                        cancel_auth_flow(profile, &flow.flow_id).await;
+                        bail!("Sign-in cancelled");
+                    };
+                    secret.trim().to_owned()
+                } else {
+                    let mut line = String::new();
+                    io::stdin().lock().read_line(&mut line)?;
+                    let trimmed = line.trim().to_owned();
+                    if trimmed.is_empty() {
+                        cancel_auth_flow(profile, &flow.flow_id).await;
+                        bail!("API key input on stdin was empty");
+                    }
+                    trimmed
+                };
+                flow = auth_flow_rpc(
+                    profile,
+                    AuthOp::Input {
+                        flow_id: flow.flow_id.clone(),
+                        input: value,
+                    },
+                )
+                .await?;
+            }
+            AuthFlowPhase::Browser => {
+                if let Some(url) = flow.auth_url.as_deref() {
+                    eprintln!("Open this URL to sign in:\n  {}", safe_text(url));
+                    if !no_browser && !ui::auth::browser_disabled_by_env() {
+                        let _ = ui::auth::open_browser_url(url);
+                    }
+                }
+                if let Some(inst) = flow.instructions.as_deref() {
+                    eprintln!("{}", safe_text(inst));
+                }
+                if flow.method == "copy_code" {
+                    let prompt = format!(
+                        "{}: ",
+                        safe_text(flow.prompt_label.as_deref().unwrap_or("Authorization code"))
+                    );
+                    let Some(code) = read_line_cancellable(Some(&prompt)).await? else {
+                        cancel_auth_flow(profile, &flow.flow_id).await;
+                        bail!("Sign-in cancelled");
+                    };
+                    flow = auth_flow_rpc(
+                        profile,
+                        AuthOp::Input {
+                            flow_id: flow.flow_id.clone(),
+                            input: code.trim().to_owned(),
+                        },
+                    )
+                    .await?;
+                } else {
+                    let mut stdin_rx = Some(spawn_stdin_lines());
+                    loop {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {
+                                cancel_auth_flow(profile, &flow.flow_id).await;
+                                bail!("Sign-in cancelled");
+                            }
+                            maybe_line = async { stdin_rx.as_mut().unwrap().recv().await }, if stdin_rx.is_some() => {
+                                match maybe_line {
+                                    Some(line) => {
+                                        let trimmed = line.trim().to_owned();
+                                        if !trimmed.is_empty() {
+                                            flow = auth_flow_rpc(
+                                                profile,
+                                                AuthOp::Input {
+                                                    flow_id: flow.flow_id.clone(),
+                                                    input: trimmed,
+                                                },
+                                            ).await?;
+                                            break;
+                                        }
+                                    }
+                                    None => {
+                                        stdin_rx = None;
+                                    }
+                                }
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(800)) => {
+                                flow = auth_flow_rpc(
+                                    profile,
+                                    AuthOp::Poll {
+                                        flow_id: flow.flow_id.clone(),
+                                    },
+                                ).await?;
+                                if flow.phase != AuthFlowPhase::Browser {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            AuthFlowPhase::DeviceCode => {
+                if let Some(url) = flow.auth_url.as_deref() {
+                    eprintln!("Open: {}", safe_text(url));
+                    if !no_browser && !ui::auth::browser_disabled_by_env() {
+                        let _ = ui::auth::open_browser_url(url);
+                    }
+                }
+                if let Some(code) = flow.user_code.as_deref() {
+                    eprintln!("Code: {}", safe_text(code));
+                }
+                if let Some(inst) = flow.instructions.as_deref() {
+                    eprintln!("{}", safe_text(inst));
+                }
+                eprintln!("Waiting for verification…");
+                loop {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            cancel_auth_flow(profile, &flow.flow_id).await;
+                            bail!("Sign-in cancelled");
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(800)) => {
+                            flow = auth_flow_rpc(
+                                profile,
+                                AuthOp::Poll {
+                                    flow_id: flow.flow_id.clone(),
+                                },
+                            ).await?;
+                            if flow.phase != AuthFlowPhase::DeviceCode {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            AuthFlowPhase::Exchanging => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        cancel_auth_flow(profile, &flow.flow_id).await;
+                        bail!("Sign-in cancelled");
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                        flow = auth_flow_rpc(
+                            profile,
+                            AuthOp::Poll {
+                                flow_id: flow.flow_id.clone(),
+                            },
+                        ).await?;
+                    }
+                }
+            }
+            AuthFlowPhase::Completed => {
+                let reply = Reply::Auth {
+                    data: AuthReply::Flow { flow },
+                };
+                return print_reply(&reply, json, false);
+            }
+            AuthFlowPhase::Failed => {
+                bail!(
+                    "{}",
+                    flow.error.unwrap_or_else(|| "Sign-in failed".to_owned())
+                );
+            }
+        }
+    }
+}
+
+async fn run_logout(
+    profile: &Profile,
+    provider: Option<String>,
+    interactive: bool,
+    json: bool,
+) -> Result<()> {
+    let provider = match provider {
+        Some(p) => p,
+        None => {
+            ensure!(
+                interactive,
+                "xh logout requires a provider argument in non-interactive mode"
+            );
+            let AuthReply::Status { providers, .. } = auth_rpc(profile, AuthOp::Status).await?
+            else {
+                bail!("unexpected auth status response");
+            };
+            let signed_in: Vec<_> = providers.into_iter().filter(|p| p.signed_in).collect();
+            if signed_in.is_empty() {
+                writeln!(io::stdout().lock(), "No saved subscription logins.")?;
+                return Ok(());
+            }
+            eprintln!("Sign out of a provider:");
+            for (i, p) in signed_in.iter().enumerate() {
+                let acc = p
+                    .account
+                    .as_deref()
+                    .filter(|a| !a.is_empty())
+                    .map(|a| format!(" ({})", safe_text(a)))
+                    .unwrap_or_default();
+                eprintln!(
+                    "  {}. {:<15} {}{acc}",
+                    i + 1,
+                    safe_text(&p.id),
+                    safe_text(&p.name)
+                );
+            }
+            loop {
+                let Some(answer) = read_line_cancellable(Some(&format!(
+                    "Select provider (1-{} or name): ",
+                    signed_in.len()
+                )))
+                .await?
+                else {
+                    bail!("Sign-out cancelled");
+                };
+                let trimmed = answer.trim();
+                if let Ok(idx) = trimmed.parse::<usize>()
+                    && (1..=signed_in.len()).contains(&idx)
+                {
+                    break signed_in[idx - 1].id.clone();
+                }
+                if let Some(found) = signed_in.iter().find(|p| {
+                    p.id.eq_ignore_ascii_case(trimmed)
+                        || p.aliases.iter().any(|a| a.eq_ignore_ascii_case(trimmed))
+                }) {
+                    break found.id.clone();
+                }
+                eprintln!(
+                    "Enter a number from 1 to {} or a provider name.",
+                    signed_in.len()
+                );
+            }
+        }
+    };
+    let reply = rpc(
+        profile,
+        Request::Auth {
+            action: AuthOp::Logout { provider },
+        },
+        true,
+    )
+    .await?;
+    print_reply(&reply, json, false)
 }
 
 #[cfg(test)]
@@ -660,5 +1380,81 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["xh", "web", "revoke"]).is_err());
         assert!(Cli::try_parse_from(["xh", "web", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn login_and_logout_subcommands_parse_flags_and_conflicts() {
+        let cli = Cli::try_parse_from(["xh", "login"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Login {
+                provider: None,
+                method: None,
+                api_key: false,
+                domain: None,
+                no_browser: false,
+            })
+        ));
+
+        let cli = Cli::try_parse_from([
+            "xh",
+            "login",
+            "github-copilot",
+            "--method",
+            "enterprise",
+            "--domain",
+            "company.ghe.com",
+            "--no-browser",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Login {
+                provider: Some(p),
+                method: Some(m),
+                api_key: false,
+                domain: Some(d),
+                no_browser: true,
+            }) if p == "github-copilot" && m == "enterprise" && d == "company.ghe.com"
+        ));
+
+        let cli = Cli::try_parse_from(["xh", "--json", "login", "anthropic", "--api-key"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Login {
+                provider: Some(p),
+                method: None,
+                api_key: true,
+                domain: None,
+                no_browser: false,
+            }) if p == "anthropic"
+        ));
+
+        assert!(
+            Cli::try_parse_from([
+                "xh",
+                "login",
+                "anthropic",
+                "--api-key",
+                "--method",
+                "browser"
+            ])
+            .is_err(),
+            "--api-key and --method must conflict"
+        );
+
+        let cli = Cli::try_parse_from(["xh", "logout"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Logout { provider: None })
+        ));
+
+        let cli = Cli::try_parse_from(["xh", "--json", "logout", "codex"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Logout { provider: Some(p) }) if p == "codex"
+        ));
     }
 }

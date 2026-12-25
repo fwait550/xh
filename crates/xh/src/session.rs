@@ -22,6 +22,9 @@ const LIVE_BUFFER: usize = 64;
 
 pub(crate) struct Subscription {
     pub reset: watch::Receiver<()>,
+    pub provider_name: Option<String>,
+    pub providers: Vec<String>,
+    pub model: Option<String>,
     pub choice: Option<Choice>,
     pub models: Vec<Model>,
     pub effort: Option<String>,
@@ -65,9 +68,6 @@ enum Command {
 #[derive(Clone)]
 pub(crate) struct Session {
     pub roster: Roster,
-    pub provider_name: Option<String>,
-    pub providers: Vec<String>,
-    pub model: Option<String>,
     tx: mpsc::Sender<Command>,
     busy: Arc<AtomicBool>,
 }
@@ -80,10 +80,7 @@ impl Session {
         shells: crate::tools::shell::Shells,
     ) -> Result<Self> {
         let (route, workspace, directory) = store.binding(&id).await?;
-        let providers = provider.names();
         let provider = provider.for_route(route.as_ref()).unwrap_or(provider);
-        let provider_name = route.as_ref().map(|r| r.provider.clone());
-        let model = route.as_ref().map(|r| r.model.clone());
         let state = store.load(&id).await?;
         let details = store.load_previews(&id).await;
         let (tx, rx) = mpsc::channel(32);
@@ -124,14 +121,7 @@ impl Session {
                 eprintln!("session {id} stopped: {error}");
             }
         });
-        Ok(Self {
-            roster,
-            tx,
-            busy,
-            provider_name,
-            providers,
-            model,
-        })
+        Ok(Self { roster, tx, busy })
     }
 
     async fn call<T>(&self, make: impl FnOnce(Answer<T>) -> Command) -> Result<T> {
@@ -1069,6 +1059,9 @@ impl Actor {
         };
         let bound = self.route.is_some() && self.provider.route() == self.route.as_ref();
         Ok(Subscription {
+            provider_name: self.route.as_ref().map(|r| r.provider.clone()),
+            providers: self.provider.names(),
+            model: self.route.as_ref().map(|r| r.model.clone()),
             models: if bound {
                 self.provider.models()
             } else {
@@ -1279,11 +1272,10 @@ impl Actor {
                     Some(Command::RefreshModels(provider,reply)) => {
                         // Live streams own their original Remote. Only subsequent requests and
                         // new snapshots see the new catalog, never a different destination.
-                        if self.route.is_some() && self.provider.route() == self.route.as_ref()
-                            && let Ok(next) = provider.for_route(self.route.as_ref()) {
-                            self.provider = next;
-                            self.reset.send_replace(());
-                        }
+                        self.provider = provider
+                            .for_route(self.route.as_ref())
+                            .unwrap_or(provider);
+                        self.reset.send_replace(());
                         let _ = reply.send(Ok(()));
                     }
                     Some(Command::Stats(id,reply)) => {

@@ -1,12 +1,13 @@
 //! User-owned model connections. No network work happens on the startup path.
+use crate::auth::{AuthStore, BuiltinModelSpec, BuiltinProtocol, BuiltinProviderRuntime};
 use crate::protocol::{Choice, Model, Route};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
     Url,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, env, fs, io::ErrorKind, path::Path};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +21,8 @@ pub(crate) enum Protocol {
     Anthropic,
     #[serde(rename = "google-gemini")]
     Gemini,
+    #[serde(rename = "google-interactions")]
+    GoogleInteractions,
 }
 
 pub(super) const MAX_CATALOG: usize = 1024;
@@ -36,6 +39,8 @@ pub(super) struct Metadata {
     pub default_effort: Option<String>,
     // An explicit empty object disables discovery for this model.
     reasoning_efforts: Option<serde_json::Map<String, Value>>,
+    #[serde(skip)]
+    pub protocol_override: Option<Protocol>,
 }
 
 impl Default for Metadata {
@@ -47,6 +52,7 @@ impl Default for Metadata {
             supports_vision: true,
             default_effort: None,
             reasoning_efforts: None,
+            protocol_override: None,
         }
     }
 }
@@ -73,6 +79,12 @@ pub(super) struct Definition {
     pub send_tool_choice: bool,
     #[serde(default)]
     pub model_metadata: BTreeMap<String, Metadata>,
+    #[serde(skip)]
+    pub auth_provider: Option<String>,
+    #[serde(skip)]
+    pub codex_mode: bool,
+    #[serde(skip)]
+    pub claude_code_oauth: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -101,7 +113,7 @@ pub(super) fn read_json(path: &Path) -> Result<Option<Value>> {
 }
 
 pub(super) fn validate_model(protocol: Protocol, id: &str) -> Result<()> {
-    if protocol == Protocol::Gemini {
+    if matches!(protocol, Protocol::Gemini | Protocol::GoogleInteractions) {
         ensure!(
             id.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -201,12 +213,12 @@ impl Registry {
         Ok(())
     }
 
-    // Refresh must also work before a configured default has been fetched.
-    pub fn configured(dir: &Path) -> Result<Self> {
-        let raw =
-            read_json(&dir.join("models.json"))?.context("configure providers in models.json")?;
+    pub fn configured_models_json(dir: &Path) -> Result<Option<Self>> {
+        let Some(raw) = read_json(&dir.join("models.json"))? else {
+            return Ok(None);
+        };
         let mut registry: Self = serde_json::from_value(raw).map_err(|_| anyhow::anyhow!(
-            "invalid models.json. Check provider fields and protocol (openai-completion, openai-responses, anthropic-messages, google-gemini)"
+            "invalid models.json. Check provider fields and protocol (openai-completion, openai-responses, anthropic-messages, google-gemini, google-interactions)"
         ))?;
         ensure!(
             (1..=64).contains(&registry.providers.len()),
@@ -229,18 +241,64 @@ impl Registry {
                 "too many models for {name}"
             );
             for (id, meta) in &def.model_metadata {
-                validate_model(def.protocol, id)?;
+                validate_model(meta.protocol_override.unwrap_or(def.protocol), id)?;
                 meta.validate(def.protocol)?;
             }
             if let Some(default) = &def.default_model {
-                validate_model(def.protocol, default)?;
+                let default_proto = def.protocol_for(default);
+                validate_model(default_proto, default)?;
                 ensure!(
                     def.fetch_models || def.model_metadata.contains_key(default),
                     "unknown default model for {name}"
                 );
             }
         }
+        Ok(Some(registry))
+    }
+
+    pub(super) fn configured_optional(
+        dir: &Path,
+        frozen_keys: Option<&BTreeMap<String, String>>,
+    ) -> Result<Option<Self>> {
+        let mut registry = Self::configured_models_json(dir)?.unwrap_or(Self {
+            providers: BTreeMap::new(),
+        });
+        let creds = AuthStore::read(dir)?;
+        let test_oauth_base = crate::auth::pkce::test_oauth_base_url()?;
+        for (id, cred) in &creds {
+            if let Some(existing) = registry.providers.get_mut(id) {
+                let has_env_key = existing.api_key_env.as_deref().is_some_and(|var| {
+                    frozen_keys.is_some_and(|keys| keys.contains_key(id)) || env::var(var).is_ok()
+                });
+                if !has_env_key {
+                    existing.auth_provider = Some(id.clone());
+                }
+            } else if let Some(runtime) =
+                crate::auth::builtin_runtime_for(id, cred, test_oauth_base.as_deref())
+            {
+                let def = Definition::from_builtin(runtime)?;
+                registry.providers.insert(id.clone(), def);
+            }
+        }
+        if registry.providers.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(registry))
+    }
+
+    pub(super) fn configured_with_keys(
+        dir: &Path,
+        frozen_keys: Option<&BTreeMap<String, String>>,
+    ) -> Result<Self> {
+        let Some(registry) = Self::configured_optional(dir, frozen_keys)? else {
+            bail!("configure providers in models.json");
+        };
         Ok(registry)
+    }
+
+    // Refresh must also work before a configured default has been fetched.
+    pub fn configured(dir: &Path) -> Result<Self> {
+        Self::configured_with_keys(dir, None)
     }
 }
 
@@ -267,6 +325,7 @@ impl Metadata {
             levels.len() <= MAX_EFFORTS,
             "too many cached thinking levels"
         );
+        let protocol = self.protocol_override.unwrap_or(protocol);
         let mut fields = serde_json::Map::new();
         // A catalog may advertise names only. The protocol determines the request shape.
         for level in levels.iter().filter_map(Value::as_str) {
@@ -274,6 +333,12 @@ impl Metadata {
             let params = match protocol {
                 Protocol::Completion => serde_json::json!({"reasoning_effort":level}),
                 Protocol::Responses => serde_json::json!({"reasoning":{"effort":level}}),
+                Protocol::GoogleInteractions => serde_json::json!({
+                    "generation_config": {
+                        "thinking_level": level,
+                        "thinking_summaries": "auto",
+                    }
+                }),
                 Protocol::Gemini | Protocol::Anthropic => return Ok(()),
             };
             fields.insert(level.into(), params);
@@ -283,6 +348,7 @@ impl Metadata {
     }
 
     fn validate(&self, protocol: Protocol) -> Result<()> {
+        let protocol = self.protocol_override.unwrap_or(protocol);
         ensure!(
             self.context_window != Some(0) && self.max_output_tokens != Some(0),
             "model token limits must be positive"
@@ -316,6 +382,18 @@ impl Metadata {
                                 .as_object()
                                 .is_some_and(|obj| obj.keys().all(|k| k == "thinkingConfig"))
                     }
+                    Protocol::GoogleInteractions => {
+                        field == "generation_config"
+                            && value.as_object().is_some_and(|obj| {
+                                !obj.is_empty()
+                                    && obj.keys().all(|k| {
+                                        matches!(
+                                            k.as_str(),
+                                            "thinking_level" | "thinking_summaries"
+                                        )
+                                    })
+                            })
+                    }
                 };
                 ensure!(
                     valid,
@@ -328,23 +406,86 @@ impl Metadata {
 }
 
 impl Definition {
+    fn from_builtin(runtime: BuiltinProviderRuntime) -> Result<Self> {
+        let provider_protocol = from_builtin_protocol(runtime.protocol);
+        let normalized_base = base_url(&runtime.base_url)?;
+        let mut model_metadata = BTreeMap::new();
+        for spec in runtime.models {
+            let model_protocol = from_builtin_protocol(spec.protocol);
+            validate_model(model_protocol, &spec.id)?;
+            let meta = builtin_model_metadata(&spec, provider_protocol)?;
+            meta.validate(provider_protocol)?;
+            model_metadata.insert(spec.id, meta);
+        }
+        ensure!(
+            model_metadata.len() <= MAX_CATALOG,
+            "too many models for {}",
+            runtime.provider_id
+        );
+        let default_model = (!runtime.default_model.is_empty()).then_some(runtime.default_model);
+        let def = Self {
+            protocol: provider_protocol,
+            base_url: normalized_base,
+            api_key_env: None,
+            default_model,
+            fetch_models: runtime.fetch_models,
+            only_configured_models: false,
+            stream_usage: true,
+            send_tool_choice: true,
+            model_metadata,
+            auth_provider: Some(runtime.provider_id),
+            codex_mode: runtime.codex_mode,
+            claude_code_oauth: runtime.claude_code_oauth,
+        };
+        if let Some(default) = &def.default_model {
+            validate_model(def.protocol_for(default), default)?;
+            ensure!(
+                def.fetch_models || def.model_metadata.contains_key(default),
+                "unknown default model"
+            );
+        }
+        Ok(def)
+    }
+
     pub fn identity(&self) -> String {
         format!(
             "{:?}:{}:{}",
             self.protocol,
-            self.api_key_env.as_deref().unwrap_or_default(),
+            self.api_key_env
+                .as_deref()
+                .or(self.auth_provider.as_deref())
+                .unwrap_or_default(),
             self.base_url
         )
     }
 
-    pub fn endpoint(&self, model: &str) -> String {
-        let base = &self.base_url;
-        match self.protocol {
+    pub fn protocol_for(&self, model: &str) -> Protocol {
+        self.model_metadata
+            .get(model)
+            .and_then(|meta| meta.protocol_override)
+            .unwrap_or(self.protocol)
+    }
+
+    pub fn endpoint_with_base(&self, base: &str, model: &str) -> String {
+        let base = base.trim_end_matches('/');
+        match self.protocol_for(model) {
             Protocol::Completion => format!("{base}/chat/completions"),
             Protocol::Responses => format!("{base}/responses"),
-            Protocol::Anthropic => format!("{base}/messages"),
+            Protocol::Anthropic => {
+                if self.auth_provider.as_deref() == Some("github-copilot") && !base.ends_with("/v1")
+                {
+                    format!("{base}/v1/messages")
+                } else {
+                    format!("{base}/messages")
+                }
+            }
             Protocol::Gemini => format!("{base}/models/{model}:streamGenerateContent?alt=sse"),
+            Protocol::GoogleInteractions => format!("{base}/interactions:createPerUserQuota"),
         }
+    }
+
+    pub fn endpoint(&self, model: &str) -> String {
+        self.endpoint_with_base(&self.base_url, model)
     }
 
     pub(super) fn model_id<'a>(&'a self, model: Option<&'a str>) -> Result<&'a str> {
@@ -417,7 +558,12 @@ impl Definition {
             headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
         }
         if let Some(name) = &self.api_key_env {
-            let key = key.with_context(|| format!("set {name} before starting xh"))?;
+            let Some(key) = key else {
+                if self.auth_provider.is_some() {
+                    return Ok(headers);
+                }
+                bail!("set {name} before starting xh");
+            };
             ensure!(
                 !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()),
                 "invalid API key in {name}"
@@ -436,4 +582,113 @@ impl Definition {
         }
         Ok(headers)
     }
+}
+
+fn from_builtin_protocol(protocol: BuiltinProtocol) -> Protocol {
+    match protocol {
+        BuiltinProtocol::OpenAiCompletion => Protocol::Completion,
+        BuiltinProtocol::OpenAiResponses => Protocol::Responses,
+        BuiltinProtocol::AnthropicMessages => Protocol::Anthropic,
+        BuiltinProtocol::GoogleGemini => Protocol::Gemini,
+        BuiltinProtocol::GoogleInteractions => Protocol::GoogleInteractions,
+    }
+}
+
+fn is_adaptive_anthropic_model(id: &str) -> bool {
+    let bare = id.rsplit('/').next().unwrap_or(id);
+    if !bare.starts_with("claude-") {
+        return false;
+    }
+    if bare.starts_with("claude-fable-") {
+        return true;
+    }
+    if bare.contains("-4-5") || bare.contains("-4.5") {
+        return false;
+    }
+    bare.contains("-4-6")
+        || bare.contains("-4.6")
+        || bare.contains("-4-7")
+        || bare.contains("-4.7")
+        || bare.contains("-4-8")
+        || bare.contains("-4.8")
+        || bare.contains("-5")
+}
+
+fn builtin_model_metadata(
+    spec: &BuiltinModelSpec,
+    provider_protocol: Protocol,
+) -> Result<Metadata> {
+    let model_protocol = from_builtin_protocol(spec.protocol);
+    let mut efforts = Map::new();
+    match spec.protocol {
+        BuiltinProtocol::OpenAiCompletion => {
+            for level in &spec.efforts {
+                validate_effort(level)?;
+                efforts.insert(level.clone(), json!({"reasoning_effort": level}));
+            }
+        }
+        BuiltinProtocol::OpenAiResponses => {
+            for level in &spec.efforts {
+                validate_effort(level)?;
+                efforts.insert(level.clone(), json!({"reasoning": {"effort": level}}));
+            }
+        }
+        BuiltinProtocol::GoogleInteractions => {
+            for level in &spec.efforts {
+                validate_effort(level)?;
+                efforts.insert(
+                    level.clone(),
+                    json!({
+                        "generation_config": {
+                            "thinking_level": level,
+                            "thinking_summaries": "auto",
+                        }
+                    }),
+                );
+            }
+        }
+        BuiltinProtocol::GoogleGemini => {
+            for level in &spec.efforts {
+                validate_effort(level)?;
+                efforts.insert(
+                    level.clone(),
+                    json!({"generationConfig": {"thinkingConfig": {"thinkingLevel": level}}}),
+                );
+            }
+        }
+        BuiltinProtocol::AnthropicMessages => {
+            if is_adaptive_anthropic_model(&spec.id) {
+                let is_4_6 = spec.id.contains("4-6") || spec.id.contains("4.6");
+                for level in &spec.efforts {
+                    validate_effort(level)?;
+                    let mapped = if level == "xhigh" && is_4_6 {
+                        "max"
+                    } else {
+                        level.as_str()
+                    };
+                    efforts.insert(
+                        level.clone(),
+                        json!({
+                            "thinking": {"type": "adaptive"},
+                            "output_config": {"effort": mapped},
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    let default_effort = spec
+        .default_effort
+        .as_ref()
+        .filter(|level| efforts.contains_key(*level))
+        .cloned();
+    Ok(Metadata {
+        context_window: spec.context_window,
+        max_output_tokens: spec.max_output_tokens,
+        supports_tool_use: true,
+        supports_vision: true,
+        default_effort,
+        reasoning_efforts: Some(efforts),
+        protocol_override: (model_protocol != provider_protocol).then_some(model_protocol),
+    })
 }

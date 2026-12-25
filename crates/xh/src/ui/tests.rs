@@ -2940,3 +2940,175 @@ fn focused_subagent_accepts_full_256k_prompt_and_pages_older_history() {
     );
     assert!(state.child_has_older);
 }
+
+#[test]
+fn login_and_logout_slash_completion_and_submission() {
+    let mut state = State::default();
+    let snap = snapshot(vec![]);
+
+    // Typing /login and pressing Enter immediately dispatches Action::Login(None).
+    state.editor.restore("/login".into());
+    assert_eq!(
+        state.input(key(KeyCode::Enter), &snap),
+        Some(Action::Login(None))
+    );
+
+    // Typing /logout and pressing Enter immediately dispatches Action::Logout(None).
+    state.editor.restore("/logout".into());
+    assert_eq!(
+        state.input(key(KeyCode::Enter), &snap),
+        Some(Action::Logout(None))
+    );
+
+    // Tab completion for /login <pattern> completes all 10 providers seeded from catalog.
+    state.editor.restore("/login an".into());
+    let menu_text = state
+        .menu_lines(80, 6)
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(menu_text.contains("anthropic"));
+    assert_eq!(state.input(key(KeyCode::Tab), &snap), Some(Action::Redraw));
+    assert_eq!(state.editor.text, "/login anthropic");
+    assert_eq!(
+        state.input(key(KeyCode::Enter), &snap),
+        Some(Action::Login(Some("anthropic".into())))
+    );
+
+    // Refresh auth status and verify connected tag & /logout filtering.
+    let providers = vec![
+        xh_protocol::auth::AuthProviderInfo {
+            id: "anthropic".into(),
+            aliases: vec!["claude".into()],
+            name: "Anthropic (Claude Pro/Max)".into(),
+            description: "Claude".into(),
+            auth_source: "pi".into(),
+            signed_in: true,
+            credential_kind: Some("oauth".into()),
+            account: Some("alice@example.com".into()),
+            configured_in_models_json: false,
+            methods: vec![],
+        },
+        xh_protocol::auth::AuthProviderInfo {
+            id: "openai-codex".into(),
+            aliases: vec!["codex".into()],
+            name: "OpenAI Codex (ChatGPT Plus/Pro)".into(),
+            description: "Codex".into(),
+            auth_source: "pi".into(),
+            signed_in: false,
+            credential_kind: None,
+            account: None,
+            configured_in_models_json: false,
+            methods: vec![],
+        },
+    ];
+    state.menu.set_auth_providers(&providers);
+    state.editor.restore("/login ".into());
+    let login_menu = state
+        .menu_lines(100, 6)
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(login_menu.contains("Anthropic (Claude Pro/Max) · connected"));
+
+    state.editor.restore("/logout ".into());
+    let logout_menu = state
+        .menu_lines(100, 6)
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(logout_menu.contains("anthropic"));
+    assert!(!logout_menu.contains("openai-codex"));
+    assert_eq!(
+        state.input(key(KeyCode::Enter), &snap),
+        Some(Action::Logout(Some("anthropic".into())))
+    );
+
+    // Multiple arguments show usage hint and restore draft.
+    state.editor.restore("/login foo bar".into());
+    assert_eq!(
+        state.input(key(KeyCode::Enter), &snap),
+        Some(Action::Redraw)
+    );
+    assert_eq!(state.menu.hint, "Usage: /login [PROVIDER]");
+    assert_eq!(state.editor.text, "/login foo bar");
+
+    state.editor.restore("/logout foo bar".into());
+    assert_eq!(
+        state.input(key(KeyCode::Enter), &snap),
+        Some(Action::Redraw)
+    );
+    assert_eq!(state.menu.hint, "Usage: /logout [PROVIDER]");
+
+    // Disallowed in subagent focus view.
+    state.focus = Some("worker".into());
+    state.editor.restore("/login".into());
+    assert_eq!(
+        state.input(key(KeyCode::Enter), &snap),
+        Some(Action::Redraw)
+    );
+    assert_eq!(state.menu.hint, "Select main to manage provider logins");
+    state.editor.restore("/logout".into());
+    assert_eq!(
+        state.input(key(KeyCode::Enter), &snap),
+        Some(Action::Redraw)
+    );
+    assert_eq!(state.menu.hint, "Select main to manage provider logins");
+}
+
+#[test]
+fn auth_modal_renders_safely_in_chat_frame_and_intercepts_input() {
+    let mut state = State::default();
+    let snap = snapshot(vec![]);
+    state.auth = Some(auth::AuthModal::from_flow(
+        xh_protocol::auth::AuthFlowView {
+            flow_id: "flow-1".into(),
+            provider: "anthropic".into(),
+            provider_name: "Anthropic (Claude Pro/Max)".into(),
+            method: "api_key".into(),
+            phase: xh_protocol::auth::AuthFlowPhase::PromptSecret,
+            methods: vec![],
+            auth_url: None,
+            user_code: None,
+            instructions: Some("Paste your Anthropic API key:".into()),
+            prompt_label: Some("Anthropic API key".into()),
+            prompt_placeholder: Some("Paste API key".into()),
+            secret_input: true,
+            error: None,
+            account: None,
+            active_provider: None,
+            available_providers: vec![],
+        },
+    ));
+
+    assert_eq!(
+        state.input(Event::Paste("sk-ant-top-secret".into()), &snap),
+        Some(Action::Redraw)
+    );
+    // Secret must never appear in rendered chat frame across standard and small sizes.
+    for (w, h) in [(24, 10), (40, 14), (80, 24), (100, 30)] {
+        let frame = state.frame(&snap, 1, "", w, h);
+        assert_frame_safe(&frame, w, h);
+        let text = frame.text();
+        assert!(!text.contains("sk-ant-top-secret"));
+    }
+    assert_eq!(
+        state.input(key(KeyCode::Enter), &snap),
+        Some(Action::Auth(AuthCommand::Input {
+            flow_id: "flow-1".into(),
+            input: "sk-ant-top-secret".into(),
+        }))
+    );
+
+    // Esc cancels active flow and closes modal.
+    assert_eq!(
+        state.input(key(KeyCode::Esc), &snap),
+        Some(Action::Auth(AuthCommand::Cancel {
+            flow_id: "flow-1".into(),
+        }))
+    );
+    assert!(state.auth.is_none());
+}

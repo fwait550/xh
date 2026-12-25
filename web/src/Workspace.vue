@@ -19,9 +19,16 @@ import {
   Check,
   HardDrive,
   Download,
+  KeyRound,
 } from "lucide-vue-next";
 import { toast } from "vue-sonner";
-import { useSync, rpc, type Summary, type Snapshot } from "./sync";
+import {
+  useSync,
+  rpc,
+  type AuthRpcReply,
+  type Summary,
+  type Snapshot,
+} from "./sync";
 import { clearSnapshots, loadSnapshots, saveSnapshot } from "./offline";
 import { push } from "./push";
 import { t, label } from "./i18n";
@@ -31,6 +38,7 @@ import { applyServerTheme, type ServerTheme } from "./theme";
 import DirectoryField from "./DirectoryField.vue";
 import XInput from "./components/XInput.vue";
 import XSelect from "./components/XSelect.vue";
+import AuthModal from "./components/AuthModal.vue";
 import AgentConversation from "./AgentConversation.vue";
 import Timeline from "./Timeline.vue";
 import Inspector from "./Inspector.vue";
@@ -91,7 +99,11 @@ const mobile = matchMedia("(max-width: 900px)"),
   formError = ref(""),
   directory = ref(""),
   mode = ref("full"),
+  selectedProvider = ref(""),
   creating = ref(false),
+  authOpen = ref(false),
+  authInitialProvider = ref<string | undefined>(undefined),
+  knownProviders = ref<string[]>([]),
   user = ref<{
     id: string;
     name: string;
@@ -140,6 +152,71 @@ watch(agent, (current) => {
 const projects = computed(() => [
   ...new Set(sync.sessions.map((s) => s.directory || "").filter(Boolean)),
 ]);
+const providerList = computed(() => {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const name of [
+    ...knownProviders.value,
+    ...(sync.ready?.providers ?? []),
+  ]) {
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+});
+const providerOptions = computed(() => {
+  const list = [...providerList.value];
+  if (selectedProvider.value && !list.includes(selectedProvider.value)) {
+    list.unshift(selectedProvider.value);
+  }
+  return [
+    { value: "", label: t("Default provider") },
+    ...list.map((p) => ({ value: p, label: p })),
+  ];
+});
+function openAuth(provider?: string) {
+  authInitialProvider.value = provider;
+  authOpen.value = true;
+  if (small.value) left.value = false;
+}
+function closeAuth() {
+  authOpen.value = false;
+  authInitialProvider.value = undefined;
+}
+function onAuthUpdated(providers: string[]) {
+  knownProviders.value = providers;
+}
+function onChooseProvider(name: string) {
+  if (sync.ready?.provider === name) {
+    toast.info(t("Already using {name}", { name }));
+    return;
+  }
+  if (providerList.value.includes(name)) {
+    showNew(name);
+    toast.info(t("Create a new session to use {name}", { name }));
+    return;
+  }
+  openAuth(name);
+}
+function onNewSessionFromAuth(providerName: string) {
+  closeAuth();
+  showNew(providerName);
+}
+async function refreshKnownProviders() {
+  try {
+    const reply = await rpc<AuthRpcReply>({
+      op: "auth",
+      action: { kind: "status" },
+    });
+    if (reply?.type === "auth" && reply.data?.kind === "status") {
+      knownProviders.value = reply.data.available_providers;
+    }
+  } catch {
+    // Ignore when auth status is unavailable.
+  }
+}
 const alerting = ref(localStorage.xhAlerts === "1"),
   unread = ref(new Set<string>());
 function resize() {
@@ -170,11 +247,13 @@ function toggleMachines() {
     refresh = window.setInterval(refreshHosts, 30000);
   }
 }
-function showNew() {
+function showNew(preferredProvider?: string) {
   directory.value = current.value?.directory || "";
   picking.value = false;
   formError.value = "";
   mode.value = "full";
+  selectedProvider.value = preferredProvider ?? sync.ready?.provider ?? "";
+  if (!providerList.value.length) void refreshKnownProviders();
   nextTick(() => create.value?.showModal());
 }
 function go(id: string) {
@@ -192,6 +271,7 @@ async function newSession() {
       op: "create",
       directory: directory.value,
       mode: mode.value,
+      ...(selectedProvider.value ? { provider: selectedProvider.value } : {}),
     });
     create.value?.close();
     go(reply.session);
@@ -363,8 +443,11 @@ onUnmounted(() => {
           </div>
         </div>
         <div class="rail-controls">
-          <button v-if="!user.view" class="primary new" @click="showNew">
+          <button v-if="!user.view" class="primary new" @click="showNew()">
             <Plus />{{ t("New session") }}
+          </button>
+          <button v-if="!user.view" class="auth-btn" @click="openAuth()">
+            <KeyRound />{{ t("Subscriptions & Providers") }}
           </button>
           <label class="search"
             ><Search /><XInput
@@ -491,6 +574,15 @@ onUnmounted(() => {
           >
           <button
             class="icon-toggle"
+            v-if="!user.view"
+            :aria-label="t('Subscriptions & Providers')"
+            :title="t('Subscriptions & Providers')"
+            @click="openAuth()"
+          >
+            <KeyRound />
+          </button>
+          <button
+            class="icon-toggle"
             v-if="session && !user.view"
             :aria-label="t('Export session')"
             :title="t('Download text history')"
@@ -533,6 +625,9 @@ onUnmounted(() => {
             :device="user.id"
             ref="composer"
             :key="session + '-composer'"
+            @open-auth="openAuth"
+            @choose-provider="onChooseProvider"
+            @auth-updated="onAuthUpdated"
           />
           <div v-else-if="!agent" class="view">
             {{ t("Read-only device") }}
@@ -561,7 +656,7 @@ onUnmounted(() => {
           <button
             class="primary"
             v-if="!user.view && !session"
-            @click="showNew"
+            @click="showNew()"
           >
             <Plus />{{ t("New session") }}</button
           ><button v-if="session && sync.error" @click="go('')">
@@ -621,6 +716,14 @@ onUnmounted(() => {
             ]"
           />
         </div>
+        <div v-if="providerList.length || selectedProvider" class="mode-field">
+          <span>{{ t("Provider") }}</span>
+          <XSelect
+            v-model="selectedProvider"
+            :aria-label="t('Provider')"
+            :options="providerOptions"
+          />
+        </div>
         <small
           >{{
             t(
@@ -640,6 +743,14 @@ onUnmounted(() => {
         </button>
       </form>
     </dialog>
+    <AuthModal
+      v-if="!user.view"
+      :open="authOpen"
+      :initial-provider="authInitialProvider"
+      @close="closeAuth"
+      @updated="onAuthUpdated"
+      @new-session="onNewSessionFromAuth"
+    />
   </main>
   <div class="empty" v-else-if="offline">
     <p>{{ t("Cannot reach xh server.") }}</p>

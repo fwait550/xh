@@ -130,6 +130,12 @@ async fn connect(profile: &Profile, launch: bool) -> Result<Option<ClientSocket>
         "XH_WEB_ARCHIVE",
         "XH_WEB_DISABLE",
         "XH_WEB_HOSTS",
+        "XH_GOOGLE_OAUTH_CLIENT_ID",
+        "XH_GOOGLE_OAUTH_CLIENT_SECRET",
+        "FX_GOOGLE_OAUTH_CLIENT_SECRET",
+        "KIMI_CODE_OAUTH_HOST",
+        "KIMI_OAUTH_HOST",
+        "XH_TEST_OAUTH_BASE_URL",
     ] {
         if let Some(value) = env::var_os(key) {
             command.env(key, value);

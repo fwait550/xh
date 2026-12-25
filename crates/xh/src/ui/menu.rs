@@ -17,6 +17,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/queue", "Recall a queued message · Alt+↑ recalls last"),
     ("/model", "Choose a model · Ctrl+P cycles"),
     ("/provider", "Choose connection · starts a new session"),
+    ("/login", "Connect a subscription or API key"),
+    ("/logout", "Disconnect a saved provider login"),
     ("/mode", "Choose read/edit/full"),
     ("/effort", "Set thinking level · Shift+Tab cycles"),
     ("/agent", "Send a task to a named agent"),
@@ -39,12 +41,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/detach", "Leave this terminal"),
 ];
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Menu {
     pub index: usize,
     pub dismissed: bool,
     pub models: Vec<Model>,
     pub providers: Vec<String>,
+    pub auth_providers: Vec<(String, String, bool)>,
+    pub auth_status_loaded: bool,
     pub skills: Vec<(String, String)>,
     pub agents: Vec<(String, String)>,
     pub live: Vec<(String, String)>,
@@ -52,11 +56,64 @@ pub(super) struct Menu {
     pub hint: String,
 }
 
+impl Default for Menu {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            dismissed: false,
+            models: Vec::new(),
+            providers: Vec::new(),
+            auth_providers: crate::auth::PROVIDERS
+                .iter()
+                .map(|spec| (spec.id.to_owned(), spec.name.to_owned(), false))
+                .collect(),
+            auth_status_loaded: false,
+            skills: Vec::new(),
+            agents: Vec::new(),
+            live: Vec::new(),
+            approvals: Vec::new(),
+            hint: String::new(),
+        }
+    }
+}
+
 impl Menu {
     pub fn reset(&mut self) {
         self.index = 0;
         self.dismissed = false;
         self.hint.clear();
+    }
+
+    pub fn set_auth_providers(&mut self, providers: &[xh_protocol::auth::AuthProviderInfo]) {
+        self.auth_providers = providers
+            .iter()
+            .map(|p| {
+                let desc = if p.signed_in {
+                    format!("{} · connected", p.name)
+                } else {
+                    p.name.clone()
+                };
+                (p.id.clone(), desc, p.signed_in)
+            })
+            .collect();
+        self.auth_status_loaded = true;
+    }
+
+    pub fn mark_auth_signed_in(&mut self, id: &str, signed_in: bool) {
+        for (pid, desc, connected) in &mut self.auth_providers {
+            if pid == id {
+                *connected = signed_in;
+                let base = desc
+                    .strip_suffix(" · connected")
+                    .unwrap_or(desc.as_str())
+                    .to_owned();
+                *desc = if signed_in {
+                    format!("{base} · connected")
+                } else {
+                    base
+                };
+            }
+        }
     }
 }
 
@@ -98,7 +155,11 @@ impl State {
                 .is_some_and(|p| p.eq_ignore_ascii_case(pattern))
         };
         match command {
-            "/model" | "/effort" | "/provider" | "/mode" if self.focus.is_some() => vec![],
+            "/model" | "/effort" | "/provider" | "/mode" | "/login" | "/logout"
+                if self.focus.is_some() =>
+            {
+                vec![]
+            }
             "/mode" => ToolMode::CHOICES
                 .into_iter()
                 .filter(|mode| matches(mode.label()))
@@ -161,6 +222,22 @@ impl State {
                         },
                     )
                 })
+                .collect(),
+            "/login" => self
+                .menu
+                .auth_providers
+                .iter()
+                .filter(|(id, _, _)| matches(id))
+                .map(|(id, desc, _)| (id.as_str(), desc.as_str()))
+                .collect(),
+            "/logout" => self
+                .menu
+                .auth_providers
+                .iter()
+                .filter(|(id, _, signed_in)| {
+                    (!self.menu.auth_status_loaded || *signed_in) && matches(id)
+                })
+                .map(|(id, desc, _)| (id.as_str(), desc.as_str()))
                 .collect(),
             "/approve" | "/deny" => self
                 .menu
@@ -427,6 +504,21 @@ impl State {
         match command {
             "/model" | "/effort" if self.focus.is_some() => self.hint(FIXED_AGENT),
             "/provider" if self.focus.is_some() => self.hint("Select main to change provider"),
+            "/login" | "/logout" if self.focus.is_some() => {
+                self.hint("Select main to manage provider logins")
+            }
+            "/login" if arg.is_empty() => Action::Login(None),
+            "/login" if arg.split_whitespace().count() > 1 => {
+                self.editor.restore(text);
+                self.hint("Usage: /login [PROVIDER]")
+            }
+            "/login" => Action::Login(Some(arg.to_owned())),
+            "/logout" if arg.is_empty() => Action::Logout(None),
+            "/logout" if arg.split_whitespace().count() > 1 => {
+                self.editor.restore(text);
+                self.hint("Usage: /logout [PROVIDER]")
+            }
+            "/logout" => Action::Logout(Some(arg.to_owned())),
             "/help" => self.hint(SHORTCUTS),
             "/thinking" => self.toggle_detail(true),
             "/tools" if arg.eq_ignore_ascii_case("details") => self.toggle_detail(false),

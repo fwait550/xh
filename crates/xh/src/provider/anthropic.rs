@@ -9,6 +9,34 @@ use serde_json::{Value, json};
 const DEFAULT_MAX_TOKENS: u64 = 8192;
 const INVALID: &str = "Invalid model response";
 const INVALID_CALL: &str = "Invalid model tool call";
+const CLAUDE_CODE_SYSTEM_PROMPT: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+const CLAUDE_CODE_TOOLS: &[&str] = &[
+    "Read",
+    "Write",
+    "Edit",
+    "Bash",
+    "Grep",
+    "Glob",
+    "AskUserQuestion",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "KillShell",
+    "NotebookEdit",
+    "Skill",
+    "Task",
+    "TaskOutput",
+    "TodoWrite",
+    "WebFetch",
+    "WebSearch",
+];
+
+fn to_claude_code_name(name: &str) -> &str {
+    CLAUDE_CODE_TOOLS
+        .iter()
+        .copied()
+        .find(|canonical| canonical.eq_ignore_ascii_case(name))
+        .unwrap_or(name)
+}
 
 fn req<'a>(value: &'a Value, key: &str) -> Result<&'a str, &'static str> {
     value.get(key).and_then(Value::as_str).ok_or(INVALID)
@@ -74,13 +102,32 @@ fn assistant_content(
     text: &str,
     calls: &[Call],
     replay: Option<&Value>,
+    claude_code_oauth: bool,
 ) -> Result<Vec<Value>, &'static str> {
     if let Some(replay) = replay {
         let blocks = replay.as_array().ok_or("Invalid replay state")?;
         if blocks.is_empty() || !blocks.iter().all(replay_block) {
             return Err("Invalid replay state");
         }
-        return Ok(blocks.clone());
+        if !claude_code_oauth {
+            return Ok(blocks.clone());
+        }
+        return Ok(blocks
+            .iter()
+            .map(|block| {
+                if block.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(name) = block.get("name").and_then(Value::as_str)
+                {
+                    let mapped = to_claude_code_name(name);
+                    if mapped != name {
+                        let mut updated = block.clone();
+                        updated["name"] = json!(mapped);
+                        return updated;
+                    }
+                }
+                block.clone()
+            })
+            .collect());
     }
     let mut content = Vec::new();
     if !text.is_empty() {
@@ -91,7 +138,12 @@ fn assistant_content(
         if !input.is_object() {
             return Err(INVALID_CALL);
         }
-        content.push(json!({"type": "tool_use", "id": call.id, "name": call.name, "input": input}));
+        let name = if claude_code_oauth {
+            to_claude_code_name(&call.name)
+        } else {
+            call.name.as_str()
+        };
+        content.push(json!({"type": "tool_use", "id": call.id, "name": name, "input": input}));
     }
     if content.is_empty() {
         return Err("Empty model message");
@@ -105,6 +157,17 @@ pub(super) fn encode(
     tools: &[Tool],
     max: Option<u64>,
     send_choice: bool,
+) -> Result<Value, &'static str> {
+    encode_with_options(model, messages, tools, max, send_choice, false)
+}
+
+pub(super) fn encode_with_options(
+    model: &str,
+    messages: &[Message],
+    tools: &[Tool],
+    max: Option<u64>,
+    send_choice: bool,
+    claude_code_oauth: bool,
 ) -> Result<Value, &'static str> {
     let mut system = Vec::new();
     let mut encoded = Vec::new();
@@ -142,7 +205,7 @@ pub(super) fn encode(
                 } else {
                     "assistant"
                 };
-                let content = assistant_content(text, calls, replay.as_ref())?;
+                let content = assistant_content(text, calls, replay.as_ref(), claude_code_oauth)?;
                 push_content(&mut encoded, role, content);
             }
             Message::Tool {
@@ -166,7 +229,13 @@ pub(super) fn encode(
         "stream": true,
         "messages": encoded,
     });
-    if !system.is_empty() {
+    if claude_code_oauth {
+        let mut blocks = vec![text_part(CLAUDE_CODE_SYSTEM_PROMPT)];
+        if !system.is_empty() {
+            blocks.push(text_part(&system.join("\n\n")));
+        }
+        body["system"] = Value::Array(blocks);
+    } else if !system.is_empty() {
         body["system"] = json!(system.join("\n\n"));
     }
     if !tools.is_empty() {
@@ -174,8 +243,13 @@ pub(super) fn encode(
             tools
                 .iter()
                 .map(|tool| {
+                    let name = if claude_code_oauth {
+                        to_claude_code_name(&tool.name)
+                    } else {
+                        tool.name.as_str()
+                    };
                     json!({
-                        "name": tool.name,
+                        "name": name,
                         "description": tool.description,
                         "input_schema": tool.parameters,
                     })
@@ -260,6 +334,7 @@ pub(super) struct Decoder {
     output_tokens: Option<u64>,
     cache_creation: Option<u64>,
     cache_read: Option<u64>,
+    declared_tools: Vec<String>,
     finished: bool,
 }
 
@@ -276,6 +351,21 @@ fn block_index(event: &Value) -> Result<usize, &'static str> {
 }
 
 impl Decoder {
+    pub(super) fn with_declared_tools(tools: &[Tool]) -> Self {
+        Self {
+            declared_tools: tools.iter().map(|tool| tool.name.clone()).collect(),
+            ..Self::default()
+        }
+    }
+
+    fn resolve_tool_name(&self, name: &str) -> String {
+        self.declared_tools
+            .iter()
+            .find(|declared| declared.eq_ignore_ascii_case(name))
+            .cloned()
+            .unwrap_or_else(|| name.to_owned())
+    }
+
     pub(super) fn append(
         &mut self,
         event: &Value,
@@ -488,9 +578,10 @@ impl Decoder {
                     if !input.is_object() {
                         return Err(INVALID_CALL);
                     }
+                    let call_name = self.resolve_tool_name(&block.name);
                     calls.push(Call {
                         id: block.id.clone(),
-                        name: block.name.clone(),
+                        name: call_name,
                         arguments: block.args,
                     });
                     replay.push(json!({
@@ -1302,5 +1393,199 @@ mod tests {
             encode("m", &[assistant], &[], None, false).unwrap_err(),
             "Invalid replay state"
         );
+    }
+
+    #[test]
+    fn claude_code_oauth_encodes_system_blocks_and_round_trips_tool_names() {
+        let tools = vec![
+            Tool {
+                name: "read".into(),
+                description: "Read file".into(),
+                parameters: json!({"type": "object"}),
+            },
+            Tool {
+                name: "write".into(),
+                description: "Write file".into(),
+                parameters: json!({"type": "object"}),
+            },
+            Tool {
+                name: "edit".into(),
+                description: "Edit file".into(),
+                parameters: json!({"type": "object"}),
+            },
+            Tool {
+                name: "grep".into(),
+                description: "Search".into(),
+                parameters: json!({"type": "object"}),
+            },
+            Tool {
+                name: "glob".into(),
+                description: "Glob".into(),
+                parameters: json!({"type": "object"}),
+            },
+            Tool {
+                name: "skill".into(),
+                description: "Skill".into(),
+                parameters: json!({"type": "object"}),
+            },
+            Tool {
+                name: "shell".into(),
+                description: "Shell".into(),
+                parameters: json!({"type": "object"}),
+            },
+            Tool {
+                name: "mcp__custom__tool".into(),
+                description: "MCP".into(),
+                parameters: json!({"type": "object"}),
+            },
+        ];
+
+        // With no user system messages, Claude Code identity block is still sent.
+        let body = encode_with_options(
+            "claude-sonnet",
+            &[Message::user("hi")],
+            &tools,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            body["system"],
+            json!([{"type": "text", "text": CLAUDE_CODE_SYSTEM_PROMPT}])
+        );
+        let wire_names: Vec<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            wire_names,
+            vec![
+                "Read",
+                "Write",
+                "Edit",
+                "Grep",
+                "Glob",
+                "Skill",
+                "shell",
+                "mcp__custom__tool",
+            ]
+        );
+
+        // With system messages, identity block comes first, followed by joined system text.
+        let body = encode_with_options(
+            "claude-sonnet",
+            &[
+                Message::System("sys1".into()),
+                Message::System("sys2".into()),
+                Message::user("hi"),
+                Message::Assistant {
+                    text: String::new(),
+                    calls: vec![
+                        Call {
+                            id: "toolu_1".into(),
+                            name: "read".into(),
+                            arguments: r#"{"path":"a"}"#.into(),
+                        },
+                        Call {
+                            id: "toolu_2".into(),
+                            name: "shell".into(),
+                            arguments: r#"{"cmd":"ls"}"#.into(),
+                        },
+                    ],
+                    replay: None,
+                },
+            ],
+            &tools,
+            Some(2048),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            body["system"],
+            json!([
+                {"type": "text", "text": CLAUDE_CODE_SYSTEM_PROMPT},
+                {"type": "text", "text": "sys1\n\nsys2"},
+            ])
+        );
+        assert_eq!(body["messages"][1]["content"][0]["name"], "Read");
+        assert_eq!(body["messages"][1]["content"][1]["name"], "shell");
+
+        // Inbound canonical tool names map back to xh's declared lowercase names, including large write!
+        let large_write = json!({"path": "out.txt", "content": "x".repeat(100 * 1024)}).to_string();
+        let mut decoder = Decoder::with_declared_tools(&tools);
+        let mut out = Output::default();
+        decoder.append(&start(), true, &mut out).unwrap();
+        for frame in named_tool_frames(0, "toolu_r", "Read", r#"{"path":"a"}"#)
+            .into_iter()
+            .chain(named_tool_frames(1, "toolu_w", "Write", &large_write))
+            .chain(named_tool_frames(2, "toolu_s", "shell", r#"{"cmd":"pwd"}"#))
+        {
+            decoder.append(&frame, true, &mut out).unwrap();
+        }
+        feed(
+            &mut decoder,
+            &mut out,
+            &[
+                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+                r#"{"type":"message_stop"}"#,
+            ],
+        );
+        assert!(out.is_done());
+        assert_eq!(out.calls.len(), 3);
+        assert_eq!(out.calls[0].name, "read");
+        assert_eq!(out.calls[1].name, "write");
+        assert_eq!(out.calls[2].name, "shell");
+
+        // Replay preserves canonical wire names and encodes cleanly on the next turn.
+        let replay = out.replay.clone().unwrap();
+        assert_eq!(replay[0]["name"], "Read");
+        assert_eq!(replay[1]["name"], "Write");
+        assert_eq!(replay[2]["name"], "shell");
+        let next = encode_with_options(
+            "claude-sonnet",
+            &[
+                Message::user("go"),
+                Message::Assistant {
+                    text: String::new(),
+                    calls: out.calls.clone(),
+                    replay: Some(replay.clone()),
+                },
+                Message::Tool {
+                    id: "toolu_r".into(),
+                    name: "read".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                },
+            ],
+            &tools,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(next["messages"][1]["content"], replay);
+
+        // Even if a non-OAuth replay had lowercase "read", encoding in OAuth mode normalizes it to "Read".
+        let legacy_replay = json!([
+            {"type": "tool_use", "id": "toolu_old", "name": "read", "input": {"path": "a"}},
+        ]);
+        let migrated = encode_with_options(
+            "claude-sonnet",
+            &[Message::Assistant {
+                text: String::new(),
+                calls: Vec::new(),
+                replay: Some(legacy_replay),
+            }],
+            &tools,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(migrated["messages"][0]["content"][0]["name"], "Read");
     }
 }
