@@ -104,11 +104,12 @@ def crash(h):
     assert set(agents(h, sid)) == {'editor', 'reader'}
     h.script = [[delegate(action='close', agents=['editor', 'reader'])], 'closed']
     h.run('ask', '--session', sid, 'batch close')
-    assert not agents(h, sid)
+    archived = agents(h, sid)
+    assert {a['archived_name'] for a in archived.values()} == {'editor', 'reader'}
+    assert all(name.startswith('archive-') for name in archived)
     with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
-        for table in ('agent_work', 'agent_settings', 'agents'):
-            assert db.execute('SELECT count(*) FROM ' + table).fetchone() == (0,)
-    print('PASS: batch close validates every name and removes associated work and settings')
+        assert db.execute("SELECT count(*) FROM agent_work WHERE report IS NOT NULL OR state IN ('running','queued')").fetchone() == (0,)
+    print('PASS: batch close validates every name and archives history without pending work')
 
 
 def queued_direct(h):

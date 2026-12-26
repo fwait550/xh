@@ -18,6 +18,17 @@ import {
   fmtTokens,
   titleCase,
 } from "../inspector/format";
+import {
+  agentDisplayName,
+  agentElapsedMs,
+  agentPhaseLabelKey,
+  agentStateView,
+  canMessageAgent,
+  isAgentArchived,
+  mainAgentState,
+  mainAgentTurn,
+  type AgentStateView,
+} from "../inspector/agents";
 
 const props = defineProps<{
   sync: any;
@@ -51,28 +62,23 @@ const agents = computed<any[]>(
 );
 
 const mainAgent = computed(() => {
-  const list = props.turns;
-  const running = list.find((turn: any) => turn?.status === "running");
-  const queued = list.filter(
-    (turn: any) => turn?.status === "queued" && !turn?.steering,
-  );
-  const steering = list.filter(
-    (turn: any) => turn?.status === "queued" && !!turn?.steering,
-  );
-  const last = list.length ? list[list.length - 1] : null;
-  const active = running || steering[0] || queued[0] || last;
+  const list = Array.isArray(props.turns) ? props.turns : [];
+  const active = mainAgentTurn(list);
   const ready = props.sync?.ready ?? {};
-  const state = running
-    ? t("Working")
-    : queued.length
-      ? `${t("Queued")} ${queued.length}`
-      : steering.length
-        ? `${t("Steering")} ${steering.length}`
-        : t("Idle");
+  const view = mainAgentState(list, props.sync?.mainStartedAtMs, props.nowMs);
+  const state =
+    view.key === "queued"
+      ? `${t("Queued")} ${view.queued}`
+      : view.key === "steering"
+        ? `${t("Steering")} ${view.steering}`
+        : translate(view.labelKey);
   return {
-    running: !!running,
-    queued: queued.length,
+    running: view.running,
+    queued: view.queued,
     state,
+    tone: view.tone,
+    elapsed: view.elapsedMs == null ? "" : fmtDuration(view.elapsedMs),
+    elapsedMs: view.elapsedMs,
     task: active?.prompt
       ? active?.agent
         ? `@${active.agent} · ${String(active.prompt).trim()}`
@@ -132,7 +138,7 @@ function refreshAgents() {
 
 function approveAgent(agent: any) {
   const approval = agent.approval;
-  if (!approval) return;
+  if (!approval || !canMessageAgent(agent)) return;
   return sendAgentAction(
     { approve: { name: agent.name, id: approval.id } },
     `${agent.name}:approve`,
@@ -142,7 +148,7 @@ function approveAgent(agent: any) {
 
 function denyAgent(agent: any) {
   const approval = agent.approval;
-  if (!approval) return;
+  if (!approval || !canMessageAgent(agent)) return;
   return sendAgentAction(
     { deny: { name: agent.name, id: approval.id } },
     `${agent.name}:deny`,
@@ -151,59 +157,34 @@ function denyAgent(agent: any) {
 }
 
 function stopAgent(agent: any) {
+  if (!canMessageAgent(agent)) return;
   return sendAgentAction(
     { stop: agent.name },
     `${agent.name}:stop`,
-    t("Stop requested for {name}", { name: agent.name }),
+    t("Stop requested for {name}", { name: agentDisplayName(agent) }),
   );
 }
 
 function closeAgent(agent: any) {
+  if (!canMessageAgent(agent)) return;
   return sendAgentAction(
     { close: agent.name },
     `${agent.name}:close`,
-    t("Closed {name}", { name: agent.name }),
+    t("Closed {name}", { name: agentDisplayName(agent) }),
   );
 }
 
-const phaseLabels: Record<string, string> = {
-  calling_model: "Calling model",
-  waiting_for_reply: "Waiting for reply",
-  waiting_for_approval: "Awaiting approval",
-  running_tool: "Running tool",
-  completed: "Completed",
-  interrupted: "Interrupted",
-};
-
 function phaseLabel(phase?: string | null): string {
   if (!phase) return "";
-  return translate(phaseLabels[phase] ?? titleCase(phase));
+  const key = agentPhaseLabelKey(phase);
+  return key ? translate(key) : titleCase(String(phase));
 }
 
-function agentWaiting(agent: any): boolean {
-  return !!agent?.approval || agent?.progress?.phase === "waiting_for_approval";
-}
-
-function agentState(agent: any): string {
-  if (agentWaiting(agent)) return t("Approval");
-  if (agent.running)
-    return agent.progress ? phaseLabel(agent.progress.phase) : t("Running");
-  if ((agent.queued ?? 0) > 0) return `${t("Queued")} ${agent.queued}`;
-  return titleCase(agent.state || "Idle");
-}
-
-function agentTone(agent: any): string {
-  if (agentWaiting(agent)) return "warn";
-  if (agent.running) return "live";
-  return "muted";
-}
-
-function agentElapsed(agent: any): string {
-  if (!agent?.started_at_ms) return "";
-  const end = agent.running
-    ? props.nowMs
-    : (agent.progress?.last_activity_ms ?? props.nowMs);
-  return fmtDuration(Math.max(0, end - agent.started_at_ms));
+function agentStateText(agent: any, view: AgentStateView): string {
+  if (view.key === "queued" && (agent.queued ?? 0) > 0) {
+    return `${t("Queued")} ${agent.queued}`;
+  }
+  return translate(view.labelKey);
 }
 
 function agentProgressText(agent: any): string {
@@ -242,19 +223,47 @@ function agentContextSummary(agent: any): string {
   return t("{count} ctx", { count: fmtTokens(progress.context_tokens) });
 }
 
-function showAgentProgress(agent: any): boolean {
-  const progress = agent?.progress;
-  if (!progress) return false;
-  return (
-    agent.running ||
-    agentWaiting(agent) ||
-    progress.phase === "completed" ||
-    progress.phase === "interrupted" ||
-    !!progress.note ||
-    progress.tools_started > 0 ||
-    progress.context_tokens != null
-  );
-}
+const agentCards = computed(() => {
+  const now = props.nowMs;
+  return agents.value.map((agent: any) => {
+    const archived = isAgentArchived(agent);
+    const view = agentStateView(agent);
+    const state = agentStateText(agent, view);
+    const elapsedMs = agentElapsedMs(agent, now);
+    const elapsed = elapsedMs == null ? "" : fmtDuration(elapsedMs);
+    const progress = agent?.progress;
+    const progressText = agentProgressText(agent);
+    const toolSummary = agentToolSummary(agent);
+    const contextSummary = agentContextSummary(agent);
+    const waiting =
+      !!agent?.approval || progress?.phase === "waiting_for_approval";
+    const rawPhase = archived ? "" : phaseLabel(progress?.phase);
+    const phase = rawPhase && rawPhase !== state ? rawPhase : "";
+    return {
+      agent,
+      archived,
+      name: agentDisplayName(agent),
+      view,
+      state,
+      showState: !archived || view.key !== "archived",
+      tone: view.tone,
+      elapsed,
+      phase,
+      progressText,
+      toolSummary,
+      contextSummary,
+      showProgress: !!(
+        agent.running ||
+        waiting ||
+        phase ||
+        progressText ||
+        toolSummary ||
+        elapsed
+      ),
+      showProgressLine: !!(phase || toolSummary || elapsed),
+    };
+  });
+});
 </script>
 
 <template>
@@ -303,17 +312,22 @@ function showAgentProgress(agent: any): boolean {
           <span class="agent-id">
             <span
               class="status-dot"
-              :class="mainAgent.running ? 'live' : 'muted'"
+              :class="mainAgent.running ? 'live' : mainAgent.tone"
               aria-hidden="true"
             />
             <span class="agent-name">{{ t("Main agent") }}</span>
           </span>
-          <span class="badge" :class="mainAgent.running ? 'live' : 'muted'">{{
+          <span class="badge" :class="mainAgent.tone">{{
             mainAgent.state
           }}</span>
         </button>
         <div
-          v-if="mainAgent.model || mainAgent.effort || mainAgent.provider"
+          v-if="
+            mainAgent.model ||
+            mainAgent.effort ||
+            mainAgent.provider ||
+            mainAgent.elapsed
+          "
           class="agent-meta"
         >
           <span v-if="mainAgent.provider">{{ mainAgent.provider }}</span>
@@ -321,6 +335,9 @@ function showAgentProgress(agent: any): boolean {
           <span v-if="mainAgent.effort">
             {{ t("Effort") }} {{ mainAgent.effort }}
           </span>
+          <span v-if="mainAgent.elapsed" class="mono-num">{{
+            mainAgent.elapsed
+          }}</span>
         </div>
         <p v-if="mainAgent.task" class="agent-task" :title="mainAgent.task">
           {{ mainAgent.task }}
@@ -328,98 +345,106 @@ function showAgentProgress(agent: any): boolean {
       </article>
 
       <article
-        v-for="agent in agents"
-        :key="agent.name"
+        v-for="card in agentCards"
+        :key="card.agent.name"
         class="agent-card selectable"
         :class="{
-          running: agent.running,
-          selected: selectedAgent === agent.name,
+          running: card.agent.running,
+          archived: card.archived,
+          selected: selectedAgent === card.agent.name,
         }"
-        @click="selectAgent(agent.name)"
+        @click="selectAgent(card.agent.name)"
       >
         <button
           type="button"
           class="agent-select"
-          :data-agent="agent.name"
-          :aria-pressed="selectedAgent === agent.name"
-          @click.stop="selectAgent(agent.name)"
+          :data-agent="card.agent.name"
+          :aria-pressed="selectedAgent === card.agent.name"
+          @click.stop="selectAgent(card.agent.name)"
         >
           <span class="agent-id">
-            <span
-              class="status-dot"
-              :class="agentTone(agent)"
-              aria-hidden="true"
-            />
-            <span class="agent-name" :title="agent.name">{{ agent.name }}</span>
-            <span v-if="agent.profile" class="agent-profile">{{
-              agent.profile
+            <span class="status-dot" :class="card.tone" aria-hidden="true" />
+            <span class="agent-name" :title="card.agent.name">{{
+              card.name
+            }}</span>
+            <span v-if="card.archived" class="badge muted">{{
+              t("Archived")
+            }}</span>
+            <span v-if="card.agent.profile" class="agent-profile">{{
+              card.agent.profile
             }}</span>
           </span>
-          <span class="badge" :class="agentTone(agent)">{{
-            agentState(agent)
+          <span v-if="card.showState" class="badge" :class="card.tone">{{
+            card.state
           }}</span>
         </button>
 
         <div
           v-if="
-            agent.provider ||
-            agent.model ||
-            agent.effort ||
-            agentContextSummary(agent)
+            card.agent.provider ||
+            card.agent.model ||
+            card.agent.effort ||
+            card.contextSummary
           "
           class="agent-meta"
         >
-          <span v-if="agent.provider">{{ agent.provider }}</span>
-          <span v-if="agent.model">{{ agent.model }}</span>
-          <span v-if="agent.effort">
-            {{ t("Effort") }} {{ agent.effort }}
+          <span v-if="card.agent.provider">{{ card.agent.provider }}</span>
+          <span v-if="card.agent.model">{{ card.agent.model }}</span>
+          <span v-if="card.agent.effort">
+            {{ t("Effort") }} {{ card.agent.effort }}
           </span>
-          <span v-if="agentContextSummary(agent)" class="mono-num">
-            {{ agentContextSummary(agent) }}
+          <span v-if="card.contextSummary" class="mono-num">
+            {{ card.contextSummary }}
           </span>
         </div>
 
-        <p v-if="agent.task" class="agent-task" :title="agent.task">
-          {{ agent.task }}
+        <p v-if="card.agent.task" class="agent-task" :title="card.agent.task">
+          {{ card.agent.task }}
         </p>
 
-        <div v-if="showAgentProgress(agent)" class="agent-progress">
-          <div class="progress-line">
-            <span
-              v-if="phaseLabel(agent.progress?.phase) !== agentState(agent)"
-              class="progress-phase"
-              >{{ phaseLabel(agent.progress?.phase) }}</span
-            >
-            <span v-if="agentToolSummary(agent)" class="progress-extra">
-              {{ agentToolSummary(agent) }}
+        <div v-if="card.showProgress" class="agent-progress">
+          <div v-if="card.showProgressLine" class="progress-line">
+            <span v-if="card.phase" class="progress-phase">{{
+              card.phase
+            }}</span>
+            <span v-if="card.toolSummary" class="progress-extra">
+              {{ card.toolSummary }}
             </span>
             <span class="flex-spacer" />
-            <span v-if="agentElapsed(agent)" class="mono-num">
-              {{ agentElapsed(agent) }}
+            <span v-if="card.elapsed" class="mono-num">
+              {{ card.elapsed }}
             </span>
           </div>
           <div
-            v-if="agentProgressText(agent)"
+            v-if="card.progressText"
             class="progress-note"
-            :title="agentProgressText(agent)"
+            :title="card.progressText"
           >
-            {{ agentProgressText(agent) }}
+            {{ card.progressText }}
           </div>
-          <div v-if="agent.running" class="activity-bar" aria-hidden="true">
+          <div
+            v-if="card.agent.running"
+            class="activity-bar"
+            aria-hidden="true"
+          >
             <span />
           </div>
         </div>
 
-        <div v-if="agent.approval" class="approval" @click.stop>
+        <div
+          v-if="card.agent.approval && !card.archived"
+          class="approval"
+          @click.stop
+        >
           <div class="approval-head">
             <AlertTriangle :size="13" />
-            <span class="approval-tool">{{ agent.approval.tool }}</span>
-            <span v-if="agent.approval.user_only" class="badge warn">{{
+            <span class="approval-tool">{{ card.agent.approval.tool }}</span>
+            <span v-if="card.agent.approval.user_only" class="badge warn">{{
               t("User only")
             }}</span>
           </div>
-          <p v-if="agent.approval.summary" class="approval-summary">
-            {{ agent.approval.summary }}
+          <p v-if="card.agent.approval.summary" class="approval-summary">
+            {{ card.agent.approval.summary }}
           </p>
           <div class="approval-actions">
             <button
@@ -427,13 +452,13 @@ function showAgentProgress(agent: any): boolean {
               class="btn primary"
               :disabled="
                 view ||
-                isAgentBusy(agent.name, 'approve') ||
-                isAgentBusy(agent.name, 'deny')
+                isAgentBusy(card.agent.name, 'approve') ||
+                isAgentBusy(card.agent.name, 'deny')
               "
-              @click="approveAgent(agent)"
+              @click="approveAgent(card.agent)"
             >
               <LoaderCircle
-                v-if="isAgentBusy(agent.name, 'approve')"
+                v-if="isAgentBusy(card.agent.name, 'approve')"
                 class="spin"
                 :size="12"
               />
@@ -445,13 +470,13 @@ function showAgentProgress(agent: any): boolean {
               class="btn"
               :disabled="
                 view ||
-                isAgentBusy(agent.name, 'approve') ||
-                isAgentBusy(agent.name, 'deny')
+                isAgentBusy(card.agent.name, 'approve') ||
+                isAgentBusy(card.agent.name, 'deny')
               "
-              @click="denyAgent(agent)"
+              @click="denyAgent(card.agent)"
             >
               <LoaderCircle
-                v-if="isAgentBusy(agent.name, 'deny')"
+                v-if="isAgentBusy(card.agent.name, 'deny')"
                 class="spin"
                 :size="12"
               />
@@ -461,18 +486,18 @@ function showAgentProgress(agent: any): boolean {
           </div>
         </div>
 
-        <div class="agent-actions" @click.stop>
+        <div v-if="!card.archived" class="agent-actions" @click.stop>
           <span class="flex-spacer" />
           <button
-            v-if="agent.running"
+            v-if="card.agent.running"
             type="button"
             class="action-btn"
             :title="t('Stop agent')"
-            :disabled="view || isAgentBusy(agent.name, 'stop')"
-            @click="stopAgent(agent)"
+            :disabled="view || isAgentBusy(card.agent.name, 'stop')"
+            @click="stopAgent(card.agent)"
           >
             <LoaderCircle
-              v-if="isAgentBusy(agent.name, 'stop')"
+              v-if="isAgentBusy(card.agent.name, 'stop')"
               class="spin"
               :size="12"
             />
@@ -483,11 +508,11 @@ function showAgentProgress(agent: any): boolean {
             type="button"
             class="action-btn danger"
             :title="t('Close agent')"
-            :disabled="view || isAgentBusy(agent.name, 'close')"
-            @click="closeAgent(agent)"
+            :disabled="view || isAgentBusy(card.agent.name, 'close')"
+            @click="closeAgent(card.agent)"
           >
             <LoaderCircle
-              v-if="isAgentBusy(agent.name, 'close')"
+              v-if="isAgentBusy(card.agent.name, 'close')"
               class="spin"
               :size="12"
             />

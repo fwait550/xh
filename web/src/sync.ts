@@ -165,6 +165,7 @@ export interface AgentProgress {
 
 export interface AgentInfo {
   name: string;
+  agent_id?: string;
   profile: string;
   provider?: string;
   context_window?: number;
@@ -178,6 +179,8 @@ export interface AgentInfo {
   queued: number;
   task?: string;
   started_at_ms?: number;
+  elapsed_ms?: number;
+  archived_name?: string;
   progress?: AgentProgress;
 }
 
@@ -284,6 +287,7 @@ export interface ReadyReply {
   directory?: string;
   workspace?: Workspace;
   compaction?: CompactionState;
+  running_started_at_ms?: number;
   model?: string;
   session: string;
   seq: number;
@@ -464,6 +468,8 @@ export interface SyncState {
   online: boolean;
   current: string | null;
   observing: string | null;
+  /** Wall-clock start of the main turn: Ready, then local started events. */
+  mainStartedAtMs: number | null;
   parentWaiting: boolean;
   loadingOlder: boolean;
   hasOlder: boolean;
@@ -631,6 +637,7 @@ export function useSync(): Sync {
     online: false,
     current: null,
     observing: null,
+    mainStartedAtMs: null,
     parentWaiting: false,
     loadingOlder: false,
     hasOlder: false,
@@ -697,6 +704,7 @@ export function useSync(): Sync {
   function clearSession(): void {
     state.current = null;
     state.observing = null;
+    state.mainStartedAtMs = null;
     state.snapshot = null;
     state.agents = [];
     state.details = [];
@@ -902,6 +910,15 @@ export function useSync(): Sync {
           resyncView();
           return;
         }
+        if (!sync.observing) {
+          if (event.kind === "started") sync.mainStartedAtMs = Date.now();
+          else if (
+            event.kind === "finished" &&
+            !snapshot.turns.some((turn) => turn.status === "running")
+          ) {
+            sync.mainStartedAtMs = null;
+          }
+        }
         if (event.kind === "tools_changed") {
           sync.workspace = event.workspace;
           if (sync.ready && sync.ready.session === reply.session) {
@@ -962,6 +979,12 @@ export function useSync(): Sync {
         const reply = frame as unknown as ReadyReply;
         if (reply.session !== sync.current) return;
         sync.ready = reply;
+        if (!sync.observing) {
+          sync.mainStartedAtMs =
+            typeof reply.running_started_at_ms === "number"
+              ? reply.running_started_at_ms
+              : null;
+        }
         sync.connected = reply.connected;
         sync.workspace = reply.workspace ?? null;
         sync.compaction = reply.compaction ?? null;

@@ -110,19 +110,6 @@ fn has_write_headroom(_db: &Connection, _archive_dir: Option<&Path>, _rows: &[De
     true
 }
 
-pub(super) fn delete_agent(tx: &Transaction<'_>, session: &str, agent: &str) -> Result<()> {
-    let agent = normalize_agent(agent);
-    tx.execute(
-        "DELETE FROM preview_details WHERE session=?1 AND agent=?2",
-        params![session, agent],
-    )?;
-    tx.execute(
-        "DELETE FROM preview_turns WHERE session=?1 AND agent=?2",
-        params![session, agent],
-    )?;
-    Ok(())
-}
-
 fn normalize_agent(agent: &str) -> &str {
     if agent.is_empty() || agent == "main" {
         ""

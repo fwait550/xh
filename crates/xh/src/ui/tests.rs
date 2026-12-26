@@ -1878,6 +1878,374 @@ fn focused_agent_footer_and_context_use_actual_model_and_effort() {
 }
 
 #[test]
+fn archived_agents_are_readonly_but_can_be_viewed_and_leave() {
+    use crate::protocol::AgentInfo;
+    let archived_name = "archive-0123456789abcdef0123456789abcdef";
+    let archived = AgentInfo {
+        name: archived_name.into(),
+        archived_name: Some("reviewer".into()),
+        profile: "review".into(),
+        state: Some("completed".into()),
+        elapsed_ms: Some(123_000),
+        ..Default::default()
+    };
+    let active = AgentInfo {
+        name: "worker".into(),
+        profile: "implement".into(),
+        ..Default::default()
+    };
+    let mut state = State {
+        focus: Some(archived_name.into()),
+        ..State::default()
+    };
+    state.agents(vec![archived.clone(), active], false);
+    state.focus = Some(archived_name.into());
+    assert!(
+        !state
+            .menu
+            .live
+            .iter()
+            .any(|(name, _)| name.as_str() == archived_name)
+    );
+    assert!(state.menu.live.iter().any(|(name, _)| name == "worker"));
+    state.child = Some(snapshot(vec![turn(
+        "done",
+        "look at parser",
+        "done",
+        Status::Completed,
+    )]));
+    let frame = state.frame(&snapshot(vec![]), 1, "", 120, 24);
+    assert_frame_safe(&frame, 120, 24);
+    assert!(
+        frame.text().contains("@reviewer [archived]"),
+        "{}",
+        frame.text()
+    );
+
+    state.editor.restore("hello".into());
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Redraw)
+    );
+    assert!(state.menu.hint.contains("read-only"), "{}", state.menu.hint);
+    assert_eq!(state.editor.text, "hello");
+
+    let alt_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    assert_eq!(state.handle_event(alt_enter), Some(Action::Redraw));
+    assert!(state.menu.hint.contains("read-only"), "{}", state.menu.hint);
+    assert_eq!(state.editor.text, "hello");
+
+    for command in [
+        format!("/stop {archived_name}"),
+        format!("/close {archived_name}"),
+        format!("/agent {archived_name} hello"),
+        format!("/approve {archived_name} req-123"),
+    ] {
+        state.editor.restore(command.clone());
+        assert_eq!(
+            state.handle_event(key(KeyCode::Enter)),
+            Some(Action::Redraw),
+            "{command}"
+        );
+        assert!(state.menu.hint.contains("read-only"), "{command}");
+        assert_eq!(state.editor.text, command);
+    }
+
+    assert_eq!(state.handle_event(ctrl('x')), Some(Action::Redraw));
+    assert!(state.switcher.is_open());
+    let frame = state.frame(&snapshot(vec![]), 1, "", 120, 24);
+    assert!(
+        frame.text().contains("reviewer [archived]"),
+        "{}",
+        frame.text()
+    );
+    assert_eq!(state.handle_event(key(KeyCode::Up)), Some(Action::Redraw));
+    assert_eq!(state.focus, None);
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Redraw)
+    );
+    assert!(!state.switcher.is_open());
+    assert_eq!(state.focus, None);
+}
+
+#[test]
+fn archived_and_recreated_same_name_stay_distinct() {
+    use crate::protocol::AgentInfo;
+    let archived_name = "archive-0123456789abcdef0123456789abcdef";
+    let archived = AgentInfo {
+        name: archived_name.into(),
+        archived_name: Some("reviewer".into()),
+        profile: "review".into(),
+        state: Some("completed".into()),
+        elapsed_ms: Some(1_000),
+        ..Default::default()
+    };
+    let active = AgentInfo {
+        name: "reviewer".into(),
+        profile: "review".into(),
+        ..Default::default()
+    };
+    let mut state = State::default();
+    state.agents(vec![archived, active], false);
+    assert!(state.menu.live.iter().any(|(name, _)| name == "reviewer"));
+    assert!(
+        !state
+            .menu
+            .live
+            .iter()
+            .any(|(name, _)| name == archived_name)
+    );
+
+    state.focus = Some(archived_name.into());
+    state.child = Some(snapshot(vec![]));
+    let frame = state.frame(&snapshot(vec![]), 1, "", 120, 24);
+    assert!(
+        frame.text().contains("@reviewer [archived]"),
+        "{}",
+        frame.text()
+    );
+    state.focus = Some("reviewer".into());
+    let frame = state.frame(&snapshot(vec![]), 1, "", 120, 24);
+    assert!(frame.text().contains("@reviewer ·"), "{}", frame.text());
+    assert!(
+        !frame.text().contains("@reviewer [archived]"),
+        "{}",
+        frame.text()
+    );
+
+    state.editor.restore("/stop reviewer".into());
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Agents(crate::protocol::AgentOp::Stop(
+            "reviewer".into()
+        )))
+    );
+    state.editor.restore("/agent reviewer task".into());
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Submit("/agent reviewer task".into()))
+    );
+    state.editor.restore(format!("/stop {archived_name}"));
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Redraw)
+    );
+    assert!(state.menu.hint.contains("read-only"));
+
+    state.editor.restore(String::new());
+    state.focus = Some("reviewer".into());
+    assert_eq!(state.handle_event(ctrl('x')), Some(Action::Redraw));
+    assert_eq!(state.handle_event(key(KeyCode::Up)), Some(Action::Redraw));
+    assert_eq!(state.focus.as_deref(), Some(archived_name));
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Redraw)
+    );
+    assert_eq!(state.focus.as_deref(), Some(archived_name));
+    assert_eq!(state.handle_event(ctrl('x')), Some(Action::Redraw));
+    assert_eq!(state.handle_event(key(KeyCode::Up)), Some(Action::Redraw));
+    assert_eq!(state.focus, None);
+}
+
+#[test]
+fn focus_follows_archived_identity_even_after_name_reuse() {
+    use crate::protocol::AgentInfo;
+    let archived_name = "archive-0123456789abcdef0123456789abcdef";
+    let mut state = State::default();
+    state.agents(
+        vec![AgentInfo {
+            agent_id: Some("original".into()),
+            name: "reviewer".into(),
+            profile: "review".into(),
+            ..Default::default()
+        }],
+        false,
+    );
+    state.editor.restore(String::new());
+    assert_eq!(state.handle_event(ctrl('x')), Some(Action::Redraw));
+    assert_eq!(state.handle_event(key(KeyCode::Down)), Some(Action::Redraw));
+    assert_eq!(state.focus.as_deref(), Some("reviewer"));
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Redraw)
+    );
+    state.child = Some(snapshot(vec![]));
+    let archived = AgentInfo {
+        agent_id: Some("original".into()),
+        name: archived_name.into(),
+        archived_name: Some("reviewer".into()),
+        profile: "review".into(),
+        state: Some("completed".into()),
+        elapsed_ms: Some(1_000),
+        ..Default::default()
+    };
+    let active = AgentInfo {
+        name: "reviewer".into(),
+        profile: "review".into(),
+        ..Default::default()
+    };
+    state.editor.restore("old draft".into());
+    state.agents(vec![archived, active], false);
+    assert_eq!(state.focus.as_deref(), Some(archived_name));
+    assert!(!state.drafts.contains_key(&Some("reviewer".into())));
+    assert!(state.child.is_none());
+}
+
+#[test]
+fn archive_prefixed_live_agent_is_not_read_only() {
+    use crate::protocol::AgentInfo;
+    let name = "archive-worker";
+    let mut state = State::default();
+    state.editor.restore(String::new());
+    state.agents(
+        vec![AgentInfo {
+            name: name.into(),
+            profile: "implement".into(),
+            ..Default::default()
+        }],
+        false,
+    );
+    assert_eq!(state.handle_event(ctrl('x')), Some(Action::Redraw));
+    assert_eq!(state.handle_event(key(KeyCode::Down)), Some(Action::Redraw));
+    assert_eq!(state.focus.as_deref(), Some(name));
+    assert!(!state.focus_archived());
+    assert!(!state.archived_target(name));
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Redraw)
+    );
+    let frame = state.frame(&snapshot(vec![]), 1, "", 120, 24);
+    assert_frame_safe(&frame, 120, 24);
+    let text = frame.text();
+    assert!(text.contains("@archive-worker"), "{text}");
+    assert!(!text.contains("[archived]"), "{text}");
+
+    state.editor.restore("hello".into());
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::SubmitAgent {
+            agent: name.into(),
+            prompt: "hello".into(),
+        })
+    );
+    state.editor.restore("again".into());
+    let alt_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    assert_eq!(
+        state.handle_event(alt_enter),
+        Some(Action::EnqueueAgent {
+            agent: name.into(),
+            prompt: "again".into(),
+        })
+    );
+    state.editor.restore("/stop archive-worker".into());
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Agents(crate::protocol::AgentOp::Stop(name.into())))
+    );
+}
+
+#[test]
+fn main_row_prefers_running_and_ignores_cancelled_queued_turn() {
+    let mut state = State::default();
+    state.editor.restore(String::new());
+    assert_eq!(state.handle_event(ctrl('x')), Some(Action::Redraw));
+    let stats = crate::metrics::Stats {
+        elapsed_ms: 123_000,
+        requests: 2,
+        ..Default::default()
+    };
+    let mut done = turn("done", "question", "answer", Status::Completed);
+    done.stats = Some(Box::new(stats));
+    let now = agents::now_ms();
+    state.main_started_at_ms = Some(now.saturating_sub(39_000));
+    let snap = snapshot(vec![
+        done.clone(),
+        turn("run", "current task", "", Status::Running),
+        turn("cancelled", "late queued", "", Status::Cancelled),
+        turn("queued", "next", "", Status::Queued),
+    ]);
+    let frame = state.frame(&snap, 1, "", 120, 24);
+    assert_frame_safe(&frame, 120, 24);
+    let text = frame.text();
+    let main_line = text.lines().find(|line| line.contains("main")).unwrap();
+    assert!(main_line.contains("current task"), "{main_line}");
+    assert!(main_line.contains("working 39s"), "{main_line}");
+    assert!(main_line.contains("· 1 waiting"), "{main_line}");
+    assert!(!main_line.contains("late queued"), "{main_line}");
+    assert!(!main_line.contains("next"), "{main_line}");
+
+    state.main_started_at_ms = None;
+    let snap = snapshot(vec![
+        done,
+        turn("cancelled", "late queued", "", Status::Cancelled),
+    ]);
+    let frame = state.frame(&snap, 1, "", 120, 24);
+    let text = frame.text();
+    let main_line = text.lines().find(|line| line.contains("main")).unwrap();
+    assert!(main_line.contains("question"), "{main_line}");
+    assert!(main_line.contains("completed 2m3s"), "{main_line}");
+    assert!(!main_line.contains("late queued"), "{main_line}");
+    assert!(!main_line.contains("cancelled"), "{main_line}");
+}
+
+#[test]
+fn main_row_uses_latest_actual_turn_even_in_child_view() {
+    let mut state = State::default();
+    state.agents(
+        vec![crate::protocol::AgentInfo {
+            name: "worker".into(),
+            profile: "implement".into(),
+            ..Default::default()
+        }],
+        false,
+    );
+    state.focus = Some("worker".into());
+    state.editor.restore(String::new());
+    let stats = crate::metrics::Stats {
+        elapsed_ms: 123_000,
+        requests: 2,
+        ..Default::default()
+    };
+    let mut done = turn("done", "question", "answer", Status::Completed);
+    done.stats = Some(Box::new(stats));
+    let queued = turn("queued", "next", "", Status::Queued);
+    let main_snap = snapshot(vec![done, queued]);
+    state.child = Some(snapshot(vec![]));
+    state.main_started_at_ms = None;
+    assert_eq!(state.handle_event(ctrl('x')), Some(Action::Redraw));
+    let frame = state.frame(&main_snap, 1, "", 120, 24);
+    assert_frame_safe(&frame, 120, 24);
+    let text = frame.text();
+    let main_line = text.lines().find(|line| line.contains("main")).unwrap();
+    assert!(main_line.contains("waiting · 1"), "{main_line}");
+    assert!(main_line.contains("question"), "{main_line}");
+    assert!(!main_line.contains("next"), "{main_line}");
+
+    let finished_snap = snapshot(vec![turn("done", "question", "", Status::Completed)]);
+    let frame = state.frame(&finished_snap, 1, "", 120, 24);
+    let main_line = frame
+        .text()
+        .lines()
+        .find(|line| line.contains("main"))
+        .unwrap()
+        .to_string();
+    assert!(main_line.contains("completed"), "{main_line}");
+
+    let now = agents::now_ms();
+    state.main_started_at_ms = Some(now.saturating_sub(39_000));
+    state.switcher.close();
+    assert_eq!(state.handle_event(ctrl('x')), Some(Action::Redraw));
+    let running = snapshot(vec![turn("run", "question", "", Status::Running)]);
+    let frame = state.frame(&running, 1, "", 120, 24);
+    assert_frame_safe(&frame, 120, 24);
+    let text = frame.text();
+    let main_line = text.lines().find(|line| line.contains("main")).unwrap();
+    assert!(main_line.contains("working 39s"), "{main_line}");
+    assert!(!main_line.contains("completed"), "{main_line}");
+}
+
+#[test]
 fn attachments_show_numbered_labels_and_submit_with_text() {
     let png = &crate::raster::test_png();
     let mut state = State::new(0, ThinkingDisplay::default());

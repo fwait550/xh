@@ -32,7 +32,7 @@ def reuse(h):
     try:
         viewer.wait('rose again')
         viewer.send('/agents\r')
-        viewer.wait('Agents 3', 'idle')
+        viewer.wait('Agents 3', 'completed', 'follow', 'second')
         viewer.send('\x1b')
         viewer.wait(absent=('Agents 3',))
         viewer.send('/close a\r')

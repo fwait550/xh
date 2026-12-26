@@ -26,7 +26,7 @@ pub(super) fn parent(catalog: &Catalog) -> Tool {
         concat!(
             "Send name and task for a synchronous result. Use action message with name and message to start or queue asynchronous work. Batch independent assignments. ",
             "Workers inherit session tools and MCP servers subject to their profile and cannot delegate. ",
-            "Use reply for questions, steer for running work, wait for a report, status for progress, stop to cancel, close to forget. ",
+            "Use reply for questions, steer for running work, wait for a report, status for progress, stop to cancel, close to archive read-only history and release the name. ",
             "Review exact arguments before approve or deny. Never approve outside the user's authorization."
         ),
         properties,

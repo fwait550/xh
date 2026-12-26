@@ -394,6 +394,14 @@ pub struct AgentApproval {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInfo {
     pub name: String,
+    /// Stable across work requests and archival, distinct after name reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Original display name for a closed, read-only worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
     pub profile: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,

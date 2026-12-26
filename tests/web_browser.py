@@ -155,6 +155,18 @@ def check(h):
         assert browser('get', 'value', '.agent-conversation textarea') == 'Worker draft'
         assert browser('eval', '!document.querySelector(".details")') == 'true'
         browser('click', '.back-main')
+        browser('click', '[aria-label="Session details"]')
+        browser('click', 'button[title="Close agent"]')
+        browser('wait', '.agent-card.archived .progress-line .mono-num')
+        assert 'Completed' in browser('get', 'text', '.agent-card.archived')
+        assert browser('eval', '!document.querySelector(".archived .agent-actions")') == 'true'
+        browser('click', '.archived .agent-select')
+        wait_for('Archived agent is read-only')
+        wait_for('Worker second reply')
+        assert browser('eval', '!document.querySelector(".agent-conversation textarea")') == 'true'
+        # On mobile the close notification briefly overlays the back button.
+        browser('wait', '--fn', '!document.querySelector("[data-sonner-toast]")')
+        browser('click', '.back-main')
         browser('click', '[aria-label="Sessions"]')
         browser('click', '.rail .language')
         browser('click', 'button.new')

@@ -4,7 +4,7 @@
 //! the first row closes, Enter keeps, Ctrl+X/Ctrl+C/Esc return to origin,
 //! Esc clears a search first, and `close()` keeps the selection.
 use super::{Line, Tone, ctrl_char, plain_key, sanitize_inline, text_key, truncate_line};
-use crate::protocol::{AgentApproval, AgentInfo, AgentPhase, Snapshot};
+use crate::protocol::{AgentApproval, AgentInfo, AgentPhase, Snapshot, Status, Turn};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 use unicode_width::UnicodeWidthStr;
@@ -12,13 +12,15 @@ use unicode_width::UnicodeWidthStr;
 const AGENT_COLORS: u8 = 6;
 const COLUMN_GAP: usize = 2;
 const BRANCH_WIDTH: usize = 3;
-const MAX_NAME_WIDTH: usize = 22;
-const MAX_STATE_WIDTH: usize = 24;
+const MAX_NAME_WIDTH: usize = 32;
+const MAX_STATE_WIDTH: usize = 32;
 const MAX_MODEL_WIDTH: usize = 26;
 const MAX_PROFILE_WIDTH: usize = 16;
 const MIN_TITLE_WIDTH: usize = 14;
 const PAGE_STEP: usize = 10;
 pub(super) const MAX_MENU_HEIGHT: usize = 13;
+pub(super) const ARCHIVED_READ_ONLY: &str = "Archived agent is read-only";
+const ARCHIVED_TAG: &str = " [archived]";
 
 const HINTS: [&str; 5] = [
     "↑↓ preview   Enter switch   Esc back",
@@ -42,6 +44,8 @@ pub(super) struct Main<'a> {
     pub running: bool,
     pub started_at_ms: Option<u64>,
     pub queued: usize,
+    pub status: Option<Status>,
+    pub elapsed_ms: Option<u64>,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub provider: Option<&'a str>,
@@ -51,18 +55,60 @@ pub(super) fn now_ms() -> u64 {
     crate::store::feed::now_ms().unwrap_or_default()
 }
 
-/// The main row's task: the turn currently running, else the latest prompt.
-pub(super) fn main_task(session: &Snapshot) -> Option<&str> {
-    session
-        .running()
-        .or_else(|| session.turns.last())
-        .and_then(|turn| turn.prompt.lines().next())
+pub(super) fn is_archived(agent: &AgentInfo) -> bool {
+    agent.archived_name.is_some()
+}
+
+pub(super) fn display_name(agent: &AgentInfo) -> &str {
+    agent.archived_name.as_deref().unwrap_or(&agent.name)
+}
+
+fn agent_row_name(agent: &AgentInfo) -> String {
+    let name = sanitize_inline(display_name(agent));
+    if !is_archived(agent) {
+        return name;
+    }
+    let room = MAX_NAME_WIDTH.saturating_sub(BRANCH_WIDTH + ARCHIVED_TAG.width());
+    format!("{}{ARCHIVED_TAG}", truncate_line(&name, room))
+}
+
+pub(super) fn focus_label(agent: Option<&AgentInfo>, name: &str) -> String {
+    match agent {
+        Some(agent) if is_archived(agent) => {
+            format!("{}{ARCHIVED_TAG}", sanitize_inline(display_name(agent)))
+        }
+        _ => sanitize_inline(name),
+    }
+}
+
+/// The main row's turn: running first, else the latest turn that actually ran.
+/// Cancelled queued turns never ran and must not replace the previous turn.
+pub(super) fn main_turn(session: &Snapshot) -> Option<&Turn> {
+    session.running().or_else(|| {
+        session.turns.iter().rev().find(|turn| match turn.status {
+            Status::Queued => false,
+            Status::Cancelled => {
+                turn.stats.is_some()
+                    || !turn.output.is_empty()
+                    || !turn.tools.is_empty()
+                    || turn.error.is_some()
+            }
+            Status::Completed | Status::Interrupted | Status::Running => true,
+        })
+    })
+}
+
+pub(super) fn turn_task(turn: &Turn) -> Option<&str> {
+    turn.prompt
+        .lines()
+        .next()
         .map(str::trim)
         .filter(|task| !task.is_empty())
 }
 
 fn alive(t: &Option<String>, all: &[AgentInfo]) -> bool {
-    t.is_none() || all.iter().any(|a| t.as_ref() == Some(&a.name))
+    t.as_ref()
+        .is_none_or(|name| all.iter().any(|a| a.name == *name))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -92,8 +138,25 @@ impl Agents {
         self.query.clear();
         self.origin = None;
     }
-    /// Keeps the highlight on its agent while rows change; a vanished
-    /// highlight falls back to the first row, or main when search hides all.
+    pub(super) fn update(&mut self, previous: &[AgentInfo], all: &[AgentInfo]) {
+        for name in self
+            .current
+            .iter_mut()
+            .chain(self.origin.iter_mut().flatten())
+        {
+            if let Some(id) = previous
+                .iter()
+                .find(|a| a.name == *name)
+                .and_then(|a| a.agent_id.as_ref())
+                && let Some(agent) = all.iter().find(|a| a.agent_id.as_ref() == Some(id))
+            {
+                name.clone_from(&agent.name);
+            }
+        }
+        self.refresh(all);
+    }
+
+    /// Keep the highlight on the selected agent while rows change.
     pub(super) fn refresh(&mut self, all: &[AgentInfo]) {
         self.origin = self.origin.take().filter(|origin| alive(origin, all));
         let rows = self.rows(all);
@@ -169,6 +232,7 @@ impl Agents {
                 None => hit("main"),
                 Some(a) => {
                     hit(&a.name)
+                        || hit(display_name(a))
                         || hit(&a.profile)
                         || a.task.as_deref().is_some_and(hit)
                         || a.approval.as_ref().is_some_and(|approval| {
@@ -290,7 +354,7 @@ impl RowData {
                 child: false,
                 name: "main".into(),
                 task: main.task.map(sanitize_inline).unwrap_or_default(),
-                state: state_label(main.running, main.queued, main.started_at_ms, now_ms),
+                state: main_state_text(main, now_ms),
                 state_tone: state_tone(main.running, main.queued),
                 model: model_label(main.model, main.effort),
                 profile: String::new(),
@@ -305,7 +369,7 @@ impl RowData {
                 };
                 Self {
                     child: true,
-                    name: sanitize_inline(&agent.name),
+                    name: agent_row_name(agent),
                     task: agent
                         .task
                         .as_deref()
@@ -627,6 +691,12 @@ pub(super) fn elapsed_label(started_at_ms: u64, now_ms: u64) -> String {
     }
 }
 
+fn push_waiting(label: &mut String, queued: usize) {
+    if queued > 0 {
+        label.push_str(&format!(" · {queued} waiting"));
+    }
+}
+
 fn state_label(running: bool, queued: usize, started_at_ms: Option<u64>, now_ms: u64) -> String {
     if running {
         let mut label = String::from("working");
@@ -634,14 +704,32 @@ fn state_label(running: bool, queued: usize, started_at_ms: Option<u64>, now_ms:
             label.push(' ');
             label.push_str(&elapsed_label(started, now_ms));
         }
-        if queued > 0 {
-            label.push_str(&format!(" · {queued} waiting"));
-        }
+        push_waiting(&mut label, queued);
         label
     } else if queued > 0 {
         format!("waiting · {queued}")
     } else {
         "idle".into()
+    }
+}
+
+fn main_state_text(main: &Main<'_>, now_ms: u64) -> String {
+    let running = main.running || matches!(main.status, Some(Status::Running));
+    if running || main.queued > 0 {
+        return state_label(running, main.queued, main.started_at_ms, now_ms);
+    }
+    match main.status {
+        Some(Status::Completed) => frozen_state_label("completed", main.elapsed_ms),
+        Some(Status::Cancelled) => frozen_state_label("cancelled", main.elapsed_ms),
+        Some(Status::Interrupted) => frozen_state_label("interrupted", main.elapsed_ms),
+        None | Some(Status::Queued | Status::Running) => state_label(false, 0, None, now_ms),
+    }
+}
+
+fn frozen_state_label(state: &str, elapsed_ms: Option<u64>) -> String {
+    match elapsed_ms {
+        Some(ms) => format!("{state} {}", elapsed_label(0, ms)),
+        None => state.to_owned(),
     }
 }
 
@@ -671,23 +759,42 @@ pub(super) fn state_text(agent: &AgentInfo, now_ms: u64) -> String {
         .as_deref()
         .map(str::trim)
         .filter(|state| !state.is_empty());
-    let custom = match state {
-        Some("running") | None => None,
-        Some("queued") => Some("queued".to_owned()),
-        Some("completed" | "idle") => Some("idle".to_owned()),
-        Some("cancelled") => Some("cancelled".to_owned()),
-        Some("interrupted") => Some("interrupted".to_owned()),
-        Some(other) => Some(sanitize_inline(&other.replace('_', " "))),
-    };
-    let has_custom = custom.is_some();
-    let mut label = match custom {
-        Some(label) => label,
-        None => state_label(agent.running, agent.queued, agent.started_at_ms, now_ms),
-    };
-    if agent.running && has_custom && agent.queued > 0 {
-        label.push_str(&format!(" · {} waiting", agent.queued));
+    match state {
+        Some("running") | None => {
+            state_label(agent.running, agent.queued, agent.started_at_ms, now_ms)
+        }
+        Some("queued") => {
+            let mut label = String::from("queued");
+            push_waiting(&mut label, agent.queued);
+            label
+        }
+        Some(state @ ("completed" | "failed" | "cancelled" | "interrupted")) => {
+            let mut label = frozen_state_label(state, agent.elapsed_ms);
+            push_waiting(&mut label, agent.queued);
+            label
+        }
+        Some("idle") => {
+            let mut label = frozen_state_label("idle", agent.elapsed_ms);
+            if agent.running {
+                push_waiting(&mut label, agent.queued);
+            }
+            label
+        }
+        Some(other) => {
+            let mut label = sanitize_inline(&other.replace('_', " "));
+            if agent.running {
+                if let Some(started) = agent.started_at_ms.filter(|&started| started <= now_ms) {
+                    label.push(' ');
+                    label.push_str(&elapsed_label(started, now_ms));
+                }
+                push_waiting(&mut label, agent.queued);
+            } else if let Some(ms) = agent.elapsed_ms {
+                label.push(' ');
+                label.push_str(&elapsed_label(0, ms));
+            }
+            label
+        }
     }
-    label
 }
 
 fn state_tone(running: bool, queued: usize) -> Tone {
@@ -783,6 +890,8 @@ mod tests {
             running: false,
             started_at_ms: None,
             queued: 0,
+            status: None,
+            elapsed_ms: None,
             model: Some("group/example-2"),
             effort: Some("low"),
             provider: None,
@@ -889,6 +998,8 @@ mod tests {
             running: true,
             started_at_ms: Some(now - 12_000),
             queued: 1,
+            status: None,
+            elapsed_ms: None,
             model: Some("group/example-2"),
             effort: Some("low"),
             provider: None,
@@ -991,6 +1102,8 @@ mod tests {
             running: false,
             started_at_ms: None,
             queued: 0,
+            status: None,
+            elapsed_ms: None,
             model: Some("group/deepseek-flash"),
             effort: Some("persistent"),
             provider: None,
@@ -1103,6 +1216,8 @@ mod tests {
             running: false,
             started_at_ms: None,
             queued: 0,
+            status: None,
+            elapsed_ms: None,
             model: Some("group/example-2"),
             effort: Some("low"),
             provider: Some("work"),
@@ -1218,5 +1333,94 @@ mod tests {
                 && page.contains("Run cargo test")
                 && page.contains("view arguments")
         );
+    }
+
+    #[test]
+    fn finished_states_freeze_elapsed_and_keep_queue_hints() {
+        for (state, elapsed, expected) in [
+            ("completed", 39_000, "completed 39s"),
+            ("failed", 123_000, "failed 2m3s"),
+            ("cancelled", 3_723_000, "cancelled 1h2m"),
+            ("interrupted", 39_000, "interrupted 39s"),
+        ] {
+            let mut done = agent("reader", false, 0);
+            done.state = Some(state.into());
+            done.elapsed_ms = Some(elapsed);
+            assert_eq!(state_text(&done, NOW + 999_000), expected);
+        }
+        let mut completed = agent("reader", false, 1);
+        completed.state = Some("completed".into());
+        completed.elapsed_ms = Some(39_000);
+        assert_eq!(state_text(&completed, NOW), "completed 39s · 1 waiting");
+        let mut idle = agent("reader", false, 0);
+        idle.state = Some("idle".into());
+        idle.elapsed_ms = Some(39_000);
+        assert_eq!(state_text(&idle, NOW), "idle 39s");
+        let mut plain_idle = agent("reader", false, 0);
+        plain_idle.state = Some("idle".into());
+        assert_eq!(state_text(&plain_idle, NOW), "idle");
+        let mut queued = agent("reader", false, 2);
+        queued.state = Some("queued".into());
+        assert_eq!(state_text(&queued, NOW), "queued · 2 waiting");
+        let mut running = agent("reader", true, 1);
+        running.state = Some("running".into());
+        running.started_at_ms = Some(NOW - 39_000);
+        running.elapsed_ms = Some(999_000);
+        assert_eq!(state_text(&running, NOW), "working 39s · 1 waiting");
+    }
+
+    #[test]
+    fn main_states_follow_turn_status_and_freeze_elapsed() {
+        let mut main_row = main();
+        assert_eq!(main_state_text(&main_row, NOW), "idle");
+        main_row.status = Some(Status::Running);
+        main_row.running = true;
+        main_row.started_at_ms = Some(NOW - 39_000);
+        main_row.queued = 1;
+        assert_eq!(main_state_text(&main_row, NOW), "working 39s · 1 waiting");
+        main_row.running = false;
+        main_row.started_at_ms = None;
+        main_row.queued = 0;
+        for (status, expected) in [
+            (Status::Completed, "completed 2m3s"),
+            (Status::Cancelled, "cancelled 2m3s"),
+            (Status::Interrupted, "interrupted 2m3s"),
+        ] {
+            main_row.status = Some(status);
+            main_row.elapsed_ms = Some(123_000);
+            assert_eq!(main_state_text(&main_row, NOW), expected);
+            assert_eq!(main_state_text(&main_row, NOW + 999_000), expected);
+        }
+    }
+
+    #[test]
+    fn archived_agents_show_original_name_and_search_by_it() {
+        let archived = AgentInfo {
+            name: "archive-0123456789abcdef0123456789abcdef".into(),
+            archived_name: Some("reviewer".into()),
+            profile: "review".into(),
+            state: Some("completed".into()),
+            elapsed_ms: Some(123_000),
+            ..Default::default()
+        };
+        let all = vec![archived, agent("tester", true, 0)];
+        let mut list = Agents::default();
+        list.open(&all, None);
+        let page = text(&mut list, &all, main(), 120, 10);
+        let line = page.lines().find(|line| line.contains("reviewer")).unwrap();
+        assert!(line.contains("reviewer [archived]"), "{line}");
+        assert!(line.contains("completed 2m3s"), "{line}");
+        assert!(!line.contains("archive-0123"), "{line}");
+        list.query = "REVIEW".into();
+        list.refresh(&all);
+        assert_eq!(
+            list.selected().as_deref(),
+            Some("archive-0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            focus_label(Some(&all[0]), &all[0].name),
+            "reviewer [archived]"
+        );
+        assert_eq!(focus_label(Some(&all[1]), "tester"), "tester");
     }
 }

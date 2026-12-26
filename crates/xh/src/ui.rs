@@ -766,10 +766,11 @@ impl State {
 
     fn agents(&mut self, agents: Vec<crate::protocol::AgentInfo>, parent_waiting: bool) {
         self.parent_waiting = parent_waiting;
-        self.switcher.refresh(&agents);
+        self.switcher.update(&self.roster, &agents);
         let now = agents::now_ms();
         self.menu.live = agents
             .iter()
+            .filter(|a| !agents::is_archived(a))
             .map(|a| {
                 let mut label = agents::state_text(a, now);
                 if !a.profile.is_empty() && a.profile != DEFAULT_AGENT_PROFILE {
@@ -792,8 +793,19 @@ impl State {
                 }
             })
             .unwrap_or_default();
-        self.roster = agents;
+        let previous = std::mem::replace(&mut self.roster, agents);
         self.change_focus();
+        // A new worker can reuse a closed worker's name in the same update.
+        for old in previous {
+            if !agents::is_archived(&old)
+                && !self
+                    .roster
+                    .iter()
+                    .any(|a| a.name == old.name && a.agent_id == old.agent_id)
+            {
+                self.drafts.remove(&Some(old.name));
+            }
+        }
     }
 
     fn open_agents(&mut self) -> Action {

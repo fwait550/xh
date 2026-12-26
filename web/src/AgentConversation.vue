@@ -5,6 +5,12 @@ import { toast } from "vue-sonner";
 import { useSync, rpc, type AgentInfo } from "./sync";
 import { label, t } from "./i18n";
 import Timeline from "./Timeline.vue";
+import {
+  agentDisplayName,
+  agentDraftKey,
+  canMessageAgent,
+  isAgentArchived,
+} from "./inspector/agents";
 
 const props = defineProps<{
   session: string;
@@ -14,6 +20,10 @@ const props = defineProps<{
 }>();
 defineEmits<{ back: [] }>();
 const preview = useSync();
+const displayName = computed(() =>
+  props.agent ? agentDisplayName(props.agent) : "",
+);
+const archived = computed(() => isAgentArchived(props.agent));
 const drafts = new Map<
   string,
   {
@@ -28,13 +38,18 @@ const drafts = new Map<
   }
 >();
 const draft = computed(() => {
-  const key = props.agent?.name || "";
+  const key = agentDraftKey(props.agent);
   if (!drafts.has(key)) drafts.set(key, reactive({ text: "", sending: false }));
   return drafts.get(key)!;
 });
 watch(
-  () => props.agent?.name,
-  (name) => {
+  [
+    () => props.session,
+    () => props.agent?.name,
+    () => agentDraftKey(props.agent),
+  ],
+  () => {
+    const name = props.agent?.name;
     if (name) preview.observe(props.session, name);
     else preview.watch("");
   },
@@ -45,6 +60,7 @@ async function send(queue = false) {
   const entry = draft.value;
   if (
     !props.agent ||
+    !canMessageAgent(props.agent) ||
     entry.sending ||
     !entry.text.trim() ||
     props.view ||
@@ -80,8 +96,11 @@ async function send(queue = false) {
         <ArrowLeft :size="14" />{{ t("Main agent") }}
       </button>
       <span class="agent-badge">
-        <Bot :size="14" /><strong>{{ agent.name }}</strong>
+        <Bot :size="14" /><strong :title="displayName">{{
+          displayName
+        }}</strong>
       </span>
+      <span v-if="archived" class="archived-badge">{{ t("Archived") }}</span>
       <span class="agent-model">{{
         preview.online ? agent.model : t("Reconnecting…")
       }}</span>
@@ -95,7 +114,10 @@ async function send(queue = false) {
     <div class="empty" role="status" v-else>
       {{ label(preview.error || "") || t("Connecting…") }}
     </div>
-    <div class="view" v-if="view">{{ t("Read-only device") }}</div>
+    <div class="view" v-if="archived">
+      {{ t("Archived agent is read-only") }}
+    </div>
+    <div class="view" v-else-if="view">{{ t("Read-only device") }}</div>
     <div class="agent-compose-wrap" v-else>
       <form class="agent-compose" @submit.prevent="send()">
         <textarea
@@ -103,8 +125,8 @@ async function send(queue = false) {
           v-model="draft.text"
           :disabled="draft.sending"
           rows="2"
-          :placeholder="t('Message {name}…', { name: agent.name })"
-          :aria-label="t('Message {name}…', { name: agent.name })"
+          :placeholder="t('Message {name}…', { name: displayName })"
+          :aria-label="t('Message {name}…', { name: displayName })"
           @keydown.enter="
             (e) => {
               if (!e.isComposing && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
@@ -122,7 +144,7 @@ async function send(queue = false) {
             draft.sending ||
             !draft.text.trim()
           "
-          :aria-label="t('Send to {name}', { name: agent.name })"
+          :aria-label="t('Send to {name}', { name: displayName })"
         >
           <ArrowUp :size="16" :stroke-width="2.2" />
         </button>
@@ -184,6 +206,18 @@ async function send(queue = false) {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.archived-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .agent-model {

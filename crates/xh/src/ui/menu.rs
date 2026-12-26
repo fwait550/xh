@@ -29,7 +29,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/compact", "Summarize older context · keeps recent turns"),
     ("/tree", "Explore session branches and tools"),
     ("/stop", "Stop an agent and discard queued messages"),
-    ("/close", "Close an agent and forget its history"),
+    ("/close", "Archive an agent and keep its history read-only"),
     ("/approve", "Approve an agent's pending request · NAME ID"),
     ("/deny", "Deny an agent's pending request · NAME ID"),
     ("/skill", "Use a skill for this task"),
@@ -603,6 +603,10 @@ impl State {
             self.editor.restore(text.to_owned());
             return self.hint(&format!("Agent {name} has no pending approval request"));
         };
+        if agents::is_archived(agent) {
+            self.editor.restore(text.to_owned());
+            return self.hint(agents::ARCHIVED_READ_ONLY);
+        }
         let Some(approval) = agent.approval.as_ref() else {
             self.editor.restore(text.to_owned());
             return self.hint(&format!("Agent {name} has no pending approval request"));
@@ -710,11 +714,17 @@ impl State {
                     .unwrap_or_else(|| "No completed turn statistics yet".into());
                 self.hint(&message)
             }
-            "/stop" | "/close" if !arg.is_empty() => Action::Agents(if command == "/stop" {
-                AgentOp::Stop(arg.to_owned())
-            } else {
-                AgentOp::Close(arg.to_owned())
-            }),
+            "/stop" | "/close" if !arg.is_empty() => {
+                if self.archived_target(arg) {
+                    self.editor.restore(text);
+                    return self.hint(agents::ARCHIVED_READ_ONLY);
+                }
+                Action::Agents(if command == "/stop" {
+                    AgentOp::Stop(arg.to_owned())
+                } else {
+                    AgentOp::Close(arg.to_owned())
+                })
+            }
             "/agents" => self.open_agents(),
             "/approve" | "/deny" if arg.is_empty() => {
                 self.editor.restore(format!("{command} "));
@@ -777,6 +787,15 @@ impl State {
                 } else {
                     self.hint("Unsupported thinking level · use /effort")
                 }
+            }
+            "/agent"
+                if arg
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|name| self.archived_target(name)) =>
+            {
+                self.editor.restore(text);
+                self.hint(agents::ARCHIVED_READ_ONLY)
             }
             _ => Action::Submit(text),
         }

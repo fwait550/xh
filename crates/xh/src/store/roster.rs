@@ -14,13 +14,15 @@ use tokio::sync::{Mutex, oneshot, watch};
 pub(crate) const MAX_OPEN: usize = 256;
 const MAX_WAITING: usize = 64;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Current {
     id: Option<String>,
     state: Option<String>,
+    elapsed_ms: Option<u64>,
 }
 
 struct Member {
+    archived_name: Option<String>,
     settings: Option<Settings>,
     current: Arc<std::sync::Mutex<Current>>,
     feed: Feed,
@@ -30,6 +32,25 @@ struct Member {
     tail: Option<oneshot::Receiver<()>>,
 }
 impl Member {
+    fn stop(&mut self, now: Option<u64>) {
+        self.stop = watch::channel(()).0;
+        self.tail = None;
+        let mut current = self.current.lock().unwrap();
+        if matches!(
+            current.state.as_deref(),
+            Some("queued" | "running" | "waiting_for_approval" | "waiting_for_reply")
+        ) {
+            if current.state.as_deref() != Some("queued") {
+                current.elapsed_ms = self
+                    .feed
+                    .started_at_ms()
+                    .zip(now)
+                    .map(|(start, end)| end.saturating_sub(start));
+            }
+            current.state = Some("cancelled".into());
+        }
+    }
+
     fn new(
         key: String,
         profile: String,
@@ -37,6 +58,7 @@ impl Member {
         restored_task: Option<String>,
     ) -> Self {
         Self {
+            archived_name: None,
             settings: None,
             current: Default::default(),
             key,
@@ -116,6 +138,7 @@ impl Roster {
             .lock()
             .await
             .get(name)
+            .filter(|m| m.archived_name.is_none())
             .map(|m| (m.profile.clone(), m.settings.clone()))
     }
     pub async fn guide_live(&self, name: &str, id: String, prompt: String) {
@@ -133,21 +156,21 @@ impl Roster {
             .store
             .read(move |db| {
                 let mut statement = db.prepare(
-                    "SELECT a.name, w.work_id, w.state FROM agents a JOIN agent_work w USING(agent_id)
+                    "SELECT a.name, w.work_id, w.state, w.elapsed_ms FROM agents a JOIN agent_work w USING(agent_id)
                      WHERE a.session=? AND w.parent_turn=? AND w.state IN ('cancelled','interrupted')",
                 )?;
                 let rows = statement.query_map(params![session, parent], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get::<_, String>(0)?, Current { id: r.get(1)?, state: r.get(2)?, elapsed_ms: r.get(3)? }))
                 })?;
-                Ok(rows.collect::<rusqlite::Result<Vec<(String, String, String)>>>()?)
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .await?;
         let members = self.members.lock().await;
-        for (name, id, state) in changes {
+        for (name, update) in changes {
             if let Some(m) = members.get(&name) {
                 let mut current = m.current.lock().unwrap();
-                if current.id.as_ref() == Some(&id) {
-                    current.state = Some(state);
+                if current.id == update.id {
+                    *current = update;
                 }
             }
         }
@@ -176,7 +199,7 @@ impl Roster {
                 let mut query = db.prepare(
                     "SELECT a.name, a.agent_id, a.profile,
                             coalesce(substr(w.task,1,160), (SELECT substr(prompt,1,160) FROM agent_turns WHERE agent_id=a.agent_id ORDER BY ordinal DESC LIMIT 1), ''),
-                            s.settings, w.work_id, w.state
+                            s.settings, w.work_id, w.state, w.elapsed_ms, a.archived_name
                      FROM agents a LEFT JOIN agent_settings s USING(agent_id)
                      LEFT JOIN agent_work w ON w.rowid=(SELECT max(rowid) FROM agent_work WHERE agent_id=a.agent_id)
                      WHERE a.session=?",
@@ -188,7 +211,8 @@ impl Roster {
                     let mut member = Member::new(row.get(1)?, row.get(2)?, notify.clone(), summarize_task(&task));
                     let settings: Option<String> = row.get(4)?;
                     member.settings = settings.as_deref().map(serde_json::from_str).transpose()?;
-                    *member.current.lock().unwrap() = Current { id: row.get(5)?, state: row.get(6)? };
+                    *member.current.lock().unwrap() = Current { id: row.get(5)?, state: row.get(6)?, elapsed_ms: row.get(7)? };
+                    member.archived_name = row.get(8)?;
                     members.insert(row.get(0)?, member);
                 }
                 Ok(members)
@@ -206,8 +230,18 @@ impl Roster {
     pub async fn admit(&self, name: &str, profile: &str, request: Admission) -> Result<Ticket> {
         validate_id(name)?;
         validate_id(&request.message_id)?;
+        ensure!(
+            !name
+                .strip_prefix("archive-")
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+            "archived agent is read-only"
+        );
         let mut members = self.members.lock().await;
         if let Some(member) = members.get(name) {
+            ensure!(
+                member.archived_name.is_none(),
+                "archived agent is read-only"
+            );
             ensure!(
                 member.profile == profile,
                 "profile is fixed until the agent is closed"
@@ -218,7 +252,11 @@ impl Roster {
             );
         } else {
             ensure!(
-                members.len() < MAX_OPEN,
+                members
+                    .values()
+                    .filter(|m| m.archived_name.is_none())
+                    .count()
+                    < MAX_OPEN,
                 "session has {MAX_OPEN} open agents, close one or reuse a name"
             );
         }
@@ -244,7 +282,7 @@ impl Roster {
                     params![session, user, crate::new_id(), role],
                 )?;
                 let (key, saved): (String, String) = tx.query_row(
-                    "SELECT agent_id,profile FROM agents WHERE session=? AND name=?",
+                    "SELECT agent_id,profile FROM agents WHERE session=? AND name=? AND archived_name IS NULL",
                     params![session, user],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
@@ -280,6 +318,7 @@ impl Roster {
             *member.current.lock().unwrap() = Current {
                 id: Some(work_id.clone()),
                 state: Some("queued".into()),
+                elapsed_ms: None,
             };
         }
         let (done, tail) = oneshot::channel();
@@ -361,27 +400,37 @@ impl Roster {
         let mut ids = std::collections::BTreeSet::new();
         for name in names {
             let member = members.get(name).context("agent is not open")?;
+            ensure!(
+                member.archived_name.is_none(),
+                "archived agent is read-only"
+            );
             ensure!(ids.insert(member.key.clone()), "duplicate agent name");
         }
-        let session = self.session.clone();
+        let now = super::feed::now_ms();
         self.store
             .run(move |db| {
-                super::previews::ensure_schema(db)?;
                 let tx = db.transaction()?;
                 for id in ids {
-                    tx.execute("DELETE FROM agent_turns WHERE agent_id=?1", [&id])?;
+                    work::cancel(&tx, &id, now)?;
                     ensure!(
-                        tx.execute("DELETE FROM agents WHERE agent_id=?", [&id])? == 1,
+                        tx.execute("UPDATE agents SET archived_name=name, name='archive-' || agent_id, handoff=NULL WHERE agent_id=? AND archived_name IS NULL", [&id])? == 1,
                         "agent closed"
                     );
-                    super::previews::delete_agent(&tx, &session, &id)?;
+                    tx.execute("UPDATE agent_work SET report=NULL, delivery=NULL WHERE agent_id=?", [&id])?;
                 }
                 tx.commit()?;
                 Ok(())
             })
             .await?;
         for name in names {
-            members.remove(name);
+            let mut member = members.remove(name).expect("validated under roster lock");
+            member.stop(now);
+            // Drop live subscriptions and load committed history on the next observation.
+            member.feed = Feed::new(self.updates.clone(), member.feed.task());
+            let current = member.current.lock().unwrap().clone();
+            member.current = Arc::new(std::sync::Mutex::new(current));
+            member.archived_name = Some(name.clone());
+            members.insert(format!("archive-{}", member.key), member);
             self.approvals.cancel(name);
         }
         self.updates.send_modify(|_| {});
@@ -401,18 +450,17 @@ impl Roster {
             }
             AgentOp::Stop(name) => {
                 let member = members.get_mut(name).context("agent is not open")?;
+                ensure!(
+                    member.archived_name.is_none(),
+                    "archived agent is read-only"
+                );
                 let key = member.key.clone();
-                member.stop = watch::channel(()).0;
+                let now = super::feed::now_ms();
+                self.store
+                    .run(move |db| work::cancel(db, &key, now))
+                    .await?;
+                member.stop(now);
                 self.approvals.cancel(name);
-                member.tail = None;
-                self.store.run(move |db| {
-                    db.execute("UPDATE agent_work SET state='cancelled',report=NULL WHERE agent_id=? AND state IN ('queued','running','waiting_for_approval','waiting_for_reply')", [key])?;
-                    Ok(())
-                }).await?;
-                let mut current = member.current.lock().unwrap();
-                if matches!(current.state.as_deref(), Some("queued" | "running")) {
-                    current.state = Some("cancelled".into());
-                }
             }
             AgentOp::Close(_) => (),
         }
@@ -425,7 +473,7 @@ impl Roster {
                 let count = m.stop.receiver_count();
                 let current = m.current.lock().unwrap();
                 let progress = m.feed.progress();
-                let state = match progress.as_ref().map(|p| p.phase) {
+                let state = match progress.as_ref().filter(|_| count > 0).map(|p| p.phase) {
                     Some(crate::protocol::AgentPhase::WaitingForApproval) => {
                         Some("waiting_for_approval".into())
                     }
@@ -435,6 +483,9 @@ impl Roster {
                     _ => current.state.clone(),
                 };
                 AgentInfo {
+                    agent_id: Some(m.key.clone()),
+                    archived_name: m.archived_name.clone(),
+                    elapsed_ms: current.elapsed_ms,
                     provider: m.settings.as_ref().map(|s| s.route.provider.clone()),
                     context_window: m.settings.as_ref().and_then(|s| s.context_window),
                     model: m.settings.as_ref().map(|s| s.choice.model.clone()),
@@ -606,6 +657,7 @@ impl Ticket {
         *self.current.lock().unwrap() = Current {
             id: Some(self.work_id.clone()),
             state: Some("running".into()),
+            elapsed_ms: None,
         };
         Ok(())
     }
@@ -625,6 +677,11 @@ impl Ticket {
         } else {
             "failed"
         };
+        let elapsed_ms = self
+            .feed
+            .started_at_ms()
+            .zip(super::feed::now_ms())
+            .map(|(start, end)| end.saturating_sub(start));
         let live_guidance: Option<(String, Vec<crate::protocol::Guidance>)> = {
             let rx = self.feed.subscribe();
             let state = rx.borrow();
@@ -638,10 +695,10 @@ impl Ticket {
                 let tx = db.transaction()?;
                 ensure!(stop.has_changed().is_ok(), "agent stopped");
                 let changed = tx.execute(
-                    "UPDATE agent_work SET state=?2,report=?3,
+                    "UPDATE agent_work SET state=?2,report=?3,elapsed_ms=?5,
                  delivery=CASE WHEN ?4 OR ?3 IS NULL THEN NULL ELSE parent_turn END
                  WHERE work_id=?1 AND state='running'",
-                    params![id, state, report, defer],
+                    params![id, state, report, defer, elapsed_ms],
                 )?;
                 ensure!(changed == 1, "agent stopped");
                 if let Some((history, notes)) = history {
@@ -680,6 +737,7 @@ impl Ticket {
         let mut current = self.current.lock().unwrap();
         if current.id.as_deref() == Some(&self.work_id) {
             current.state = Some(state.into());
+            current.elapsed_ms = elapsed_ms;
         }
         Ok(())
     }
@@ -790,7 +848,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_previews_use_stable_turn_ids_and_clean_up_on_close() -> Result<()> {
+    async fn archived_workers_keep_previews_and_are_read_only_after_name_reuse() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("sessions.sqlite3");
         let agent_key = {
@@ -847,11 +905,35 @@ mod tests {
         assert_eq!(saved.snapshot.turns[0].tools.len(), 1);
         assert_eq!(saved.details.rows.len(), 3);
 
-        roster.control(&AgentOp::Close("reader".into())).await?;
-        let cleared = db
-            .history_details("s", Some(&agent_key), &[expected_turn], None)
-            .await?;
-        assert!(cleared.is_empty());
+        let closed = roster.control(&AgentOp::Close("reader".into())).await?;
+        assert_eq!(closed.len(), 1);
+        let archive = &closed[0].name;
+        assert_eq!(closed[0].archived_name.as_deref(), Some("reader"));
+        assert!(roster.reserve(archive, None, "default").await.is_err());
+        assert!(
+            roster
+                .control(&AgentOp::Stop(archive.clone()))
+                .await
+                .is_err()
+        );
+        assert!(
+            roster
+                .control(&AgentOp::Close(archive.clone()))
+                .await
+                .is_err()
+        );
+        let next = roster.reserve("reader", None, "default").await?;
+        assert_ne!(next.key, agent_key);
+        assert!(next.history().await?.0.is_empty());
+        let restored = Roster::load(&db, "s").await?;
+        let (_, saved) = restored.observe(archive).await?;
+        let view = saved.expect("archived view");
+        assert_eq!(view.snapshot.turns[0].id, expected_turn);
+        assert_eq!(view.details.rows.len(), 3);
+        assert_eq!(
+            db.agent_history("s", archive, None).await?[0].output,
+            "worker-done"
+        );
         Ok(())
     }
 
@@ -975,18 +1057,13 @@ mod tests {
                 .is_empty()
         );
 
-        // Closing removes agent_turns rows.
-        roster.control(&AgentOp::Close("worker".into())).await?;
-        let left: i64 = db
-            .read(move |conn| {
-                Ok(conn.query_row(
-                    "SELECT count(*) FROM agent_turns WHERE agent_id=?1",
-                    [&agent_key],
-                    |r| r.get(0),
-                )?)
-            })
-            .await?;
-        assert_eq!(left, 0);
+        let closed = roster.control(&AgentOp::Close("worker".into())).await?;
+        let archive = &closed[0].name;
+        assert_eq!(db.agent_history("s", archive, None).await?, page1);
+        assert_eq!(
+            db.agent_history("s", archive, Some(&page1[0].id)).await?,
+            page2
+        );
         Ok(())
     }
 }

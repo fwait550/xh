@@ -121,8 +121,9 @@ impl State {
         } else if self.queue.is_open() {
             self.queue.lines(width, max_menu)
         } else if self.switcher.is_open() {
+            let main_turn = agents::main_turn(main_session);
             let main = agents::Main {
-                task: agents::main_task(main_session),
+                task: main_turn.and_then(agents::turn_task),
                 running: main_session.running().is_some(),
                 started_at_ms: self.main_started_at_ms,
                 queued: main_session
@@ -130,6 +131,11 @@ impl State {
                     .iter()
                     .filter(|turn| turn.status == Status::Queued && !turn.steering)
                     .count(),
+                status: main_turn.map(|turn| turn.status),
+                elapsed_ms: main_turn
+                    .filter(|turn| turn.status != Status::Running)
+                    .and_then(|turn| turn.stats.as_ref())
+                    .map(|stats| stats.elapsed_ms),
                 model: Some(self.model.as_deref().unwrap_or(crate::provider::NO_MODEL)),
                 effort: self.effort.as_deref(),
                 provider: self.provider.as_deref(),
@@ -487,6 +493,19 @@ impl State {
         let name = self.focus.as_deref()?;
         self.roster.iter().find(|agent| agent.name == name)
     }
+    pub(super) fn focus_archived(&self) -> bool {
+        let Some(name) = self.focus.as_deref() else {
+            return false;
+        };
+        self.roster
+            .iter()
+            .any(|agent| agent.name == name && agents::is_archived(agent))
+    }
+    pub(super) fn archived_target(&self, name: &str) -> bool {
+        self.roster
+            .iter()
+            .any(|agent| agents::is_archived(agent) && agent.name == name)
+    }
     fn display_effort(&self) -> Option<&str> {
         if self.focus.is_some() {
             agents::model_effort(self.focused_agent()).1
@@ -568,8 +587,9 @@ impl State {
     }
     fn footer(&self, session: &Snapshot, width: usize, menu: bool) -> Line {
         let label = if let Some(name) = &self.focus {
-            let model = agents::agent_model(self.focused_agent(), self.provider.as_deref());
-            format!("@{} · {}", sanitize_inline(name), model)
+            let agent = self.focused_agent();
+            let model = agents::agent_model(agent, self.provider.as_deref());
+            format!("@{} · {}", agents::focus_label(agent, name), model)
         } else {
             let model = sanitize_inline(self.model.as_deref().unwrap_or(crate::provider::NO_MODEL));
             match self

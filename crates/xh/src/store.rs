@@ -25,7 +25,7 @@ use std::{
 use tokio::sync::{Semaphore, watch};
 
 const RETAIN_EVENTS: u64 = 512;
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 const READER_POOL_SIZE: usize = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEMA: &str = "
@@ -302,8 +302,15 @@ impl Store {
                     tx.commit()?;
                 }
             }
-            if version < SCHEMA_VERSION {
-                conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            if version < 3 {
+                let tx = conn.transaction()?;
+                tx.execute_batch(
+                    "ALTER TABLE agents ADD COLUMN archived_name TEXT;
+                     ALTER TABLE agent_work ADD COLUMN started_at_ms INTEGER;
+                     ALTER TABLE agent_work ADD COLUMN elapsed_ms INTEGER;",
+                )?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
             }
             if !is_memory {
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -2475,8 +2482,7 @@ mod tests {
         let version: u32 = store
             .read(|db| Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?))
             .await?;
-        assert_eq!(version, 2);
-        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!(version, SCHEMA_VERSION);
 
         // Legacy agents.history migrated into agent_turns and cleared.
         let cleared: String = store

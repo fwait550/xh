@@ -74,6 +74,8 @@ export const panels = {
   "Denied {tool}": "已拒绝 {tool}",
   "Stop requested for {name}": "已请求停止 {name}",
   "Closed {name}": "已关闭 {name}",
+  Archived: "已归档",
+  "Archived agent is read-only": "已归档代理为只读，无法继续发送",
   "Calling model": "正在调用模型",
   "Waiting for reply": "等待回复",
   "Awaiting approval": "等待审批",

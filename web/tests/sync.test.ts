@@ -109,7 +109,12 @@ function detail(turnId: string, text = "checking"): Detail {
   };
 }
 
-function ready(session: string, seq: number, connected = 1) {
+function ready(
+  session: string,
+  seq: number,
+  connected = 1,
+  extra: Record<string, unknown> = {},
+) {
   return {
     type: "ready",
     protocol: 1,
@@ -130,6 +135,7 @@ function ready(session: string, seq: number, connected = 1) {
     session,
     seq,
     connected,
+    ...extra,
   };
 }
 
@@ -358,11 +364,13 @@ describe("watch stream", () => {
     ]);
     expect(sync.snapshot?.seq).toBe(2);
 
+    vi.setSystemTime(5_000);
     view.frame({
       type: "event",
       session: "s1",
       event: { seq: 3, kind: "started", id: "A" },
     });
+    expect(sync.mainStartedAtMs).toBe(5_000);
     view.frame({
       type: "event",
       session: "s1",
@@ -438,6 +446,7 @@ describe("watch stream", () => {
       session: "s1",
       event: { seq: 13, kind: "finished", id: "A", status: "completed" },
     });
+    expect(sync.mainStartedAtMs).toBeNull();
     view.frame({
       type: "event",
       session: "s1",
@@ -473,6 +482,67 @@ describe("watch stream", () => {
     expect(sync.workspace?.mode).toBe("full");
     expect(sync.ready?.workspace?.mode).toBe("full");
     expect(sync.snapshot?.seq).toBe(15);
+  });
+
+  it("tracks main turn start time from ready and event ends", () => {
+    const sync = createSync();
+    sync.watch("s1");
+    const view = viewSocket();
+    view.open();
+    view.frame({
+      type: "snapshot",
+      session: snapshot("s1", 1, [
+        turn("A", { status: "running", stats: undefined }),
+      ]),
+    });
+    view.frame(ready("s1", 1, 3, { running_started_at_ms: 12_345 }));
+    expect(sync.mainStartedAtMs).toBe(12_345);
+
+    view.frame({
+      type: "snapshot",
+      session: snapshot("s1", 1, []),
+    });
+    view.frame(ready("s1", 1, 3));
+    expect(sync.mainStartedAtMs).toBeNull();
+
+    vi.setSystemTime(20_000);
+    view.frame({
+      type: "event",
+      session: "s1",
+      event: { seq: 2, kind: "queued", id: "B", prompt: "first" },
+    });
+    view.frame({
+      type: "event",
+      session: "s1",
+      event: { seq: 3, kind: "started", id: "B" },
+    });
+    expect(sync.mainStartedAtMs).toBe(20_000);
+
+    view.frame({
+      type: "event",
+      session: "s1",
+      event: { seq: 4, kind: "queued", id: "C", prompt: "cancel me" },
+    });
+    view.frame({
+      type: "event",
+      session: "s1",
+      event: { seq: 5, kind: "finished", id: "C", status: "cancelled" },
+    });
+    expect(sync.mainStartedAtMs).toBe(20_000);
+
+    view.frame({
+      type: "event",
+      session: "s1",
+      event: {
+        seq: 6,
+        kind: "finished",
+        id: "B",
+        status: "completed",
+        stats: { elapsed_ms: 4_200 },
+      },
+    });
+    expect(sync.mainStartedAtMs).toBeNull();
+    expect(sync.snapshot?.turns[0]?.stats?.elapsed_ms).toBe(4_200);
   });
 
   it("ignores duplicate events and resyncs without a cursor on gaps or invalid events", () => {

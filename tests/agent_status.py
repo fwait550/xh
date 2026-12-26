@@ -147,8 +147,12 @@ def check(h):
     assert p['phase'] == 'completed' and p['tools_started'] == 0 and p['last_tool'] is None
     assert p['model_requests'] == 1 and p['context_tokens'] == 321
     assert p['output_bytes'] == len('new answer'.encode())
+    duration = info['elapsed_ms']
+    assert info['state'] == 'completed' and duration >= 0
     closed = request(h, op='agents', session=sid, action={'close': 'holder'})
     assert closed['type'] == 'agents' and all(a['name'] != 'holder' for a in closed['agents'])
+    archive, = (a for a in closed['agents'] if a.get('archived_name') == 'holder')
+    assert archive['elapsed_ms'] == duration and archive['state'] == 'completed'
     h.script = lambda body: 'after close answer'
     h.run('ask', '--session', sid, '/agent holder after close')
     info = agents(h, sid)['holder']
@@ -213,7 +217,11 @@ def check(h):
 
     h.run('server', 'stop')
     h.run('server', 'start')
-    restored = agents(h, sid)['history-agent']
+    roster = agents(h, sid)
+    assert roster[archive['name']]['elapsed_ms'] == duration
+    assert roster[archive['name']]['archived_name'] == 'holder'
+    assert roster['holder']['task'] == 'after close'
+    restored = roster['history-agent']
     assert restored['running'] is False and restored['queued'] == 0
     assert restored['task'] == 'saved task first line'
     assert restored.get('progress') is None and restored.get('started_at_ms') is None

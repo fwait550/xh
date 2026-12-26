@@ -28,9 +28,11 @@ import {
   type AuthRpcReply,
   type Summary,
   type Snapshot,
+  type AgentInfo,
 } from "./sync";
 import { clearSnapshots, loadSnapshots, saveSnapshot } from "./offline";
 import { push } from "./push";
+import { canMessageAgent, resolveSelectedAgent } from "./inspector/agents";
 import { t, label } from "./i18n";
 import Language from "./Language.vue";
 import ThemeToggle from "./ThemeToggle.vue";
@@ -142,15 +144,28 @@ const session = computed(() => String(route.params.session || "")),
     return [...result];
   });
 const selectedAgent = ref("");
+const previousAgents = ref<AgentInfo[]>([]);
+watch(
+  () => sync.agents,
+  (_current, previous) => {
+    previousAgents.value = Array.isArray(previous) ? previous : [];
+  },
+  { flush: "sync" },
+);
+const resolvedAgentName = computed(() =>
+  resolveSelectedAgent(sync.agents, selectedAgent.value, previousAgents.value),
+);
 const agent = computed(() =>
-  sync.agents.find((a) => a.name === selectedAgent.value),
+  resolvedAgentName.value
+    ? sync.agents.find((a) => a.name === resolvedAgentName.value)
+    : undefined,
 );
 function showAgent(name: string) {
   selectedAgent.value = name;
   if (small.value) right.value = false;
 }
-watch(agent, (current) => {
-  if (!current) selectedAgent.value = "";
+watch(resolvedAgentName, (name) => {
+  if (name !== selectedAgent.value) selectedAgent.value = name;
 });
 const projects = computed(() => [
   ...new Set(sync.sessions.map((s) => s.directory || "").filter(Boolean)),
@@ -598,7 +613,7 @@ onUnmounted(() => {
             @click="right = !right"
           >
             <PanelRight /><i
-              v-if="sync.agents.some((a) => a.approval)"
+              v-if="sync.agents.some((a) => a.approval && canMessageAgent(a))"
               class="live"
             />
           </button>

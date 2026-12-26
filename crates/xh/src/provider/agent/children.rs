@@ -614,6 +614,7 @@ impl Children {
             },
             "status" => {
                 let mut agents = self.shared.roster.control(&AgentOp::Status).await?;
+                agents.retain(|agent| agent.archived_name.is_none());
                 if let Some(name) = name {
                     agents.retain(|agent| agent.name == name);
                 }
@@ -1458,6 +1459,9 @@ mod tests {
     fn agent(index: usize) -> AgentInfo {
         AgentInfo {
             name: format!("worker-{index:03}"),
+            agent_id: None,
+            archived_name: None,
+            elapsed_ms: None,
             profile: "default".into(),
             running: true,
             queued: 0,

@@ -54,8 +54,10 @@ impl Work {
             .run(move |db| {
                 ensure!(
                     db.execute(
-                        "UPDATE agent_work SET state=? WHERE work_id=? AND state=?",
-                        params![to, id, from]
+                        "UPDATE agent_work SET state=?1,
+                         started_at_ms=CASE WHEN ?3='queued' THEN ?4 ELSE started_at_ms END
+                         WHERE work_id=?2 AND state=?3",
+                        params![to, id, from, super::feed::now_ms()]
                     )? == 1,
                     "agent work stopped or closed"
                 );
@@ -68,6 +70,15 @@ impl Work {
 pub(crate) struct Recovery {
     pub queued: Vec<(String, String, String)>,
     pub reports: Vec<String>,
+}
+
+pub(super) fn cancel(db: &Connection, key: &str, now: Option<u64>) -> Result<()> {
+    db.execute(
+        "UPDATE agent_work SET state='cancelled',report=NULL,elapsed_ms=max(0,?2-started_at_ms)
+         WHERE agent_id=?1 AND state IN ('queued','running','waiting_for_approval','waiting_for_reply')",
+        params![key, now],
+    )?;
+    Ok(())
 }
 
 /// The report and the answer consuming it must survive or roll back together.
@@ -83,11 +94,11 @@ pub(super) fn finish_parent(
         "interrupted"
     };
     db.execute(
-        "UPDATE agent_work SET state=?3, delivery=NULL,
+        "UPDATE agent_work SET state=?3, delivery=NULL, elapsed_ms=max(0,?4-started_at_ms),
          report=CASE WHEN ?3='interrupted' THEN 'Interrupted before a final answer. Inspect any changes before retrying.' END
          WHERE parent_turn=?1 AND agent_id IN (SELECT agent_id FROM agents WHERE session=?2)
            AND (state IN ('running','waiting_for_approval','waiting_for_reply') OR (state='queued' AND ?3='cancelled'))",
-        params![turn, session, state],
+        params![turn, session, state, super::feed::now_ms()],
     )?;
     if status == Status::Completed {
         db.execute(
@@ -122,7 +133,7 @@ impl Store {
                     )
                     SELECT a.name,w.work_id,w.message_id,w.task,w.state,w.report_id,w.report
                     FROM agent_work w JOIN agents a USING(agent_id)
-                    WHERE a.session=?1 AND (w.state='queued' OR w.report IS NOT NULL)
+                    WHERE a.session=?1 AND a.archived_name IS NULL AND (w.state='queued' OR w.report IS NOT NULL)
                       AND (?3 IS NULL OR (a.name=?3 AND w.state='queued'))
                       AND w.parent_turn<>?2 AND (
                         NOT EXISTS (SELECT 1 FROM heads WHERE session=?1)

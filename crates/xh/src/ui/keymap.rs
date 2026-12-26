@@ -1,6 +1,6 @@
 //! Keyboard, mouse, paste, attachment, prompt-history, and scroll dispatch for `State`.
 use super::{
-    Action, EXIT_CONFIRMATION, Editor, PromptHistory, SCROLL_STEP, State, auth, ctrl_char,
+    Action, EXIT_CONFIRMATION, Editor, PromptHistory, SCROLL_STEP, State, agents, auth, ctrl_char,
     draft_rows, is_draft_command, plain_ctrl_c, plain_key, sanitize_input, terminal_size, text_key,
     tree, usage,
 };
@@ -461,9 +461,12 @@ impl State {
         }
     }
 
-    fn cancel_action(&self) -> Action {
+    fn cancel_action(&mut self) -> Action {
         if self.compaction.is_active() {
             return Action::Cancel;
+        }
+        if self.focus_archived() {
+            return self.hint(agents::ARCHIVED_READ_ONLY);
         }
         self.focus.as_ref().map_or(Action::Cancel, |name| {
             Action::Agents(crate::protocol::AgentOp::Stop(name.clone()))
@@ -549,6 +552,9 @@ impl State {
 
     pub(super) fn submit(&mut self) -> Option<Action> {
         if !self.images.is_empty() {
+            if self.focus_archived() {
+                return Some(self.hint(agents::ARCHIVED_READ_ONLY));
+            }
             let expanded = self.editor.expanded_text();
             if is_draft_command(&expanded) {
                 return Some(self.hint("Drafts are text-only · remove images"));
@@ -567,10 +573,16 @@ impl State {
                 self.menu.reset();
                 Some(self.slash(text))
             }
-            Action::Submit(text) if self.focus.is_some() => Some(Action::SubmitAgent {
-                agent: self.focus.clone().unwrap(),
-                prompt: text,
-            }),
+            Action::Submit(text) if self.focus.is_some() => {
+                if self.focus_archived() {
+                    self.editor.restore(text);
+                    return Some(self.hint(agents::ARCHIVED_READ_ONLY));
+                }
+                Some(Action::SubmitAgent {
+                    agent: self.focus.clone().unwrap(),
+                    prompt: text,
+                })
+            }
             action => Some(action),
         }
     }
