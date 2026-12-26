@@ -154,8 +154,13 @@ impl Workspace {
         };
         #[cfg(windows)]
         let id = crate::winfs::id(&directory)?;
+        // A remounted Btrfs subvolume can have a different device number.
+        #[cfg(unix)]
+        let same_directory = id.1 == self.inode;
+        #[cfg(windows)]
+        let same_directory = id == (self.device, self.inode);
         ensure!(
-            self.root.canonicalize()? == self.root && id == (self.device, self.inode),
+            self.root.canonicalize()? == self.root && same_directory,
             "workspace moved or replaced, start a new session"
         );
         Ok(directory)
@@ -1473,6 +1478,34 @@ pub fn safe_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_accepts_device_change_but_rejects_replacement() {
+        use std::fs;
+
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("xh-workspace-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let root = dir.join("root");
+        fs::create_dir(&root).unwrap();
+        let mut workspace = Workspace::at(root.clone(), ToolMode::Full).unwrap();
+        let device = workspace.device;
+        workspace.device = device.wrapping_add(1);
+        workspace.verify().unwrap();
+
+        workspace.device = device;
+        fs::rename(&root, dir.join("previous")).unwrap();
+        fs::create_dir(&root).unwrap();
+        let result = workspace.verify();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "workspace moved or replaced, start a new session"
+        );
+    }
 
     #[test]
     fn invalid_transitions_leave_snapshot_unchanged() {
