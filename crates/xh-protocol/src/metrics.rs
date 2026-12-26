@@ -74,8 +74,10 @@ impl Stats {
     /// Missing cache details are not cache misses. Only paired input contributes.
     pub fn cache_hit_rate(&self) -> Option<f64> {
         let (cached, input) = (self.cached_tokens?, self.cache_input_tokens?);
-        (self.cache_reports > 0 && input > 0 && cached <= input)
-            .then(|| cached as f64 * 100.0 / input as f64)
+        if self.cache_reports == 0 || input == 0 || cached > input {
+            return None;
+        }
+        Some(cached as f64 * 100.0 / input as f64)
     }
 }
 
@@ -794,6 +796,16 @@ mod tests {
         let line = zero.snapshot().to_string();
         assert!(line.contains("cache hit 0.0% (0/10 cached input tokens, 10 uncached)"));
         assert!(!line.contains("partial"));
+
+        let zero_input = Meter::new(None);
+        zero_input
+            .request(false, 1)
+            .unwrap()
+            .finish_usage(Some(10), Some(0), Some(0));
+        let stats = zero_input.snapshot();
+        assert_eq!(stats.cache_reports, 1);
+        assert_eq!(stats.cache_hit_rate(), None);
+        assert!(!stats.to_string().contains("cache hit"));
 
         let input_only = Meter::new(None);
         input_only
