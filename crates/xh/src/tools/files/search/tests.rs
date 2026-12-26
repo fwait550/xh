@@ -1332,3 +1332,49 @@ fn displayed_file_urls_round_trip_for_special_characters() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn text_budget_pagination_resumes_without_loss_or_duplicates() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let total = 600;
+    let contents: Vec<String> = (1..=total)
+        .map(|i| format!("hit-{i:04}-{}", "x".repeat(64)))
+        .collect();
+    std::fs::write(root.join("lines.txt"), format!("{}\n", contents.join("\n")))?;
+    let mut offset = 0;
+    let mut cursor = None;
+    let mut collected = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = text(grep_with(
+            &root,
+            ".",
+            query("hit"),
+            Options {
+                offset,
+                cursor: cursor.as_deref(),
+                ..opts()
+            },
+        )?);
+        pages += 1;
+        assert!(pages < 10);
+        assert!(page.len() <= super::super::MAX_TEXT + 160, "{}", page.len());
+        collected.extend(
+            page.lines()
+                .filter(|line| !line.starts_with('['))
+                .map(str::to_owned),
+        );
+        let Some(next) = next_offset(&page) else {
+            break;
+        };
+        cursor = next_cursor(&page).map(str::to_owned);
+        offset = next;
+    }
+    assert!(pages > 1);
+    let expected: Vec<String> = (1..=total)
+        .map(|i| format!("lines.txt:{i}:hit-{i:04}-{}", "x".repeat(64)))
+        .collect();
+    assert_eq!(collected, expected);
+    Ok(())
+}

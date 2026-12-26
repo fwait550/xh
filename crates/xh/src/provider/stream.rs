@@ -30,12 +30,16 @@ pub(super) struct Completion {
     pub assistant: Message,
     pub calls: Vec<Call>,
     pub context_tokens: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
 }
 
 pub(super) struct Output {
     pub text: String,
     pub calls: Vec<Call>,
     pub context_tokens: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
     pub replay: Option<Value>,
     segments: Vec<Segment>,
     done: bool,
@@ -50,6 +54,8 @@ impl Default for Output {
             text: String::new(),
             calls: Vec::new(),
             context_tokens: None,
+            input_tokens: None,
+            cached_tokens: None,
             replay: None,
             segments: Vec::new(),
             done: false,
@@ -140,6 +146,14 @@ impl Output {
         {
             self.context_tokens = Some(tokens);
         }
+    }
+
+    pub fn cache_usage(&mut self, input: Option<u64>, cached: Option<u64>) {
+        let Some(input) = input.filter(|&n| n <= i64::MAX as u64) else {
+            return;
+        };
+        self.input_tokens = Some(input);
+        self.cached_tokens = cached.filter(|&n| n <= i64::MAX as u64 && n <= input);
     }
 
     pub fn replay(&mut self, value: Value) -> Result<(), &'static str> {
@@ -256,6 +270,8 @@ impl Round {
             text,
             calls,
             context_tokens,
+            input_tokens,
+            cached_tokens,
             replay,
             ..
         } = self.out;
@@ -290,6 +306,8 @@ impl Round {
             },
             calls,
             context_tokens,
+            input_tokens,
+            cached_tokens,
         })
     }
 }

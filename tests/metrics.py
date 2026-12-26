@@ -12,11 +12,13 @@ STATS_KEYS = {
     'tokens', 'usage_reports', 'tool_calls', 'worker_tools', 'failed_tools',
     'tool_ms', 'first_tool_ms', 'first_delegation_ms', 'first_edit_ms',
     'tools', 'compacted_bytes', 'duplicate_results',
+    'input_tokens', 'cached_tokens', 'cache_input_tokens', 'input_reports', 'cache_reports',
 }
 
 
 def instrument(h):
     h.emit_usage = True
+    h.cached_input = 40
 
 
 def reset(h):
@@ -76,7 +78,9 @@ def check_persistence(h):
     assert stats['request_bytes'] == sum(h.request_sizes) > 0
     assert stats['peak_request_bytes'] == max(h.request_sizes)
     assert stats['tokens'] == sum(h.usage_totals) == 600
-    assert stats['usage_reports'] == 3
+    assert stats['usage_reports'] == stats['input_reports'] == stats['cache_reports'] == 3
+    assert stats['input_tokens'] == stats['cache_input_tokens'] == 540
+    assert stats['cached_tokens'] == 120
     assert turn['context_tokens'] == h.usage_totals[-1] == 300
     assert stats['tool_calls'] == 4 and stats['worker_tools'] == 0
     assert stats['failed_tools'] == 1
@@ -142,6 +146,29 @@ def check_compaction_stats(h):
     print('PASS: duplicate result and compacted byte counters')
 
 
+def check_context_pressure(h):
+    # Reply 5 crosses 200k. Keep the fresh read and avoid another sweep on reply 6.
+    instrument(h)
+    reset(h)
+    h.usage_step = 40_000
+    h.script = []
+    for index in range(6):
+        path = f'page-{index}.txt'
+        (h.root / path).write_text(f'page-{index} ' + 'x' * 18_000)
+        h.script.append([('read', {'path': path})])
+    h.script.append('complete')
+    turn = h.run('ask', '--mode', 'read', 'read pages')['turn']
+    assert turn['status'] == 'completed' and turn['stats']['requests'] == 7
+    messages = [request['messages'] for request in h.requests]
+    changed = [i for i in range(1, len(messages))
+               if messages[i][:len(messages[i - 1])] != messages[i - 1]]
+    assert changed == [5], changed
+    results = [m['content'] for m in messages[5] if m['role'] == 'tool']
+    assert results[0].startswith('[xh compacted read: older output]')
+    assert 'page-4 ' + 'x' * 18_000 in results[-1]
+    print('PASS: stable history across ordinary tool requests, one sweep at 200k')
+
+
 def check_budget_exhaustion(h):
     instrument(h)
     reset(h)
@@ -156,9 +183,10 @@ def check_budget_exhaustion(h):
     assert turn['status'] == 'interrupted'
     assert 'Model request budget exhausted' in (turn.get('error') or ''), turn
     assert len(h.requests) == 2 and (h.root / 'count').read_text() == 'xy'
-    initial, last = [request['messages'][0]['content'] for request in h.requests]
-    assert 'At most 2 requests remain' in initial
-    assert 'Last shared model request' in last and 'At most 2 requests remain' not in last
+    initial, last = [request['messages'] for request in h.requests]
+    assert initial == last[:len(initial)]
+    assert 'At most 2 requests remain' in initial[-1]['content']
+    assert 'Last shared model request' in last[-1]['content']
     stats = turn['stats']
     check_stats(stats, 2)
     assert stats['requests'] == 2 and stats['worker_requests'] == 0
@@ -211,7 +239,7 @@ def check_limits(h):
     h.script = ['off-mode']
     off = h.run('ask', '--mode', 'off', '--max-requests', '1', 'no tools')['turn']
     assert off['output'] == 'off-mode' and off['stats']['requests'] == 1
-    assert 'Last shared model request' in h.requests[-1]['messages'][0]['content']
+    assert 'Last shared model request' in h.requests[-1]['messages'][-1]['content']
     assert not h.requests[-1].get('tools')
     h.run('server', 'stop')
     h.requests.clear()
@@ -276,6 +304,7 @@ def check_cli_stats(h):
     assert 'requests 1 (main 1, worker 0)' in err, err
     assert 'budget 1/3' in err and 'failed requests 0' in err, err
     assert 'tools 0' in err and 'tokens 100' in err, err
+    assert 'cache hit 50.0% (40/80 cached input tokens, 40 uncached)' in err, err
     assert 'requests' not in result.stdout.decode() and 'budget' not in result.stdout.decode()
 
     reset(h)
@@ -356,6 +385,8 @@ def check_workers_share_budget(h):
     stats = turn['stats']
     check_stats(stats, 3)
     assert stats['requests'] == 3 and stats['worker_requests'] == 2
+    assert stats['input_tokens'] == stats['cache_input_tokens'] == 540
+    assert stats['cache_reports'] == 3 and stats['cached_tokens'] == 120
     assert stats['failed_requests'] == 0
     assert stats['tool_calls'] == 2 and stats['worker_tools'] == 1
     assert stats['tools'] == {'subagent': 1, 'read': 1}, stats['tools']
@@ -424,6 +455,7 @@ if __name__ == '__main__':
     checks = [
         ('persistence', check_persistence),
         ('compaction', check_compaction_stats),
+        ('pressure', check_context_pressure),
         ('budget', check_budget_exhaustion),
         ('limits', check_limits),
         ('cli-stats', check_cli_stats),

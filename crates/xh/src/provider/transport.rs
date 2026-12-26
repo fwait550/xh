@@ -410,7 +410,11 @@ impl Remote {
                 return Err("Model returned tools despite disabled tool use".into());
             }
             if let Some(attempt) = attempt {
-                attempt.finish(reply.context_tokens);
+                attempt.finish_usage(
+                    reply.context_tokens,
+                    reply.input_tokens,
+                    reply.cached_tokens,
+                );
             }
             return Ok(reply);
         }

@@ -973,6 +973,16 @@ fn stats_command_shows_latest_finished_turn_with_statistics() {
         }),
         "requests 2 · tools 3 · elapsed 5ms"
     );
+    let mut usage = crate::metrics::Stats {
+        requests: 2,
+        cached_tokens: Some(300),
+        cache_input_tokens: Some(400),
+        cache_reports: 1,
+        ..Default::default()
+    };
+    assert!(stats_summary(&usage).ends_with("cache hit 75.0% (partial)"));
+    usage.cache_reports = 2;
+    assert!(stats_summary(&usage).ends_with("cache hit 75.0%"));
 
     state.menu.hint.clear();
     state.editor.restore("/status".into());

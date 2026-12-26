@@ -604,7 +604,10 @@ def search_tools(h):
 def search_regressions(h):
     long_dir = h.root / 'search-cases' / 'long'
     long_dir.mkdir(parents=True)
-    head = '中文开头' + 'a' * (48 * 1024 - len('中文开头'.encode('utf-8')) - 1)
+    head = '中文开头'
+    cut = 24 * 1024 - 24
+    head += 'a' * (cut - 1 - len(head.encode('utf-8')))
+    assert len(head.encode('utf-8')) == cut - 1
     stress = '中文测试' * 10
     remaining = 61 * 1024 - len(head.encode('utf-8')) - len(stress.encode('utf-8')) - len('needle')
     long_line = head + stress + 'z' * remaining + 'needle'
@@ -624,23 +627,35 @@ def search_regressions(h):
     assert 'b-next.txt:1:next needle' in long_res, long_res[-500:]
     assert '\ufffd' not in long_res
 
+    consumed = 0
+    pages = 0
+
     def read_bytes(body):
+        nonlocal consumed, pages
         chunks = results(body)
         args = {'path': 'search-cases/long/a-huge.txt', 'start_line': 1, 'end_line': 1}
         if not chunks:
             return [('read', args)]
-        if len(chunks) == 1:
-            prefix = chunks[0].splitlines()[0].removeprefix('1\t')
-            assert prefix and long_line.startswith(prefix)
-            column = len(prefix) + 1
-            assert f'start_column={column}' in chunks[0]
+        latest = chunks[-1]
+        assert len(latest.encode()) <= 24 * 1024 + 64, len(latest.encode())
+        assert '\ufffd' not in latest, latest[:200]
+        text = latest.splitlines()[0].removeprefix('1\t')
+        assert text
+        pages += 1
+        assert long_line[consumed:consumed + len(text)] == text, (
+            consumed, len(text), text[:40], text[-40:], long_line[consumed:consumed + 40])
+        consumed += len(text)
+        match = re.search(r'start_column=(\d+)', latest)
+        if match:
+            column = int(match.group(1))
+            assert column == consumed + 1
             return [('read', dict(args, start_column=column))]
+        assert consumed == len(long_line)
         return 'done'
 
     h.script = read_bytes
     h.run('ask', '--mode', 'read', 'read long line by column')
-    chunks = results(h.requests[-1])
-    assert len(chunks) == 2 and ''.join(s.splitlines()[0][2:] for s in chunks) == long_line
+    assert pages >= 3 and consumed == len(long_line)
 
     ignored = h.root / 'search-cases' / 'ignored'
     (ignored / 'pkg' / 'build').mkdir(parents=True)

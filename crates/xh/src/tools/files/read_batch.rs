@@ -293,24 +293,43 @@ mod tests {
         assert!(out.contains("#6 big6.txt"));
         assert!(out.contains("call read again"));
 
-        let line = format!("{}\n", "a".repeat(60_000));
-        std::fs::write(ws.root.join("line.txt"), line)?;
-        let page = read(&ws, json!({"files":[{"path":"line.txt"}]}))?;
-        let note = page
-            .lines()
-            .find(|line| line.starts_with("[line truncated,"))
-            .expect("line truncation note");
-        let column = note
-            .rsplit_once("start_column=")
-            .and_then(|(_, value)| value.trim_end_matches(']').parse::<usize>().ok())
-            .expect("start_column continuation");
-        assert!(column > 1);
-        let rest = read(
-            &ws,
-            json!({"files":[{"path":"line.txt","start_line":1,"start_column":column}]}),
-        )?;
-        assert!(rest.contains("1	a"));
-        assert!(!rest.contains("line truncated"));
+        let expected = "a".repeat(60_000);
+        std::fs::write(ws.root.join("line.txt"), format!("{expected}\n"))?;
+        let mut column = None;
+        let mut joined = String::new();
+        let mut pages = 0;
+        loop {
+            let args = match column {
+                Some(column) => {
+                    json!({"files":[{"path":"line.txt","start_line":1,"start_column":column}]})
+                }
+                None => json!({"files":[{"path":"line.txt"}]}),
+            };
+            let page = read(&ws, args)?;
+            pages += 1;
+            assert!(pages <= 10, "continuation should finish quickly");
+            assert!(page.len() <= MAX_TEXT);
+            let content = page
+                .lines()
+                .find_map(|line| line.strip_prefix("1\t"))
+                .expect("numbered line content");
+            joined.push_str(content);
+            let Some(note) = page
+                .lines()
+                .find(|line| line.starts_with("[line truncated,"))
+            else {
+                assert!(!page.contains("line truncated"));
+                break;
+            };
+            column = Some(
+                note.rsplit_once("start_column=")
+                    .and_then(|(_, value)| value.trim_end_matches(']').parse::<usize>().ok())
+                    .expect("start_column continuation"),
+            );
+            assert!(column.unwrap() > 1);
+        }
+        assert!(pages > 1);
+        assert_eq!(joined, expected);
         Ok(())
     }
 

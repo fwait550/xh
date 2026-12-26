@@ -43,6 +43,8 @@ class Handler(BaseHTTPRequestHandler):
                 usage = {'prompt_tokens': total - app.usage_completion,
                          'completion_tokens': app.usage_completion,
                          'total_tokens': total}
+                if app.cached_input is not None:
+                    usage['prompt_tokens_details'] = {'cached_tokens': app.cached_input}
         if app.delay:
             time.sleep(app.delay)
         if fail:
@@ -103,6 +105,7 @@ class ModelTraffic:
         self.emit_usage = False
         self.usage_step = 100
         self.usage_completion = 20
+        self.cached_input = None
         self.reset_metrics()
 
     def reset_metrics(self):

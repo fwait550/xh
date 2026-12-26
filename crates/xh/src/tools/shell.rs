@@ -33,7 +33,7 @@ use {
     tokio::sync::{Mutex, OnceCell},
 };
 
-const LIMIT: usize = 30 * 1024;
+const LIMIT: usize = 16 * 1024;
 const MAX_MS: u64 = 600_000;
 
 pub(super) fn definition() -> Tool {

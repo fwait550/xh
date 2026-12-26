@@ -1,9 +1,11 @@
-//! Shorten old results in one agent's append-only model history. The UI and
-//! branch details retain their original data. No result is used as a cache.
+//! Project completed tool batches onto one agent's model history. Only a
+//! pressure-triggered sweep changes a previously sent prefix. UI and branch
+//! details retain the original data. Tools always run.
 use crate::provider::message::{Call, Message};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
+const SWEEP_TOKENS: u64 = 200_000;
 const OLD_RESULT_BUDGET: usize = 24 * 1024;
 const OLD_CALL_BUDGET: usize = 16 * 1024;
 const MIN_BYTES: usize = 256;
@@ -22,24 +24,68 @@ pub(super) struct Projection {
     processed: usize,
     latest: usize,
     full: Vec<ResultRef>,
+    large_calls: Vec<usize>,
     excerpts: VecDeque<usize>,
-    pending_calls: Vec<usize>,
+    added_bytes: usize,
+    context_tokens: Option<u64>,
+    window: Option<u64>,
 }
 
 impl Projection {
-    /// Run once after a complete batch (including all its tool replies).
+    pub fn new(window: Option<u64>) -> Self {
+        Self {
+            window,
+            ..Self::default()
+        }
+    }
+
+    pub fn observe(&mut self, tokens: Option<u64>) {
+        self.context_tokens = tokens;
+    }
+
+    // Wait for a worthwhile amount of new reclaimable data even if the
+    // non-tool prefix alone is above the threshold. When usage is absent
+    // (including on resume), bound growth by the bytes of actual results.
+    fn under_pressure(&self) -> bool {
+        let limit = self
+            .window
+            .filter(|&w| w > 0)
+            .map_or(SWEEP_TOKENS, |w| (w - w / 4).min(SWEEP_TOKENS));
+        match self.context_tokens {
+            Some(n) => n >= limit && self.added_bytes >= (limit as usize / 2).min(64 * 1024),
+            None => self.added_bytes >= 3 * limit as usize,
+        }
+    }
+
+    /// Called after complete batches. Replay fresh calls with their original
+    /// arguments. Only older batches are eligible for pressure relief.
     pub fn compact(&mut self, history: &mut [Message]) -> (usize, usize) {
         if history.len() == self.processed {
             return (0, 0);
         }
-        let mut calls = &[][..];
-        let mut batches = std::mem::take(&mut self.pending_calls);
-        for (index, message) in history.iter().enumerate().skip(self.processed) {
-            match message {
-                Message::Assistant { calls: batch, .. } if !batch.is_empty() => {
+        let mut saved = 0;
+        let mut duplicates = 0;
+        for index in self.processed..history.len() {
+            match &history[index] {
+                Message::Assistant { calls, .. } if !calls.is_empty() => {
+                    let large = calls
+                        .iter()
+                        .filter(|c| {
+                            matches!(c.name.as_str(), "write" | "edit")
+                                && c.arguments.len() > OLD_CALL_BUDGET
+                        })
+                        .map(|c| c.arguments.len())
+                        .sum::<usize>();
+                    // Decide what to evict before deduplicating the new batch.
+                    if self.under_pressure() {
+                        saved += self.sweep(history);
+                        self.added_bytes = 0;
+                    }
                     self.latest = index;
-                    calls = batch;
-                    batches.push(index);
+                    if large > 0 {
+                        self.large_calls.push(index);
+                        self.added_bytes += large;
+                    }
                 }
                 Message::Tool {
                     id,
@@ -49,6 +95,9 @@ impl Projection {
                 } if content.len() >= MIN_BYTES
                     && matches!(name.as_str(), "read" | "stat" | "grep" | "glob" | "shell") =>
                 {
+                    let Message::Assistant { calls, .. } = &history[self.latest] else {
+                        continue;
+                    };
                     let Some(call) = calls.iter().find(|c| &c.id == id && &c.name == name) else {
                         continue;
                     };
@@ -57,75 +106,63 @@ impl Projection {
                         continue;
                     };
                     args.sort_all_objects();
-                    self.full.push(ResultRef {
-                        index,
-                        round: self.latest,
-                        arguments: args.to_string(),
+                    let arguments = args.to_string();
+                    // Compare actual bytes and canonical arguments. Keep the
+                    // first full copy in place and only shorten the new result.
+                    let previous = self.full.iter().rev().find(|old| {
+                        old.arguments == arguments
+                            && matches!(&history[old.index], Message::Tool { name: n, .. } if n == name)
                     });
+                    if previous.is_some_and(|old| {
+                        old.round != self.latest && history[old.index].text() == content
+                    }) {
+                        saved += shorten(&mut history[index], true, false);
+                        duplicates += 1;
+                    } else {
+                        self.added_bytes += content.len();
+                        self.full.push(ResultRef {
+                            index,
+                            round: self.latest,
+                            arguments,
+                        });
+                    }
                 }
                 _ => (),
             }
         }
         self.processed = history.len();
-        // Only visit results still kept in full. Compare both the operation and
-        // actual bytes, so edits and external changes are visible immediately.
-        let mut seen = HashSet::new();
+        (saved, duplicates)
+    }
+
+    fn sweep(&mut self, history: &mut [Message]) -> usize {
+        // Keep at least two preceding results so consecutive pages remain usable.
         let mut used = 0;
-        let mut changes = Vec::new();
+        let mut keep = 0;
         for entry in self.full.iter().rev() {
-            let Message::Tool { name, content, .. } = &history[entry.index] else {
-                continue;
-            };
-            let duplicate = !seen.insert((name, &entry.arguments, content));
-            if entry.round == self.latest {
-                continue;
+            used += history[entry.index].text().len();
+            if used > OLD_RESULT_BUDGET && keep >= 2 {
+                break;
             }
-            if !duplicate {
-                used += content.len();
-                // Consecutive pages must be usable together even for a single very long line.
-                if used <= OLD_RESULT_BUDGET || seen.len() <= 2 {
-                    continue;
-                }
-            }
-            changes.push((entry.index, duplicate));
+            keep += 1;
         }
         let mut saved = 0;
-        let mut duplicates = 0;
-        if !changes.is_empty() {
-            // Visit oldest first. Bound the number of excerpts too, otherwise a
-            // run with many different files would keep growing by a page per call.
-            self.full.retain(|entry| {
-                let Some(&(index, duplicate)) = changes.last() else {
-                    return true;
-                };
-                if entry.index != index {
-                    return true;
-                }
-                changes.pop();
-                let excerpt = !duplicate && history[index].text().len() > 2048;
-                saved += shorten(&mut history[index], duplicate, excerpt);
-                duplicates += usize::from(duplicate);
-                if excerpt {
-                    self.excerpts.push_back(index);
-                    if self.excerpts.len() > EXCERPTS
-                        && let Some(old) = self.excerpts.pop_front()
-                    {
-                        saved += shorten(&mut history[old], false, false);
-                    }
-                }
-                false
-            });
+        for index in self.large_calls.drain(..) {
+            saved += compact_calls(&mut history[index]);
         }
-        // The newest batch stays complete. Earlier batches can no longer run,
-        // so oversized arguments only keep their paths, sizes and shape.
-        for index in batches {
-            if index < self.latest {
-                saved += compact_calls(&mut history[index]);
-            } else {
-                self.pending_calls.push(index);
+        for entry in self.full.drain(..self.full.len() - keep) {
+            let index = entry.index;
+            let excerpt = history[index].text().len() > 2048;
+            saved += shorten(&mut history[index], false, excerpt);
+            if excerpt {
+                self.excerpts.push_back(index);
+                if self.excerpts.len() > EXCERPTS
+                    && let Some(old) = self.excerpts.pop_front()
+                {
+                    saved += shorten(&mut history[old], false, false);
+                }
             }
         }
-        (saved, duplicates)
+        saved
     }
 }
 
@@ -160,7 +197,10 @@ pub(crate) fn is_compacted_placeholder(text: &str) -> bool {
     {
         return false;
     }
-    if matches!(detail, "older output" | "duplicate, see later result") {
+    if matches!(
+        detail,
+        "older output" | "duplicate, see earlier result" | "duplicate, see later result"
+    ) {
         return true;
     }
     let Some((bytes_part, lines_part)) = detail.split_once(", ") else {
@@ -303,7 +343,7 @@ fn shorten(message: &mut Message, duplicate: bool, excerpt: bool) -> usize {
     };
     // The tool result itself still carries its protocol call ID.
     let reason = if duplicate {
-        "duplicate, see later result"
+        "duplicate, see earlier result"
     } else {
         "older output"
     };
@@ -383,14 +423,18 @@ mod tests {
             &a,
             false,
         );
+        // Returning to a previous version is a change, not a duplicate of
+        // the most recent observation. Only a subsequent equal read folds.
+        assert_eq!(projection.compact(&mut h), (0, 0));
+        append(&mut h, "read", r#"{"path":"a","start_line":1}"#, &a, false);
         let before = serde_json::to_value(&h).unwrap();
         let (saved, dup) = projection.compact(&mut h);
         assert_eq!(dup, 1);
-        assert_eq!(saved, a.len() - h[1].text().len());
-        assert!(h[1].text().starts_with("[xh compacted read"));
+        assert_eq!(saved, a.len() - h[9].text().len());
+        assert!(h[9].text().contains("duplicate, see earlier result"));
         assert_eq!(h[7].text(), a);
         let mut after = serde_json::to_value(&h).unwrap();
-        after[1]["Tool"]["content"] = json!(a);
+        after[9]["Tool"]["content"] = json!(a);
         assert_eq!(before, after);
         assert_eq!(projection.compact(&mut h), (0, 0));
     }
@@ -426,9 +470,41 @@ mod tests {
             );
         }
         assert_eq!(projection.compact(&mut h).1, 1);
-        assert!(h[9].text().contains("side effects"));
+        assert_eq!(h[9].text(), text);
         assert_eq!(h[11].text(), text);
-        assert_eq!(h[13].text(), text);
+        assert!(h[13].text().contains("side effects"));
+    }
+
+    #[test]
+    fn keeps_sent_prefix_until_pressure_then_rebuilds_once() {
+        for (window, limit) in [(Some(872_000), 200_000), (Some(128_000), 96_000)] {
+            let mut projection = Projection::new(window);
+            let mut h = vec![];
+            let page = "x".repeat(16 * 1024);
+            for i in 0..8 {
+                projection.observe(Some(limit - 1));
+                append(
+                    &mut h,
+                    "read",
+                    &json!({"path": i}).to_string(),
+                    &page,
+                    false,
+                );
+                assert_eq!(projection.compact(&mut h), (0, 0));
+            }
+            projection.observe(Some(limit));
+            append(&mut h, "read", r#"{"path":0}"#, &page, false);
+            let (saved, duplicates) = projection.compact(&mut h);
+            assert!(saved > 0);
+            assert_eq!(duplicates, 0);
+            assert!(h[1].text().contains("older output"));
+            assert_eq!(h.last().unwrap().text(), page);
+            let sent = serde_json::to_value(&h).unwrap();
+            projection.observe(Some(limit + 10));
+            append(&mut h, "read", r#"{"path":9}"#, &page, false);
+            assert_eq!(projection.compact(&mut h), (0, 0));
+            assert_eq!(serde_json::to_value(&h[..h.len() - 2]).unwrap(), sent);
+        }
     }
 
     #[test]
@@ -451,7 +527,8 @@ mod tests {
         }
         assert_eq!(projection.excerpts.len(), EXCERPTS);
         assert!(h[1].text().len() < MIN_BYTES);
-        assert!(h[45].text().ends_with("end") && h[45].text().contains("[…]"));
+        let last_excerpt = *projection.excerpts.back().unwrap();
+        assert!(h[last_excerpt].text().ends_with("end") && h[last_excerpt].text().contains("[…]"));
         assert_eq!(h[47].text(), text);
         assert_eq!(h[49].text(), text);
         let calls: Vec<_> = (1..=5)
@@ -507,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn compacts_old_oversized_write_and_edit_arguments() {
+    fn preserves_large_arguments_until_pressure_then_compacts_older_calls() {
         let mut projection = Projection::default();
         let mut h = vec![];
         let content = "pub fn line() {}\n".repeat(4000);
@@ -523,16 +600,19 @@ mod tests {
         .to_string();
         append(&mut h, "write", &write, "written", false);
         assert_eq!(projection.compact(&mut h), (0, 0));
-        assert_eq!(h[0].text(), "");
-        let Message::Assistant { calls, .. } = &h[0] else {
-            unreachable!();
-        };
-        assert_eq!(calls[0].arguments, write);
-
         append(&mut h, "edit", &edit, "edited", false);
+        let before = serde_json::to_value(&h).unwrap();
+        assert_eq!(projection.compact(&mut h), (0, 0));
+        assert_eq!(serde_json::to_value(&h).unwrap(), before);
+        projection.observe(Some(SWEEP_TOKENS));
+        append(&mut h, "write", &write, "new write", false);
         let (saved, duplicates) = projection.compact(&mut h);
         assert_eq!(duplicates, 0);
-        assert!(saved > content.len() / 2);
+        assert!(saved > content.len() + old_string.len());
+        let Message::Assistant { calls, .. } = &h[4] else {
+            unreachable!()
+        };
+        assert_eq!(calls[0].arguments, write);
         let Message::Assistant { calls, replay, .. } = &h[0] else {
             unreachable!();
         };
@@ -550,14 +630,6 @@ mod tests {
         };
         assert_eq!(id, "0");
         assert_eq!(content, "written");
-        let Message::Assistant { calls, .. } = &h[2] else {
-            unreachable!();
-        };
-        assert_eq!(calls[0].arguments, edit);
-
-        append(&mut h, "read", r#"{"path":"src/big.rs"}"#, "ok", false);
-        let (saved, _) = projection.compact(&mut h);
-        assert!(saved > old_string.len() / 2);
         let Message::Assistant { calls, .. } = &h[2] else {
             unreachable!();
         };
@@ -594,7 +666,10 @@ mod tests {
             content: "ok".into(),
             is_error: false,
         };
-        let tail = |h: &mut Vec<Message>| {
+        let compact_after_replay = |h: &mut Vec<Message>| {
+            let mut projection = Projection::new(Some(64_000));
+            assert_eq!(projection.compact(h), (0, 0));
+            projection.observe(Some(48_000));
             h.push(Message::User(vec![Part::Text("next".into())]));
             h.push(Message::Assistant {
                 text: String::new(),
@@ -602,6 +677,7 @@ mod tests {
                 replay: None,
             });
             h.push(tool(&next));
+            assert!(projection.compact(h).0 > 0);
         };
 
         let mut responses = vec![Message::Assistant {
@@ -613,8 +689,7 @@ mod tests {
             ])),
         }];
         responses.push(tool(&call));
-        tail(&mut responses);
-        assert!(Projection::default().compact(&mut responses).0 > 0);
+        compact_after_replay(&mut responses);
         let Message::Assistant { calls, replay, .. } = &responses[0] else {
             unreachable!();
         };
@@ -638,8 +713,7 @@ mod tests {
             ])),
         }];
         anthropic.push(tool(&call));
-        tail(&mut anthropic);
-        assert!(Projection::default().compact(&mut anthropic).0 > 0);
+        compact_after_replay(&mut anthropic);
         let Message::Assistant { calls, replay, .. } = &anthropic[0] else {
             unreachable!();
         };
@@ -664,8 +738,7 @@ mod tests {
             ])),
         }];
         gemini.push(tool(&call));
-        tail(&mut gemini);
-        assert!(Projection::default().compact(&mut gemini).0 > 0);
+        compact_after_replay(&mut gemini);
         let Message::Assistant { calls, replay, .. } = &gemini[0] else {
             unreachable!();
         };
@@ -687,8 +760,7 @@ mod tests {
             replay: None,
         }];
         completion.push(tool(&call));
-        tail(&mut completion);
-        assert!(Projection::default().compact(&mut completion).0 > 0);
+        compact_after_replay(&mut completion);
         let body = crate::provider::completion::encode("m", &completion, &[], None, true, false);
         let encoded = body.to_string();
         assert!(!encoded.contains("unique-full-content"));
@@ -751,8 +823,6 @@ mod tests {
             assert_eq!(call.arguments, *args, "tool={name}");
             append(&mut h, name, args, "ok", false);
         }
-        // Push one more round so all earlier rounds become older than `self.latest`.
-        append(&mut h, "read", r#"{"path":"tail.rs"}"#, "ok", false);
 
         assert_eq!(projection.compact(&mut h), (0, 0));
         for (idx, (_, expected_args)) in cases.iter().enumerate() {
@@ -771,6 +841,7 @@ mod tests {
             "[xh compacted content: 40000 bytes, 1 lines]",
             "[xh compacted old_string: 16384 bytes, 1 line]",
             "[xh compacted read: older output]",
+            "[xh compacted shell: duplicate, see earlier result]",
             "[xh compacted shell: duplicate, see later result]",
         ] {
             assert!(is_compacted_placeholder(placeholder), "{placeholder:?}");

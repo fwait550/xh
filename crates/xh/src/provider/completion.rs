@@ -64,6 +64,14 @@ fn usage_tokens(usage: &Value) -> Option<u64> {
     tokens.filter(|&n| n <= i64::MAX as u64)
 }
 
+fn cached_tokens(usage: &Value) -> Option<u64> {
+    usage
+        .get("prompt_tokens_details")
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+}
+
 impl Decoder {
     pub fn append(
         &mut self,
@@ -84,8 +92,12 @@ impl Decoder {
         if response.error.is_some() {
             return Err("Model provider returned an error");
         }
-        if let Some(tokens) = response.usage.as_ref().and_then(usage_tokens) {
-            out.usage(None, None, Some(tokens));
+        if let Some(usage) = response.usage.as_ref() {
+            if let Some(tokens) = usage_tokens(usage) {
+                out.usage(None, None, Some(tokens));
+            }
+            let input = usage.get("prompt_tokens").and_then(Value::as_u64);
+            out.cache_usage(input, cached_tokens(usage));
         }
         if out.is_done() {
             return Ok(());
@@ -439,6 +451,103 @@ mod tests {
             a.append(b"[DONE]", true).unwrap();
             assert_eq!(a.finish().unwrap().context_tokens, expected);
         }
+    }
+    #[test]
+    fn usage_extracts_cached_input_and_validates_it() {
+        let complete = |usage: Value| {
+            let mut a = answer();
+            a.append(
+                br#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                true,
+            )
+            .unwrap();
+            let chunk = json!({"choices": [], "usage": usage});
+            a.append(chunk.to_string().as_bytes(), true).unwrap();
+            a.append(b"[DONE]", true).unwrap();
+            let r = a.finish().unwrap();
+            (r.input_tokens, r.cached_tokens)
+        };
+        assert_eq!(
+            complete(json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "prompt_tokens_details": {"cached_tokens": 40}
+            })),
+            (Some(100), Some(40))
+        );
+        assert_eq!(
+            complete(json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "prompt_cache_hit_tokens": 30
+            })),
+            (Some(100), Some(30))
+        );
+        assert_eq!(
+            complete(json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "prompt_cache_hit_tokens": 30,
+                "prompt_tokens_details": {"cached_tokens": 0}
+            })),
+            (Some(100), Some(0))
+        );
+        assert_eq!(
+            complete(json!({"prompt_tokens": 100, "completion_tokens": 20})),
+            (Some(100), None)
+        );
+        assert_eq!(
+            complete(json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "prompt_tokens_details": {"cached_tokens": 101}
+            })),
+            (Some(100), None)
+        );
+        assert_eq!(
+            complete(json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "prompt_tokens_details": {"cached_tokens": 10000000000000000000u64}
+            })),
+            (Some(100), None)
+        );
+        assert_eq!(
+            complete(json!({
+                "prompt_tokens": 10000000000000000000u64,
+                "completion_tokens": 20,
+                "prompt_tokens_details": {"cached_tokens": 10}
+            })),
+            (None, None)
+        );
+        assert_eq!(
+            complete(json!({
+                "completion_tokens": 20,
+                "prompt_cache_hit_tokens": 10
+            })),
+            (None, None)
+        );
+    }
+    #[test]
+    fn streaming_usage_updates_cache_snapshot_without_accumulating() {
+        let mut a = answer();
+        a.append(
+            br#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+            true,
+        )
+        .unwrap();
+        for usage in [
+            json!({"prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 40}}),
+            json!({"prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 40}}),
+        ] {
+            let chunk = json!({"choices": [], "usage": usage});
+            a.append(chunk.to_string().as_bytes(), true).unwrap();
+        }
+        a.append(b"[DONE]", true).unwrap();
+        let r = a.finish().unwrap();
+        assert_eq!(r.context_tokens, Some(120));
+        assert_eq!(r.input_tokens, Some(100));
+        assert_eq!(r.cached_tokens, Some(40));
     }
     #[test]
     fn json_response_reads_usage_and_missing_usage_stays_none() {

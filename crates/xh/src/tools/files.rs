@@ -32,7 +32,7 @@ use worker::{check_cancelled, open_file, open_read};
 use write::{overwrite, overwrite_checked, overwrite_unchecked, overwrite_unreadable};
 
 const MAX_FILE: u64 = 1024 * 1024;
-const MAX_TEXT: usize = 48 * 1024;
+const MAX_TEXT: usize = 24 * 1024;
 const MAX_ENTRIES: usize = 4000;
 const MAX_LINES: usize = 200;
 const MAX_FILES: usize = 32;
@@ -1449,6 +1449,96 @@ mod tests {
         assert!(
             std::fs::read_to_string(ws.root.join("test.rs"))?.contains("[xh compacted content:")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn text_budget_reads_preserve_utf8_and_continue_completely() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Read)?;
+        let cut = MAX_TEXT - 24;
+        let long = format!(
+            "{}{}{}",
+            "a".repeat(cut - 1),
+            "中文测试",
+            "z".repeat(MAX_TEXT)
+        );
+        std::fs::write(ws.root.join("long.txt"), format!("{long}\n"))?;
+        let mut column = None;
+        let mut parts = String::new();
+        let mut pages = 0;
+        loop {
+            let args = match column {
+                Some(column) => {
+                    json!({"path":"long.txt","start_line":1,"start_column":column})
+                }
+                None => json!({"path":"long.txt"}),
+            };
+            let page = text(run(&ws, "read", args)?);
+            pages += 1;
+            assert!(pages < 10);
+            assert!(page.len() <= MAX_TEXT + 64, "{}", page.len());
+            assert!(!page.contains('\u{fffd}'));
+            let content = page
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("1\t"))
+                .expect("numbered line content");
+            parts.push_str(content);
+            let Some(note) = page
+                .lines()
+                .find(|line| line.starts_with("[line truncated,"))
+            else {
+                assert!(!page.contains("line truncated"));
+                break;
+            };
+            column = Some(
+                note.rsplit_once("start_column=")
+                    .and_then(|(_, value)| value.trim_end_matches(']').parse::<usize>().ok())
+                    .expect("start_column continuation"),
+            );
+        }
+        assert!(pages > 1);
+        assert_eq!(parts, long);
+
+        let lines: Vec<String> = (1..=300)
+            .map(|i| format!("line{i:03}-{}", "x".repeat(120)))
+            .collect();
+        std::fs::write(ws.root.join("many.txt"), format!("{}\n", lines.join("\n")))?;
+        let mut start = 1;
+        let mut shown = 0;
+        let mut pages = 0;
+        loop {
+            let page = text(run(
+                &ws,
+                "read",
+                json!({"path":"many.txt","start_line":start}),
+            )?);
+            pages += 1;
+            assert!(pages < 10);
+            assert!(!page.contains('\u{fffd}'));
+            if pages == 1 {
+                assert!(page.len() <= MAX_TEXT + 64, "{}", page.len());
+            }
+            let numbered: Vec<_> = page
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .collect();
+            assert!(!numbered.is_empty());
+            for (number, content) in &numbered {
+                let number: usize = number.parse()?;
+                shown += 1;
+                assert_eq!(number, shown);
+                assert_eq!(*content, lines[shown - 1]);
+            }
+            if page.contains("[more lines available]") {
+                assert!(!page.contains("start_line="));
+                start = shown + 1;
+            } else {
+                break;
+            }
+        }
+        assert!(pages > 1);
+        assert_eq!(shown, lines.len());
         Ok(())
     }
 }

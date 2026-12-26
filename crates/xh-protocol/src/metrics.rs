@@ -44,6 +44,17 @@ pub struct Stats {
     pub elapsed_ms: u64,
     pub tokens: Option<u64>,
     pub usage_reports: u64,
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+    /// Input tokens from reports containing both input and cached input.
+    #[serde(default)]
+    pub cache_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub input_reports: u64,
+    #[serde(default)]
+    pub cache_reports: u64,
     pub tool_calls: u64,
     pub worker_tools: u64,
     pub failed_tools: u64,
@@ -57,6 +68,15 @@ pub struct Stats {
     pub tools: BTreeMap<String, u64>,
     pub compacted_bytes: u64,
     pub duplicate_results: u64,
+}
+
+impl Stats {
+    /// Missing cache details are not cache misses. Only paired input contributes.
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        let (cached, input) = (self.cached_tokens?, self.cache_input_tokens?);
+        (self.cache_reports > 0 && input > 0 && cached <= input)
+            .then(|| cached as f64 * 100.0 / input as f64)
+    }
 }
 
 impl fmt::Display for Stats {
@@ -74,9 +94,29 @@ impl fmt::Display for Stats {
             Some(tokens) => tokens.to_string(),
             None => "unavailable".to_owned(),
         };
+        let cache = match (
+            self.cache_hit_rate(),
+            self.cached_tokens,
+            self.cache_input_tokens,
+        ) {
+            (Some(rate), Some(cached), Some(input)) => {
+                let reports = self.cache_reports;
+                let total = self.requests.saturating_sub(self.failed_requests);
+                let partial = if reports < total {
+                    format!(", partial {reports}/{total} reports")
+                } else {
+                    String::new()
+                };
+                format!(
+                    ", cache hit {rate:.1}% ({cached}/{input} cached input tokens, {} uncached{partial})",
+                    input - cached
+                )
+            }
+            _ => String::new(),
+        };
         write!(
             f,
-            "requests {} (main {}, worker {}), failed requests {}, budget {}, tools {} (worker {}, failed {}), peak request {} B, compacted {} B ({} duplicates), elapsed {} ms, model {} ms, tool {} ms, tokens {}",
+            "requests {} (main {}, worker {}), failed requests {}, budget {}, tools {} (worker {}, failed {}), peak request {} B, compacted {} B ({} duplicates), elapsed {} ms, model {} ms, tool {} ms, tokens {}{}",
             self.requests,
             main,
             self.worker_requests,
@@ -92,6 +132,7 @@ impl fmt::Display for Stats {
             self.model_ms,
             self.tool_ms,
             tokens,
+            cache,
         )
     }
 }
@@ -289,7 +330,13 @@ pub struct RequestGuard {
 }
 
 impl RequestGuard {
-    fn settle(&mut self, tokens: Option<u64>, failed: bool) {
+    fn settle(
+        &mut self,
+        tokens: Option<u64>,
+        input_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+        failed: bool,
+    ) {
         self.done = true;
         let mut inner = self.meter.lock();
         if inner.finished {
@@ -303,21 +350,44 @@ impl RequestGuard {
             .saturating_add(ns_to_ms(now.saturating_sub(self.offset_ns)));
         if failed {
             stats.failed_requests = stats.failed_requests.saturating_add(1);
-        } else if let Some(tokens) = tokens {
+            return;
+        }
+        if let Some(tokens) = tokens {
             stats.tokens = Some(stats.tokens.unwrap_or(0).saturating_add(tokens));
             stats.usage_reports = stats.usage_reports.saturating_add(1);
+        }
+        let input = input_tokens.filter(|&n| n <= i64::MAX as u64);
+        let cached = cached_tokens.filter(|&n| n <= i64::MAX as u64);
+        if let Some(input) = input {
+            stats.input_tokens = Some(stats.input_tokens.unwrap_or(0).saturating_add(input));
+            stats.input_reports = stats.input_reports.saturating_add(1);
+            if let Some(cached) = cached.filter(|&cached| cached <= input) {
+                stats.cached_tokens = Some(stats.cached_tokens.unwrap_or(0).saturating_add(cached));
+                stats.cache_input_tokens =
+                    Some(stats.cache_input_tokens.unwrap_or(0).saturating_add(input));
+                stats.cache_reports = stats.cache_reports.saturating_add(1);
+            }
         }
     }
 
     pub fn finish(mut self, tokens: Option<u64>) {
-        self.settle(tokens, false);
+        self.settle(tokens, None, None, false);
+    }
+
+    pub fn finish_usage(
+        mut self,
+        tokens: Option<u64>,
+        input_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+    ) {
+        self.settle(tokens, input_tokens, cached_tokens, false);
     }
 }
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         if !self.done {
-            self.settle(None, true);
+            self.settle(None, None, None, true);
         }
     }
 }
@@ -655,6 +725,112 @@ mod tests {
         let json = serde_json::to_string(&stats).unwrap();
         let restored: Stats = serde_json::from_str(&json).unwrap();
         assert_eq!(stats, restored);
+    }
+
+    #[test]
+    fn cache_usage_counts_only_valid_pairs_and_handles_partial_reports() {
+        let meter = Meter::new(None);
+        meter
+            .request(false, 1)
+            .unwrap()
+            .finish_usage(Some(120), Some(100), Some(40));
+        meter
+            .request(true, 1)
+            .unwrap()
+            .finish_usage(Some(60), Some(50), None);
+        meter
+            .request(false, 1)
+            .unwrap()
+            .finish_usage(None, Some(30), Some(10));
+        meter
+            .request(false, 1)
+            .unwrap()
+            .finish_usage(Some(10), Some(10), Some(11));
+        meter
+            .request(false, 1)
+            .unwrap()
+            .finish_usage(Some(10), Some(u64::MAX), Some(u64::MAX));
+        drop(meter.request(false, 1).unwrap());
+        let stats = meter.snapshot();
+        assert_eq!(stats.requests, 6);
+        assert_eq!(stats.failed_requests, 1);
+        assert_eq!(stats.tokens, Some(200));
+        assert_eq!(stats.usage_reports, 4);
+        assert_eq!(stats.input_tokens, Some(190));
+        assert_eq!(stats.input_reports, 4);
+        assert_eq!(stats.cached_tokens, Some(50));
+        assert_eq!(stats.cache_input_tokens, Some(130));
+        assert_eq!(stats.cache_reports, 2);
+        let line = stats.to_string();
+        assert!(line.contains(
+            "cache hit 38.5% (50/130 cached input tokens, 80 uncached, partial 2/5 reports)"
+        ));
+    }
+
+    #[test]
+    fn display_cache_hit_rate_is_weighted_by_paired_input() {
+        let meter = Meter::new(None);
+        meter
+            .request(false, 1)
+            .unwrap()
+            .finish_usage(Some(120), Some(100), Some(40));
+        meter
+            .request(false, 1)
+            .unwrap()
+            .finish_usage(Some(100), Some(100), Some(10));
+        meter
+            .request(false, 1)
+            .unwrap()
+            .finish_usage(Some(50), Some(900), None);
+        let line = meter.snapshot().to_string();
+        assert!(line.contains(
+            "cache hit 25.0% (50/200 cached input tokens, 150 uncached, partial 2/3 reports)"
+        ));
+
+        let zero = Meter::new(None);
+        zero.request(false, 1)
+            .unwrap()
+            .finish_usage(Some(10), Some(10), Some(0));
+        let line = zero.snapshot().to_string();
+        assert!(line.contains("cache hit 0.0% (0/10 cached input tokens, 10 uncached)"));
+        assert!(!line.contains("partial"));
+
+        let input_only = Meter::new(None);
+        input_only
+            .request(false, 1)
+            .unwrap()
+            .finish_usage(Some(10), Some(10), None);
+        assert!(!input_only.snapshot().to_string().contains("cache hit"));
+
+        let failed = Meter::new(None);
+        drop(failed.request(false, 1).unwrap());
+        let stats = failed.snapshot();
+        assert_eq!(stats.input_tokens, None);
+        assert_eq!(stats.cached_tokens, None);
+        assert_eq!(stats.cache_input_tokens, None);
+        assert_eq!(stats.input_reports, 0);
+        assert_eq!(stats.cache_reports, 0);
+    }
+
+    #[test]
+    fn stats_cache_fields_default_for_legacy_json() {
+        let mut value = serde_json::to_value(Stats::default()).unwrap();
+        let fields = value.as_object_mut().unwrap();
+        for key in [
+            "input_tokens",
+            "cached_tokens",
+            "cache_input_tokens",
+            "input_reports",
+            "cache_reports",
+        ] {
+            assert!(fields.remove(key).is_some());
+        }
+        let restored: Stats = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.input_tokens, None);
+        assert_eq!(restored.cached_tokens, None);
+        assert_eq!(restored.cache_input_tokens, None);
+        assert_eq!(restored.input_reports, 0);
+        assert_eq!(restored.cache_reports, 0);
     }
 
     #[test]

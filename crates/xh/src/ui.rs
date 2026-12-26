@@ -637,10 +637,17 @@ pub(crate) fn stats_summary(stats: &crate::metrics::Stats) -> String {
         .max_requests
         .map(|cap| format!("/{cap}"))
         .unwrap_or_default();
-    format!(
+    let mut summary = format!(
         "requests {}{limit} · tools {} · elapsed {}ms",
         stats.requests, stats.tool_calls, stats.elapsed_ms
-    )
+    );
+    if let Some(rate) = stats.cache_hit_rate() {
+        summary.push_str(&format!(" · cache hit {rate:.1}%"));
+        if stats.cache_reports < stats.requests.saturating_sub(stats.failed_requests) {
+            summary.push_str(" (partial)");
+        }
+    }
+    summary
 }
 
 #[derive(Debug)]

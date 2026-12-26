@@ -21,12 +21,31 @@ async fn feedback_includes_both_pipes_and_exit_code() -> Result<()> {
     assert!(failure.contains("abc") && failure.contains("def") && failure.contains("exit code: 7"));
     let out = execute(
         root.path(),
-        json!({"command":"pwd; env; head -c 160000 /dev/zero; head -c 160000 /dev/zero >&2"}),
+        json!({"command":"pwd; env; printf 'HEAD_OUT'; yes HEADOUT 2>/dev/null | head -c 160000; printf 'TAIL_OUT'; printf 'ERR_HEAD' >&2; yes ERRHEAD 2>/dev/null | head -c 160000 >&2; printf 'ERR_TAIL' >&2"}),
     )
     .await?;
     assert!(out.contains(root.path().to_str().unwrap()));
+    assert!(out.contains("HEAD_OUT") && out.contains("TAIL_OUT"));
+    assert!(out.contains("ERR_HEAD") && out.contains("ERR_TAIL"));
+    assert_eq!(out.matches("[truncated: ").count(), 2);
+    assert_eq!(out.matches("[truncated: 143632 bytes omitted]").count(), 1);
     assert_eq!(out.matches("truncated").count(), 2);
-    assert!(!out.contains("XH_SERVER_") && out.len() < 65536);
+    assert!(!out.contains("XH_SERVER_") && out.len() < 40 * 1024);
+    let failure = execute(
+        root.path(),
+        json!({"command":"printf 'FAIL_OUT_HEAD'; yes FAILOUT 2>/dev/null | head -c 160000; printf 'FAIL_OUT_TAIL'; printf 'FAIL_ERR_HEAD' >&2; yes FAILERR 2>/dev/null | head -c 160000 >&2; printf 'FAIL_ERR_TAIL' >&2; exit 7"}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(failure.contains("exit code: 7"), "{failure}");
+    assert!(failure.contains("FAIL_OUT_HEAD") && failure.contains("FAIL_OUT_TAIL"));
+    assert!(failure.contains("FAIL_ERR_HEAD") && failure.contains("FAIL_ERR_TAIL"));
+    assert_eq!(
+        failure.matches("[truncated: 143642 bytes omitted]").count(),
+        2
+    );
+    assert!(failure.len() < 40 * 1024, "{}", failure.len());
     Ok(())
 }
 #[tokio::test]

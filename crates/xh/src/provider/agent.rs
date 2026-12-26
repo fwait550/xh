@@ -164,35 +164,28 @@ impl Progress {
         }
     }
 
-    fn prepare_request(
-        &self,
-        history: &mut [Message],
-        system_len: usize,
-        projection: &mut projection::Projection,
-    ) {
+    fn prepare_request(&self, history: &mut Vec<Message>, projection: &mut projection::Projection) {
         let (bytes, duplicates) = projection.compact(history);
         if bytes != 0 {
             self.meter.compact(bytes, duplicates);
         }
-        // Only the final few requests change the system prefix. Concurrent
-        // workers may spend the remaining allowance before this call finishes.
-        if let Some(left @ 1..=4) = self.meter.remaining()
-            && let Some(Message::System(system)) = history.first_mut()
-        {
-            system.truncate(system_len);
-            if left == 1 {
-                system.push_str("\nLast shared model request. Give a final answer now. State any remaining work and do not start new tools.");
+        // Keep the system prompt stable even when workers share a small budget.
+        if let Some(left @ 1..=4) = self.meter.remaining() {
+            let reminder = if left == 1 {
+                "Last shared model request. Give a final answer now. State any remaining work and do not start new tools.".to_owned()
             } else {
-                system.push_str(&format!("\nAt most {left} requests remain including this one and all workers. Finish outstanding work and reserve a request for the final answer."));
-            }
+                format!(
+                    "At most {left} requests remain including this one and all workers. Finish outstanding work and reserve a request for the final answer."
+                )
+            };
+            history.push(Message::user(format!("[xh request budget] {reminder}")));
         }
     }
 
-    fn instructions(&self, system: &mut String) -> usize {
+    fn instructions(&self, system: &mut String) {
         if let Some(left) = self.meter.remaining() {
             system.push_str(&format!("\nShared model request allowance at task start: {left}, including all workers. Batch independent tools, reuse recent results and reserve a request for the final answer."));
         }
-        system.len()
     }
     async fn call_detail(&self, index: usize, text: &str) -> Result<(), String> {
         self.detail(Kind::Call(index), text, None).await
@@ -421,7 +414,7 @@ impl Remote {
         if let Some(body) = requested_skill {
             instructions.get_or_insert_default().push_str(&body);
         }
-        let system_len = progress.instructions(instructions.get_or_insert_default());
+        progress.instructions(instructions.get_or_insert_default());
         if let Some(prompt) = instructions.filter(|prompt| !prompt.is_empty()) {
             history.insert(0, Message::System(prompt));
         }
@@ -433,7 +426,7 @@ impl Remote {
         }
         let mut remaining = MAX_OUTPUT;
         let mut seen = HashSet::new();
-        let mut projection = projection::Projection::default();
+        let mut projection = projection::Projection::new(self.metadata().context_window);
         let mut written = direct_written;
         let mut answer_first = false;
         if direct_pending {
@@ -458,7 +451,7 @@ impl Remote {
             // A model request can be interrupted safely before any of its
             // proposed tools are admitted. An executing tool always finishes.
             let reply = {
-                progress.prepare_request(&mut history, system_len, &mut projection);
+                progress.prepare_request(&mut history, &mut projection);
                 let request = self.request(
                     &history,
                     &tools.definitions,
@@ -566,6 +559,7 @@ impl Remote {
             };
             children.answer_first = answer_first && visible.trim().is_empty();
             answer_first = false;
+            projection.observe(reply.context_tokens);
             tx.send(Output::Usage(reply.context_tokens))
                 .await
                 .map_err(|_| "Session closed")?;
@@ -869,7 +863,7 @@ impl Remote {
             system.push_str(instructions);
         }
         let progress = Progress::worker(view.clone(), runtime.meter.clone(), runtime.notes.clone());
-        let system_len = progress.instructions(&mut system);
+        progress.instructions(&mut system);
         let mut history = vec![Message::System(system)];
         for (question, answer) in previous {
             history.push(Message::user(question));
@@ -886,7 +880,7 @@ impl Remote {
             history.push(Message::assistant(summary));
         }
         history.push(Message::user(task));
-        let mut projection = projection::Projection::default();
+        let mut projection = projection::Projection::new(self.metadata().context_window);
         let mut budget = MAX_OUTPUT / 2;
         let mut seen = HashSet::new();
         let mut written = 0usize;
@@ -894,7 +888,7 @@ impl Remote {
             if let Some(steer) = steer.as_mut() {
                 append_steer(&mut history, steer.take());
             }
-            progress.prepare_request(&mut history, system_len, &mut projection);
+            progress.prepare_request(&mut history, &mut projection);
             let reply = {
                 let request = self.request(
                     &history,
@@ -952,6 +946,7 @@ impl Remote {
                 .map_or(written + response.assistant.text().len(), |v| {
                     v.output().len()
                 });
+            projection.observe(response.context_tokens);
             if let Some(run) = &view {
                 run.usage(response.context_tokens);
             }

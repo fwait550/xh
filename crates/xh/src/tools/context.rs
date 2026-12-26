@@ -688,16 +688,16 @@ impl Catalog {
         }
         if delegate {
             list(
-                "Optional agent profiles for new workers. Delegate with the standalone subagent tool. Omit profile unless a listed role fits the task.",
+                "Optional agent profiles for new workers. Omit profile if none fits.",
                 &self.agents,
             );
             prompt.push_str(concat!(
-                "\n\nUse the standalone subagent tool to assign implementation and tests. ",
-                "For a clear target and acceptance criteria, delegate in the first tool batch. Let the worker inspect the target before editing. ",
-                "Pass paths and any known line ranges, scope, expected behavior and checks. Keep concurrent edits disjoint. ",
+                "\n\nHandle simple queries and small tasks directly by default. Use the standalone subagent tool for complex, splittable tasks as needed. Prefer a configured profile that fits the task when delegating. ",
+                "Follow explicit delegation requirements from the user, parent agent or project instructions. ",
+                "Let the worker inspect the target before editing, and pass paths, known line ranges, scope, expected behavior and checks. Keep concurrent edits disjoint. ",
                 "Prefer synchronous {\"name\":\"worker\",\"task\":\"...\"} for a self-contained job needing no parent decisions. Use wait only when you have no independent work after asynchronous delegation. ",
-                "Review actual changes yourself and run independent tests when permitted. Batch independent checks. ",
-                "If checks fail, request rework from the same worker and verify again. Report any checks you could not run and never treat a subagent report as acceptance."
+                "Review actual changes yourself and run relevant checks when permitted; batch independent checks. ",
+                "If checks fail, request rework from the same worker and recheck the affected results. Report any checks you could not run and never treat a subagent report as acceptance."
             ));
         }
         prompt
@@ -880,13 +880,19 @@ mod tests {
                 && prompt.contains("project instructions")
         );
         assert!(!prompt.contains("secret-body") && !prompt.contains("tools: full"));
-        assert!(
-            prompt.contains("standalone skill tool")
-                && prompt.contains("standalone subagent tool")
-                && prompt.contains("independent tests")
-                && prompt.contains("request rework")
-                && prompt.contains("never treat a subagent report as acceptance")
-        );
+        for text in [
+            "standalone skill tool",
+            "standalone subagent tool",
+            "Prefer a configured profile",
+            "Handle simple queries and small tasks directly",
+            "Follow explicit delegation requirements",
+            "Review actual changes yourself",
+            "request rework",
+            "never treat a subagent report as acceptance",
+        ] {
+            assert!(prompt.contains(text), "missing: {text}");
+        }
+        assert!(!prompt.contains("first tool batch"));
         let rules = catalog.instructions(false, false);
         assert!(
             rules.contains("project instructions")
@@ -894,6 +900,8 @@ mod tests {
                 && !rules.contains("project skill")
                 && !rules.contains("standalone skill tool")
                 && !rules.contains("standalone subagent tool")
+                && !rules.contains("Handle simple queries and small tasks directly")
+                && !rules.contains("Prefer a configured profile")
         );
         Ok(())
     }

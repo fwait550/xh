@@ -211,11 +211,16 @@ def inheritance(h):
             assert ('apply and verify the change promptly' in system) == ({'read', 'edit'} <= names(request))
             assert ('Start with read' not in system)
             assert ('only when you need a directory listing' in system) == ('read' in names(request))
-            assert ('delegate in the first tool batch' in system) == can_delegate(request)
+            assert ('first tool batch' not in system)
+            assert ('standalone subagent tool' in system) == can_delegate(request)
+            assert ('Prefer a configured profile' in system) == can_delegate(request)
+            assert ('Handle simple queries and small tasks directly' in system) == can_delegate(request)
+            assert ('Follow explicit delegation requirements' in system) == can_delegate(request)
             assert ('Prefer synchronous' in system) == can_delegate(request)
             assert ('request rework from the same worker' in system) == can_delegate(request)
             assert ('Use wait only when you have no independent work' in system) == can_delegate(request)
             assert ('Review actual changes yourself' in system) == can_delegate(request)
+            assert ('never treat a subagent report as acceptance' in system) == can_delegate(request)
             if 'shell' in names(request):
                 assert 'instead of shell commands' in system
         return kids

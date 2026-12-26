@@ -271,6 +271,12 @@ impl Decoder {
             let get = |key: &str| usage.get(key).and_then(Value::as_u64);
             let (i, o) = (get("input_tokens"), get("output_tokens"));
             out.usage(i, o, get("total_tokens"));
+            let cached = usage
+                .get("input_tokens_details")
+                .and_then(Value::as_object)
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(Value::as_u64);
+            out.cache_usage(i, cached);
         }
         out.done();
         Ok(())
@@ -538,6 +544,91 @@ mod tests {
         );
         assert!(out.is_done());
         assert_eq!(out.calls.len(), 1);
+    }
+
+    #[test]
+    fn usage_extracts_cached_input_and_validates_it() {
+        let decode = |usage: Option<Value>| {
+            let mut d = Decoder::default();
+            let mut out = Output::default();
+            let mut response = json!({
+                "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}],
+            });
+            if let Some(usage) = usage {
+                response["usage"] = usage;
+            }
+            app!(d, response, false, out);
+            (out.context_tokens, out.input_tokens, out.cached_tokens)
+        };
+        assert_eq!(
+            decode(Some(json!({
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "total_tokens": 120,
+                "input_tokens_details": {"cached_tokens": 40}
+            }))),
+            (Some(120), Some(100), Some(40))
+        );
+        assert_eq!(
+            decode(Some(json!({"input_tokens": 100, "output_tokens": 20}))),
+            (Some(120), Some(100), None)
+        );
+        assert_eq!(
+            decode(Some(json!({
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "input_tokens_details": {"cached_tokens": 101}
+            }))),
+            (Some(120), Some(100), None)
+        );
+        assert_eq!(
+            decode(Some(json!({
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "input_tokens_details": {"cached_tokens": 10000000000000000000u64}
+            }))),
+            (Some(120), Some(100), None)
+        );
+        assert_eq!(
+            decode(Some(json!({
+                "output_tokens": 20,
+                "input_tokens_details": {"cached_tokens": 10}
+            }))),
+            (None, None, None)
+        );
+        assert_eq!(decode(None), (None, None, None));
+
+        let mut d = Decoder::default();
+        let mut out = Output::default();
+        app!(
+            d,
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "hi"}),
+            true,
+            out
+        );
+        app!(
+            d,
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}],
+                    "usage": {
+                        "input_tokens": 80,
+                        "output_tokens": 5,
+                        "total_tokens": 85,
+                        "input_tokens_details": {"cached_tokens": 32}
+                    }
+                }
+            }),
+            true,
+            out
+        );
+        assert_eq!(
+            (out.context_tokens, out.input_tokens, out.cached_tokens),
+            (Some(85), Some(80), Some(32))
+        );
     }
 
     #[test]

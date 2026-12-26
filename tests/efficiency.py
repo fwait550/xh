@@ -86,13 +86,19 @@ def request_sizes(h):
     return h.request_sizes
 
 
-def original_results(requests):
-    originals = {}
-    for request in requests:
-        for message in request['messages']:
-            if message.get('role') == 'tool':
-                originals.setdefault(message['tool_call_id'], message.get('content') or '')
-    return originals
+def assert_append_only(requests, label):
+    assert requests, label
+    first = requests[0]
+    system = [message for message in first['messages'] if message.get('role') == 'system']
+    tools = first.get('tools')
+    previous = first['messages']
+    for index, request in enumerate(requests[1:], 1):
+        assert [message for message in request['messages']
+                if message.get('role') == 'system'] == system, (label, index, 'system')
+        assert request.get('tools') == tools, (label, index, 'tools')
+        messages = request['messages']
+        assert messages[:len(previous)] == previous, (label, index, 'prefix')
+        previous = messages
 
 
 def assistant_text(request):
@@ -126,15 +132,14 @@ def check_reads(h):
     assert len(requests) == 17, len(requests)
     assert [step['status'] for step in reply['turn']['tools']] == ['done'] * 16
 
-    # The edit really ran and the latest read result is complete and fresh.
+    assert_append_only(requests, 'reads')
+
+    # The edit really ran. The first old read and the first fresh read after
+    # the edit both stay complete and in their original positions.
     assert (h.root / 'f0.txt').read_text(encoding='utf-8') == big_text('f0', NEW_READ)
     latest = requests[-1]
     contents = results(latest)
     assert len(contents) == 16
-    final_read = contents[-1]
-    assert not final_read.startswith('[xh compacted ')
-    assert NEW_READ in final_read and OLD_READ not in final_read and 'end-100' in final_read
-    assert 8_000 <= len(final_read.encode('utf-8')) <= 13_000
 
     # Original tool call ids stay in the same order with no removed messages.
     calls = [call['id'] for message in latest['messages'] for call in message.get('tool_calls', [])]
@@ -142,32 +147,41 @@ def check_reads(h):
     assert [message['tool_call_id'] for message in tool_messages] == calls
     assert len(calls) == len(set(calls)) == 16
 
-    # Recent results remain complete while old large results are compacted.
-    compacted = [content for content in contents if content.startswith('[xh compacted ')]
-    assert len(compacted) >= 5, len(compacted)
-    assert all(len(content) < 6000 for content in compacted)
-    assert any(content.startswith('1\t') for content in contents[:-1])
+    duplicate_positions = {1: 0, 3: 2, 6: 4, 11: 10, 13: 12, 14: 8, 15: 10}
+    full_reads = {0: OLD_READ, 2: 'payload-f1-001', 4: 'payload-f2-001',
+                  5: 'payload-f3-001', 7: 'payload-f4-001',
+                  8: 'payload-f6-001', 10: NEW_READ, 12: 'payload-f5-001'}
+    assert [i for i, content in enumerate(contents)
+            if content.startswith('[xh compacted ')] == list(duplicate_positions)
+    for position, content in enumerate(contents):
+        if position in duplicate_positions:
+            assert content == '[xh compacted read: duplicate, see earlier result] Re-read only if needed.', \
+                (position, content[:160])
+        elif position in full_reads:
+            assert full_reads[position] in content and '[…]' not in content, position
+            assert 8_000 <= len(content.encode('utf-8')) <= 13_000, position
+    assert OLD_READ not in contents[10] and NEW_READ not in contents[0]
 
     stats = reply['turn']['stats']
     assert stats['requests'] == len(requests)
     assert stats['compacted_bytes'] > 0
-    assert stats['duplicate_results'] >= 5, stats['duplicate_results']
+    assert stats['duplicate_results'] == len(duplicate_positions), stats['duplicate_results']
 
-    # Compare observed request bodies and the peak with the uncompacted request.
-    originals = original_results(requests)
+    # Restore duplicate payloads from their first real read result to compare
+    # the append-only history with an uncompacted request of the same shape.
     raw_request = copy.deepcopy(latest)
+    by_id = {call_id: index for index, call_id in enumerate(calls)}
     for message in raw_request['messages']:
         if message.get('role') == 'tool':
-            message['content'] = originals[message['tool_call_id']]
+            position = by_id[message['tool_call_id']]
+            message['content'] = contents[duplicate_positions.get(position, position)]
     raw_bytes = body_bytes(raw_request)
     sizes = request_sizes(h)
     peak = max(sizes)
-    assert peak <= raw_bytes * 4 // 5, (peak, raw_bytes)
-    assert peak <= stats['peak_request_bytes'] + 1024, (peak, stats['peak_request_bytes'])
-    assert stats['peak_request_bytes'] <= raw_bytes
+    assert peak <= raw_bytes * 2 // 3, (peak, raw_bytes)
     assert stats['peak_request_bytes'] == peak, (stats['peak_request_bytes'], peak)
     assert stats['request_bytes'] == sum(sizes), (stats['request_bytes'], sum(sizes))
-    print('PASS: 15 interleaved large reads compact old output, keep recent full results, ids and stats')
+    print('PASS: 15 interleaved large reads keep first/edited output and compact only later duplicates')
 
 
 def check_worker(h):
@@ -272,6 +286,97 @@ def check_delegation_hints(h):
     print('PASS: main delegation passes only the path hints named by the subtask, not contents or commands')
 
 
+def check_history_compaction(h):
+    seq = 'seq 1 2000'
+    changed_seq = 'cat note.txt; seq 1 1000'
+    side_effect_seq = 'printf x >> side-effect.log; seq 1 2000'
+    big_write = big_text('write', 'WRITE-BIG-SENTINEL') * 2
+    big_edit = big_text('edit', 'EDIT-BIG-SENTINEL') * 2
+    (h.root / 'big-edit.txt').write_text(big_write, encoding='utf-8')
+    operations = [
+        ('write', {'path': 'big-write.txt', 'content': big_write}),
+        ('edit', {'path': 'big-edit.txt', 'old_string': big_write, 'new_string': big_edit}),
+        ('shell', {'command': seq}),
+        ('shell', {'command': seq}),
+        ('shell', {'command': seq + ' | cat'}),
+        ('shell', {'command': seq}),
+        ('shell', {'command': seq + ' | cat'}),
+        ('write', {'path': 'note.txt', 'content': 'ALPHA\n'}),
+        ('shell', {'command': changed_seq}),
+        ('write', {'path': 'note.txt', 'content': 'BETA\n'}),
+        ('shell', {'command': changed_seq}),
+        ('shell', {'command': changed_seq}),
+        ('shell', {'command': side_effect_seq}),
+        ('shell', {'command': side_effect_seq}),
+        ('shell', {'command': 'printf done'}),
+    ]
+    h.script = [[operation] for operation in operations] + ['complete']
+    reply = h.run('ask', '--mode', 'full', 'check duplicate and argument compaction')
+    requests = h.requests
+    assert reply['turn']['output'] == 'complete'
+    assert len(requests) == len(operations) + 1
+    assert_append_only(requests, 'history compaction')
+
+    assert (h.root / 'big-write.txt').read_text(encoding='utf-8') == big_write
+    assert (h.root / 'big-edit.txt').read_text(encoding='utf-8') == big_edit
+    assert (h.root / 'note.txt').read_text(encoding='utf-8') == 'BETA\n'
+    assert (h.root / 'side-effect.log').read_text(encoding='utf-8') == 'xx'
+
+    latest = requests[-1]
+    contents = results(latest)
+    calls = [call for message in latest['messages'] for call in message.get('tool_calls', [])]
+    call_ids = [call['id'] for call in calls]
+    assert len(contents) == len(call_ids) == len(set(call_ids)) == len(operations)
+
+    duplicate_sources = {3: 2, 5: 2, 6: 4, 11: 10, 13: 12}
+    assert [i for i, content in enumerate(contents)
+            if content.startswith('[xh compacted ')] == list(duplicate_sources)
+    for position in duplicate_sources:
+        assert contents[position] == (
+            '[xh compacted shell: duplicate, see earlier result] '
+            'Do not repeat commands with side effects.'), (position, contents[position][:160])
+    for position, marker, minimum in ((2, '2000', 8_000), (4, '2000', 8_000),
+                                      (8, 'ALPHA', 3_500), (10, 'BETA', 3_500),
+                                      (12, '2000', 8_000)):
+        assert marker in contents[position] and len(contents[position]) > minimum, position
+    assert 'ALPHA' not in contents[10]
+    assert 'done' in contents[14]
+
+    stats = reply['turn']['stats']
+    assert stats['requests'] == len(requests)
+    assert stats['compacted_bytes'] > 0
+    assert stats['duplicate_results'] == len(duplicate_sources), stats['duplicate_results']
+
+    # Large write/edit arguments stay exact in their first history replay.
+    for index, (name, args) in enumerate(operations[:2]):
+        call_id = call_ids[index]
+        first = next(request for request in requests if any(
+            call['id'] == call_id for message in request['messages']
+            for call in message.get('tool_calls', [])))
+        assert any(message.get('role') == 'tool' and message.get('tool_call_id') == call_id
+                   for message in first['messages']), call_id
+        call = next(call for message in first['messages']
+                    for call in message.get('tool_calls', []) if call['id'] == call_id)
+        assert call['function']['name'] == name
+        assert json.loads(call['function']['arguments']) == args, index
+
+    # Restore only duplicate payloads to compare actual bytes with the same
+    # request without result compaction; large arguments remain untouched.
+    raw_request = copy.deepcopy(latest)
+    by_id = {call_id: index for index, call_id in enumerate(call_ids)}
+    for message in raw_request['messages']:
+        if message.get('role') == 'tool':
+            position = by_id[message['tool_call_id']]
+            message['content'] = contents[duplicate_sources.get(position, position)]
+    raw_bytes = body_bytes(raw_request)
+    sizes = request_sizes(h)
+    peak = max(sizes)
+    assert peak <= raw_bytes * 4 // 5, (peak, raw_bytes)
+    assert stats['peak_request_bytes'] == peak, (stats['peak_request_bytes'], peak)
+    assert stats['request_bytes'] == sum(sizes), (stats['request_bytes'], sum(sizes))
+    print('PASS: shell duplicates, changed output, command identity, side effects and original large arguments')
+
+
 def check_batch_and_brief(h):
     for i in range(4):
         (h.root / f'chunk{i}').write_text(f'skip\nmarker{i}\n')
@@ -320,5 +425,7 @@ if __name__ == '__main__':
             check_worker(h)
         with tempfile.TemporaryDirectory(prefix='xh-efficiency-scope-') as tmp, Harness(tmp) as h:
             check_delegation_hints(h)
+        with tempfile.TemporaryDirectory(prefix='xh-efficiency-history-') as tmp, Harness(tmp) as h:
+            check_history_compaction(h)
         with tempfile.TemporaryDirectory(prefix='xh-efficiency-batch-') as tmp, Harness(tmp) as h:
             check_batch_and_brief(h)
