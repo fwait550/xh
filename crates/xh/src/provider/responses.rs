@@ -35,13 +35,17 @@ pub(super) fn encode_with_options(
                     .iter()
                     .map(|part| match part {
                         Part::Text(text) => json!({"type": "input_text", "text": text}),
-                        Part::Image { mime, data } => json!({
-                            "type": "input_image",
-                            "image_url": format!("data:{mime};base64,{data}"),
-                        }),
+                        Part::Image { mime, data } => {
+                            let mut image = json!({"type": "input_image"});
+                            image["image_url"] =
+                                Value::String(format!("data:{mime};base64,{data}"));
+                            image
+                        }
                     })
                     .collect();
-                input.push(json!({"role": "user", "content": content}));
+                let mut item = json!({"role": "user"});
+                item["content"] = Value::Array(content);
+                input.push(item);
             }
             Message::Assistant {
                 text,
@@ -72,7 +76,8 @@ pub(super) fn encode_with_options(
             })),
         }
     }
-    let mut body = json!({"model": model, "input": input, "stream": true, "store": false, "include": ["reasoning.encrypted_content"]});
+    let mut body = json!({"model": model, "input": null, "stream": true, "store": false, "include": ["reasoning.encrypted_content"]});
+    body["input"] = Value::Array(input);
     if !codex_mode && let Some(max) = max {
         body["max_output_tokens"] = json!(max);
     }

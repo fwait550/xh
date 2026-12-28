@@ -66,7 +66,8 @@ pub(super) fn encode(
             }
         }
     }
-    let mut body = json!({"contents": contents});
+    let mut body = json!({"contents": Value::Null});
+    body["contents"] = Value::Array(contents);
     if !system.is_empty() {
         body["systemInstruction"] = json!({"parts": [{"text": system.join("\n\n")}]});
     }
@@ -104,7 +105,9 @@ fn push_content(
     {
         last["parts"].as_array_mut().ok_or(INVALID)?.extend(parts);
     } else {
-        contents.push(json!({"role": role, "parts": parts}));
+        let mut message = json!({"role": role});
+        message["parts"] = Value::Array(parts);
+        contents.push(message);
     }
     Ok(())
 }

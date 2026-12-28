@@ -197,13 +197,21 @@ fn encode_message(message: &Message) -> Value {
         Message::User(parts) => match parts.as_slice() {
             [Part::Text(text)] => json!({"role":"user","content":text}),
             _ => {
-                let content: Vec<_> = parts.iter().map(|part| match part {
-                    Part::Text(text) => json!({"type":"text", "text":text}),
-                    Part::Image { mime, data } => json!({
-                        "type":"image_url", "image_url":{"url":format!("data:{mime};base64,{data}")}
-                    }),
-                }).collect();
-                json!({"role":"user","content":content})
+                let content = parts
+                    .iter()
+                    .map(|part| match part {
+                        Part::Text(text) => json!({"type":"text", "text":text}),
+                        Part::Image { mime, data } => {
+                            let mut image = json!({"type":"image_url", "image_url":{}});
+                            image["image_url"]["url"] =
+                                Value::String(format!("data:{mime};base64,{data}"));
+                            image
+                        }
+                    })
+                    .collect();
+                let mut item = json!({"role":"user"});
+                item["content"] = Value::Array(content);
+                item
             }
         },
         Message::Tool { id, content, .. } => {
@@ -247,8 +255,9 @@ pub(super) fn encode(
     choice: bool,
     usage: bool,
 ) -> Value {
-    let messages: Vec<_> = messages.iter().map(encode_message).collect();
-    let mut body = json!({"model":model,"messages":messages,"stream":true});
+    // Keep the field order while moving the encoded history into the request.
+    let mut body = json!({"model":model,"messages":null,"stream":true});
+    body["messages"] = Value::Array(messages.iter().map(encode_message).collect());
     if let Some(max) = max {
         body["max_completion_tokens"] = json!(max);
     }

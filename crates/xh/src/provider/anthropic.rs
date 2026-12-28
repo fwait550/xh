@@ -94,7 +94,9 @@ fn push_content(messages: &mut Vec<Value>, role: &str, content: Vec<Value>) {
     {
         blocks.extend(content);
     } else {
-        messages.push(json!({"role": role, "content": content}));
+        let mut message = json!({"role": role});
+        message["content"] = Value::Array(content);
+        messages.push(message);
     }
 }
 
@@ -227,8 +229,8 @@ pub(super) fn encode_with_options(
         "model": model,
         "max_tokens": max.unwrap_or(DEFAULT_MAX_TOKENS),
         "stream": true,
-        "messages": encoded,
     });
+    body["messages"] = Value::Array(encoded);
     if claude_code_oauth {
         let mut blocks = vec![text_part(CLAUDE_CODE_SYSTEM_PROMPT)];
         if !system.is_empty() {

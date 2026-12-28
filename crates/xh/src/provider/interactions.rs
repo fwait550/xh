@@ -38,7 +38,9 @@ pub(super) fn encode(
                 if content.is_empty() {
                     return Err("Empty user message");
                 }
-                steps.push(json!({"type": "user_input", "content": content}));
+                let mut step = json!({"type": "user_input"});
+                step["content"] = Value::Array(content);
+                steps.push(step);
             }
             Message::Assistant {
                 text,
@@ -108,8 +110,8 @@ pub(super) fn encode(
         "model": model,
         "store": false,
         "stream": true,
-        "input": steps,
     });
+    body["input"] = Value::Array(steps);
     if !system.is_empty() {
         body["system_instruction"] = json!(system.join("\n\n"));
     }

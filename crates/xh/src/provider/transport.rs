@@ -7,6 +7,7 @@ use super::{
     sse::Decoder,
     stream::{Completion, Round, Segment},
 };
+use axum::body::Bytes;
 use reqwest::{
     StatusCode,
     header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
@@ -45,8 +46,12 @@ impl Remote {
     ) -> Result<Completion, String> {
         let connection = self.connection();
         let protocol = connection.definition.protocol_for(&self.route.model);
-        let body = self.request_body(messages, tools)?;
-        let encoded = serde_json::to_vec(&body).map_err(|_| "Cannot encode model request")?;
+        // Release the JSON tree before any await. All sends, including retries,
+        // share the same immutable payload through cheap Bytes clones.
+        let encoded = Bytes::from(
+            serde_json::to_vec(&self.request_body(messages, tools)?)
+                .map_err(|_| "Cannot encode model request")?,
+        );
         let bytes = encoded.len();
         // One atomic admission for the whole turn, including concurrent workers.
         // Retries within a single logical request do not double-charge max_requests.
@@ -894,10 +899,7 @@ mod tests {
     #[tokio::test]
     async fn oauth_401_retries_once_with_refreshed_token_and_preserves_meter_budget() {
         use axum::{Router, extract::State, http::HeaderMap as AxumHeaders, routing::post};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+        use std::sync::{Arc, Mutex};
 
         let dir = tempfile::tempdir().unwrap();
         let profile_dir = dir.path().to_path_buf();
@@ -921,20 +923,25 @@ mod tests {
         })
         .unwrap();
 
-        let hits = Arc::new(AtomicUsize::new(0));
-        let state = (profile_dir.clone(), hits.clone());
+        let payloads = Arc::new(Mutex::new(Vec::new()));
+        let state = (profile_dir.clone(), payloads.clone());
         let app = Router::new()
             .route(
                 "/responses",
                 post(
-                    |State((dir, hits)): State<(std::path::PathBuf, Arc<AtomicUsize>)>,
-                     headers: AxumHeaders| async move {
-                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                    |State((dir, payloads)): State<RetryState>,
+                     headers: AxumHeaders,
+                     body: Bytes| async move {
+                        let first = {
+                            let mut bodies = payloads.lock().unwrap();
+                            bodies.push(body);
+                            bodies.len() == 1
+                        };
                         let auth = headers
                             .get(reqwest::header::AUTHORIZATION)
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("");
-                        if n == 0 {
+                        if first {
                             assert_eq!(auth, "Bearer stale-token");
                             // Simulate rotated token persisted in auth.json so ensure_fresh_credential returns fresh-token.
                             crate::auth::AuthStore::mutate(&dir, |map| {
@@ -991,6 +998,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
+        type RetryState = (std::path::PathBuf, Arc<Mutex<Vec<Bytes>>>);
         // models.json entry for openai-codex with no api_key_env uses auth.json credentials dynamically.
         std::fs::write(
             profile_dir.join("models.json"),
@@ -1027,8 +1035,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(completion.assistant.text(), "retried ok");
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-        assert_eq!(meter.final_stats().requests, 1);
+        let payloads = payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+        assert!(!payloads[0].is_empty());
+        assert_eq!(payloads[0], payloads[1]);
+        let stats = meter.final_stats();
+        assert_eq!(stats.requests, 1);
+        assert_eq!(stats.request_bytes, payloads[0].len() as u64);
 
         server.abort();
     }
