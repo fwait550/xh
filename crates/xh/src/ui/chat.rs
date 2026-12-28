@@ -20,6 +20,9 @@ impl State {
         height: usize,
     ) -> Frame {
         let (width, height) = (width.max(1), height.max(1));
+        if let Some(frame) = self.pictures.frame(width, height) {
+            return frame;
+        }
         let padding = self.horizontal_padding(width);
         let width = width - 2 * padding;
         let empty = Snapshot {
@@ -149,10 +152,10 @@ impl State {
             self.menu_lines(width, max_menu)
         };
         let room = space - composer_h - menu.len();
-        let thumbnails = super::pictures::strip(
+        let thumbnails = self.pictures.layout(height).strip(
             &editor.thumbnails,
             width,
-            room.saturating_sub(2).min(available / 3),
+            room.saturating_sub(2).min(available / 3 + 1),
         );
         let body = room - thumbnails.len();
         let border = self
@@ -164,6 +167,7 @@ impl State {
         } else {
             &mut self.transcript
         };
+        transcript.set_picture_layout(self.pictures.layout(body));
         let body_height = transcript.layout(session, width);
         let prepended = std::mem::take(&mut transcript.prepended);
         // A compact window borrows one transcript row for the jump control.

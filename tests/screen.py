@@ -27,8 +27,10 @@ class Screen:
         start = 0
         while start < len(data):
             if data[start] == '\x1b':
-                if data.startswith('\x1b]', start):
-                    bel = data.find('\x07', start + 2)
+                # OSC and APC (Kitty Graphics) may straddle reads. Only OSC
+                # also accepts BEL instead of the ST terminator.
+                if data.startswith(('\x1b]', '\x1b_'), start):
+                    bel = data.find('\x07', start + 2) if data[start + 1] == ']' else -1
                     st = data.find('\x1b\\', start + 2)
                     ends = [end for end in (bel + 1 if bel != -1 else -1,
                                             st + 2 if st != -1 else -1) if end != -1]

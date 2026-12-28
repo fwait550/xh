@@ -120,8 +120,12 @@ impl Terminal {
         notice: &str,
     ) -> Result<()> {
         let (width, height) = terminal_size();
+        self.state
+            .pictures
+            .configure(self.screen.kitty_enabled(), self.screen.cell_pixels());
         let frame = self.state.frame(snapshot, connected, notice, width, height);
-        self.screen.draw(frame)
+        self.screen
+            .draw_with_draft(frame, &self.state.editor.thumbnails, &self.state.images)
     }
 
     pub(crate) async fn next_action(
@@ -140,7 +144,8 @@ impl Terminal {
                 || self.state.switcher.is_open()
                     && (main.running().is_some()
                         || self.state.roster.iter().any(|agent| agent.running));
-            let allow_paste = !self.state.queue.is_open()
+            let allow_paste = !self.state.pictures.is_open()
+                && !self.state.queue.is_open()
                 && !self.state.switcher.is_open()
                 && self
                     .state
@@ -154,7 +159,8 @@ impl Terminal {
                     return Ok(Action::Redraw);
                 }
                 _=input::wait_until(self.state.clear_compaction_at)=>{
-                    self.compaction(crate::protocol::CompactionState::idle());
+                    self.state.clear_compaction_at = None;
+                    self.state.compaction.phase = crate::protocol::CompactionPhase::Idle;
                     return Ok(Action::Redraw);
                 }
                 _=tokio::time::sleep(std::time::Duration::from_secs(1)), if ticking=>return Ok(Action::Redraw),
@@ -190,6 +196,19 @@ impl Terminal {
                         Err(e) => return Ok(self.state.hint(&e.to_string())),
                     }
                 }
+                input::InputEvent::Offer(offer) => {
+                    if allow_paste {
+                        let allow_image = self.state.tree.is_none()
+                            && self.state.auth.is_none()
+                            && self.state.focus.is_none();
+                        if self.screen.begin_paste(Some(offer), allow_image)? {
+                            self.expecting_paste = true;
+                        } else {
+                            return Ok(self.state.hint(PASTE_HINT));
+                        }
+                    }
+                    continue;
+                }
                 input::InputEvent::Image(bytes) => {
                     if !std::mem::take(&mut self.expecting_paste)
                         || self.state.tree.is_some()
@@ -218,12 +237,27 @@ impl Terminal {
 
                     return Ok(self.state.hint(PASTE_HINT));
                 }
-                input::InputEvent::ThemeChanged => return Ok(Action::Redraw),
+                input::InputEvent::Picture(image) => {
+                    self.state.exit_until = None;
+                    self.state.last_escape = None;
+                    self.expecting_paste = false;
+                    self.state.pictures.toggle(image);
+                    return Ok(Action::Redraw);
+                }
+                input::InputEvent::ThemeChanged | input::InputEvent::KittySupported => {
+                    return Ok(Action::Redraw);
+                }
                 input::InputEvent::ColorScheme { .. } | input::InputEvent::TerminalBg(_) => {
                     continue;
                 }
                 input::InputEvent::Event(event) => event,
             };
+            if self.state.pictures.is_open() {
+                if let Some(action) = self.state.input(event, main) {
+                    return Ok(action);
+                }
+                continue;
+            }
             // Dismiss transient command feedback on input, never on timer ticks.
             if matches!(&event, Event::Paste(_))
                 || matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press)
@@ -234,13 +268,13 @@ impl Terminal {
                 && self.state.tree.is_none()
                 && let Event::Key(key) = &event
                 && key.kind == KeyEventKind::Press
-                && (shifted_ctrl(*key, 'v') || ctrl_char(*key, 'v'))
+                && shifted_ctrl(*key, 'v')
             {
                 self.state.exit_until = None;
                 self.state.last_escape = None;
                 if self.state.auth.is_some() {
                     if self.screen.input.is_remote() {
-                        self.expecting_paste |= self.screen.begin_paste(true)?;
+                        self.expecting_paste |= self.screen.begin_paste(None, false)?;
                         return Ok(Action::Redraw);
                     }
                     return match crate::clipboard::read_text().await {
@@ -252,12 +286,9 @@ impl Terminal {
                         Err(e) => Ok(self.state.hint(&e.to_string())),
                     };
                 }
-                let prefer_text = shifted_ctrl(*key, 'v');
-                if self.state.focus.is_some() && !prefer_text {
-                    return Ok(self.state.hint("Images are not supported in agent view"));
-                }
                 if self.screen.input.is_remote() {
-                    self.expecting_paste |= self.screen.begin_paste(prefer_text)?;
+                    self.expecting_paste |=
+                        self.screen.begin_paste(None, self.state.focus.is_none())?;
                     return Ok(Action::Redraw);
                 }
                 return Ok(Action::PasteImage(crate::clipboard::Source::Clipboard));
@@ -690,6 +721,7 @@ struct State {
     model: Option<String>,
     provider: Option<String>,
     workspace: Option<crate::protocol::Workspace>,
+    pictures: pictures::Pictures,
     compaction: crate::protocol::CompactionState,
     clear_compaction_at: Option<std::time::Instant>,
     retry: Option<crate::protocol::RetryState>,
@@ -748,6 +780,7 @@ impl State {
             model: None,
             provider: None,
             workspace: None,
+            pictures: pictures::Pictures::default(),
             compaction: crate::protocol::CompactionState::idle(),
             clear_compaction_at: None,
             retry: None,

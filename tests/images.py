@@ -111,6 +111,11 @@ def check(h):
     view = Terminal(h.env, 'attach', sid, size=(45, 120))
     try:
         view.wait('────')
+        # Neither the legacy byte nor enhanced Ctrl+V should read the clipboard.
+        text_file.write_bytes('not-pasted'.encode())
+        view.send('a\x16\x1b[118;5ub')
+        view.wait('  ab', absent=('not-pasted', '[Image #'))
+        view.send('\x03')
         # A forwarded paste inserts text at the cursor once, before later keys.
         text_file.write_bytes('你好\r\n  pasted'.encode())
         view.send('LR\x1b[D\x1b[118;6u!')
@@ -127,9 +132,9 @@ def check(h):
         pump(view, lambda: composer(view) == '', 'clear pasted image')
         assert not h.requests
 
-        # Ctrl+V image plus text.
+        # A forwarded Ctrl+Shift+V can also attach an image.
         set_clipboard(0)
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         wait_composer(view, '[Image #1]')
         view.send('image-one')
         wait_composer(view, 'image-one')
@@ -140,10 +145,10 @@ def check(h):
 
         # Append a second image and send both.
         set_clipboard(1)
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         wait_composer(view, '[Image #1]')
         set_clipboard(2)
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         wait_composer(view, '[Image #1]', '[Image #2]')
         view.send('two-images')
         wait_composer(view, 'two-images')
@@ -154,7 +159,7 @@ def check(h):
 
         # Image-only message.
         set_clipboard(3)
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         wait_composer(view, '[Image #1]')
         view.send('\r')
         view.wait_status(None, 'reply-3')
@@ -163,10 +168,10 @@ def check(h):
 
         # Ctrl+C and Ctrl+U clear text and image attachments. Numbering starts again.
         set_clipboard(1)
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         wait_composer(view, '[Image #1]')
         set_clipboard(2)
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         wait_composer(view, '[Image #2]')
         view.send('with-text')
         wait_composer(view, 'with-text')
@@ -174,17 +179,17 @@ def check(h):
         pump(view, lambda: composer(view) == '', 'Ctrl+C clears draft and attachments')
         assert 'again to exit' not in view.screen.text()
         set_clipboard(4)
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         wait_composer(view, '[Image #1]')
         view.send('\x15')
         pump(view, lambda: composer(view) == '', 'Ctrl+U clears image')
 
         # Backspace on an empty-text draft removes only the last image.
         set_clipboard(1)
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         wait_composer(view, '[Image #1]')
         set_clipboard(2)
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         wait_composer(view, '[Image #2]')
         view.send('\x7f')
         wait_composer(view, '[Image #1]', absent=('[Image #2]',))
@@ -208,7 +213,7 @@ def check(h):
         assert pending['turn']['id'] and started.wait(5)
         view.wait('Working')
         set_clipboard(5)
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         wait_composer(view, '[Image #1]')
         view.send('recall-resend')
         wait_composer(view, 'recall-resend')
@@ -234,7 +239,7 @@ def check(h):
     finally:
         release.set()
         view.close()
-    print('PASS: Ctrl+V images, text/multi/only, data-URI paste, clears, recall resend and privacy')
+    print('PASS: Ctrl+Shift+V images, text/multi/only, data-URI paste, clears, recall resend and privacy')
 
 
 def check_duplicates():

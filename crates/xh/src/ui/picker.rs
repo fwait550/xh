@@ -26,13 +26,21 @@ impl Terminal {
             };
             let event = match next {
                 super::input::InputEvent::Event(event) => event,
+                super::input::InputEvent::Offer(offer) => {
+                    if !matches!(picker.delete, Some(DeletePrompt::Confirm(_))) {
+                        self.screen.begin_paste(Some(offer), false)?;
+                    }
+                    continue;
+                }
                 super::input::InputEvent::Clipboard(Ok(Some(text))) => Event::Paste(text),
                 super::input::InputEvent::Clipboard(_) => {
                     picker.delete = None;
                     picker.notice = "Clipboard text unavailable".into();
                     return Ok(Pick::Redraw);
                 }
-                super::input::InputEvent::ThemeChanged => return Ok(Pick::Redraw),
+                super::input::InputEvent::ThemeChanged
+                | super::input::InputEvent::KittySupported => return Ok(Pick::Redraw),
+                super::input::InputEvent::Picture(_) => continue,
                 super::input::InputEvent::Selection
                 | super::input::InputEvent::ImageTooLarge
                 | super::input::InputEvent::PasteFailed

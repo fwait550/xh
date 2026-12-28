@@ -105,31 +105,31 @@ impl Source {
 
 /// Only a desktop helper can confirm a native copy. Remote clients and
 /// local clients without a usable helper send an OSC 52 request instead.
-pub(crate) async fn copy_text(text: &str) -> bool {
+pub(crate) async fn copy_text(text: &str, primary: bool) -> bool {
     match platform() {
         Platform::Windows => write_clipboard(POWERSHELL, TEXT_COPY_ARGS, text, TIMEOUT).await,
         Platform::Linux => {
+            let wl_args: &[&str] = if primary {
+                &["--primary", "--type", "text/plain;charset=utf-8"]
+            } else {
+                &["--type", "text/plain;charset=utf-8"]
+            };
             if env_set("WAYLAND_DISPLAY")
-                && write_clipboard(
-                    "wl-copy",
-                    &["--type", "text/plain;charset=utf-8"],
-                    text,
-                    TEXT_TIMEOUT,
-                )
-                .await
+                && write_clipboard("wl-copy", wl_args, text, TEXT_TIMEOUT).await
             {
                 return true;
             }
+            let selection = if primary { "primary" } else { "clipboard" };
+            let xsel = if primary { "--primary" } else { "--clipboard" };
             env_set("DISPLAY")
                 && (write_clipboard(
                     "xclip",
-                    &["-selection", "clipboard", "-in"],
+                    &["-selection", selection, "-in"],
                     text,
                     TEXT_TIMEOUT,
                 )
                 .await
-                    || write_clipboard("xsel", &["--clipboard", "--input"], text, TEXT_TIMEOUT)
-                        .await)
+                    || write_clipboard("xsel", &[xsel, "--input"], text, TEXT_TIMEOUT).await)
         }
     }
 }

@@ -4,13 +4,10 @@
 //! and never accesses the clipboard, filesystem, environment, or network. It
 //! only classifies bytes that are already being read by the host's input owner:
 //!
-//! * While idle it passes every byte through except terminal-generated OSC 5522
-//!   packets and DECRQM 5522 reports, which are discarded. This keeps late
-//!   replies to an expired request out of the composer.
-//! * [`PasteReader::begin`] is the only way to start a request, return image
-//!   bytes, or produce an [`Outcome`]. Call it only for an explicit user
-//!   Ctrl+V or Ctrl+Shift+V, never automatically and never as a retry. The caller writes the
-//!   returned bytes only when both terminal input and output are TTYs.
+//! * A terminal paste event offers a MIME list and a one-use password. The
+//!   focused input chooses whether to accept it. Unsolicited content and
+//!   late replies are discarded. A forwarded Ctrl+Shift+V can still start
+//!   an explicit read with a mode query.
 //! * While a request is active, ordinary bytes pass through immediately. At
 //!   most [`MAX_PREFIX_BYTES`] escape-prefixed bytes are held while they could
 //!   still be a protocol prefix; a mismatching byte flushes them unchanged and
@@ -26,15 +23,14 @@
 //!   buffered. A requested text stream supersedes a PNG fallback.
 //!
 //! This layer is meant to sit in front of keyboard decoding. It does not by
-//! itself replace crossterm's `EventStream`: on Unix SSH sessions its private
+//! itself replace crossterm's `EventStream`: on Unix sessions its private
 //! parser consumes bytes from the raw terminal descriptor, so it cannot run
 //! beside `EventStream` without stealing or reordering bytes. Integrate this
 //! module only in an input owner that sends every raw byte through
 //! [`PasteReader::feed`]/[`PasteReader::poll`] first. Windows uses the
 //! crossterm `EventStream` path directly.
 //!
-//! Ctrl+V asks only for PNG. A forwarded Ctrl+Shift+V also accepts plain text.
-//! Never expose clipboard contents in diagnostics.
+//! Never expose clipboard contents or paste grants in diagnostics.
 
 use crate::{clipboard::MAX_TEXT_PASTE_BYTES, raster::MAX_SOURCE_BYTES};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -46,6 +42,8 @@ const PACKET_PREFIX: &[u8] = b"\x1b]5522;";
 const MODE_PREFIX: &[u8] = b"\x1b[?5522;";
 const PNG_MIME_BASE64: &[u8] = b"aW1hZ2UvcG5n";
 const TEXT_MIME_BASE64: &[u8] = b"dGV4dC9wbGFpbg==";
+const UTF8_MIME_BASE64: &[u8] = b"dGV4dC9wbGFpbjtjaGFyc2V0PXV0Zi04";
+const MAX_LIST_BYTES: usize = 16 * 1024;
 const MODE_PREFIX_BYTES: usize = MODE_PREFIX.len();
 const MAX_PREFIX_BYTES: usize = MODE_PREFIX_BYTES + 3;
 /// Protocol maximum is 4096 decoded bytes per DATA packet, but terminals
@@ -63,9 +61,6 @@ const MAX_TOTAL_TIMEOUT_MS: u64 =
 const _: () = assert!(MODE_PREFIX_BYTES + 3 == MAX_PREFIX_BYTES);
 const _: () = assert!(PACKET_PREFIX.len() < MAX_PREFIX_BYTES);
 
-/// DECRQM query for mode 5522, followed by a read request for `image/png`.
-pub const REQUEST: &[u8] = b"\x1b[?5522$p\x1b]5522;type=read;aW1hZ2UvcG5n\x1b\\";
-
 /// The payload decodes to `text/plain image/png`.
 const TEXT_REQUEST: &[u8] = b"\x1b[?5522$p\x1b]5522;type=read;dGV4dC9wbGFpbiBpbWFnZS9wbmc=\x1b\\";
 
@@ -78,7 +73,7 @@ pub struct Config {
     pub max_image_bytes: usize,
     /// Maximum complete OSC 5522 packets considered during one request.
     pub max_packets: usize,
-    /// Time allowed for the DECRQM mode report after Ctrl+V.
+    /// Time allowed for the DECRQM report on a forwarded Ctrl+Shift+V.
     pub mode_timeout_ms: u64,
     /// Time allowed for the first read reply after the mode report.
     pub reply_timeout_ms: u64,
@@ -86,7 +81,7 @@ pub struct Config {
     pub transfer_idle_timeout_ms: u64,
     /// Longest pause inside one packet body.
     pub packet_idle_timeout_ms: u64,
-    /// Hard deadline for the whole request, from Ctrl+V to outcome.
+    /// Hard deadline for the whole transfer.
     pub total_timeout_ms: u64,
     /// How long an ambiguous/certain protocol prefix may wait for its next byte.
     pub prefix_timeout_ms: u64,
@@ -110,9 +105,33 @@ impl Default for Config {
     }
 }
 
-/// The terminal answered, refused, or broke the one explicit image request.
+/// A grant belongs to a single terminal paste, including its selection and formats.
+#[derive(PartialEq, Eq)]
+pub struct Offer {
+    password: String,
+    primary: bool,
+    mime: &'static str,
+}
+
+impl Offer {
+    fn new(password: &[u8], primary: bool) -> Option<Self> {
+        if password.is_empty() || password.len() > 1024 {
+            return None;
+        }
+        // Only validated base64 may be reflected into a terminal control sequence.
+        BASE64_STANDARD.decode(password).ok()?;
+        Some(Self {
+            password: std::str::from_utf8(password).ok()?.to_owned(),
+            primary,
+            mime: "",
+        })
+    }
+}
+
+/// The terminal offered data or answered a clipboard request.
 #[derive(PartialEq, Eq)]
 pub enum Outcome {
+    Offer(Offer),
     /// Decoded `image/png` bytes from the terminal. Caller owns the buffer.
     Image(Vec<u8>),
     Text(String),
@@ -139,6 +158,7 @@ impl Outcome {
     /// Stable, payload-free status name for UI notices and tests.
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::Offer(_) => "offer",
             Self::Image(_) => "image",
             Self::Text(_) => "text",
             Self::TextTooLarge => "text_too_large",
@@ -182,6 +202,7 @@ pub struct PasteReader {
     parser: Parser,
     data: Vec<u8>,
     format: Format,
+    listing: Option<Offer>,
     packets: usize,
 }
 
@@ -193,6 +214,7 @@ impl PasteReader {
             parser: Parser::Normal,
             data: Vec::new(),
             format: Format::Png,
+            listing: None,
             packets: 0,
         }
     }
@@ -224,12 +246,42 @@ impl PasteReader {
         }
     }
 
-    /// Starts a single explicit read and returns the bytes to send to the terminal.
-    pub fn begin(
-        &mut self,
-        now_ms: u64,
-        prefer_text: bool,
-    ) -> Result<&'static [u8], RequestPending> {
+    pub fn accept(&mut self, now_ms: u64, offer: Offer, allow_image: bool) -> Option<Vec<u8>> {
+        if !self.can_begin() || (offer.mime == "image/png" && !allow_image) {
+            return None;
+        }
+        self.start_transfer(now_ms);
+        self.format = if offer.mime == "image/png" {
+            Format::Png
+        } else {
+            Format::Text
+        };
+        let selection = if offer.primary { ":loc=primary" } else { "" };
+        let mime = BASE64_STANDARD.encode(offer.mime);
+        Some(
+            format!(
+                "\x1b]5522;type=read:name=UGFzdGUgZXZlbnQ=:pw={}{};{}\x1b\\",
+                offer.password, selection, mime
+            )
+            .into_bytes(),
+        )
+    }
+
+    fn start_transfer(&mut self, now_ms: u64) {
+        self.packets = 0;
+        self.data.clear();
+        let total_deadline = now_ms.saturating_add(self.config.total_timeout_ms);
+        let deadline = now_ms
+            .saturating_add(self.config.reply_timeout_ms)
+            .min(total_deadline);
+        self.active = Some(Active {
+            total_deadline,
+            phase: Phase::AwaitingReply { deadline },
+        });
+    }
+
+    /// Direct fallback when a terminal forwards Ctrl+Shift+V as a keystroke.
+    pub fn begin(&mut self, now_ms: u64) -> Result<&'static [u8], RequestPending> {
         if !self.can_begin() {
             return Err(RequestPending);
         }
@@ -243,12 +295,8 @@ impl PasteReader {
             total_deadline,
             phase: Phase::AwaitingMode { deadline },
         });
-        self.format = if prefer_text {
-            Format::PreferText
-        } else {
-            Format::Png
-        };
-        Ok(if prefer_text { TEXT_REQUEST } else { REQUEST })
+        self.format = Format::PreferText;
+        Ok(TEXT_REQUEST)
     }
 
     /// Routes input bytes through the reader, appending every non-protocol byte
@@ -541,6 +589,26 @@ impl PasteReader {
     }
 
     fn on_packet(&mut self, body: &[u8], now_ms: u64, outcome: &mut Option<Outcome>) {
+        let Some(packet) = parse_packet(body) else {
+            self.fail_active(Outcome::Malformed, outcome);
+            return;
+        };
+        if packet.kind != b"read" {
+            return;
+        }
+        if self.active.is_none() {
+            if packet.status != b"OK" {
+                return;
+            }
+            let Some(offer) = packet
+                .password
+                .and_then(|pw| Offer::new(pw, packet.primary))
+            else {
+                return;
+            };
+            self.start_transfer(now_ms);
+            self.listing = Some(offer);
+        }
         let Some(active) = self.active else {
             return;
         };
@@ -549,11 +617,18 @@ impl PasteReader {
             self.fail_active(Outcome::Malformed, outcome);
             return;
         }
-        let Some(packet) = parse_packet(body) else {
-            self.fail_active(Outcome::Malformed, outcome);
-            return;
-        };
-        if packet.kind != b"read" {
+        if let Some(offer) = &self.listing {
+            if packet
+                .password
+                .is_some_and(|pw| pw != offer.password.as_bytes())
+                || (packet.status == b"OK" && self.packets != 1)
+            {
+                self.fail_active(Outcome::Malformed, outcome);
+                return;
+            }
+        } else if packet.password.is_some() {
+            // A second paste listing cannot be part of a pending content reply.
+            self.fail_active(Outcome::Busy, outcome);
             return;
         }
         match packet.status {
@@ -563,7 +638,11 @@ impl PasteReader {
             b"DATA" => {
                 self.enter_receiving(active, now_ms);
                 match packet.mime {
-                    Some(TEXT_MIME_BASE64) if self.format != Format::Png => {
+                    Some(b"Lg==") if self.listing.is_some() => {
+                        self.append_payload(packet.payload, outcome)
+                    }
+                    _ if self.listing.is_some() => self.fail_active(Outcome::Malformed, outcome),
+                    Some(TEXT_MIME_BASE64 | UTF8_MIME_BASE64) if self.format != Format::Png => {
                         if self.format == Format::PreferText {
                             self.data.clear();
                             self.format = Format::Text;
@@ -577,7 +656,20 @@ impl PasteReader {
                 }
             }
             b"DONE" => {
-                if self.data.is_empty() {
+                if let Some(mut offer) = self.listing.take() {
+                    let formats = self.data.split(u8::is_ascii_whitespace);
+                    let preferred = ["text/plain;charset=utf-8", "text/plain", "image/png"]
+                        .into_iter()
+                        .find(|mime| formats.clone().any(|value| value == mime.as_bytes()));
+                    self.active = None;
+                    self.data.clear();
+                    if let Some(mime) = preferred {
+                        offer.mime = mime;
+                        self.set_outcome(Outcome::Offer(offer), outcome);
+                    } else {
+                        self.set_outcome(Outcome::NoImage, outcome);
+                    }
+                } else if self.data.is_empty() {
                     self.fail_active(Outcome::NoImage, outcome);
                 } else {
                     let data = std::mem::take(&mut self.data);
@@ -612,7 +704,9 @@ impl PasteReader {
             self.fail_active(Outcome::Malformed, outcome);
             return;
         };
-        let (limit, too_large) = if self.format == Format::Text {
+        let (limit, too_large) = if self.listing.is_some() {
+            (MAX_LIST_BYTES, Outcome::Malformed)
+        } else if self.format == Format::Text {
             (MAX_TEXT_PASTE_BYTES, Outcome::TextTooLarge)
         } else {
             (self.config.max_image_bytes, Outcome::TooLarge)
@@ -635,6 +729,7 @@ impl PasteReader {
     fn fail_active(&mut self, outcome: Outcome, slot: &mut Option<Outcome>) {
         if self.active.is_some() {
             self.active = None;
+            self.listing = None;
             self.data.clear();
             self.set_outcome(outcome, slot);
         }
@@ -745,6 +840,8 @@ struct ParsedPacket<'a> {
     kind: &'a [u8],
     status: &'a [u8],
     mime: Option<&'a [u8]>,
+    password: Option<&'a [u8]>,
+    primary: bool,
     payload: &'a [u8],
 }
 
@@ -755,6 +852,8 @@ fn parse_packet(body: &[u8]) -> Option<ParsedPacket<'_>> {
     let mut kind = None;
     let mut status = &[][..];
     let mut mime = None;
+    let mut password = None;
+    let mut primary = false;
     if metadata.is_empty() {
         return None;
     }
@@ -766,6 +865,10 @@ fn parse_packet(body: &[u8]) -> Option<ParsedPacket<'_>> {
             b"type" => kind = Some(value),
             b"status" => status = value,
             b"mime" => mime = Some(value),
+            b"pw" if password.is_none() => password = Some(value),
+            b"pw" => return None,
+            b"loc" if value == b"primary" => primary = true,
+            b"loc" if value != b"clipboard" => return None,
             _ => {}
         }
     }
@@ -773,6 +876,8 @@ fn parse_packet(body: &[u8]) -> Option<ParsedPacket<'_>> {
         kind: kind?,
         status,
         mime,
+        password,
+        primary,
         payload,
     })
 }
@@ -964,7 +1069,7 @@ mod tests {
         let mut reader = PasteReader::new(Config::default());
         let mut input = Vec::new();
         let image = vec![0x5a; 1536 * 1024];
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         feed_all(&mut reader, 1, &mode_report(2), &mut input);
         assert_eq!(feed_all(&mut reader, 2, &ok_packet(), &mut input), None);
         for (index, chunk) in image.chunks(4096).enumerate() {
@@ -990,21 +1095,34 @@ mod tests {
     }
 
     #[test]
-    fn request_matches_the_png_read_format() {
-        assert_eq!(
-            REQUEST,
-            b"\x1b[?5522$p\x1b]5522;type=read;aW1hZ2UvcG5n\x1b\\"
-        );
-        assert!(REQUEST.starts_with(b"\x1b[?5522$p"));
-        assert!(REQUEST.ends_with(b"\x1b]5522;type=read;aW1hZ2UvcG5n\x1b\\"));
-        assert_eq!(
-            BASE64_STANDARD.decode(PNG_MIME_BASE64).unwrap(),
-            b"image/png"
-        );
+    fn png_requires_a_grant_and_an_image_capable_input() {
+        let mut reader = PasteReader::new(config());
+        let listing = b"\x1b]5522;type=read:status=OK:pw=YWJj\x1b\\\x1b]5522;type=read:status=DATA:mime=Lg==;aW1hZ2UvcG5n\x1b\\\x1b]5522;type=read:status=DONE\x1b\\";
+        for allowed in [false, true] {
+            let mut input = Vec::new();
+            let Some(Outcome::Offer(offer)) = feed_all(&mut reader, 0, listing, &mut input) else {
+                panic!("expected a paste offer")
+            };
+            assert!(input.is_empty());
+            let request = reader.accept(1, offer, allowed);
+            if allowed {
+                assert_eq!(
+                    request.unwrap(),
+                    b"\x1b]5522;type=read:name=UGFzdGUgZXZlbnQ=:pw=YWJj;aW1hZ2UvcG5n\x1b\\"
+                );
+                assert_eq!(
+                    feed_all(&mut reader, 2, &full_reply(), &mut input),
+                    Some(Outcome::Image(PNG.to_vec()))
+                );
+            } else {
+                assert!(request.is_none());
+                assert!(reader.can_begin());
+            }
+        }
     }
 
     #[test]
-    fn no_request_or_protocol_reply_is_processed_before_ctrl_v() {
+    fn idle_reader_discards_unsolicited_content_without_a_grant() {
         let mut reader = PasteReader::new(config());
         let mut input = Vec::new();
         assert!(reader.can_begin());
@@ -1025,11 +1143,11 @@ mod tests {
         assert_eq!(input, b"\x16");
         assert!(reader.can_begin());
         assert!(!reader.is_active());
-        assert_eq!(reader.begin(1, false).unwrap(), REQUEST);
+        assert_eq!(reader.begin(1).unwrap(), TEXT_REQUEST);
     }
 
     #[test]
-    fn ctrl_v_after_an_idle_escape_guard_can_start_a_request() {
+    fn a_key_after_an_idle_escape_guard_releases_the_reader() {
         let mut reader = PasteReader::new(config());
         let mut input = Vec::new();
         feed_all(&mut reader, 0, b"\x1b", &mut input);
@@ -1043,25 +1161,25 @@ mod tests {
         );
         assert_eq!(input, b"\x1b\x16");
         assert!(reader.can_begin());
-        assert_eq!(reader.begin(timeout + 2, false).unwrap(), REQUEST);
+        assert_eq!(reader.begin(timeout + 2).unwrap(), TEXT_REQUEST);
     }
 
     #[test]
     fn begin_is_explicit_and_only_one_request_can_be_active() {
         let mut reader = PasteReader::new(config());
         let mut input = Vec::new();
-        assert_eq!(reader.begin(0, false).unwrap(), REQUEST);
+        assert_eq!(reader.begin(0).unwrap(), TEXT_REQUEST);
         assert!(reader.is_active());
-        assert_eq!(reader.begin(1, false), Err(RequestPending));
+        assert_eq!(reader.begin(1), Err(RequestPending));
         feed_all(&mut reader, 2, &mode_report(2), &mut input);
-        assert_eq!(reader.begin(3, false), Err(RequestPending));
+        assert_eq!(reader.begin(3), Err(RequestPending));
     }
 
     #[test]
     fn mode_report_supported_leads_to_bounded_image() {
         let mut reader = PasteReader::new(config());
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         assert_eq!(feed_all(&mut reader, 1, &mode_report(2), &mut input), None);
         assert_eq!(feed_all(&mut reader, 2, &ok_packet(), &mut input), None);
         assert_eq!(
@@ -1087,7 +1205,7 @@ mod tests {
         for code in [0, 4] {
             let mut reader = PasteReader::new(config());
             let mut input = Vec::new();
-            reader.begin(0, false).unwrap();
+            reader.begin(0).unwrap();
             let outcome = feed_all(&mut reader, 1, &mode_report(code), &mut input);
             expect_kind(outcome, "unsupported");
             assert!(input.is_empty());
@@ -1103,7 +1221,7 @@ mod tests {
         for split in 0..=reply.len() {
             let mut reader = PasteReader::new(config());
             let mut input = Vec::new();
-            reader.begin(0, false).unwrap();
+            reader.begin(0).unwrap();
             let mut outcome = feed_all(&mut reader, 1, &reply[..split], &mut input);
             let second = feed_all(&mut reader, 2, &reply[split..], &mut input);
             if outcome.is_none() {
@@ -1118,7 +1236,7 @@ mod tests {
 
         let mut reader = PasteReader::new(config());
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         let mut outcome = None;
         for (index, byte) in reply.iter().enumerate() {
             let got = feed_all(&mut reader, 10 + index as u64, &[*byte], &mut input);
@@ -1138,7 +1256,7 @@ mod tests {
     fn ordinary_bytes_and_escape_keys_pass_while_waiting() {
         let mut reader = PasteReader::new(config());
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         let mut outcome = feed_all(&mut reader, 1, &mode_report(2), &mut input);
         assert!(outcome.is_none());
         let typed = b"hello\x1b[A\x1b]x";
@@ -1161,7 +1279,7 @@ mod tests {
     fn data_without_ok_and_other_statuses_are_handled() {
         let mut reader = PasteReader::new(config());
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         feed_all(&mut reader, 1, &mode_report(2), &mut input);
         // DATA without a preceding OK enters receiving.
         let mut reply = data_packet(PNG, false);
@@ -1180,7 +1298,7 @@ mod tests {
         ] {
             let mut reader = PasteReader::new(config());
             let mut input = Vec::new();
-            reader.begin(0, false).unwrap();
+            reader.begin(0).unwrap();
             feed_all(&mut reader, 1, &mode_report(2), &mut input);
             let reply = packet(status, None, b"", false);
             expect_kind(feed_all(&mut reader, 2, &reply, &mut input), expected);
@@ -1193,7 +1311,7 @@ mod tests {
         let mut reader = PasteReader::new(config());
         let mut input = Vec::new();
         let mime = Some("dGV4dC9wbGFpbg==");
-        assert_eq!(reader.begin(0, true).unwrap(), TEXT_REQUEST);
+        assert_eq!(reader.begin(0).unwrap(), TEXT_REQUEST);
         let reply = [
             mode_report(2),
             ok_packet(),
@@ -1207,7 +1325,7 @@ mod tests {
         assert_eq!(result, Outcome::Text("private".into()));
         assert_eq!(reader.feed(2, &reply, &mut input), None);
         assert!(input.is_empty());
-        reader.begin(3, true).unwrap();
+        reader.begin(3).unwrap();
         let bad = [
             mode_report(2),
             packet("DATA", mime, b"/w==", true),
@@ -1215,7 +1333,7 @@ mod tests {
         ]
         .concat();
         assert_eq!(reader.feed(4, &bad, &mut input), Some(Outcome::Malformed));
-        reader.begin(5, true).unwrap();
+        reader.begin(5).unwrap();
         reader.format = Format::Text;
         reader.data.resize(MAX_TEXT_PASTE_BYTES, b'x');
         let extra = packet("DATA", mime, b"eA==", true);
@@ -1235,14 +1353,14 @@ mod tests {
                 value
             },
             {
-                let mut value = packet("DATA", Some("dGV4dC9wbGFpbg=="), b"aGVsbG8=", false);
+                let mut value = packet("DATA", Some("dGV4dC9odG1s"), b"aGVsbG8=", false);
                 value.extend_from_slice(&done_packet());
                 value
             },
         ] {
             let mut reader = PasteReader::new(config());
             let mut input = Vec::new();
-            reader.begin(0, false).unwrap();
+            reader.begin(0).unwrap();
             feed_all(&mut reader, 1, &mode_report(2), &mut input);
             expect_kind(feed_all(&mut reader, 2, &reply, &mut input), "no_image");
             assert!(input.is_empty());
@@ -1259,7 +1377,7 @@ mod tests {
         ] {
             let mut reader = PasteReader::new(config());
             let mut input = Vec::new();
-            reader.begin(0, false).unwrap();
+            reader.begin(0).unwrap();
             feed_all(&mut reader, 1, &mode_report(2), &mut input);
             let mut raw = Vec::new();
             raw.extend_from_slice(PACKET_PREFIX);
@@ -1276,7 +1394,7 @@ mod tests {
         cfg.max_packet_bytes = 64;
         let mut reader = PasteReader::new(cfg);
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         feed_all(&mut reader, 1, &mode_report(2), &mut input);
         let mut raw = Vec::new();
         raw.extend_from_slice(PACKET_PREFIX);
@@ -1301,7 +1419,7 @@ mod tests {
         cfg.max_image_bytes = 16;
         let mut reader = PasteReader::new(cfg);
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         feed_all(&mut reader, 1, &mode_report(2), &mut input);
         feed_all(&mut reader, 2, &ok_packet(), &mut input);
         feed_all(&mut reader, 3, &data_packet(&PNG[..8], false), &mut input);
@@ -1321,7 +1439,7 @@ mod tests {
         cfg.max_packets = 3;
         let mut reader = PasteReader::new(cfg);
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         feed_all(&mut reader, 1, &mode_report(2), &mut input);
         feed_all(&mut reader, 2, &ok_packet(), &mut input);
         feed_all(&mut reader, 3, &data_packet(b"", false), &mut input);
@@ -1335,7 +1453,7 @@ mod tests {
     fn packet_stall_times_out_and_drops_late_rest_without_leaking_input() {
         let mut reader = PasteReader::new(config());
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         feed_all(&mut reader, 1, &mode_report(2), &mut input);
         // Stop in the middle of a DATA packet.
         let partial = b"\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;QU";
@@ -1365,7 +1483,7 @@ mod tests {
         cfg.max_packet_bytes = 32;
         let mut reader = PasteReader::new(cfg);
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         feed_all(&mut reader, 1, &mode_report(2), &mut input);
         assert_eq!(feed_all(&mut reader, 2, PACKET_PREFIX, &mut input), None);
         expect_kind(
@@ -1386,7 +1504,7 @@ mod tests {
     fn request_deadline_discards_late_full_reply_and_keeps_input() {
         let mut reader = PasteReader::new(config());
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         feed_all(&mut reader, 1, &mode_report(2), &mut input);
         let deadline = 1 + reader.config.reply_timeout_ms;
         expect_kind(reader.poll(deadline, &mut input), "timed_out");
@@ -1405,7 +1523,7 @@ mod tests {
     fn mode_deadline_reports_unsupported_and_filters_late_reports() {
         let mut reader = PasteReader::new(config());
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         expect_kind(
             reader.poll(reader.config.mode_timeout_ms, &mut input),
             "unsupported",
@@ -1423,7 +1541,7 @@ mod tests {
     fn escape_cancels_active_request_and_guard_drops_late_continuation() {
         let mut reader = PasteReader::new(config());
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         feed_all(&mut reader, 1, &mode_report(2), &mut input);
         assert_eq!(feed_all(&mut reader, 2, b"\x1b", &mut input), None);
         expect_kind(
@@ -1501,7 +1619,7 @@ mod tests {
         cfg.max_image_bytes = 32;
         let mut reader = PasteReader::new(cfg);
         let mut input = Vec::new();
-        reader.begin(0, false).unwrap();
+        reader.begin(0).unwrap();
         feed_all(&mut reader, 1, &mode_report(2), &mut input);
         let mut raw = Vec::new();
         raw.extend_from_slice(PACKET_PREFIX);

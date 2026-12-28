@@ -3,15 +3,15 @@
 //! On Unix, sessions use a nonblocking terminal descriptor (never the
 //! inherited stdin flags) and decode keys, SGR mouse, bracketed paste, live
 //! terminal color-scheme reports (`CSI ? 997 ; 1/2 n`), `OSC 11` background
-//! replies, and resize signals. SSH sessions also route every raw byte through
-//! the OSC 5522 image reader before decoding. Windows keeps crossterm's
+//! replies, Kitty Graphics APC replies, and resize signals. Sessions route OSC 5522
+//! paste events through the same reader. Windows keeps crossterm's
 //! `EventStream` unchanged.
 
 #![cfg_attr(all(not(unix), not(test)), allow(dead_code))]
 
-use super::terminal_image::Outcome;
 #[cfg(unix)]
 use super::terminal_image::{Config, PasteReader};
+use super::terminal_image::{Offer, Outcome};
 use anyhow::{Context, Result};
 #[cfg(not(unix))]
 use crossterm::event::EventStream;
@@ -53,12 +53,15 @@ const MAX_OSC_BYTES: usize = 512;
 pub(super) enum InputEvent {
     Event(Event),
     Selection,
+    Picture(crate::raster::Raster),
+    Offer(Offer),
     Clipboard(Result<Option<String>>),
     Image(Vec<u8>),
     ImageTooLarge,
     PasteFailed,
     ColorScheme { light: bool },
     TerminalBg(crate::theme::Rgb),
+    KittySupported,
     ThemeChanged,
 }
 
@@ -90,30 +93,55 @@ impl Input {
         }
     }
 
+    #[cfg(unix)]
+    pub(super) fn expect_kitty_reply(&mut self) {
+        let Self::Raw(raw) = self;
+        raw.decoder.kitty_pending = true;
+    }
+
+    #[cfg(unix)]
+    pub(super) fn consume_probe(&mut self, bytes: &[u8]) -> bool {
+        let Self::Raw(raw) = self;
+        raw.consume(bytes);
+        // The startup probe applies these before drawing the first frame.
+        let mut supported = false;
+        raw.queue.retain(|event| match event {
+            InputEvent::KittySupported => {
+                supported = true;
+                false
+            }
+            InputEvent::ColorScheme { .. } | InputEvent::TerminalBg(_) => false,
+            _ => true,
+        });
+        supported
+    }
+
     pub(super) fn can_query_terminal(&self) -> bool {
         match self {
             #[cfg(not(unix))]
             Self::Crossterm(_) => false,
             #[cfg(unix)]
-            Self::Raw(raw) => {
-                raw.decoder.paste.is_none()
-                    && (!raw.remote || raw.paste.next_deadline_ms().is_none())
-            }
+            Self::Raw(raw) => raw.decoder.paste.is_none() && raw.paste.next_deadline_ms().is_none(),
         }
     }
 
-    pub(super) fn begin_paste(&mut self, prefer_text: bool) -> Option<&'static [u8]> {
+    pub(super) fn begin_paste(
+        &mut self,
+        offer: Option<Offer>,
+        allow_image: bool,
+    ) -> Option<Vec<u8>> {
         match self {
             #[cfg(not(unix))]
             Self::Crossterm(_) => {
-                let _ = prefer_text;
+                let _ = (offer, allow_image);
                 None
             }
             #[cfg(unix)]
-            Self::Raw(raw) => raw
-                .remote
-                .then(|| raw.paste.begin(raw.now_ms(), prefer_text).ok())
-                .flatten(),
+            Self::Raw(raw) => match offer {
+                Some(offer) => raw.paste.accept(raw.now_ms(), offer, allow_image),
+                None if raw.remote => raw.paste.begin(raw.now_ms()).ok().map(<[u8]>::to_vec),
+                None => None,
+            },
         }
     }
 
@@ -232,10 +260,6 @@ impl RawInput {
     }
 
     fn consume(&mut self, bytes: &[u8]) {
-        if !self.remote {
-            self.apply(bytes.to_vec(), None);
-            return;
-        }
         let now = self.now_ms();
         let mut passthrough = Vec::with_capacity(bytes.len());
         // An Enter that arrives in the same terminal read as DONE must
@@ -249,9 +273,6 @@ impl RawInput {
     }
 
     fn poll_image(&mut self) {
-        if !self.remote {
-            return;
-        }
         let now = self.now_ms();
         let mut passthrough = Vec::new();
         let outcome = self.paste.poll(now, &mut passthrough);
@@ -263,11 +284,17 @@ impl RawInput {
             let mut decoded = Vec::new();
             self.decoder.feed(&passthrough, &mut decoded);
             self.push_events(decoded);
-            self.decoder_deadline = if self.decoder.has_pending() {
-                Some(Instant::now() + ESCAPE_TIMEOUT)
-            } else {
-                None
-            };
+            self.decoder_deadline = self.decoder.has_pending().then(|| {
+                // SSH may split a reply at any byte, including right after
+                // ESC _. Bound the wait so a truncated APC cannot eat input
+                // indefinitely. Ordinary Esc/Alt keep their shorter timeout.
+                let wait = if self.decoder.graphics_pending() {
+                    Duration::from_secs(1)
+                } else {
+                    ESCAPE_TIMEOUT
+                };
+                Instant::now() + wait
+            });
         }
         if let Some(outcome) = outcome {
             self.queue.push_back(paste_event(outcome));
@@ -316,6 +343,7 @@ fn image_accepts_len(len: usize) -> bool {
 
 fn paste_event(outcome: Outcome) -> InputEvent {
     match outcome {
+        Outcome::Offer(offer) => InputEvent::Offer(offer),
         Outcome::Text(text) => InputEvent::Clipboard(Ok(Some(text))),
         Outcome::TextTooLarge => {
             InputEvent::Clipboard(Err(anyhow::anyhow!("Clipboard text exceeds 2 MiB")))
@@ -337,11 +365,19 @@ struct Decoder {
     buf: VecDeque<u8>,
     paste: Option<Paste>,
     skip_osc_esc: Option<bool>,
+    kitty_pending: bool,
+    expired_query: Vec<u8>,
 }
 
 impl Decoder {
     fn has_pending(&self) -> bool {
         !self.buf.is_empty() || self.skip_osc_esc.is_some()
+    }
+
+    fn graphics_pending(&self) -> bool {
+        self.buf.front() == Some(&ESC)
+            && self.buf.get(1) == Some(&b'_')
+            && (self.buf.get(2) == Some(&b'G') || (self.kitty_pending && self.buf.len() == 2))
     }
 
     fn feed(&mut self, bytes: &[u8], out: &mut Vec<InputEvent>) {
@@ -355,6 +391,9 @@ impl Decoder {
             rest = &rest[used..];
         }
         if !rest.is_empty() {
+            if !self.expired_query.is_empty() {
+                self.resume_query(rest);
+            }
             self.buf.extend(rest.iter().copied());
         }
         loop {
@@ -381,6 +420,22 @@ impl Decoder {
         }
     }
 
+    // A delayed SSH read can cross even the APC timeout. Reattach a timed-out
+    // prefix only if the new bytes complete our query through ST. Ordinary
+    // typing after a truncated reply must pass through immediately.
+    fn resume_query(&mut self, bytes: &[u8]) {
+        let split = self.expired_query.len();
+        self.expired_query
+            .extend(bytes.iter().take(MAX_OSC_BYTES + 4));
+        if let Some(payload) = self.expired_query.strip_prefix(super::kitty::QUERY_REPLY)
+            && let Some(end) = payload.iter().position(|&byte| byte < 0x20)
+            && payload[end..].starts_with(b"\x1b\\")
+        {
+            self.buf.extend(&self.expired_query[..split]);
+        }
+        self.expired_query.clear();
+    }
+
     fn flush_timeout(&mut self, out: &mut Vec<InputEvent>) {
         if self.paste.is_some() {
             return;
@@ -394,15 +449,25 @@ impl Decoder {
             if self.parse_one(out) == Step::Progress {
                 continue;
             }
-            if self.buf.len() == 2 && self.buf[0] == ESC && self.buf[1] == b']' {
+            if self.kitty_pending && self.buf.front() == Some(&ESC) {
+                let prefix = self.buf.make_contiguous();
+                let header = super::kitty::QUERY_REPLY;
+                if header.starts_with(prefix) || prefix.starts_with(header) {
+                    self.expired_query.extend_from_slice(prefix);
+                }
+            }
+            if self.buf.len() == 2 && self.buf[0] == ESC && matches!(self.buf[1], b']' | b'_') {
+                let ch = self.buf[1] as char;
                 self.buf.drain(..2);
-                push_event(out, key(KeyCode::Char(']'), KeyModifiers::ALT));
+                push_event(out, key(KeyCode::Char(ch), KeyModifiers::ALT));
                 continue;
             }
-            if self.buf.len() >= 3
-                && self.buf[0] == ESC
-                && self.buf[1] == b']'
-                && self.buf[2].is_ascii_digit()
+            // Discard a stalled control string without sending it as keys.
+            if self.graphics_pending()
+                || (self.buf.len() >= 3
+                    && self.buf[0] == ESC
+                    && self.buf[1] == b']'
+                    && self.buf[2].is_ascii_digit())
             {
                 self.buf.clear();
                 break;
@@ -479,7 +544,7 @@ impl Decoder {
         }
         match self.buf[1] {
             b'[' => self.parse_csi(out),
-            b']' => self.parse_osc(out),
+            b']' | b'_' => self.parse_control_string(out),
             b'O' => {
                 if self.buf.len() < 3 {
                     return Step::NeedMore;
@@ -533,13 +598,15 @@ impl Decoder {
         }
     }
 
-    fn parse_osc(&mut self, out: &mut Vec<InputEvent>) -> Step {
+    fn parse_control_string(&mut self, out: &mut Vec<InputEvent>) -> Step {
         if self.buf.len() == 2 {
             return Step::NeedMore;
         }
-        if !self.buf[2].is_ascii_digit() {
+        let graphics = self.buf[1] == b'_';
+        if (graphics && self.buf[2] != b'G') || (!graphics && !self.buf[2].is_ascii_digit()) {
+            let ch = self.buf[1] as char;
             self.buf.drain(..2);
-            push_event(out, key(KeyCode::Char(']'), KeyModifiers::ALT));
+            push_event(out, key(KeyCode::Char(ch), KeyModifiers::ALT));
             return Step::Progress;
         }
         enum OscScan {
@@ -580,11 +647,20 @@ impl Decoder {
         };
         match scan {
             OscScan::Complete(end) => {
-                let packet = self.buf.make_contiguous()[..end].to_vec();
-                self.buf.drain(..end);
-                if let Some(rgb) = crate::theme::parse_osc11_packet(&packet) {
+                let packet = &self.buf.make_contiguous()[..end];
+                if graphics {
+                    if self.kitty_pending
+                        && let Some(reply) = packet.strip_prefix(super::kitty::QUERY_REPLY)
+                    {
+                        self.kitty_pending = false;
+                        if reply == b"OK\x1b\\" {
+                            out.push(InputEvent::KittySupported);
+                        }
+                    }
+                } else if let Some(rgb) = crate::theme::parse_osc11_packet(packet) {
                     out.push(InputEvent::TerminalBg(rgb));
                 }
+                self.buf.drain(..end);
                 Step::Progress
             }
             OscScan::Aborted(pos) => {
@@ -1565,6 +1641,115 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn kitty_query_preserves_keys_and_handles_fragmented_late_replies() {
+        let mut decoder = Decoder {
+            kitty_pending: true,
+            ..Decoder::default()
+        };
+        let mut out = Vec::new();
+        decoder.feed(b"a\x1b_Gi=222;OK\x1b\\b\x1b[?62;22c", &mut out);
+        for &byte in super::super::kitty::QUERY_REPLY {
+            decoder.feed(&[byte], &mut out);
+            if byte != ESC {
+                assert!(decoder.graphics_pending());
+            }
+        }
+        decoder.feed(b"OK\x1b", &mut out);
+        assert!(decoder.graphics_pending());
+        decoder.feed(b"\\c", &mut out);
+        assert!(matches!(out.remove(2), InputEvent::KittySupported));
+        assert!(!decoder.kitty_pending);
+        assert_eq!(
+            collect_chars(&out.into_iter().map(event).collect::<Vec<_>>()),
+            "abc"
+        );
+        assert!(!decoder.has_pending());
+    }
+
+    #[test]
+    fn kitty_query_recovers_after_timeout_at_every_split() {
+        for status in [b"OK\x1b\\".as_slice(), b"EINVAL: unsupported\x1b\\"] {
+            let reply = [super::super::kitty::QUERY_REPLY, status].concat();
+            for split in 1..reply.len() {
+                let mut decoder = Decoder {
+                    kitty_pending: true,
+                    ..Decoder::default()
+                };
+                let mut out = Vec::new();
+                decoder.feed(&reply[..split], &mut out);
+                decoder.flush_timeout(&mut out);
+                assert!(!decoder.has_pending());
+                // A bare Esc and Alt+_ retain their normal key semantics.
+                assert_eq!(out.len(), usize::from(split <= 2));
+                out.clear();
+                decoder.feed(&[&reply[split..], b"tail"].concat(), &mut out);
+                assert!(!decoder.kitty_pending, "split {split}");
+                assert!(!decoder.has_pending());
+                if status.starts_with(b"OK") {
+                    assert!(matches!(out.remove(0), InputEvent::KittySupported));
+                }
+                assert_eq!(
+                    collect_chars(&out.into_iter().map(event).collect::<Vec<_>>()),
+                    "tail"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_query_cannot_swallow_later_keys() {
+        let mut decoder = Decoder {
+            kitty_pending: true,
+            ..Decoder::default()
+        };
+        let mut out = Vec::new();
+        decoder.feed(super::super::kitty::QUERY_REPLY, &mut out);
+        decoder.flush_timeout(&mut out);
+        decoder.feed(b"typed\x1b[D", &mut out);
+        assert_eq!(
+            event(out.pop().unwrap()),
+            press(KeyCode::Left, KeyModifiers::NONE)
+        );
+        assert_eq!(
+            collect_chars(&out.into_iter().map(event).collect::<Vec<_>>()),
+            "typed"
+        );
+        assert!(!decoder.has_pending());
+    }
+
+    #[test]
+    fn kitty_errors_duplicates_and_paste_cannot_enable_graphics() {
+        let mut decoder = Decoder {
+            kitty_pending: true,
+            ..Decoder::default()
+        };
+        let mut out = Vec::new();
+        let reply = [super::super::kitty::QUERY_REPLY, b"OK\x1b\\"].concat();
+        decoder.feed(b"\x1b[200~", &mut out);
+        decoder.feed(&reply, &mut out);
+        decoder.feed(b"\x1b[201~", &mut out);
+        assert_eq!(
+            event(out.pop().unwrap()),
+            Event::Paste(String::from_utf8(reply.clone()).unwrap())
+        );
+        assert!(decoder.kitty_pending);
+        decoder.feed(super::super::kitty::QUERY_REPLY, &mut out);
+        decoder.feed(b"EINVAL: unsupported\x1b\\", &mut out);
+        assert!(!decoder.kitty_pending);
+        decoder.feed(&reply, &mut out);
+        decoder.feed(b"\x1b_Gi=1;part", &mut out);
+        decoder.flush_timeout(&mut out);
+        assert!(!decoder.has_pending());
+        assert!(out.is_empty());
+        decoder.feed(b"\x1b_", &mut out);
+        decoder.flush_timeout(&mut out);
+        assert_eq!(
+            event(out.pop().unwrap()),
+            press(KeyCode::Char('_'), KeyModifiers::ALT)
+        );
     }
 
     #[test]

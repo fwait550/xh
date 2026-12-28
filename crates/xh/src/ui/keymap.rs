@@ -10,6 +10,19 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 
 impl State {
     pub(super) fn input(&mut self, event: Event, main: &Snapshot) -> Option<Action> {
+        if self.pictures.is_open() {
+            match event {
+                Event::Resize(..) => return Some(Action::Redraw),
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press
+                        && (plain_ctrl_c(key) || key.code == KeyCode::Esc) => {}
+                Event::Mouse(mouse)
+                    if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left) => {}
+                _ => return None,
+            }
+            self.pictures.close();
+            return Some(Action::Redraw);
+        }
         if self.auth.is_some() {
             if let Event::Key(key) = &event
                 && ctrl_char(*key, 'd')

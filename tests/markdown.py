@@ -4,11 +4,12 @@ import re
 import signal
 import tempfile
 import termios
+import time
 from images import pump
 from tools import Harness
 from terminal import Terminal
 
-OSC52 = re.compile(rb'\x1b\]52;c;([A-Za-z0-9+/=]+)(?:\x07|\x1b\\)')
+OSC52 = re.compile(rb'\x1b\]52;([pc]);([A-Za-z0-9+/=]+)(?:\x07|\x1b\\)')
 
 
 def mouse(code, row, col, end='M'):
@@ -19,8 +20,44 @@ def drag_copy(view, start, end):
     view.seen = b''
     view.send(mouse(0, *start) + mouse(32, *end) + mouse(0, *end, 'm'))
     pump(view, lambda: OSC52.search(view.seen), 'OSC 52 selection')
-    data, = OSC52.findall(view.seen)
+    (target, data), = OSC52.findall(view.seen)
+    assert target == b'p'
     return base64.b64decode(data, validate=True).decode('utf-8')
+
+
+def check_local_selection(h, sid):
+    # Isolate each helper so xsel also exercises the missing-xclip fallback.
+    for program, display, primary, clipboard in (
+        ('wl-copy', 'WAYLAND_DISPLAY', '--primary --type text/plain;charset=utf-8',
+         '--type text/plain;charset=utf-8'),
+        ('xclip', 'DISPLAY', '-selection primary -in', '-selection clipboard -in'),
+        ('xsel', 'DISPLAY', '--primary --input', '--clipboard --input'),
+    ):
+        bindir = h.root / program
+        bindir.mkdir()
+        writer = bindir / program
+        writer.write_text('#!/bin/sh\nprintf "%s:%s\\n" "$*" "$(/bin/cat)" >> "$0.log"\n')
+        writer.chmod(0o755)
+        log = writer.with_suffix('.log')
+        log.touch()
+        env = dict(h.env, PATH=str(bindir), **{display: 'test'})
+        view = Terminal(env, 'attach', sid)
+        try:
+            view.wait('```sh', 'plaintext marker')
+            row = view.screen.text().splitlines().index('  ```sh') + 1
+            drag = mouse(0, row, 6) + mouse(32, row, 9) + mouse(0, row, 9, 'm')
+            expected = []
+            for event, args in [(drag, primary), ('\x1b[99;6u', clipboard)]:
+                view.send(event)
+                expected.append(f'{args}:echo')
+                deadline = time.monotonic() + 6
+                while len(log.read_text().splitlines()) < len(expected) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert log.read_text().splitlines() == expected, (program, log.read_text())
+            view.detach()
+            assert not OSC52.search(view.seen)
+        finally:
+            view.close()
 
 
 def check_selection(h):
@@ -28,6 +65,7 @@ def check_selection(h):
     block = ['```sh', *code, '```']
     h.script = ['\n'.join(block) + '\nplaintext marker']
     sid = h.run('ask', 'select')['session']
+    check_local_selection(h, sid)
     # Use the terminal transport even on machines with a desktop clipboard.
     view = Terminal(dict(h.env, SSH_TTY='/dev/pts/test'), 'attach', sid)
     try:
@@ -40,16 +78,31 @@ def check_selection(h):
         assert drag_copy(view, (top + 1, 0), (bottom - 1, 11)) == '\n'.join(code)
         assert b'\x1b[7m' in view.seen
         assert drag_copy(view, (bottom, 4), (top, 2)) == '\n'.join(block)
-        for shortcut in ('\x03', '\x1b[99;6u', '\x1b[99:67;6u'):
+        for shortcut in ('\x1b[99;6u', '\x1b[99:67;6u'):
             view.send('draft')
             view.wait('  draft')
             assert drag_copy(view, (top + 1, 6), (top + 1, 9)) == 'echo'
             view.seen = b''
             view.send(shortcut + '!')
             view.wait('  draft!', absent=('again to exit',))
-            assert OSC52.findall(view.seen) == [base64.b64encode(b'echo')]
+            assert OSC52.findall(view.seen) == [(b'c', base64.b64encode(b'echo'))]
             view.send('\x03')
             view.wait(absent=('  draft!',))
+
+        # Ctrl+C still clears a draft or arms exit when a selection is highlighted.
+        view.send('clear-me')
+        view.wait('  clear-me')
+        assert drag_copy(view, (top + 1, 6), (top + 1, 9)) == 'echo'
+        view.seen = b''
+        view.send('\x03')
+        view.wait(absent=('  clear-me', 'again to exit'))
+        assert not OSC52.search(view.seen)
+        assert drag_copy(view, (top + 1, 6), (top + 1, 9)) == 'echo'
+        view.seen = b''
+        view.send('\x03')
+        view.wait('again to exit')
+        assert not OSC52.search(view.seen)
+
         view.seen = b''
         view.send(mouse(0, top + 1, 7) + mouse(0, top + 1, 7, 'm') + 'click-check')
         view.wait('click-check')
@@ -59,11 +112,12 @@ def check_selection(h):
         view.seen = b''
         view.send(mouse(0, top + 1, 6) + mouse(32, top + 1, 9))
         pump(view, lambda: b'\x1b[7m' in view.seen, 'selection highlight')
+        assert not OSC52.search(view.seen)
         h.script = ['new-output']
         h.run('ask', '--session', sid, 'another-task')
         view.send(mouse(0, top + 1, 9, 'm'))
         pump(view, lambda: OSC52.search(view.seen), 'stable selection while streaming')
-        assert base64.b64decode(OSC52.search(view.seen)[1]) == b'echo'
+        assert OSC52.findall(view.seen) == [(b'p', base64.b64encode(b'echo'))]
         view.wait('new-output', 'click-check')
         view.detach()
     finally:

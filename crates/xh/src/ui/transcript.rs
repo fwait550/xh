@@ -17,6 +17,7 @@ pub(super) struct Transcript {
     turns: Vec<Block>,
     height: usize,
     details: Details,
+    picture_layout: super::pictures::Layout,
     pub(super) thinking: bool,
     hide_label: bool,
     pub(super) expanded: bool,
@@ -303,6 +304,26 @@ impl Transcript {
         self.turns.iter().any(|b| {
             b.status == Status::Running && b.footers.values().any(|footer| footer.running())
         })
+    }
+
+    pub(super) fn set_picture_layout(&mut self, layout: super::pictures::Layout) {
+        if self.picture_layout == layout {
+            return;
+        }
+        self.picture_layout = layout;
+        // The composer can change height on each keystroke. Only turns with a
+        // decoded image need new rows when the space below them changes.
+        for row in &self.details.rows {
+            if matches!(
+                row.preview,
+                Some(Preview::Image {
+                    raster: Some(_),
+                    ..
+                })
+            ) {
+                self.changed.insert(row.turn.clone());
+            }
+        }
     }
 
     pub(super) fn layout(&mut self, session: &Snapshot, width: usize) -> usize {

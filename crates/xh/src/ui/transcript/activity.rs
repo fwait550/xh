@@ -342,7 +342,13 @@ impl Block {
                         self.activity_row(&line, target, Some(fill), None);
                     };
                     if open {
-                        details.expanded(name, step.status, available, &mut push);
+                        details.expanded(
+                            name,
+                            step.status,
+                            available,
+                            view.picture_layout,
+                            &mut push,
+                        );
                     }
                 }
             }

@@ -93,7 +93,8 @@ pub(super) struct Selection {
 pub(super) enum Outcome {
     Pass,
     Handled,
-    Copy(String),
+    Copy { text: String, primary: bool },
+    Picture(crate::raster::Raster),
 }
 
 impl Selection {
@@ -114,11 +115,11 @@ impl Selection {
             .is_some_and(|(pt, _, _)| before.get(pt.row) != after.get(pt.row))
     }
 
-    fn copy(&self, lines: &[Line]) -> Outcome {
+    fn copy(&self, lines: &[Line], primary: bool) -> Outcome {
         if let Some(span) = self.span {
             let text = span.text(lines);
             if !text.trim().is_empty() {
-                return Outcome::Copy(text);
+                return Outcome::Copy { text, primary };
             }
         }
         Outcome::Handled
@@ -130,13 +131,11 @@ impl Selection {
                 if key.kind == KeyEventKind::Release {
                     return Outcome::Pass;
                 }
-                if self.span.is_some()
-                    && (super::plain_ctrl_c(*key) || super::shifted_ctrl(*key, 'c'))
-                {
+                if self.span.is_some() && super::shifted_ctrl(*key, 'c') {
                     if key.kind != KeyEventKind::Press {
                         return Outcome::Handled;
                     }
-                    let result = self.copy(lines);
+                    let result = self.copy(lines, false);
                     self.clear();
                     return result;
                 }
@@ -173,8 +172,18 @@ impl Selection {
                     return Outcome::Handled;
                 }
                 self.press = None;
+                let primary = cfg!(target_os = "linux");
                 if self.span.is_some() {
-                    return self.copy(lines);
+                    return self.copy(lines, primary);
+                }
+                // Hit-test the displayed, clipped line only after excluding drags.
+                if let Some(picture) = lines[point.row]
+                    .pictures
+                    .iter()
+                    .find(|picture| (picture.x..picture.x + picture.cols).contains(&point.col))
+                {
+                    self.previous_click = None;
+                    return Outcome::Picture(picture.image.clone());
                 }
                 let clicks = match self.previous_click {
                     Some((last, time, count))
@@ -187,7 +196,7 @@ impl Selection {
                 self.previous_click = (clicks < 3).then_some((point, Instant::now(), clicks));
                 if clicks > 1 {
                     self.span = expand(lines, point, clicks == 3);
-                    return self.copy(lines);
+                    return self.copy(lines, primary);
                 }
                 // Send a click only once we know the pointer did not drag.
                 mouse.kind = MouseEventKind::Down(MouseButton::Left);
@@ -264,6 +273,54 @@ mod tests {
     use super::*;
     use crate::theme::Tone;
     use crate::ui::text::wrap_line;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+
+    fn mouse(kind: MouseEventKind, column: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn drag_copies_on_release_and_only_shifted_ctrl_c_copies_again() {
+        let lines = &[Line::new(Tone::Text, "echo file")];
+        let mut selection = Selection::default();
+        let input = |modifiers| Event::Key(KeyEvent::new(KeyCode::Char('c'), modifiers));
+        for shifted in [false, true] {
+            for mut event in [
+                mouse(MouseEventKind::Down(MouseButton::Left), 0),
+                mouse(MouseEventKind::Drag(MouseButton::Left), 3),
+            ] {
+                assert!(matches!(
+                    selection.input(&mut event, lines),
+                    Outcome::Handled
+                ));
+            }
+            assert!(selection.pressed());
+            assert_eq!(selection.span.unwrap().text(lines), "echo");
+            let mut release = mouse(MouseEventKind::Up(MouseButton::Left), 3);
+            assert!(matches!(
+                selection.input(&mut release, lines),
+                Outcome::Copy { text, primary } if text == "echo" && primary == cfg!(target_os = "linux")
+            ));
+            assert!(!selection.pressed());
+            assert!(selection.span.is_some());
+            if shifted {
+                let mut copy = input(KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+                assert!(matches!(
+                    selection.input(&mut copy, lines),
+                    Outcome::Copy { text, primary: false } if text == "echo"
+                ));
+            } else {
+                let mut ctrl_c = input(KeyModifiers::CONTROL);
+                assert!(matches!(selection.input(&mut ctrl_c, lines), Outcome::Pass));
+            }
+            assert!(selection.span.is_none());
+        }
+    }
 
     #[test]
     fn selection_rejoins_wrapped_commands_and_keeps_hard_breaks_and_indent() {

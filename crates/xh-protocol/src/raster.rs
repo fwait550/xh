@@ -286,21 +286,35 @@ impl Raster {
     }
 
     pub fn fit(&self, max_columns: usize, max_rows: usize) -> (usize, usize) {
-        let (tw, th) = (self.thumb_width as usize, self.thumb_height as usize);
-        if tw == 0 || th == 0 || max_columns == 0 || max_rows == 0 {
+        self.fit_cells(
+            max_columns.min(self.thumb_width as usize),
+            max_rows.min((self.thumb_height as usize).div_ceil(2)),
+            None,
+        )
+    }
+
+    /// Fit the original aspect ratio to a terminal rectangle, including when
+    /// enlarging a preview. Without pixel metrics assume two square half cells.
+    pub fn fit_cells(
+        &self,
+        max_columns: usize,
+        max_rows: usize,
+        cell_pixels: Option<(u16, u16)>,
+    ) -> (usize, usize) {
+        if max_columns == 0 || max_rows == 0 {
             return (0, 0);
         }
-        if tw <= max_columns && th <= max_rows.saturating_mul(2) {
-            return (tw, th.div_ceil(2));
-        }
-        let (tw, th) = (tw as u128, th as u128);
-        let (max_cols, max_px_h) = (max_columns as u128, (max_rows as u128) * 2);
-        if max_cols * th <= tw * max_px_h {
-            let px_h = ((th * max_cols + tw / 2) / tw).max(1).min(max_px_h);
-            (max_columns, px_h.div_ceil(2) as usize)
+        let (cw, ch) = cell_pixels
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .unwrap_or((1, 2));
+        let w = u128::from(self.width) * u128::from(ch);
+        let h = u128::from(self.height) * u128::from(cw);
+        let cols = max_columns as u128;
+        let rows = max_rows as u128;
+        if cols * h <= rows * w {
+            (max_columns, ((cols * h + w / 2) / w).max(1) as usize)
         } else {
-            let cols = ((tw * max_px_h + th / 2) / th).max(1).min(max_cols);
-            (cols as usize, max_rows)
+            (((rows * w + h / 2) / h).max(1) as usize, max_rows)
         }
     }
 
@@ -309,17 +323,29 @@ impl Raster {
         if tw == 0 || th == 0 || columns == 0 || rows == 0 || x >= columns || y >= rows {
             return ([0; 3], [0; 3]);
         }
-        let sx = (x as u128 * tw as u128 / columns as u128).min(tw as u128 - 1) as usize;
+        // Sample the centre of each half cell. On reduction, average a small
+        // grid so thin lines are visible without rescanning the entire raster.
+        let cols = columns as u128;
         let grid_h = rows as u128 * 2;
-        let sy_top = (y as u128 * 2 * th as u128 / grid_h).min(th as u128 - 1) as usize;
-        let sy_bottom = ((y as u128 * 2 + 1) * th as u128 / grid_h).min(th as u128 - 1) as usize;
-        let pixel = |sy: usize| -> [u8; 3] {
-            let at = (sy * tw + sx) * 3;
-            self.rgb
-                .get(at..at + 3)
-                .map_or([0; 3], |p| [p[0], p[1], p[2]])
+        let nx = (tw as u128 / cols).clamp(1, 3);
+        let ny = (th as u128 / grid_h).clamp(1, 3);
+        let sample = |y: u128| {
+            let mut rgb = [0u16; 3];
+            for dy in 0..ny {
+                let sy = ((2 * (y * ny + dy) + 1) * th as u128 / (2 * grid_h * ny)) as usize;
+                for dx in 0..nx {
+                    let sx =
+                        ((2 * (x as u128 * nx + dx) + 1) * tw as u128 / (2 * cols * nx)) as usize;
+                    let at = (sy * tw + sx) * 3;
+                    for (sum, &byte) in rgb.iter_mut().zip(&self.rgb[at..at + 3]) {
+                        *sum += u16::from(byte);
+                    }
+                }
+            }
+            let n = (nx * ny) as u16;
+            rgb.map(|sum| ((sum + n / 2) / n) as u8)
         };
-        (pixel(sy_top), pixel(sy_bottom))
+        (sample(y as u128 * 2), sample(y as u128 * 2 + 1))
     }
 }
 
@@ -443,6 +469,38 @@ mod tests {
         assert_eq!(dark, [153, 153, 153]);
         let (_, light_again) = raster.cell(0, 7, 16, 8);
         assert_eq!(light_again, [153, 153, 153]);
+    }
+
+    #[test]
+    fn fit_cells_uses_pixel_metrics_and_handles_degenerate_viewports() {
+        let pic = Raster::decode(&png(&RgbaImage::new(30, 20))).unwrap();
+        assert_eq!(pic.fit_cells(240, 60, None), (180, 60));
+        assert_eq!(pic.fit_cells(240, 60, Some((9, 15))), (150, 60));
+        assert_eq!(pic.fit_cells(100, 90, Some((10, 10))), (100, 67));
+        assert_eq!(pic.fit_cells(1, 1, Some((1, u16::MAX))), (1, 1));
+        assert_eq!(pic.fit_cells(60, 30, Some((0, 0))), (60, 20));
+        assert_eq!(pic.fit_cells(0, 90, None), (0, 0));
+        assert_eq!(pic.fit_cells(90, 0, None), (0, 0));
+        assert_eq!(pic.fit_cells(usize::MAX, 5, None), (15, 5));
+    }
+
+    #[test]
+    fn fallback_samples_both_sides_of_thin_stripes() {
+        let img = RgbaImage::from_fn(8, 8, |x, y| {
+            Rgba([
+                if x % 2 == 0 { 0 } else { 200 },
+                if y < 4 { 60 } else { 90 },
+                0,
+                255,
+            ])
+        });
+        let pic = Raster::decode(&png(&img)).unwrap();
+        assert_eq!(pic.cell(0, 0, 4, 2), ([100, 60, 0], [100, 60, 0]));
+        assert_eq!(pic.cell(3, 1, 4, 2), ([100, 90, 0], [100, 90, 0]));
+        assert_eq!(
+            pic.cell(usize::MAX - 1, usize::MAX - 1, usize::MAX, usize::MAX),
+            ([200, 90, 0], [200, 90, 0])
+        );
     }
 
     #[test]

@@ -147,7 +147,7 @@ def check(h):
         'done\n'
         'for arg in "$@"; do\n'
         '  case "$arg" in\n'
-        '    *text/*) exit 0 ;;\n'
+        '    text|text/*) exit 0 ;;\n'
         f'    *image/png*) /bin/cat {png_path}; exit 0 ;;\n'
         '  esac\n'
         'done\n'
@@ -190,11 +190,11 @@ def check(h):
     normalized_secrets = set()
     try:
         view.wait('────')
-        # Wayland Ctrl+V: a real 1.6 MiB PNG arrives byte-for-byte unchanged.
+        # A forwarded Wayland Ctrl+Shift+V preserves a real 1.6 MiB PNG.
         clipboard.write_bytes(exact)
         view.send('wayland-turn')
         wait_composer(view, 'wayland-turn')
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         view.send('~')
         wait_composer(view, '~')
         assert '[Image #1]' in composer(view), composer(view)
@@ -209,19 +209,19 @@ def check(h):
         clear_composer(view)
         view.send('keep-draft')
         wait_composer(view, 'keep-draft')
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         view.send('x')
         wait_composer(view, 'keep-draftx')
         assert '[Image #' not in composer(view), composer(view)
         clear_composer(view)
 
         clipboard.write_bytes(exact)
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         wait_composer(view, '[Image #1]')
         view.send('kept')
         wait_composer(view, 'kept', '[Image #1]')
         clipboard.write_bytes(huge)
-        view.send('\x16')
+        view.send('\x1b[118;6u')
         view.send('y')
         wait_composer(view, 'kepty')
         assert '[Image #1]' in composer(view) and '[Image #2]' not in composer(view), composer(view)

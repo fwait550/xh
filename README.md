@@ -63,13 +63,13 @@ cargo build --release --locked
 | Alt+Enter | 按接收顺序提交为独立任务，等待前面的工作完成 |
 | Alt+↑ | 撤回共享队列中最后一条尚未开始的消息，放回本终端的草稿 |
 | `/queue` | 用 ↑ ↓ 选择待处理消息，Enter 撤回，Esc 返回 |
-| Ctrl+Shift+C | 复制选中的文字 |
-| Ctrl+Shift+V | 在光标处粘贴文字，保留换行，不会自动发送 |
-| Ctrl+V 或 `/image PATH` | 从剪贴板或指定文件添加图片，光标处会插入编号占位符 |
+| Ctrl+Shift+C | 复制选中的文字到系统剪贴板。Linux 下鼠标拖选后松开只更新主选区 |
+| Ctrl+Shift+V | 在光标处粘贴文字，主对话中没有文字时粘贴图片。保留换行，不会自动发送 |
+| `/image PATH` | 从指定文件添加图片，光标处会插入编号占位符 |
 | `/compact` | 用当前模型总结当前分支的早期对话。压缩时按 Esc 可取消 |
 | Esc 或 `/cancel` | 单按 Esc 取消当前任务，保留未发送的草稿和图片。在子代理视图中只停止该代理。打开菜单或状态栏时，Esc 优先收起它们 |
 | Ctrl+D 或 `/detach` | 退出当前终端，丢弃本地未发送的草稿 |
-| Ctrl+C | 有选区时复制。输入框有内容时清空当前草稿和图片。空输入框中按一次显示退出提示，两秒内再按一次退出当前客户端，已提交的任务继续执行 |
+| Ctrl+C | 输入框有内容时清空当前草稿和图片。空输入框中按一次显示退出提示，两秒内再按一次退出当前客户端，已提交的任务继续执行 |
 | Ctrl+U | 清空本地草稿和图片 |
 | `/status` | 在当前终端查看会话的连接数、工具模式、名称和 ID，按 Esc 或继续输入可收起 |
 | `/stats` | 查看当前任务的共享请求数、工具次数和耗时。空闲时显示最近有统计的任务 |
@@ -110,11 +110,13 @@ cargo build --release --locked
 
 ### 添加图片
 
-终端通常会直接处理 Ctrl+Shift+V，把剪贴板中的文字发送给 xh。终端把组合键传给 xh 时，xh 优先粘贴文字，主对话中没有文字可用时再读取图片。通过 SSH 传递组合键时需要终端支持并允许 OSC 5522 读取。xh 主动读取的文字最多 2 MiB，插入草稿仍受输入框的字节上限约束。
+按 Ctrl+Shift+V 粘贴。支持 OSC 5522 粘贴事件的终端（如 xt 和 Kitty 0.44.1 及以上）会为本次粘贴提供一次性授权，xh 优先请求 UTF-8 文字或普通文字，只有图片时在主对话中请求 PNG。本机和 SSH 使用同一流程。Ctrl+V 不触发 xh 粘贴。Linux 下可用 Shift+Insert 粘贴主选区，终端接管的中键也可以粘贴主选区。
 
-在主对话按 Ctrl+V 从剪贴板粘贴图片，或者输入 `/image PATH` 选择文件。相对路径从会话目录开始解析。也支持通过终端的括号粘贴功能粘贴完整的图片 data URL。粘贴普通文件路径只会插入文字。
+普通终端发送的文字照常进入输入框。若终端直接转发 Ctrl+Shift+V 按键，本机客户端尝试先读文字再读图片，SSH 客户端通过 OSC 5522 请求终端授权。xh 主动读取的文字最多 2 MiB，插入草稿仍受输入框的字节上限约束。tmux 和仅支持文字粘贴的终端可能无法直接粘贴图片。
 
-图片显示在输入框上方，编号对应光标处的 `[Image #1]` 等占位符。用左右键跨过占位符，Backspace 或 Delete 移除该图并更新编号。Ctrl+C（无选区时）或 Ctrl+U 清空图文草稿。可以只发送图片。每条消息最多 8 张，支持 PNG、JPEG、GIF 和 WebP。在识别到的 xt、Kitty、Ghostty 和 WezTerm 中，草稿和展开的工具卡片使用 Kitty 图形协议，按比例显示最高 512×320 像素的预览。其他终端及 tmux、screen 使用半块字符预览。预览尺寸不影响发给模型的图片。
+也可以输入 `/image PATH` 选择文件。相对路径从会话目录开始解析。也支持通过终端的括号粘贴功能粘贴完整的图片 data URL。粘贴普通文件路径只会插入文字。
+
+图片显示在输入框上方，编号对应光标处的 `[Image #1]` 等占位符。用左右键跨过占位符，Backspace 或 Delete 移除该图并更新编号。Ctrl+C 或 Ctrl+U 清空图文草稿。可以只发送图片。每条消息最多 8 张，支持 PNG、JPEG、GIF 和 WebP。点击草稿或展开的工具卡片里的图片可放大查看，再点一次或按 Esc 关闭。图片按窗口和实际字符格尺寸等比缩放。在支持 Kitty 图形协议的终端中，若草稿里的 PNG 比缓存的 RGB 缩略图更省流量，xh 会直接传输这张 PNG。工具图片和其他草稿使用最高 512×320 像素的缓存预览。SSH 下即使缺少终端名称，xh 也会主动探测图形支持。未获支持及使用 tmux、screen 时回退为半块字符预览。预览尺寸不影响发给模型的图片。
 
 每张原图最多 64 MiB。剪贴板、`/image`、图片 data URL 和 `read` 使用相同的处理方式。图片单边不超过 8,000 像素且 Base64 编码后不超过 5 MiB 时，xh 保留原始字节。超出发送限制时，xh 对静态 PNG、JPEG 和 WebP 处理副本。尺寸允许时先按原分辨率重编码，仍过大时等比缩小。PNG 的同尺寸重编码保留像素和透明度。JPEG 重编码可能损失细节。原文件保持不变。
 
@@ -179,7 +181,7 @@ Linux 的 Wayland 使用 `wl-paste`，X11 使用 `xclip`。Windows 使用系统 
 
 在 `~/.xh/settings.json` 顶层设置 `"padding": 2` 控制对话和输入区每侧留出的字符数，默认值为 2。设为 0 可以贴边显示。新开的终端读取该设置，窄屏会自动减少留白。独立的思考块上下各留一行，单次工具调用与下一段思考之间也留一行。树内各项紧凑排列。Markdown 表格按列对齐，在数据行之间绘制分隔线。长单元格会换行，行内代码和强调样式随文字一起换行。数据行比表头多出的列会保留，列名留空。极窄窗口会缩减表格留白，无法容纳列时回退到文本。代码块用原始 Markdown 围栏标出起止，代码行前不加装饰线。
 
-按住鼠标左键拖选当前屏幕的文字，松开时自动复制。拖选过程中画面会暂时停在原位，后台任务继续运行。复制对话正文时会去掉界面留白并拼回自动折行，保留原有换行和缩进。选区仍高亮时，按 Ctrl+Shift+C 或 Ctrl+C 可以再次复制。xh 收到复制快捷键后会清除选区。终端自己处理 Ctrl+Shift+C 时，按住 Shift 拖选可以使用终端原生选区。要停止正在运行的任务，可直接按 Esc。
+按住鼠标左键拖选当前屏幕的文字。Linux 下松开鼠标更新主选区，不覆盖系统剪贴板。选区仍高亮时按 Ctrl+Shift+C 复制到系统剪贴板，Ctrl+C 保留清空草稿和退出的功能。拖选过程中画面会暂时停在原位，后台任务继续运行。复制对话正文时会去掉界面留白并拼回自动折行，保留原有换行和缩进。xh 收到复制快捷键后会清除选区。如果终端拦截 Ctrl+Shift+C，可按住 Shift 拖选，使用终端原生选区。要停止正在运行的任务，可直接按 Esc。
 
 Linux 本机优先用 `wl-copy`（Wayland）、`xclip` 或 `xsel`（X11）。Windows 通过系统 PowerShell 写入剪贴板。通过 SSH 运行或本机工具不可用时，xh 通过 OSC 52 请求终端写入剪贴板，需要终端支持并允许该操作。部分终端也支持按住 Shift 拖动来使用终端原生选区。
 
@@ -763,6 +765,7 @@ python3 -B tests/grouped.py target/release/xh
 python3 -B tests/images.py target/release/xh
 python3 -B tests/ssh_image.py target/release/xh
 python3 -B tests/visual_images.py target/release/xh
+python3 -B tests/kitty_ssh.py target/release/xh
 python3 -B tests/large_images.py target/release/xh
 python3 -B tests/activity.py target/release/xh
 python3 -B tests/timing.py target/release/xh

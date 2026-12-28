@@ -329,6 +329,7 @@ impl ToolDetails<'_> {
         name: &str,
         status: ToolStatus,
         width: usize,
+        layout: super::pictures::Layout,
         mut push: impl FnMut(Line),
     ) {
         let meta = self.result.and_then(|r| r.preview.as_ref());
@@ -409,10 +410,7 @@ impl ToolDetails<'_> {
         {
             let (x, y) = pic.size();
             lines(&format!("{mime} · {x}×{y}"), Tone::ToolResult);
-            let (cols, rows) = pic.fit(width.min(120), 22);
-            for y in 0..rows {
-                push(super::pictures::row(pic, cols, rows, y));
-            }
+            layout.tool(pic, width, push);
             return;
         }
         lines("Result", Tone::ToolResult);
@@ -1039,7 +1037,9 @@ mod tests {
             "write huge.txt"
         );
         let mut rows = Vec::new();
-        card.expanded("write", ToolStatus::Done, 80, |line| rows.push(line.text));
+        card.expanded("write", ToolStatus::Done, 80, Default::default(), |line| {
+            rows.push(line.text)
+        });
         assert!(!rows.join("\n").contains(&content[..32]));
         // Batch titles come from executor previews without parsing large edits.
         let edits = "y".repeat(70 * 1024);
@@ -1119,7 +1119,9 @@ mod tests {
             "file · 12 bytes · mode 0644 · 3 lines · crlf"
         );
         let mut rows = Vec::new();
-        card.expanded("stat", ToolStatus::Done, 80, |line| rows.push(line.text));
+        card.expanded("stat", ToolStatus::Done, 80, Default::default(), |line| {
+            rows.push(line.text)
+        });
         assert!(rows.join("\n").contains("modified_ms"));
     }
 
@@ -1140,7 +1142,9 @@ mod tests {
         assert_eq!(title.text.trim(), "2 files · +3 -1");
         assert!(!title.text.contains("private"));
         let mut rows = Vec::new();
-        card.expanded("edit", ToolStatus::Done, 80, |line| rows.push(line.text));
+        card.expanded("edit", ToolStatus::Done, 80, Default::default(), |line| {
+            rows.push(line.text)
+        });
         let text = rows.join("\n");
         assert!(text.contains("a.txt  +2 -1"), "{text}");
         assert!(text.contains("b.txt  +1"), "{text}");
@@ -1192,7 +1196,9 @@ mod tests {
         card.append_summary(&mut title, "grep", ToolStatus::Done, 80);
         assert_eq!(title.text.trim(), "3 lines in 2 files");
         let mut rows = Vec::new();
-        card.expanded("grep", ToolStatus::Done, 80, |line| rows.push(line.text));
+        card.expanded("grep", ToolStatus::Done, 80, Default::default(), |line| {
+            rows.push(line.text)
+        });
         let text = rows.join("\n");
         assert!(text.contains("alpha.txt:1:needle secret-body"), "{text}");
         assert!(text.contains("beta.rs:2:needle"), "{text}");

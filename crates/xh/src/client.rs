@@ -925,7 +925,7 @@ async fn conversation(
                     let copied = if copy_text.is_empty() {
                         false
                     } else {
-                        crate::clipboard::copy_text(&copy_text).await
+                        crate::clipboard::copy_text(&copy_text, false).await
                     };
                     let opened = crate::ui::auth::open_browser_url(&url);
                     if copied {
@@ -1345,7 +1345,7 @@ async fn apply_auth_flow(
         && !crate::ui::auth::browser_disabled_by_env()
     {
         let opened = crate::ui::auth::open_browser_url(&url);
-        let copied = crate::clipboard::copy_text(&url).await;
+        let copied = crate::clipboard::copy_text(&url, false).await;
         if opened && copied {
             terminal.auth_feedback("Opened browser & copied URL · waiting for verification…");
         } else if opened {

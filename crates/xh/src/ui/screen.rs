@@ -68,6 +68,7 @@ pub(super) struct Screen {
     pub(super) selection: selection::Selection,
     deferred: Option<Frame>,
     copies: tokio::task::JoinSet<Option<String>>,
+    primary_copies: tokio::task::JoinSet<Option<String>>,
     paste: Option<futures_core::future::BoxFuture<'static, Result<Option<String>>>>,
     animation: tokio::time::Interval,
     dot_visible: bool,
@@ -106,13 +107,25 @@ impl Drop for RawModeGuard {
 }
 
 #[cfg(unix)]
-fn probe_terminal_theme() -> DetectedTerminal {
+fn probe_terminal(input: &mut input::Input, support: &mut kitty::Support) -> DetectedTerminal {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::fs::{Mode, OFlags, open};
     use std::fs::File;
     use std::io::Read;
     use std::time::{Duration, Instant};
 
+    // Put the graphics query before the existing theme/DA1 fence. Never wait
+    // separately for it, even when the theme probe is skipped or times out.
+    if *support == kitty::Support::Probe {
+        let mut stdout = io::stdout().lock();
+        if stdout
+            .write_all(kitty::QUERY)
+            .and_then(|_| stdout.flush())
+            .is_ok()
+        {
+            input.expect_kitty_reply();
+        }
+    }
     if !Palette::should_probe() {
         return DetectedTerminal::default();
     }
@@ -169,11 +182,9 @@ fn probe_terminal_theme() -> DetectedTerminal {
         match tty.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let take = n.min(4096 - buf.len());
-                buf.extend_from_slice(&chunk[..take]);
-                let (detected, done) = crate::theme::parse_terminal_probe(&buf);
-                if done {
-                    return detected;
+                buf.extend_from_slice(&chunk[..n]);
+                if crate::theme::parse_terminal_probe(&buf).1 {
+                    break;
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -181,15 +192,31 @@ fn probe_terminal_theme() -> DetectedTerminal {
             Err(_) => break,
         }
     }
+    // Retain keys, paste and partial packets read alongside terminal replies.
+    if input.consume_probe(&buf) {
+        *support = kitty::Support::Enabled;
+    }
     crate::theme::parse_terminal_probe(&buf).0
 }
 
 #[cfg(not(unix))]
-fn probe_terminal_theme() -> DetectedTerminal {
+fn probe_terminal(_: &mut input::Input, _: &mut kitty::Support) -> DetectedTerminal {
     DetectedTerminal::default()
 }
 
 impl Screen {
+    pub(super) fn kitty_enabled(&self) -> bool {
+        self.kitty.is_some()
+    }
+
+    pub(super) fn cell_pixels(&self) -> Option<(u16, u16)> {
+        // Read TIOCGWINSZ on demand so font and window changes take effect.
+        let size = terminal::window_size().ok()?;
+        let width = size.width.checked_div(size.columns)?;
+        let height = size.height.checked_div(size.rows)?;
+        (width != 0 && height != 0).then_some((width, height))
+    }
+
     pub(super) fn enter(theme: Theme) -> Result<Self> {
         ensure_interactive()?;
         let signals = Signals::new()?;
@@ -197,10 +224,11 @@ impl Screen {
         animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         terminal::enable_raw_mode().context("enable terminal raw mode")?;
         let mut raw_guard = RawModeGuard { active: true };
-        let detected = probe_terminal_theme();
+        let mut input = input::Input::open().context("open terminal input")?;
+        let mut support = kitty::detect(input.is_remote());
+        let detected = probe_terminal(&mut input, &mut support);
         let palette = Palette::detect_with(&theme, detected);
-        let input = input::Input::open().context("open terminal input")?;
-        let kitty = kitty::detect().then(kitty::Kitty::new);
+        let kitty = (support == kitty::Support::Enabled).then(kitty::Kitty::new);
         let mut stdout = io::stdout();
         #[cfg(unix)]
         let mut mode_2031 = false;
@@ -212,6 +240,11 @@ impl Screen {
                 DisableLineWrap,
                 EnableMouseCapture,
                 EnableBracketedPaste,
+                crossterm::style::Print(if std::env::var_os("TMUX").is_none() {
+                    "\x1b[?5522h"
+                } else {
+                    ""
+                }),
                 // Holding Ctrl+C must not count as two presses on capable terminals.
                 PushKeyboardEnhancementFlags(
                     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
@@ -248,7 +281,8 @@ impl Screen {
             previous: Frame::default(),
             selection: selection::Selection::default(),
             deferred: None,
-            copies: tokio::task::JoinSet::new(),
+            copies: Default::default(),
+            primary_copies: Default::default(),
             paste: None,
             animation,
             dot_visible: true,
@@ -289,7 +323,13 @@ impl Screen {
                 _ = self.signals.recv() => return Ok(None),
                 result = self.copies.join_next(), if !self.copies.is_empty() => {
                     if let Some(Ok(Some(text))) = result {
-                        self.copy_osc52(&text)?;
+                        self.copy_osc52(&text, false)?;
+                    }
+                    continue;
+                }
+                result = self.primary_copies.join_next(), if !self.primary_copies.is_empty() => {
+                    if let Some(Ok(Some(text))) = result {
+                        self.copy_osc52(&text, true)?;
                     }
                     continue;
                 }
@@ -306,6 +346,22 @@ impl Screen {
                 }, if self.paste.is_none() || self.copies.is_empty() => event?,
             };
             let mut event = match event {
+                Some(input::InputEvent::KittySupported) => {
+                    self.kitty = Some(kitty::Kitty::new());
+                    // Half-block rows must be repainted even if native image
+                    // layout happens to choose the very same cell dimensions.
+                    let mut redraw = false;
+                    for line in &mut self.previous.lines {
+                        if !line.pictures.is_empty() {
+                            line.pictures.clear();
+                            redraw = true;
+                        }
+                    }
+                    if redraw {
+                        return Ok(Some(input::InputEvent::KittySupported));
+                    }
+                    continue;
+                }
                 Some(input::InputEvent::ColorScheme { light }) => {
                     self.detected.light = Some(light);
                     if self.detected.bg.is_some_and(|bg| bg.is_light() != light) {
@@ -363,14 +419,22 @@ impl Screen {
                 }
                 selection::Outcome::Pass => return Ok(Some(input::InputEvent::Event(event))),
                 selection::Outcome::Handled => (),
-                selection::Outcome::Copy(text) => {
+                selection::Outcome::Picture(image) => {
+                    return Ok(Some(input::InputEvent::Picture(image)));
+                }
+                selection::Outcome::Copy { text, primary } => {
                     if self.input.is_remote() {
-                        self.copy_osc52(&text)?;
+                        self.copy_osc52(&text, primary)?;
                     } else {
-                        // Drop both outstanding and already completed older writes.
-                        self.copies = tokio::task::JoinSet::new();
-                        self.copies.spawn(async move {
-                            (!crate::clipboard::copy_text(&text).await).then_some(text)
+                        // A new selection only supersedes writes to the same destination.
+                        let queue = if primary {
+                            &mut self.primary_copies
+                        } else {
+                            &mut self.copies
+                        };
+                        *queue = tokio::task::JoinSet::new();
+                        queue.spawn(async move {
+                            (!crate::clipboard::copy_text(&text, primary).await).then_some(text)
                         });
                     }
                     return Ok(Some(input::InputEvent::Selection));
@@ -379,11 +443,12 @@ impl Screen {
         }
     }
 
-    fn copy_osc52(&mut self, text: &str) -> Result<()> {
+    fn copy_osc52(&mut self, text: &str, primary: bool) -> Result<()> {
         use base64::prelude::{BASE64_STANDARD, Engine as _};
         write!(
             self.stdout,
-            "\x1b]52;c;{}\x07",
+            "\x1b]52;{};{}\x07",
+            if primary { 'p' } else { 'c' },
             BASE64_STANDARD.encode(text)
         )?;
         self.stdout.flush()?;
@@ -395,7 +460,7 @@ impl Screen {
     fn paint_selection(&mut self, before: Option<selection::Span>) -> Result<()> {
         let mut out = Vec::new();
         crossterm::queue!(out, BeginSynchronizedUpdate)?;
-        let kitty = self.kitty.is_some();
+        let kitty = self.kitty_enabled();
         for (row, line) in self.previous.lines.iter().enumerate() {
             let old = before.and_then(|span| span.range(row, line));
             let new = self.selection.span.and_then(|span| span.range(row, line));
@@ -427,9 +492,6 @@ impl Screen {
                 line.write(&mut out, &self.palette);
             }
         }
-        if let Some(kitty) = &mut self.kitty {
-            kitty.render(&mut out, &self.previous.lines);
-        }
         if let Some((x, y)) = self.previous.cursor {
             crossterm::queue!(out, MoveTo(x, y))?;
         }
@@ -439,10 +501,14 @@ impl Screen {
         Ok(())
     }
 
-    pub(super) fn begin_paste(&mut self, prefer_text: bool) -> Result<bool> {
-        if let Some(request) = self.input.begin_paste(prefer_text) {
+    pub(super) fn begin_paste(
+        &mut self,
+        offer: Option<super::terminal_image::Offer>,
+        allow_image: bool,
+    ) -> Result<bool> {
+        if let Some(request) = self.input.begin_paste(offer, allow_image) {
             self.stdout
-                .write_all(request)
+                .write_all(&request)
                 .context("write clipboard request")?;
             self.stdout.flush().context("flush clipboard request")?;
             return Ok(true);
@@ -478,6 +544,15 @@ impl Screen {
     }
 
     pub(super) fn draw(&mut self, frame: Frame) -> Result<()> {
+        self.draw_with_draft(frame, &[], &[])
+    }
+
+    pub(super) fn draw_with_draft(
+        &mut self,
+        frame: Frame,
+        thumbnails: &[Option<crate::raster::Raster>],
+        images: &[crate::protocol::ImageData],
+    ) -> Result<()> {
         // Keep the visible rows stable while dragging, even as another
         // terminal streams output. Only retain the latest pending frame.
         if self.selection.pressed() {
@@ -499,10 +574,15 @@ impl Screen {
         }
         let mut out: Vec<u8> = Vec::new();
         crossterm::queue!(out, BeginSynchronizedUpdate)?;
-        let kitty = self.kitty.is_some();
+        let kitty = self.kitty_enabled();
+        let mut pictures_changed = self.previous.lines.len() != frame.lines.len();
         for (row, line) in frame.lines.iter().enumerate() {
-            if self.previous.lines.get(row) == Some(line) {
+            let previous = self.previous.lines.get(row);
+            if previous == Some(line) {
                 continue;
+            }
+            if kitty && !pictures_changed {
+                pictures_changed = previous.is_none_or(|old| old.pictures != line.pictures);
             }
             crossterm::queue!(out, MoveTo(0, row as u16), Clear(ClearType::UntilNewLine))?;
             if kitty {
@@ -518,8 +598,8 @@ impl Screen {
                 out.push(b' ');
             }
         }
-        if let Some(kitty) = &mut self.kitty {
-            kitty.render(&mut out, &frame.lines);
+        if pictures_changed && let Some(kitty) = &mut self.kitty {
+            kitty.render_with_draft(&mut out, &frame.lines, thumbnails, images);
         }
         match frame.cursor {
             Some((col, row)) => crossterm::queue!(out, MoveTo(col, row), Show)?,
@@ -545,6 +625,9 @@ impl Drop for Screen {
         }
         #[cfg(unix)]
         {
+            if std::env::var_os("TMUX").is_none() {
+                let _ = self.stdout.write_all(b"\x1b[?5522l");
+            }
             if self.mode_2031 {
                 let _ = self.stdout.write_all(b"\x1b[?2031l");
             }
