@@ -362,7 +362,7 @@ xh history SESSION_ID --json
 | `tool_calls`、`worker_tools`、`failed_tools`、`tools` | 工具总次数、其中的子代理调用次数、失败次数和按名称汇总的次数。MCP 统一记作 `mcp` |
 | `elapsed_ms`、`model_ms`、`tool_ms` | 本轮执行耗时、各请求耗时之和、各工具耗时之和。并行任务与委派等待会重叠，三者不能相加 |
 | `first_tool_ms`、`first_delegation_ms`、`first_edit_ms` | 从本轮开始到首次调用工具、接受委派、尝试文件修改的时间。未发生时为空 |
-| `compacted_bytes`、`duplicate_results` | 缩短工具结果和历史参数时移除的文本字节，以及折叠的重复结果数。实际节省的 token 和费用取决于服务商的缓存和计价 |
+| `compacted_bytes`、`duplicate_results` | 本轮新移除的文本字节和折叠的重复结果数。重放历史时已折叠的内容不重复计入，实际节省的 token 和费用取决于服务商的缓存和计价 |
 | `phases` | 按完整的模型回复汇总各阶段的请求次数、模型耗时与 token。旧记录可能没有此字段 |
 | `reuse_pairs`、`previous_input_tokens`、`reused_input_tokens`、`peak_reuse_gap` | 可比较的相邻请求对数、前次输入总量、估算复用量、最大单次复用缺口（token） |
 

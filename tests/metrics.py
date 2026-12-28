@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 
 from terminal import BINARY
-from tools import Harness, MODEL, can_delegate, delegate
+from tools import Harness, MODEL, can_delegate, delegate, results
 
 STATS_KEYS = {
     'max_requests', 'requests', 'worker_requests', 'failed_requests',
@@ -146,7 +146,8 @@ def check_compaction_stats(h):
     (h.root / 'big.txt').write_text(content, encoding='utf-8')
     h.script = [[('read', {'path': 'big.txt'})],
                 [('read', {'path': 'big.txt'})], 'done']
-    turn = h.run('ask', '--mode', 'read', 'compact task')['turn']
+    result = h.run('ask', '--mode', 'read', 'compact task')
+    turn = result['turn']
     assert turn['status'] == 'completed' and turn['output'] == 'done'
     stats = turn['stats']
     check_stats(stats, None)
@@ -156,7 +157,21 @@ def check_compaction_stats(h):
     assert stats['tool_calls'] == 2 and stats['tools'] == {'read': 2}
     assert stats['first_tool_ms'] is not None and stats['first_edit_ms'] is None
     assert stats['first_delegation_ms'] is None
-    print('PASS: duplicate result and compacted byte counters')
+    sid = result['session']
+    h.script = ['ok']
+    idle = h.run('ask', '--session', sid, 'continue')['turn']['stats']
+    assert idle['tool_calls'] == idle['duplicate_results'] == idle['compacted_bytes'] == 0
+    # A fresh read may reuse an earlier result, even spelling out the default first line.
+    h.script = [[('read', {'path': 'big.txt', 'start_line': 1})], 'done']
+    reread = h.run('ask', '--session', sid, 'read again')['turn']['stats']
+    assert reread['tool_calls'] == reread['duplicate_results'] == 1
+    assert reread['compacted_bytes'] > 0
+    assert 'duplicate' in results(h.requests[-1])[-1]
+    (h.root / 'big.txt').write_text('changed\n' + content, encoding='utf-8')
+    h.script = [[('read', {'path': 'big.txt'})], 'updated']
+    changed = h.run('ask', '--session', sid, 'check change')['turn']['stats']
+    assert changed['duplicate_results'] == 0 and 'changed' in results(h.requests[-1])[-1]
+    print('PASS: only new duplicate results are counted and changed files are read again')
 
 
 def check_cache_reuse(h):

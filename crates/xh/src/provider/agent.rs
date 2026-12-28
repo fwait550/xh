@@ -494,7 +494,7 @@ impl Remote {
         let mut budget = ReplyBudget::new(MAX_OUTPUT);
         let mut seen = HashSet::new();
         let window = self.metadata().context_window;
-        let mut projection = projection::Projection::new(window);
+        let mut projection = projection::Projection::resume(window, &mut history);
         let mut rolling = rolling::Rolling::new(history.len(), window.filter(|_| auto_compact));
         let mut written = direct_written;
         let mut answer_first = false;
@@ -959,7 +959,8 @@ impl Remote {
             history.push(Message::assistant(summary));
         }
         history.push(Message::user(task));
-        let mut projection = projection::Projection::new(self.metadata().context_window);
+        let mut projection =
+            projection::Projection::resume(self.metadata().context_window, &mut history);
         let mut budget = ReplyBudget::new(MAX_OUTPUT / 2);
         let mut seen = HashSet::new();
         let mut written = 0usize;

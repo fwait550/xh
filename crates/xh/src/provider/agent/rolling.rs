@@ -183,7 +183,7 @@ impl Rolling {
             batch.start -= cut.end - self.start;
             batch.end -= cut.end - self.start;
         }
-        *projection = projection::Projection::new(self.window);
+        *projection = projection::Projection::resume(self.window, history);
         self.usage = None;
         Ok(())
     }

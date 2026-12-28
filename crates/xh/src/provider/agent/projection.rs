@@ -40,6 +40,14 @@ impl Projection {
         }
     }
 
+    /// Rebuild references before measuring new work. Replaying prior turns
+    /// must not charge their duplicate tool calls to the current turn again.
+    pub(super) fn resume(window: Option<u64>, history: &mut [Message]) -> Self {
+        let mut projection = Self::new(window);
+        projection.compact(history);
+        projection
+    }
+
     pub(super) fn break_reuse_chain(&mut self) {
         self.previous_input = None;
     }
@@ -133,6 +141,14 @@ impl Projection {
                     else {
                         continue;
                     };
+                    // Compare the same read with or without an explicit first line.
+                    // Keep the original arguments untouched for protocol replay.
+                    if name == "read"
+                        && args["start_line"] == 1
+                        && let Some(fields) = args.as_object_mut()
+                    {
+                        fields.remove("start_line");
+                    }
                     args.sort_all_objects();
                     let arguments = args.to_string();
                     // Compare actual bytes and canonical arguments. Keep the
