@@ -237,6 +237,38 @@ fn glob_truncates_large_result_sets() -> Result<()> {
 }
 
 #[test]
+fn missing_literal_alternatives_suggest_regex_without_changing_matches() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("sample.txt");
+    std::fs::write(&path, "alpha\nbeta\nx|y\n")?;
+    let search = |pattern| grep(&path, "sample.txt", query(pattern));
+    let miss = search("alpha|beta")?;
+    assert!(miss.starts_with("[no matches]\n"));
+    assert!(miss.contains("regex=true"));
+    assert_eq!(search("x|y")?, "sample.txt:3:x|y\n");
+    let past_end = grep_with(
+        &path,
+        "sample.txt",
+        query("x|y"),
+        Options {
+            offset: 1,
+            ..opts()
+        },
+    )?;
+    assert_eq!(text(past_end), "[no matches]\n");
+    assert_eq!(search("missing")?, "[no matches]\n");
+    let regex = Query::Grep {
+        pattern: "missing|absent",
+        include: None,
+        context_lines: 0,
+        case_insensitive: false,
+        regex: true,
+    };
+    assert_eq!(grep(&path, "sample.txt", regex)?, "[no matches]\n");
+    Ok(())
+}
+
+#[test]
 fn grep_supports_literals_regex_case_include_and_context() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path();

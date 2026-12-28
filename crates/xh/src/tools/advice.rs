@@ -1,9 +1,8 @@
 //! Suggestions for simple file inspection and failed formatting checks.
 //! This parser is never involved in command execution or permissions.
 
+use super::files::MAX_CONTEXT_LINES;
 use serde_json::{Value, json};
-
-const MAX_CONTEXT: usize = 5;
 
 pub(super) fn advice(args: &Value, enabled: impl Fn(&str) -> bool) -> Option<String> {
     let command = args.get("command")?.as_str()?;
@@ -331,7 +330,7 @@ fn grep(args: &[String], base: Option<&str>, ripgrep: bool) -> Option<Value> {
 
 fn set_context(slot: &mut Option<usize>, value: &str) -> Option<()> {
     let lines = value.parse::<usize>().ok()?;
-    if lines > MAX_CONTEXT || slot.is_some() {
+    if lines > MAX_CONTEXT_LINES || slot.is_some() {
         return None;
     }
     *slot = Some(lines);

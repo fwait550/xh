@@ -35,6 +35,7 @@ const MAX_FILE: u64 = 1024 * 1024;
 const MAX_TEXT: usize = 24 * 1024;
 const MAX_ENTRIES: usize = 4000;
 const MAX_LINES: usize = 200;
+pub(super) const MAX_CONTEXT_LINES: usize = 5;
 const MAX_FILES: usize = 32;
 
 #[derive(Deserialize)]
@@ -82,22 +83,23 @@ pub(crate) enum Output {
 }
 
 pub(super) fn definitions(can_edit: bool) -> Vec<Tool> {
-    let path = json!({"type":"string","description":"Absolute path, file URL, ~/ path or path relative to the session directory. Parent directories and links are supported."});
-    let include_ignored = json!({"type":"boolean","description":"Include paths skipped by .gitignore and build/cache filters. Recursive searches do not follow symlinks. Pass a link as path to search its target."});
-    let exclude = json!({"type":"string","description":"Skip matching files or subdirectories using a glob relative to path."});
-    let offset = json!({"type":"integer","minimum":0,"description":"Number of results to skip. Reuse next_offset with the same filters."});
-    let cursor = json!({"type":"string","description":"Copy next_cursor from a partial scan to resume it with the same path, pattern and filters."});
+    let path = json!({"type":"string"});
+    let read_path = json!({"type":"string","description":"Relative or absolute path, file URL or ~/ path. Supports .. and symlinks."});
+    let include_ignored = json!({"type":"boolean","description":"Include ignored, build and cache paths. To follow a symlink, pass it as path."});
+    let exclude = json!({"type":"string","description":"Skip matching files or directories with a glob relative to path."});
     let limit = json!({"type":"integer","minimum":1,"maximum":MAX_LINES,"default":MAX_LINES});
+    let offset = json!({"type":"integer","minimum":0,"description":"Skip results using next_offset with unchanged filters."});
+    let cursor = json!({"type":"string","description":"Resume with next_cursor and the same path, pattern and filters."});
     let mut tools = vec![
         function(
             "read",
-            "Inspect files, images or one directory. Use path=. to list the working directory; supply files alone to batch-read up to 32 text files or ranges. For large files, read up to 200 lines using 1-based start_line and end_line.",
+            "Read a file, image or directory. Text ranges are 1-based, up to 200 lines.",
             json!({
-                "path":path, "start_line":{"type":"integer","minimum":1},
+                "path":read_path, "start_line":{"type":"integer","minimum":1},
                 "end_line":{"type":"integer","minimum":1},
-                "start_column":{"type":"integer","minimum":1,"description":"Continue a truncated text line from this 1-based Unicode character. Provide start_line only. Cannot be combined with for_edit."},
-                "for_edit":{"type":"boolean","description":"Return an edit_range for the complete lines shown. Set start_line and end_line to select a specific range."},
-                "files":{"type":"array","minItems":1,"maxItems":MAX_FILES,"description":"Read multiple text files or ranges in one call. Use files alone instead of path; each result is labeled by path.","items":{
+                "start_column":{"type":"integer","minimum":1,"description":"Continue a truncated line from this 1-based Unicode character. Use with start_line only, not end_line or for_edit."},
+                "for_edit":{"type":"boolean","description":"Return edit_range for the complete lines shown. Set start_line and end_line to select a range."},
+                "files":{"type":"array","minItems":1,"maxItems":MAX_FILES,"description":"Use files alone to batch text ranges. Results are labeled by path.","items":{
                     "type":"object","additionalProperties":false,"required":["path"],
                     "properties":{"path":path,"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"start_column":{"type":"integer","minimum":1},"for_edit":{"type":"boolean"}}
                 }}
@@ -106,35 +108,36 @@ pub(super) fn definitions(can_edit: bool) -> Vec<Tool> {
         ),
         function(
             "stat",
-            "Inspect file or directory metadata including size, permissions, modification time, text line count and line endings without reading the content into the conversation.",
+            "Get size, permissions, modification time, line count and line endings without returning file contents.",
             json!({"path":path}),
             &["path"],
         ),
         function(
             "grep",
-            "Search UTF-8 files for a literal string (or set regex=true). Matches use path:line:text and context uses path-line-text. Path defaults to the project root.",
+            "Search UTF-8 files from path (default project root). Matches use path:line:text, context uses path-line-text.",
             json!({
-                "pattern":{"type":"string","minLength":1}, "path":path,
+                "pattern":{"type":"string","minLength":1,"description":"Literal text by default. For alternatives supply both pattern and regex, e.g. {\"pattern\":\"foo|bar\",\"regex\":true}."}, "path":path,
                 "include":{"type":"string","description":"File glob relative to path, e.g. *.rs or src/**/*.rs. A glob without / matches file names recursively."},
                 "include_ignored":include_ignored, "exclude":exclude, "offset":offset, "limit":limit,"cursor":cursor,
                 "mode":{"type":"string","enum":["matches","files_with_matches","count"],"default":"matches"},
-                "context_lines":{"type":"integer","minimum":0,"maximum":5},
+                "context_lines":{"type":"integer","minimum":0,"maximum":MAX_CONTEXT_LINES},
                 "case_insensitive":{"type":"boolean"}, "regex":{"type":"boolean"}
             }),
             &["pattern"],
         ),
         function(
             "glob",
-            "Find files by a glob relative to path. A glob without / searches file names recursively. Path defaults to the project root. Set include_ignored to search build and cache directories.",
+            "Find files relative to path (default project root). Globs without / match file names recursively.",
             json!({"pattern":{"type":"string","minLength":1}, "path":path, "include_ignored":include_ignored,
                 "exclude":exclude,"offset":offset,"limit":limit,"cursor":cursor,"mode":{"type":"string","enum":["matches","count"],"default":"matches"}}),
             &["pattern"],
         ),
     ];
     if can_edit {
-        let old = json!({"type":"string","minLength":1,"description":"Exact original text without read line numbers. Include enough context for a unique match."});
-        let new = json!({"type":"string","description":"Replacement text. Use an empty string to delete the match."});
-        let all = json!({"type":"boolean","description":"Replace every non-overlapping match instead of requiring a unique match."});
+        // Describe replacements once, even when the same fields occur in nested batches.
+        let old = json!({"type":"string","minLength":1});
+        let new = json!({"type":"string"});
+        let all = json!({"type":"boolean"});
         let edits = json!({"type":"array","minItems":1,"maxItems":edit::MAX_EDITS,"items":{
             "type":"object", "additionalProperties":false,
             "properties":{"old_string":old,"new_string":new,"replace_all":all},
@@ -143,20 +146,24 @@ pub(super) fn definitions(can_edit: bool) -> Vec<Tool> {
         let range = json!({"type":"string","description":"Optional edit_range from read(for_edit=true). Rejects stale reads and restricts matching to the displayed lines."});
         tools.push(function(
             "edit",
-            "Change existing UTF-8 files up to 1 MiB. LF input preserves CRLF. Use path with old_string and new_string or an edits array. For multiple files use files alone. Non-overlapping changes match the original text. All files are checked before writing, with rollback on failure.",
+            concat!(
+                "Edit UTF-8 files up to 1 MiB. LF preserves CRLF. Use path with old_string/new_string or edits, or files alone. ",
+                "Match exact original text without line numbers, uniquely unless replace_all. Matches must not overlap. ",
+                "Empty new_string deletes. Checks all files before writing and attempts rollback on failure."
+            ),
             json!({
                 "path":path, "old_string":old, "new_string":new, "replace_all":all,
                 "edit_range":range, "edits":edits,
                 "files":{"type":"array","minItems":1,"maxItems":MAX_FILES,"items":{
                     "type":"object","additionalProperties":false,"required":["path","edits"],
-                    "properties":{"path":path,"edits":edits,"edit_range":range}
+                    "properties":{"path":path,"edits":edits,"edit_range":{"type":"string"}}
                 }}
             }),
             &[],
         ));
         tools.push(function(
             "write",
-            "Create or completely replace UTF-8 files, creating missing parent directories. Use path and content for one file, or files alone for a batch. Limit 1 MiB per file and 2 MiB total JSON. Batch writes check all targets first and attempt rollback on failure. Prefer edit for targeted changes.",
+            "Create or replace UTF-8 files and create missing directories. Use path and content or files alone. Max 1 MiB each, 2 MiB total JSON. Batches check all targets first and attempt rollback on failure.",
             json!({
                 "path":path, "content":{"type":"string"},
                 "files":{"type":"array","minItems":1,"maxItems":MAX_FILES,"items":{
@@ -677,25 +684,36 @@ pub(super) fn execute(ws: &Workspace, name: &str, args: Value) -> Result<Output>
             context_lines,
             case_insensitive,
             regex,
-        } => search::run(
-            &resolve(ws, &path)?,
-            &path,
-            search::Query::Grep {
-                pattern: &pattern,
-                include: include.as_deref(),
-                context_lines,
-                case_insensitive,
-                regex,
-            },
-            search::Options {
-                include_ignored,
-                cursor: cursor.as_deref(),
-                exclude: exclude.as_deref(),
-                mode: mode.as_deref().unwrap_or("matches"),
-                offset: offset.unwrap_or(0),
-                limit: limit.unwrap_or(MAX_LINES),
-            },
-        ),
+        } => {
+            // Context only affects how much surrounding text is displayed. Keep the
+            // original matches and paging instead of requiring another model round trip.
+            let mut output = search::run(
+                &resolve(ws, &path)?,
+                &path,
+                search::Query::Grep {
+                    pattern: &pattern,
+                    include: include.as_deref(),
+                    context_lines: context_lines.min(MAX_CONTEXT_LINES),
+                    case_insensitive,
+                    regex,
+                },
+                search::Options {
+                    include_ignored,
+                    cursor: cursor.as_deref(),
+                    exclude: exclude.as_deref(),
+                    mode: mode.as_deref().unwrap_or("matches"),
+                    offset: offset.unwrap_or(0),
+                    limit: limit.unwrap_or(MAX_LINES),
+                },
+            )?;
+            if context_lines > MAX_CONTEXT_LINES
+                && mode.as_deref().is_none_or(|m| m == "matches")
+                && let Output::Annotated(text, _) = &mut output
+            {
+                text.push_str(&format!("[context_lines capped at {MAX_CONTEXT_LINES}]\n"));
+            }
+            Ok(output)
+        }
     }
 }
 
@@ -725,6 +743,46 @@ mod tests {
 
     fn run(ws: &Workspace, name: &str, args: Value) -> Result<Output> {
         execute(ws, name, args)
+    }
+
+    #[test]
+    fn grep_caps_excess_context_without_changing_matches_or_paging() -> Result<()> {
+        let (_tmp, ws) = setup(ToolMode::Read)?;
+        fs::write(
+            ws.root.join("sample"),
+            "before\n".repeat(6) + "hit\nhit\nafter\n",
+        )?;
+        let grep = |n: Value, mode: &str| {
+            run(
+                &ws,
+                "grep",
+                json!({
+                    "path":"sample", "pattern":"hit", "context_lines":n, "limit":1, "mode":mode
+                }),
+            )
+        };
+        let Output::Annotated(normal, preview) = grep(json!(5), "matches")? else {
+            unreachable!()
+        };
+        assert!(normal.starts_with("sample-2-before\n"));
+        assert!(normal.contains("sample:7:hit\n"));
+        assert!(normal.contains("[next_offset: 1]"));
+        for n in [6, 32, usize::MAX] {
+            assert_eq!(
+                grep(json!(n), "matches")?,
+                Output::Annotated(
+                    format!("{normal}[context_lines capped at 5]\n"),
+                    preview.clone()
+                )
+            );
+        }
+        for mode in ["count", "files_with_matches"] {
+            assert_eq!(grep(json!(6), mode)?, grep(json!(5), mode)?);
+        }
+        for n in [json!(-1), json!("6"), json!(0.5)] {
+            assert!(grep(n, "matches").is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1000,6 +1058,14 @@ mod tests {
             names(true),
             ["read", "stat", "grep", "glob", "edit", "write"]
         );
+        let grep = definitions(false)
+            .into_iter()
+            .find(|tool| tool.name == "grep")
+            .unwrap();
+        assert_eq!(
+            grep.parameters["properties"]["context_lines"]["maximum"],
+            MAX_CONTEXT_LINES
+        );
         let write = definitions(true)
             .into_iter()
             .find(|tool| tool.name == "write")
@@ -1009,6 +1075,28 @@ mod tests {
         assert_eq!(batch["maxItems"], MAX_FILES);
         assert_eq!(batch["items"]["required"], json!(["path", "content"]));
         Ok(())
+    }
+
+    #[test]
+    fn single_and_batched_edits_share_replacement_constraints() {
+        let edit = definitions(true)
+            .into_iter()
+            .find(|tool| tool.name == "edit")
+            .unwrap();
+        let props = &edit.parameters["properties"];
+        let edits = &props["edits"];
+        let batch = &props["files"]["items"];
+        assert_eq!(batch["required"], json!(["path", "edits"]));
+        assert_eq!(&batch["properties"]["edits"], edits);
+        assert_eq!(edits["maxItems"], edit::MAX_EDITS);
+        assert_eq!(
+            edits["items"]["required"],
+            json!(["old_string", "new_string"])
+        );
+        assert_eq!(props["old_string"]["minLength"], 1);
+        for key in ["old_string", "new_string", "replace_all"] {
+            assert_eq!(edits["items"]["properties"][key], props[key]);
+        }
     }
 
     #[test]

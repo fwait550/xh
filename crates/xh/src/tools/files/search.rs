@@ -1,4 +1,5 @@
 //! Bounded file search for glob and grep.
+use super::MAX_CONTEXT_LINES;
 use anyhow::{Context, Result, bail, ensure};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::Match;
@@ -300,6 +301,7 @@ struct Search {
     filter: Option<GlobFilter>,
     exclude: Option<GlobFilter>,
     grep: Option<Grep>,
+    suggest_regex: bool,
     case_insensitive: bool,
     mode: Mode,
     offset: usize,
@@ -605,6 +607,9 @@ impl Search {
             }
         } else if out.is_empty() {
             out.push_str("[no matches]\n");
+            if self.suggest_regex && !self.scan_truncated {
+                out.push_str("[literal search: use regex=true if | means alternatives]\n");
+            }
             if self.skipped_ignored {
                 out.push_str("[paths skipped by .gitignore, retry with include_ignored=true]\n");
             }
@@ -674,7 +679,10 @@ pub(super) fn run(
             case_insensitive,
             regex,
         } => {
-            ensure!(context_lines <= 5, "context_lines must be between 0 and 5");
+            ensure!(
+                context_lines <= MAX_CONTEXT_LINES,
+                "context_lines must be between 0 and {MAX_CONTEXT_LINES}"
+            );
             ensure!(
                 !pattern.is_empty() && pattern.len() <= MAX_PATTERN,
                 "expected a search pattern of 1 to {MAX_PATTERN} bytes"
@@ -715,6 +723,9 @@ pub(super) fn run(
         filter,
         exclude,
         grep,
+        suggest_regex: offset == 0
+            && options.cursor.is_none()
+            && matches!(query, Query::Grep { pattern, regex: false, .. } if pattern.contains('|')),
         case_insensitive: matches!(
             query,
             Query::Grep {

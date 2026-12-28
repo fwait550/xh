@@ -692,12 +692,12 @@ impl Catalog {
                 &self.agents,
             );
             prompt.push_str(concat!(
-                "\n\nHandle simple queries and small tasks directly by default. Use the standalone subagent tool for complex, splittable tasks as needed. Prefer a configured profile that fits the task when delegating. ",
-                "Follow explicit delegation requirements from the user, parent agent or project instructions. ",
-                "Let the worker inspect the target before editing, and pass paths, known line ranges, scope, expected behavior and checks. Keep concurrent edits disjoint. ",
-                "Prefer synchronous {\"name\":\"worker\",\"task\":\"...\"} for a self-contained job needing no parent decisions. Use wait only when you have no independent work after asynchronous delegation. ",
-                "Review actual changes yourself and run relevant checks when permitted; batch independent checks. ",
-                "If checks fail, request rework from the same worker and recheck the affected results. Report any checks you could not run and never treat a subagent report as acceptance."
+                "\n\nHandle simple queries and small tasks directly. Follow explicit delegation requirements. ",
+                "Use the standalone subagent tool for complex, separable work. Prefer a configured profile that fits. ",
+                "Give workers disjoint edits, paths, known lines, goals and checks. Have them inspect before editing. ",
+                "Prefer synchronous {\"name\":\"worker\",\"task\":\"...\"} for self-contained jobs. Use wait only when you have no independent work. ",
+                "Review actual changes yourself. Run permitted checks. On failure, request rework from the same worker and recheck. ",
+                "Report unrun checks and never treat a subagent report as acceptance."
             ));
         }
         prompt
