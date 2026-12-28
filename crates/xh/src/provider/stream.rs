@@ -291,6 +291,9 @@ impl Round {
     pub fn take_output(&mut self) -> Vec<Segment> {
         std::mem::take(&mut self.out.segments)
     }
+    pub fn summary_bytes(&self) -> usize {
+        self.out.text.trim().len()
+    }
     pub fn remaining(&self) -> usize {
         self.out.remaining
     }

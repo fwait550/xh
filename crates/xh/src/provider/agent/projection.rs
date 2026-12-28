@@ -72,10 +72,9 @@ impl Projection {
     // non-tool prefix alone is above the threshold. When usage is absent
     // (including on resume), bound growth by the bytes of actual results.
     fn under_pressure(&self) -> bool {
-        let limit = self
-            .window
-            .filter(|&w| w > 0)
-            .map_or(SWEEP_TOKENS, |w| (w - w / 4).min(SWEEP_TOKENS));
+        let limit = self.window.filter(|&w| w > 0).map_or(SWEEP_TOKENS, |w| {
+            (w - w.saturating_mul(3) / 10).min(SWEEP_TOKENS)
+        });
         match self.context_tokens {
             Some(n) => n >= limit && self.added_bytes >= (limit as usize / 2).min(64 * 1024),
             None => self.added_bytes >= 3 * limit as usize,
@@ -506,7 +505,7 @@ mod tests {
 
     #[test]
     fn keeps_sent_prefix_until_pressure_then_rebuilds_once() {
-        for (window, limit) in [(Some(872_000), 200_000), (Some(128_000), 96_000)] {
+        for (window, limit) in [(Some(872_000), 200_000), (Some(128_000), 89_600)] {
             let mut projection = Projection::new(window);
             let mut h = vec![];
             let page = "x".repeat(16 * 1024);

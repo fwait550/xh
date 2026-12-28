@@ -1,5 +1,4 @@
-//! Shared compaction progress banner. Percentages are real phase and chunk
-//! milestones, never elapsed-time guesses.
+//! The shared banner follows the service's progress and freezes elapsed time on completion.
 use super::{ACTIVITY_DOT, Line, Tone, sanitize_inline, truncate_line};
 use crate::protocol::{CompactionPhase, CompactionState};
 use unicode_width::UnicodeWidthStr;
@@ -9,7 +8,26 @@ use unicode_width::UnicodeWidthStr;
 pub(super) fn feedback(width: usize, state: &CompactionState) -> Option<Line> {
     let percent = state.percent.min(100);
     let (tone, text) = match state.phase {
-        CompactionPhase::Completed => (Tone::Success, format!("Compaction complete · {percent}%")),
+        CompactionPhase::Completed => {
+            let mut label = format!("Compaction complete · {percent}%");
+            if let Some(ms) = state.elapsed_ms {
+                label.push_str(&format!(" ({})", super::agents::elapsed_label(0, ms)));
+            }
+            if let (Some(before), Some(after)) = (state.before_tokens, state.after_tokens) {
+                label.push_str(&format!(
+                    " · {} → ~{} tokens",
+                    super::chat::token_count(before),
+                    super::chat::token_count(after)
+                ));
+                if before > after {
+                    label.push_str(&format!(
+                        " · ~{} freed",
+                        super::chat::token_count(before - after)
+                    ));
+                }
+            }
+            (Tone::Success, label)
+        }
         CompactionPhase::Cancelled => (Tone::Muted, format!("Compaction cancelled at {percent}%")),
         CompactionPhase::Failed => {
             let mut text = format!("Compaction failed at {percent}%");
@@ -52,15 +70,19 @@ pub(super) fn top_rule(
     } else {
         format!("{active_name} · {phase} {percent}% · {detail}")
     };
-    if let Some(started) = state.started_at_ms {
-        with_parts.push_str(&format!(
-            " · {}",
-            super::agents::elapsed_label(started, super::agents::now_ms())
-        ));
+    let elapsed = state
+        .started_at_ms
+        .map(|start| super::agents::elapsed_label(start, super::agents::now_ms()));
+    if let Some(age) = elapsed.as_deref() {
+        with_parts.push_str(&format!(" · {age}"));
     }
+    let short = elapsed.map_or_else(
+        || format!("{active_name} {percent}% · {phase} · Esc"),
+        |age| format!("{active_name} {percent}% ({age}) · Esc"),
+    );
     let candidates = [
         format!("{with_parts} · Esc to cancel"),
-        format!("{active_name} {percent}% · {phase} · Esc"),
+        short,
         format!("{active_name} {percent}% · Esc"),
         format!("{percent}% · Esc"),
         format!("{active_name} {percent}%"),
@@ -101,6 +123,7 @@ mod tests {
             percent: 35,
             automatic: false,
             message: Some("1/4 parts".into()),
+            ..Default::default()
         };
         let (text, dot) = frame_text(&state, 100);
         assert!(dot.is_some());
@@ -123,6 +146,7 @@ mod tests {
             percent: 100,
             automatic: false,
             message: None,
+            ..Default::default()
         };
         let text = feedback(80, &completed).unwrap().text;
         assert!(text.contains("Compaction complete · 100%"));
@@ -132,6 +156,7 @@ mod tests {
             percent: 50,
             automatic: false,
             message: Some("bad\x1b[2J output".into()),
+            ..Default::default()
         };
         let text = feedback(80, &failed).unwrap().text;
         assert!(text.contains("Compaction failed at 50%"));
@@ -142,6 +167,7 @@ mod tests {
             percent: 50,
             automatic: false,
             message: None,
+            ..Default::default()
         };
         let text = feedback(80, &cancelled).unwrap().text;
         assert!(text.contains("Compaction cancelled at 50%"));

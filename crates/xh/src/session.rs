@@ -110,6 +110,7 @@ impl Session {
             retry_tx,
             running_started_at_ms: None,
             job: None,
+            rolling_cancel: None,
             next_job: 1,
             auto_last_attempt: None,
             auto_last_turn: None,
@@ -123,6 +124,7 @@ impl Session {
                 .interrupt(turn.id.clone(), "Service restarted during this turn")
                 .await?;
         }
+        actor.compaction = actor.restored_usage().await?;
         tokio::spawn(async move {
             if let Err(error) = actor.run(rx).await {
                 eprintln!("session {id} stopped: {error}");
@@ -253,6 +255,7 @@ struct Actor {
     retry_tx: broadcast::Sender<Option<crate::protocol::RetryState>>,
     running_started_at_ms: Option<u64>,
     job: Option<CompactionJob>,
+    rolling_cancel: Option<oneshot::Sender<()>>,
     next_job: u64,
     auto_last_attempt: Option<usize>,
     auto_last_turn: Option<String>,
@@ -263,6 +266,8 @@ struct CompactionJob {
     stream: CompactStream,
     cutoff: String,
     covered_turns: usize,
+    retained_tokens: u64,
+    estimated_for: Option<String>,
     model: String,
     automatic: bool,
 }
@@ -291,11 +296,39 @@ impl Actor {
         );
     }
 
+    async fn restored_usage(&self) -> Result<CompactionState> {
+        let after_tokens = self.store.compacted_usage(&self.state.id).await?;
+        let estimated_for = after_tokens.and_then(|_| {
+            self.state
+                .turns
+                .iter()
+                .rev()
+                .find(|turn| turn.status.is_finished())
+                .map(|turn| turn.id.clone())
+        });
+        Ok(CompactionState {
+            after_tokens,
+            estimated_for,
+            ..Default::default()
+        })
+    }
+
     fn set_compaction(&mut self, mut state: CompactionState) {
+        let now = crate::store::feed::now_ms();
+        if !state.is_active() {
+            self.rolling_cancel = None;
+        }
         if state.phase == CompactionPhase::Preparing {
-            state.started_at_ms = crate::store::feed::now_ms();
-        } else if state.is_active() {
+            state.started_at_ms = now;
+        } else if self.compaction.is_active() && state.phase != CompactionPhase::Idle {
             state.started_at_ms = self.compaction.started_at_ms;
+            state.before_tokens = self.compaction.before_tokens;
+            if !state.is_active() {
+                state.elapsed_ms = state
+                    .started_at_ms
+                    .zip(now)
+                    .map(|(start, end)| end.saturating_sub(start));
+            }
         }
         self.compaction = state.clone();
         // Progress is ephemeral. No receiver is normal when no terminal is open.
@@ -404,9 +437,7 @@ impl Actor {
             .await?;
         self.state = state;
         self.auto_last_attempt = None;
-        if self.compaction.phase != CompactionPhase::Idle {
-            self.set_compaction(CompactionState::idle());
-        }
+        self.set_compaction(self.restored_usage().await?);
         self.reset.send_replace(());
         self.store.list_changes.send_replace(());
         Ok(draft)
@@ -854,22 +885,44 @@ impl Actor {
         }
         let context = self.store.branch_context(&self.state.id).await?;
         let completed = context.completed_count();
-        if automatic {
+        let last = context.last_replayable_id();
+        let window = self.context_window();
+        let usage = last
+            .and_then(|id| {
+                if self.compaction.estimated_for.as_deref() == Some(id) {
+                    self.compaction.after_tokens
+                } else {
+                    context
+                        .turns
+                        .iter()
+                        .rev()
+                        .find(|turn| turn.id == id)?
+                        .context_tokens
+                }
+            })
+            .unwrap_or_else(|| {
+                context.retained_tokens(
+                    context.summary.as_ref().map(|s| s.summary.as_str()),
+                    context.uncompressed_count(),
+                )
+            });
+        let urgent = context.urgent() && compaction::should_auto_compact(Some(usage), window);
+        if automatic && !urgent {
             if let Some(last) = self.auto_last_attempt
                 && completed.saturating_sub(last) < compaction::AUTO_MIN_NEW_TURNS
             {
                 return Ok(false);
             }
-            if let Some(summary) = &context.summary {
-                let new_turns = completed
-                    .saturating_sub(summary.covered_turns)
-                    .saturating_sub(compaction::KEEP_RECENT_TURNS);
-                if new_turns < compaction::AUTO_MIN_NEW_TURNS {
-                    return Ok(false);
-                }
+            if context.summary.is_some()
+                && context
+                    .uncompressed_count()
+                    .saturating_sub(compaction::KEEP_RECENT_TURNS)
+                    < compaction::AUTO_MIN_NEW_TURNS
+            {
+                return Ok(false);
             }
         }
-        let plan = match compaction::plan(&context) {
+        let plan = match compaction::plan(&context, automatic, Some(usage), window) {
             Plan::Ready(plan) => plan,
             Plan::NothingToCompact => {
                 if automatic {
@@ -893,6 +946,8 @@ impl Actor {
             stream,
             cutoff: plan.cutoff,
             covered_turns: plan.covered_turns,
+            retained_tokens: context.retained_tokens(None, plan.retained),
+            estimated_for: last.map(str::to_owned),
             model,
             automatic,
         });
@@ -905,6 +960,8 @@ impl Actor {
             percent: compaction::PROGRESS_PREPARING,
             automatic,
             message: None,
+            before_tokens: Some(usage),
+            ..Default::default()
         });
         self.refresh_busy();
         Ok(true)
@@ -915,28 +972,20 @@ impl Actor {
             return Ok(());
         }
         match output {
-            CompactOutput::Started { total } => {
-                let automatic = self.job.as_ref().is_some_and(|job| job.automatic);
+            CompactOutput::Progress {
+                percent,
+                completed,
+                total,
+            } => {
                 self.set_compaction(CompactionState {
-                    started_at_ms: None,
                     phase: CompactionPhase::Summarizing,
-                    percent: compaction::summarizing_percent(0, total),
-                    automatic,
+                    percent: percent.min(99).max(self.compaction.percent),
                     message: Some(if total == 1 {
                         "1 part".into()
                     } else {
-                        format!("{total} parts")
+                        format!("{completed}/{total} parts")
                     }),
-                });
-            }
-            CompactOutput::Chunk { completed, total } => {
-                let automatic = self.job.as_ref().is_some_and(|job| job.automatic);
-                self.set_compaction(CompactionState {
-                    started_at_ms: None,
-                    phase: CompactionPhase::Summarizing,
-                    percent: compaction::summarizing_percent(completed, total),
-                    automatic,
-                    message: Some(format!("{completed}/{total} parts")),
+                    ..self.compaction.clone()
                 });
             }
             CompactOutput::Finished(result) => {
@@ -951,20 +1000,31 @@ impl Actor {
                             percent: compaction::PROGRESS_SAVING,
                             automatic: job.automatic,
                             message: None,
+                            ..Default::default()
                         });
+                        let after = job.retained_tokens.saturating_add(
+                            compaction::estimate_context_tokens(Some(&summary), &[]),
+                        );
                         let record = SummaryRecord {
                             cutoff: job.cutoff,
                             summary,
                             model: job.model,
                             covered_turns: job.covered_turns,
                         };
-                        match self.store.save_summary(&self.state.id, record).await {
+                        match self
+                            .store
+                            .save_summary_with_usage(&self.state.id, record, Some(after))
+                            .await
+                        {
                             Ok(()) => self.set_compaction(CompactionState {
                                 started_at_ms: None,
                                 phase: CompactionPhase::Completed,
                                 percent: compaction::PROGRESS_COMPLETE,
                                 automatic: job.automatic,
                                 message: None,
+                                after_tokens: Some(after),
+                                estimated_for: job.estimated_for,
+                                ..Default::default()
                             }),
                             Err(error) => self.set_compaction(CompactionState {
                                 started_at_ms: None,
@@ -972,6 +1032,7 @@ impl Actor {
                                 percent: compaction::PROGRESS_SAVING,
                                 automatic: job.automatic,
                                 message: Some(error.to_string()),
+                                ..Default::default()
                             }),
                         }
                     }
@@ -982,6 +1043,7 @@ impl Actor {
                             percent: self.compaction.percent,
                             automatic: job.automatic,
                             message: Some(error),
+                            ..Default::default()
                         });
                     }
                 }
@@ -992,6 +1054,15 @@ impl Actor {
     }
 
     async fn cancel_compaction(&mut self) -> Result<CompactionState> {
+        if let Some(cancel) = self.rolling_cancel.take() {
+            let _ = cancel.send(());
+            self.set_compaction(CompactionState {
+                phase: CompactionPhase::Cancelled,
+                message: None,
+                ..self.compaction.clone()
+            });
+            return Ok(self.compaction.clone());
+        }
         let Some(job) = self.job.take() else {
             bail!("No compaction is running");
         };
@@ -1004,9 +1075,26 @@ impl Actor {
             percent,
             automatic,
             message: None,
+            ..Default::default()
         });
         self.refresh_busy();
         Ok(self.compaction.clone())
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        let model = self.active_model();
+        let active_provider = self
+            .state
+            .choice
+            .as_ref()
+            .and_then(|choice| choice.provider.as_deref())
+            .or_else(|| self.route.as_ref().map(|route| route.provider.as_str()));
+        self.provider
+            .models()
+            .iter()
+            .find(|m| m.id == model && active_provider.is_none_or(|p| m.provider == p))
+            .and_then(|m| m.context_window)
+            .filter(|w| *w > 0)
     }
 
     async fn maybe_auto_compact(&mut self, turn_id: &str) {
@@ -1023,19 +1111,7 @@ impl Actor {
         let model = self.active_model().to_owned();
         // Without a configured model window there is nothing reliable to
         // compare usage against, so automatic compaction does not guess.
-        let window = self
-            .provider
-            .models()
-            .iter()
-            .find(|model_meta| {
-                model_meta.id == model
-                    && active_provider
-                        .as_deref()
-                        .is_none_or(|p| model_meta.provider == p)
-            })
-            .and_then(|model_meta| model_meta.context_window)
-            .filter(|window| *window > 0);
-        let Some(window) = window else {
+        let Some(window) = self.context_window() else {
             return;
         };
         let (real_usage, same_model) = {
@@ -1061,20 +1137,15 @@ impl Actor {
         }
         let usage = match real_usage {
             Some(tokens) => tokens,
-            None => match self
-                .store
-                .model_context(&self.state.id, turn_id, true)
-                .await
-            {
-                Ok(context) => compaction::estimate_context_tokens(
-                    context
-                        .summary
-                        .as_ref()
-                        .map(|summary| summary.summary.as_str()),
-                    &context.turns,
-                ),
-                Err(_) => return,
-            },
+            None => {
+                let Ok(context) = self.store.branch_context(&self.state.id).await else {
+                    return;
+                };
+                context.retained_tokens(
+                    context.summary.as_ref().map(|s| s.summary.as_str()),
+                    context.uncompressed_count(),
+                )
+            }
         };
         if !compaction::should_auto_compact(Some(usage), Some(window)) {
             return;
@@ -1165,7 +1236,11 @@ impl Actor {
                     .position(|t| t.status == Status::Queued)
             {
                 if self.compaction.phase != CompactionPhase::Idle {
-                    self.set_compaction(CompactionState::idle());
+                    self.set_compaction(CompactionState {
+                        after_tokens: self.compaction.after_tokens,
+                        estimated_for: self.compaction.estimated_for.clone(),
+                        ..Default::default()
+                    });
                 }
                 let id = self.state.turns[index].id.clone();
                 let expected = self.store.turn_image_count(&self.state.id, &id).await?;
@@ -1212,6 +1287,7 @@ impl Actor {
                             executions: &executions,
                         },
                         TurnInput {
+                            auto_compact: self.provider.auto_compact(),
                             shell: self.shells.get(&self.state.id),
                             turn: &self.state.turns[index],
                             images,
@@ -1250,8 +1326,51 @@ impl Actor {
                             self.set_retry(state);
                             continue;
                         }
+                        Output::BeginRolling { before, cancel } => {
+                            self.rolling_cancel = Some(cancel);
+                            self.set_compaction(CompactionState {
+                                phase: CompactionPhase::Preparing,
+                                before_tokens: Some(before), automatic: true, ..Default::default()
+                            });
+                            continue;
+                        }
+                        Output::Compact(state) => {
+                            if self.rolling_cancel.is_some() { self.set_compaction(state); }
+                            continue;
+                        }
+                        Output::Checkpoint {summary,covered_steps,after_tokens,committed}=>{
+                            if self.rolling_cancel.take().is_none() {
+                                let _ = committed.send(Err("Compaction cancelled".into()));
+                                continue;
+                            }
+                            self.set_compaction(CompactionState {
+                                phase:CompactionPhase::Saving,
+                                percent:compaction::PROGRESS_SAVING,
+                                ..self.compaction.clone()
+                            });
+                            let result = active.as_ref().context("missing active stream")?
+                                .checkpoint(&self.store, &self.state.id, summary, covered_steps).await.map_err(|e|e.to_string());
+                            let mut state = self.compaction.clone();
+                            if let Err(message) = &result {
+                                state.phase=CompactionPhase::Failed;
+                                state.message=Some(message.clone());
+                            } else {
+                                state.phase=CompactionPhase::Completed;
+                                state.percent=compaction::PROGRESS_COMPLETE;
+                                state.message=None;
+                                state.after_tokens=Some(after_tokens);
+                                state.estimated_for=Some(id.clone());
+                            }
+                            self.set_compaction(state);
+                            let _=committed.send(result);
+                            continue;
+                        }
                         Output::Usage(context_tokens)=>{
-                            if current.context_tokens==context_tokens{continue;}
+                            let same_usage = current.context_tokens==context_tokens;
+                            if context_tokens.is_some() && self.compaction.estimated_for.is_some() {
+                                self.set_compaction(CompactionState::idle());
+                            }
+                            if same_usage{continue;}
                             Change::Usage{id:id.clone(),context_tokens}
                         }
                         Output::Text(text) => {
@@ -1266,6 +1385,9 @@ impl Actor {
                         }
                         Output::Finished(result) => {
                             let current_output = current.output.clone();
+                            if self.job.is_none() && self.compaction.is_active() {
+                                self.set_compaction(CompactionState{ phase:CompactionPhase::Failed, message:Some("Active turn ended before compaction finished".into()), ..self.compaction.clone() });
+                            }
                             self.set_retry(None);
                             self.running_started_at_ms = None;
                             let stream = active.take();
@@ -1325,6 +1447,9 @@ impl Actor {
                     Some(Command::Cancel(id, reply)) => {
                         let result = self.cancel(id.clone(), &mut active).await;
                         if self.state.running().is_none() {
+                            if self.job.is_none() && self.compaction.is_active() {
+                                self.set_compaction(CompactionState { phase:CompactionPhase::Cancelled, ..self.compaction.clone() });
+                            }
                             self.set_retry(None);
                             self.running_started_at_ms = None;
                         }
@@ -1381,6 +1506,7 @@ impl Actor {
                 percent,
                 automatic,
                 message: None,
+                ..Default::default()
             });
             self.refresh_busy();
         }

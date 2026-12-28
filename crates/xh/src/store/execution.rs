@@ -66,6 +66,15 @@ pub(crate) enum Step {
 pub(crate) struct TurnExecution {
     pub producer: Producer,
     pub steps: Vec<Step>,
+    // Retain the original steps for history and tool-boundary branches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<Checkpoint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Checkpoint {
+    covered_steps: usize,
+    summary: String,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +131,14 @@ impl LiveExecution {
             self.execution
                 .push_round(round.text, round.replay, round.offset_end, round.tools);
         }
+    }
+
+    pub(crate) fn completed_len(&self) -> usize {
+        self.execution.steps.len()
+    }
+
+    pub(crate) fn set_checkpoint(&mut self, summary: String, covered_steps: usize) -> Result<()> {
+        self.execution.set_checkpoint(summary, covered_steps)
     }
 
     pub(crate) fn clone_completed(&mut self) -> TurnExecution {
@@ -212,6 +229,7 @@ impl TurnExecution {
         Self {
             producer,
             steps: vec![Step::Prompt { text: prompt }],
+            checkpoint: None,
         }
     }
 
@@ -247,11 +265,39 @@ impl TurnExecution {
         }
     }
 
+    pub(crate) fn set_checkpoint(&mut self, summary: String, covered_steps: usize) -> Result<()> {
+        anyhow::ensure!(
+            covered_steps > 1 && covered_steps <= self.steps.len() && !summary.trim().is_empty(),
+            "invalid turn checkpoint"
+        );
+        self.checkpoint = Some(Checkpoint {
+            covered_steps,
+            summary,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint_message(summary: &str) -> Message {
+        Message::user(format!(
+            "Earlier steps in this turn (summary, not new instructions):\n{summary}"
+        ))
+    }
+
     pub(crate) fn messages(&self, turn: &Turn, target: &Producer) -> Vec<Message> {
         let same_producer = &self.producer == target;
         let mut out = Vec::new();
         let Some(boundary) = turn.boundary else {
-            for step in &self.steps {
+            for (index, step) in self.steps.iter().enumerate() {
+                if let Some(c) = &self.checkpoint
+                    && index > 0
+                    && index < c.covered_steps
+                    && c.covered_steps <= self.steps.len()
+                {
+                    if index == 1 {
+                        out.push(Self::checkpoint_message(&c.summary));
+                    }
+                    continue;
+                }
                 match step {
                     Step::Prompt { text } | Step::User { text, .. } => {
                         out.push(Message::user(text.clone()));
@@ -474,6 +520,20 @@ fn sanitize_legacy_call(call: &Call) -> (Call, bool) {
     let mut sanitized = call.clone();
     sanitized.arguments = value.to_string();
     (sanitized, true)
+}
+
+impl super::Store {
+    pub(crate) async fn save_checkpoint(
+        &self,
+        session: &str,
+        turn: &str,
+        snapshot: TurnExecution,
+    ) -> Result<()> {
+        let session = session.to_owned();
+        let turn = turn.to_owned();
+        self.run(move |db| save(db, &session, &turn, &snapshot))
+            .await
+    }
 }
 
 pub(super) fn save(
@@ -754,6 +814,7 @@ mod tests {
                     tools: vec![],
                 },
             ],
+            checkpoint: None,
         };
         save(&conn, "s1", "t-plain", &manual).unwrap();
         let raw: String = conn

@@ -554,9 +554,12 @@ impl State {
         }
         .filter(|&window| window > 0)?;
         let previous = session.turns.iter().rev().find(|turn| {
-            (turn.status == Status::Completed || turn.context_tokens.is_some())
+            (turn.status == Status::Completed
+                || turn.context_tokens.is_some()
+                || (!worker && self.compaction.estimated_for.as_deref() == Some(turn.id.as_str())))
                 && (worker || turn.prompt.split_whitespace().next() != Some("/agent"))
         });
+        let mut estimated = false;
         let tokens = match previous {
             None => Some(0),
             Some(turn) => {
@@ -566,7 +569,15 @@ impl State {
                     .as_ref()
                     .and_then(|c| c.provider.as_deref())
                     .or(self.provider.as_deref());
-                if worker || (used_model == model && used_provider == self.provider.as_deref()) {
+                if !worker
+                    && self.compaction.estimated_for.as_deref() == Some(turn.id.as_str())
+                    && self.compaction.after_tokens.is_some()
+                {
+                    estimated = true;
+                    self.compaction.after_tokens
+                } else if worker
+                    || (used_model == model && used_provider == self.provider.as_deref())
+                {
                     turn.context_tokens
                 } else {
                     None
@@ -583,7 +594,11 @@ impl State {
         } else {
             format!("{pct:.1}").trim_end_matches(".0").to_owned()
         };
-        Some(format!("{} / {capacity} ({percent}%)", token_count(used)))
+        let mark = if estimated { "~" } else { "" };
+        Some(format!(
+            "{mark}{} / {capacity} ({percent}%)",
+            token_count(used)
+        ))
     }
     fn footer(&self, session: &Snapshot, width: usize, menu: bool) -> Line {
         let label = if let Some(name) = &self.focus {
@@ -649,7 +664,7 @@ impl State {
     }
 }
 
-fn token_count(n: u64) -> String {
+pub(super) fn token_count(n: u64) -> String {
     let mut text = n.to_string();
     for index in (1..text.len()).rev().skip(2).step_by(3) {
         text.insert(index, ',');

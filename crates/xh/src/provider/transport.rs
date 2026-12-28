@@ -13,12 +13,15 @@ use reqwest::{
     header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Copy)]
 pub(super) enum Destination<'a> {
     Parent(&'a mpsc::Sender<Output>),
     Child(Option<&'a crate::store::feed::Run>),
+    Compact(&'a AtomicUsize),
+    #[cfg(test)]
     Silent,
 }
 
@@ -459,7 +462,9 @@ impl Remote {
             }
             if let Some(attempt) = attempt {
                 use crate::metrics::Phase;
-                let phase = if reply.calls.is_empty() {
+                let phase = if matches!(tx, Destination::Compact(_)) {
+                    Phase::Compact
+                } else if reply.calls.is_empty() {
                     Phase::Answer
                 } else if reply
                     .calls
@@ -678,7 +683,11 @@ async fn forward(answer: &mut Round, tx: Destination<'_>) -> Result<bool, String
             }
             return Ok(true);
         }
-        // Child and silent destinations never expose streamed text to viewers.
+        if let Destination::Compact(received) = tx {
+            // Retried streams can replay a prefix. Only expose the largest
+            // summary length seen, keeping silent requests eligible for retry.
+            received.fetch_max(answer.summary_bytes(), Ordering::Relaxed);
+        }
         return Ok(false);
     };
     for segment in segments {
@@ -769,6 +778,31 @@ mod tests {
                 .is_err()
         );
     }
+    #[tokio::test]
+    async fn compact_counts_only_summary_bytes_and_ignores_replayed_prefixes() {
+        let received = AtomicUsize::new(0);
+        let destination = Destination::Compact(&received);
+        let mut round = Round::new(Protocol::Completion, 1024);
+        for (delta, bytes) in [
+            (json!({"reasoning_content":"private thinking"}), 0),
+            (json!({"content":" \n"}), 0),
+            (json!({"content":"你好"}), 6),
+            (json!({"content":"  "}), 6),
+            (json!({"content":"a"}), 9),
+        ] {
+            let frame = json!({"choices":[{"delta":delta}]}).to_string();
+            round.append(frame.as_bytes(), true).unwrap();
+            assert!(!forward(&mut round, destination).await.unwrap());
+            assert_eq!(received.load(Ordering::Relaxed), bytes);
+        }
+        let mut retry = Round::new(Protocol::Completion, 1024);
+        retry
+            .append(br#"{"choices":[{"delta":{"content":"abc"}}]}"#, true)
+            .unwrap();
+        assert!(!forward(&mut retry, destination).await.unwrap());
+        assert_eq!(received.load(Ordering::Relaxed), 9);
+    }
+
     #[tokio::test]
     async fn forwards_interleaved_thinking_and_text_in_frame_order() {
         let mut a = Round::new(Protocol::Completion, 64 * 1024);

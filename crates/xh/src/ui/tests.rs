@@ -852,6 +852,7 @@ fn compact_command_is_local_and_escape_cancels_compaction() {
         percent: 35,
         automatic: false,
         message: Some("1/4 parts".into()),
+        ..Default::default()
     };
     assert!(state.compaction.is_active());
     assert_eq!(state.handle_event(ctrl('c')), Some(Action::Redraw));

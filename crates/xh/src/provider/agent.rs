@@ -4,6 +4,7 @@ mod children;
 mod handoff;
 mod mail;
 mod projection;
+mod rolling;
 mod steer;
 use super::{
     DirectAgent, DirectOutcome, Output, Remote, SteeredInput,
@@ -341,7 +342,7 @@ impl Progress {
 impl Remote {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn complete(
-        &self,
+        self: &Arc<Self>,
         execution: Arc<std::sync::Mutex<LiveExecution>>,
         target_agent: Option<String>,
         mut history: Vec<Message>,
@@ -351,6 +352,7 @@ impl Remote {
         progress: Progress,
         mut updates: tokio::sync::watch::Receiver<bool>,
         direct_rx: mpsc::Receiver<DirectAgent>,
+        auto_compact: bool,
     ) -> Result<TurnExecution, String> {
         let prompt = history.last().map(Message::text).unwrap_or_default();
         let mut words = crate::protocol::strip_leading_image_labels(prompt)
@@ -491,7 +493,9 @@ impl Remote {
         }
         let mut budget = ReplyBudget::new(MAX_OUTPUT);
         let mut seen = HashSet::new();
-        let mut projection = projection::Projection::new(self.metadata().context_window);
+        let window = self.metadata().context_window;
+        let mut projection = projection::Projection::new(window);
+        let mut rolling = rolling::Rolling::new(history.len(), window.filter(|_| auto_compact));
         let mut written = direct_written;
         let mut answer_first = false;
         if direct_pending {
@@ -515,6 +519,11 @@ impl Remote {
             // proposed tools are admitted. An executing tool always finishes.
             let reply = {
                 progress.prepare_request(&mut history, &mut projection);
+                if !*updates.borrow() {
+                    rolling
+                        .compact(self, &progress, &mut history, &mut projection)
+                        .await?;
+                }
                 let request = progress.request(
                     self,
                     &mut history,
@@ -630,6 +639,7 @@ impl Remote {
             if reply.calls.iter().any(|c| !seen.insert(c.id.clone())) {
                 return Err("Duplicate tool call ID".into());
             }
+            let batch_start = history.len();
             history.push(reply.assistant);
             let mut images = vec![];
             execution
@@ -683,6 +693,14 @@ impl Remote {
             }
             execution.lock().unwrap().finish_round();
             attach_images(&mut history, images);
+            if !idle {
+                rolling.finished(
+                    batch_start,
+                    history.len(),
+                    execution.lock().unwrap().completed_len(),
+                    reply.context_tokens,
+                );
+            }
             let (reports, arrived) = children.reports(idle, &mut history).await?;
             for text in arrived {
                 execution.lock().unwrap().push_user(text, written, None);

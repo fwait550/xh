@@ -1,6 +1,6 @@
 //! Durable summaries keyed by the exact immutable branch cutoff node.
 use super::{Store, read_turn, tree};
-use crate::compaction::{ApplicableSummary, BranchContext, ModelContext, SummaryRecord};
+use crate::compaction::{BranchContext, ModelContext, SummaryRecord, replayable};
 use crate::protocol::Status;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
@@ -14,6 +14,12 @@ CREATE TABLE IF NOT EXISTS compactions (
     model TEXT NOT NULL,
     covered_turns INTEGER NOT NULL,
     PRIMARY KEY(session,cutoff)
+);
+CREATE TABLE IF NOT EXISTS compaction_usage (
+    session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    head TEXT NOT NULL,
+    after_tokens INTEGER NOT NULL,
+    PRIMARY KEY(session,head)
 );";
 
 impl Store {
@@ -25,7 +31,7 @@ impl Store {
     }
 
     /// Main-model context for `current`: the effective summary plus the
-    /// complete completed suffix on this branch before `current` (or through
+    /// replayable suffix on this branch before `current` (or through
     /// it when `include_current` is set for estimation). Ancestor payloads
     /// before the summary cutoff are never read.
     pub(crate) async fn model_context(
@@ -39,31 +45,52 @@ impl Store {
             .await
     }
 
-    /// Atomically persist a summary only if its cutoff node is still present
-    /// in the current branch. Old summaries for other cutoffs are untouched.
+    /// A usage estimate belongs to one exact branch tip. Before the first
+    /// navigation, linear sessions have no `heads` row.
+    pub(crate) async fn compacted_usage(&self, session: &str) -> Result<Option<u64>> {
+        let session = session.to_owned();
+        self.read(move |db| {
+            Ok(db
+                .query_row(
+                    "SELECT after_tokens FROM compaction_usage
+                 WHERE session=?1 AND head=coalesce(
+                     (SELECT node FROM heads WHERE session=?1),
+                     (SELECT id||':a' FROM turns WHERE session=?1 ORDER BY ordinal DESC LIMIT 1)
+                 )",
+                    [session],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn save_summary(&self, session: &str, record: SummaryRecord) -> Result<()> {
+        self.save_summary_with_usage(session, record, None).await
+    }
+
+    /// Atomically persist the summary and the estimate at the last finished
+    /// node. Pending requests may already be queued after that node.
+    pub(crate) async fn save_summary_with_usage(
+        &self,
+        session: &str,
+        record: SummaryRecord,
+        after_tokens: Option<u64>,
+    ) -> Result<()> {
         let session = session.to_owned();
         self.run(move |db| {
             let tx = db.transaction()?;
-            let branch = tree::branch(&tx, &session)?;
-            let index = branch
-                .iter()
-                .position(|(node, _)| node == &record.cutoff)
+            let branch = load_branch(&tx, &session)?;
+            let index = branch.replayable_indices()
+                .position(|i| branch.nodes[i] == record.cutoff)
                 .context("branch changed during compaction; summary not saved")?;
             ensure!(
-                branch[index].1.status == Status::Completed,
-                "branch changed during compaction; summary not saved"
-            );
-            ensure!(
-                !record.model.is_empty() && record.summary.trim() == record.summary,
+                !record.model.is_empty() && !record.summary.is_empty() && record.summary.trim() == record.summary,
                 "invalid summary record"
             );
-            let covered: usize = branch[..=index]
-                .iter()
-                .filter(|(_, turn)| turn.status == Status::Completed)
-                .count();
             ensure!(
-                covered == record.covered_turns,
+                index + 1 == record.covered_turns,
                 "branch changed during compaction; summary not saved"
             );
             tx.execute(
@@ -80,6 +107,14 @@ impl Store {
                     record.covered_turns as i64
                 ],
             )?;
+            if let Some(tokens) = after_tokens {
+                let head = branch.turns.iter().rposition(|turn| turn.status.is_finished())
+                    .context("missing finished turn during compaction")?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO compaction_usage(session,head,after_tokens) VALUES (?1,?2,?3)",
+                    params![session, branch.nodes[head], tokens],
+                )?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -120,25 +155,29 @@ fn load_summaries(
     Ok(stored)
 }
 
-fn branch_context(db: &rusqlite::Connection, session: &str) -> Result<BranchContext> {
-    let branch = tree::branch(db, session)?;
-    let (nodes, turns): (Vec<_>, Vec<_>) = branch.into_iter().unzip();
-    let stored = load_summaries(db, session)?;
-    let summary = nodes.iter().enumerate().rev().find_map(|(index, node)| {
-        if turns[index].status != Status::Completed {
-            return None;
-        }
-        let record = stored.get(node)?.clone();
-        Some(ApplicableSummary {
-            covered_turns: record.covered_turns,
-            record,
-        })
-    });
+fn load_branch(db: &rusqlite::Connection, session: &str) -> Result<BranchContext> {
+    let (nodes, turns) = tree::branch(db, session)?.into_iter().unzip();
+    let execution_bytes = db
+        .prepare_cached("SELECT turn,octet_length(payload) FROM turn_executions WHERE session=?")?
+        .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(BranchContext {
         turns,
         nodes,
-        summary,
+        execution_bytes,
+        summary: None,
     })
+}
+
+fn branch_context(db: &rusqlite::Connection, session: &str) -> Result<BranchContext> {
+    let mut branch = load_branch(db, session)?;
+    let mut stored = load_summaries(db, session)?;
+    let summary = branch
+        .replayable_indices()
+        .rev()
+        .find_map(|i| stored.remove(&branch.nodes[i]));
+    branch.summary = summary;
+    Ok(branch)
 }
 
 fn has_turn_execution(db: &rusqlite::Connection, session: &str, turn_id: &str) -> Result<bool> {
@@ -154,13 +193,9 @@ fn turn_in_model_context(
     session: &str,
     turn: &crate::protocol::Turn,
 ) -> Result<bool> {
-    match turn.status {
-        Status::Completed => Ok(true),
-        Status::Cancelled | Status::Interrupted => Ok(!turn.output.is_empty()
-            || !turn.tools.is_empty()
-            || has_turn_execution(db, session, &turn.id)?),
-        Status::Queued | Status::Running => Ok(false),
-    }
+    Ok(replayable(turn, false)
+        || (matches!(turn.status, Status::Cancelled | Status::Interrupted)
+            && has_turn_execution(db, session, &turn.id)?))
 }
 
 fn model_context(
@@ -217,10 +252,17 @@ fn model_context(
         |row| row.get(0),
     )?;
     let end = ordinal - i64::from(!include_current);
-    let best=db.query_row("SELECT t.ordinal,c.cutoff,c.summary,c.model,c.covered_turns
-        FROM compactions c JOIN turns t ON t.session=c.session AND t.id=substr(c.cutoff,1,length(c.cutoff)-2)
-        WHERE c.session=? AND c.cutoff LIKE '%:a' AND t.status='completed' AND t.ordinal<=?
-        ORDER BY t.ordinal DESC LIMIT 1",params![session,end],|row|Ok((row.get::<_,i64>(0)?,SummaryRecord{cutoff:row.get(1)?,summary:row.get(2)?,model:row.get(3)?,covered_turns:row.get(4)?}))).optional()?;
+    let best = db.query_row(
+        "SELECT t.ordinal,c.cutoff,c.summary,c.model,c.covered_turns
+         FROM compactions c JOIN turns t ON t.session=c.session AND t.id=substr(c.cutoff,1,length(c.cutoff)-2)
+         WHERE c.session=? AND substr(c.cutoff,-2)=':a'
+           AND t.status IN ('completed','cancelled','interrupted') AND t.ordinal<=?
+         ORDER BY t.ordinal DESC LIMIT 1",
+        params![session, end],
+        |row| Ok((row.get::<_, i64>(0)?, SummaryRecord {
+            cutoff: row.get(1)?, summary: row.get(2)?, model: row.get(3)?, covered_turns: row.get(4)?,
+        })),
+    ).optional()?;
     let (start, summary) = best.map_or((0, None), |(ordinal, record)| (ordinal, Some(record)));
     let turns = db
         .prepare_cached(
@@ -316,7 +358,7 @@ mod tests {
 
     async fn save_planned(store: &Store, session: &str) -> crate::compaction::CompactionPlan {
         let context = store.branch_context(session).await.unwrap();
-        let Plan::Ready(plan) = plan(&context) else {
+        let Plan::Ready(plan) = plan(&context, false, None, None) else {
             panic!("expected plan");
         };
         store
@@ -358,9 +400,9 @@ mod tests {
         let db = Store::open(path).await.unwrap();
         let context = db.branch_context("s").await.unwrap();
         let summary = context.summary.as_ref().expect("summary should apply");
-        assert_eq!(summary.record.summary, "stored summary");
+        assert_eq!(summary.summary, "stored summary");
         assert_eq!(summary.covered_turns, 1);
-        assert_eq!(context.completed_count(), 68);
+        assert_eq!(context.uncompressed_count(), 67);
         assert_eq!(db.summary_count("s").await.unwrap(), 1);
 
         // The summarized turn's raw payload is outside the model context and
@@ -387,7 +429,7 @@ mod tests {
 
         // A new plan incrementally reuses the old summary even though its
         // cutoff turn is outside the 64-turn window.
-        let Plan::Ready(plan) = plan(&context) else {
+        let Plan::Ready(plan) = plan(&context, false, None, None) else {
             panic!("expected plan");
         };
         assert_eq!(plan.previous_covered, 1);
@@ -528,6 +570,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn branch_reuses_an_earlier_summary_and_summarizes_only_the_visible_tool_prefix() {
+        let db = Store::open(":memory:".into()).await.unwrap();
+        init(&db, "s").await;
+        let mut seq = 0;
+        for id in ["a", "b", "c", "d", "e"] {
+            add_turn(&db, "s", &mut seq, id, id == "c").await;
+            if id == "d" {
+                assert_eq!(save_planned(&db, "s").await.cutoff, "b:a");
+            }
+        }
+        assert_eq!(save_planned(&db, "s").await.cutoff, "c:a");
+        db.navigate("s".into(), seq, "c:t0".into()).await.unwrap();
+        seq = db.load("s").await.unwrap().seq;
+        for id in ["x", "y"] {
+            add_turn(&db, "s", &mut seq, id, false).await;
+        }
+        let ctx = db.branch_context("s").await.unwrap();
+        assert_eq!(ctx.summary.unwrap().cutoff, "b:a");
+        let planned = save_planned(&db, "s").await;
+        assert_eq!(planned.cutoff, "c:t0");
+        assert_eq!(planned.previous_summary.as_deref(), Some("stored summary"));
+        let text = planned.chunks.concat();
+        assert!(text.contains("question c") && text.contains("read"));
+        assert!(!text.contains("answer c") && !text.contains("question b"));
+        let model = db.model_context("s", "y", true).await.unwrap();
+        assert_eq!(model.summary.unwrap().cutoff, "c:t0");
+        assert_eq!(
+            model
+                .turns
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["x", "y"]
+        );
+        db.navigate("s".into(), seq, "e:a".into()).await.unwrap();
+        assert_eq!(
+            db.branch_context("s")
+                .await
+                .unwrap()
+                .summary
+                .unwrap()
+                .cutoff,
+            "c:a"
+        );
+    }
+
+    #[tokio::test]
+    async fn compacted_usage_survives_restart_only_at_the_saved_branch_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.sqlite3");
+        let db = Store::open(path.clone()).await.unwrap();
+        init(&db, "s").await;
+        let mut seq = 0;
+        for id in ["a", "b", "c"] {
+            add_turn(&db, "s", &mut seq, id, id == "c").await;
+        }
+        let record = SummaryRecord {
+            cutoff: "a:a".into(),
+            summary: "first".into(),
+            model: "test".into(),
+            covered_turns: 1,
+        };
+        db.save_summary_with_usage("s", record.clone(), Some(240))
+            .await
+            .unwrap();
+        db.save_summary_with_usage("s", record.clone(), Some(241))
+            .await
+            .unwrap();
+        drop(db);
+        let db = Store::open(path).await.unwrap();
+        assert_eq!(db.compacted_usage("s").await.unwrap(), Some(241));
+        let mut stale = record;
+        stale.covered_turns = 2;
+        assert!(
+            db.save_summary_with_usage("s", stale, Some(10))
+                .await
+                .is_err()
+        );
+        assert_eq!(db.compacted_usage("s").await.unwrap(), Some(241));
+        for (node, expected) in [("c:t0", None), ("b:a", None), ("c:a", Some(241))] {
+            let (seq, _, _) = db.tree("s".into()).await.unwrap();
+            db.navigate("s".into(), seq, node.into()).await.unwrap();
+            assert_eq!(db.compacted_usage("s").await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn model_context_keeps_started_cancelled_and_interrupted_turns_and_skips_unstarted() {
         let db = Store::open(":memory:".into()).await.unwrap();
         init(&db, "s").await;
@@ -588,6 +717,9 @@ mod tests {
         )
         .await
         .unwrap();
+        let mut execution =
+            crate::store::execution::TurnExecution::new(prod.clone(), "first request".into());
+        execution.push_user("replay".repeat(20_000), 0, None);
         db.append_turn(
             "s",
             &next(Change::Finished {
@@ -597,10 +729,7 @@ mod tests {
                 stats: None,
             }),
             Vec::new(),
-            Some(crate::store::execution::TurnExecution::new(
-                prod.clone(),
-                "first request".into(),
-            )),
+            Some(execution),
         )
         .await
         .unwrap();
@@ -663,11 +792,43 @@ mod tests {
         assert!(execs.contains_key("run-cancel"));
         assert!(execs.contains_key("run-int"));
 
-        // Branched history preserves the exact same filtering.
+        let context = db.branch_context("s").await.unwrap();
+        assert_eq!(context.uncompressed_count(), 2);
+        assert_eq!(context.last_replayable_id(), Some("run-int"));
+        assert!(context.urgent());
+        assert!(context.retained_tokens(None, 2) >= 30_000);
+        assert!(context.retained_tokens(None, 1) < 1000);
+        let Plan::Ready(first) = plan(&context, true, Some(90), Some(100)) else {
+            panic!("expected execution-only plan")
+        };
+        assert_eq!(first.cutoff, "run-cancel:a");
+        assert_eq!((first.covered_turns, first.retained), (1, 1));
+        assert!(first.chunks.concat().contains("first request"));
+        assert!(!first.chunks.concat().contains("never started"));
+        let mut record = SummaryRecord {
+            cutoff: "q-cancel:a".into(),
+            summary: "work so far".into(),
+            model: "model".into(),
+            covered_turns: first.covered_turns,
+        };
+        assert!(db.save_summary("s", record.clone()).await.is_err());
+        record.cutoff = first.cutoff;
+        db.save_summary_with_usage("s", record.clone(), Some(321))
+            .await
+            .unwrap();
+        let after = db.model_context("s", "follow", false).await.unwrap();
+        assert_eq!(after.summary, Some(record.clone()));
+        assert_eq!(after.turns, linear.turns[1..]);
+        assert_eq!(db.turn_executions("s", &linear.turns).await.unwrap(), execs);
+        // The pending request is not associated with the saved estimate.
+        assert_eq!(db.compacted_usage("s").await.unwrap(), None);
+
+        // Branched history preserves the exact same filtering and cutoff.
         let (tree_seq, _, _) = db.tree("s".into()).await.unwrap();
         db.navigate("s".into(), tree_seq, "run-int:a".into())
             .await
             .unwrap();
+        assert_eq!(db.compacted_usage("s").await.unwrap(), Some(321));
         let mut seq = db.load("s").await.unwrap().seq;
         seq += 1;
         db.append(
@@ -686,7 +847,31 @@ mod tests {
         .await
         .unwrap();
         let branched = db.model_context("s", "branch-follow", false).await.unwrap();
-        let branch_ids: Vec<_> = branched.turns.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(branch_ids, vec!["run-cancel", "run-int"]);
+        assert_eq!(branched.summary, Some(record.clone()));
+        assert_eq!(branched.turns, after.turns);
+        assert_eq!(db.compacted_usage("s").await.unwrap(), None);
+        let branch = db.branch_context("s").await.unwrap();
+        assert_eq!(branch.uncompressed_count(), 1);
+        assert!(!branch.urgent());
+        let Plan::Ready(last) = plan(&branch, false, Some(80), Some(100)) else {
+            panic!("expected interrupted cutoff")
+        };
+        assert_eq!(last.cutoff, "run-int:a");
+        assert_eq!((last.covered_turns, last.retained), (2, 0));
+        assert_eq!(last.previous_summary.as_deref(), Some("work so far"));
+        assert!(last.chunks.concat().contains("second request"));
+        assert!(!last.chunks.concat().contains("first request"));
+        record.cutoff = last.cutoff;
+        record.covered_turns = last.covered_turns;
+        db.save_summary("s", record.clone()).await.unwrap();
+        let final_context = db.model_context("s", "branch-follow", false).await.unwrap();
+        assert_eq!(final_context.summary, Some(record));
+        assert!(final_context.turns.is_empty());
+        let final_branch = db.branch_context("s").await.unwrap();
+        assert_eq!(final_branch.uncompressed_count(), 0);
+        assert!(matches!(
+            plan(&final_branch, true, Some(95), Some(100)),
+            Plan::AlreadyCompacted
+        ));
     }
 }

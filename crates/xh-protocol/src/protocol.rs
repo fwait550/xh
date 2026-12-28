@@ -715,6 +715,15 @@ impl CompactionPhase {
 /// Volatile progress shared by every terminal attached to the session.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CompactionState {
+    /// The post-compaction estimate only applies at the indicated turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_for: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<u64>,
     #[serde(default)]
@@ -733,7 +742,7 @@ impl CompactionState {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.phase == CompactionPhase::Idle
+        self.phase == CompactionPhase::Idle && self.after_tokens.is_none()
     }
     pub fn is_active(&self) -> bool {
         matches!(

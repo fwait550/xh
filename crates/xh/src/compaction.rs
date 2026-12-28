@@ -4,11 +4,15 @@
 use crate::protocol::{Status, Turn};
 use crate::provider::message::Message;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// 128 KiB applies only to rolling compaction request chunks.
 pub(crate) const COMPACT_CHUNK_BYTES: usize = 128 * 1024;
-/// Recent completed turns that stay verbatim in the model context.
+/// Recent replayable turns normally kept verbatim.
 pub(crate) const KEEP_RECENT_TURNS: usize = 2;
+/// A reported usage spike alone should not evict a short recent exchange.
+const LARGE_SUFFIX_TOKENS: u64 = 16 * 1024;
+const HIGH_PRESSURE_PERCENT: u64 = 90;
 /// Automatic compaction starts when context usage reaches this share of the
 /// model's configured context window.
 pub(crate) const AUTO_COMPACT_PERCENT: u64 = 80;
@@ -18,11 +22,9 @@ pub(crate) const AUTO_MIN_NEW_TURNS: usize = 3;
 /// Single-response output limit reserved for a rolling summary in each
 /// compaction chunk. Saved and replayed summaries are never truncated.
 pub(crate) const MAX_SUMMARY_BYTES: usize = 64 * 1024;
-/// Real milestone percentages, not elapsed-time estimates.
-pub(crate) const PROGRESS_PREPARING: u8 = 10;
-pub(crate) const PROGRESS_SUMMARIZING_START: u8 = 20;
-pub(crate) const PROGRESS_SUMMARIZING_END: u8 = 80;
-pub(crate) const PROGRESS_SAVING: u8 = 90;
+/// Stage boundaries for the streaming progress estimator.
+pub(crate) const PROGRESS_PREPARING: u8 = 0;
+pub(crate) const PROGRESS_SAVING: u8 = 99;
 pub(crate) const PROGRESS_COMPLETE: u8 = 100;
 
 pub(crate) const COMPACT_SYSTEM_PROMPT: &str = "You compact an earlier part of a coding-assistant \
@@ -49,23 +51,18 @@ pub(crate) struct SummaryRecord {
     pub covered_turns: usize,
 }
 
-/// A stored summary whose exact cutoff node is in the current branch.
-#[derive(Clone, Debug)]
-pub(crate) struct ApplicableSummary {
-    pub record: SummaryRecord,
-    pub covered_turns: usize,
-}
-
 /// Complete current branch plus the longest matching summary. This is loaded
 /// from the immutable branch graph rather than the 64-turn UI window.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BranchContext {
     pub turns: Vec<Turn>,
     pub nodes: Vec<String>,
-    pub summary: Option<ApplicableSummary>,
+    pub summary: Option<SummaryRecord>,
+    /// Sizes of persisted replay payloads, without loading tool results into the planner.
+    pub execution_bytes: HashMap<String, u64>,
 }
 
-/// Main-model context: the effective summary plus only the completed suffix
+/// Main-model context: the effective summary plus only the replayable suffix
 /// on the current branch before (or through) the selected turn.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ModelContext {
@@ -77,6 +74,8 @@ pub(crate) struct ModelContext {
 pub(crate) struct CompactionPlan {
     pub cutoff: String,
     pub covered_turns: usize,
+    /// Number of replayable turns after the new cutoff.
+    pub retained: usize,
     #[cfg(test)]
     pub previous_covered: usize,
     pub previous_summary: Option<String>,
@@ -91,81 +90,166 @@ pub(crate) enum Plan {
     AlreadyCompacted,
 }
 
+pub(crate) fn replayable(turn: &Turn, has_execution: bool) -> bool {
+    match turn.status {
+        Status::Completed => true,
+        Status::Cancelled | Status::Interrupted => {
+            !turn.output.is_empty() || !turn.tools.is_empty() || has_execution
+        }
+        Status::Queued | Status::Running => false,
+    }
+}
+
 impl BranchContext {
-    pub fn completed_count(&self) -> usize {
+    pub(crate) fn completed_count(&self) -> usize {
         self.turns
             .iter()
             .filter(|turn| turn.status == Status::Completed)
             .count()
     }
+
+    pub(crate) fn replayable_indices(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        self.turns.iter().enumerate().filter_map(|(index, turn)| {
+            replayable(turn, self.execution_bytes.contains_key(&turn.id)).then_some(index)
+        })
+    }
+
+    /// Legacy records counted only completed turns. Their exact node still
+    /// identifies the prefix even if it contains interrupted work.
+    fn suffix_start(&self) -> usize {
+        self.summary
+            .as_ref()
+            .and_then(|record| self.nodes.iter().position(|node| node == &record.cutoff))
+            .map_or(0, |i| i + 1)
+    }
+
+    fn uncompressed_rev(&self) -> impl Iterator<Item = usize> + '_ {
+        let start = self.suffix_start();
+        self.replayable_indices()
+            .rev()
+            .take_while(move |&i| i >= start)
+    }
+
+    pub(crate) fn uncompressed_count(&self) -> usize {
+        self.uncompressed_rev().count()
+    }
+
+    pub(crate) fn last_replayable_id(&self) -> Option<&str> {
+        self.replayable_indices()
+            .next_back()
+            .map(|i| self.turns[i].id.as_str())
+    }
+
+    fn turn_tokens(&self, index: usize) -> u64 {
+        let turn = &self.turns[index];
+        let visible = estimate_context_tokens(None, std::slice::from_ref(turn));
+        // Execution includes prompt and answer as well as tool traffic. A
+        // complete payload would overcount a turn projected at a tool boundary.
+        if turn.boundary.is_some() {
+            return visible;
+        }
+        visible.max(
+            self.execution_bytes
+                .get(&turn.id)
+                .copied()
+                .unwrap_or(0)
+                .div_ceil(4),
+        )
+    }
+
+    pub(crate) fn retained_tokens(&self, summary: Option<&str>, retained: usize) -> u64 {
+        self.uncompressed_rev()
+            .take(retained)
+            .fold(estimate_context_tokens(summary, &[]), |sum, i| {
+                sum.saturating_add(self.turn_tokens(i))
+            })
+    }
+
+    pub(crate) fn urgent(&self) -> bool {
+        self.retained_tokens(None, KEEP_RECENT_TURNS) >= LARGE_SUFFIX_TOKENS
+            || self.uncompressed_rev().skip(KEEP_RECENT_TURNS).any(|i| {
+                self.turns[i].status != Status::Completed
+                    && self.turn_tokens(i) >= LARGE_SUFFIX_TOKENS
+            })
+    }
 }
 
-/// Plan a compaction that covers every completed turn except the most recent
-/// `KEEP_RECENT_TURNS`, incrementally carrying any matching prior summary.
-/// Oversized transcripts become multiple rolling-summary parts, never a
-/// silently truncated transcript.
-pub(crate) fn plan(context: &BranchContext) -> Plan {
-    let completed: Vec<usize> = context
-        .turns
-        .iter()
-        .enumerate()
-        .filter_map(|(index, turn)| (turn.status == Status::Completed).then_some(index))
-        .collect();
-    let total = completed.len();
-    if total <= KEEP_RECENT_TURNS {
-        return Plan::NothingToCompact;
+/// Usually preserve the last two turns. Under pressure, allow a large recent
+/// exchange to be summarized, keeping the last turn if it fits the budget.
+pub(crate) fn plan(
+    context: &BranchContext,
+    automatic: bool,
+    usage: Option<u64>,
+    window: Option<u64>,
+) -> Plan {
+    let indices: Vec<_> = context.replayable_indices().collect();
+    let start = context.suffix_start();
+    let previous = indices.partition_point(|&i| i < start);
+    let suffix = &indices[previous..];
+    let blocked = suffix.len() <= KEEP_RECENT_TURNS;
+    let pressure = should_auto_compact(usage, window);
+    let high = at_pressure(usage, window, HIGH_PRESSURE_PERCENT);
+    // On a fresh branch, automatic compaction of the first two turns needs
+    // both severe pressure and a large transcript. After a summary, don't
+    // compress the same retained turns again at low pressure.
+    let manual_override = !automatic && blocked && pressure;
+    let allow_large = high || (blocked && if previous > 0 { pressure } else { !automatic });
+    let mut retained = KEEP_RECENT_TURNS;
+    if let Some(&last) = suffix.last()
+        && (manual_override || allow_large)
+    {
+        let recent = context.retained_tokens(None, KEEP_RECENT_TURNS);
+        if manual_override || recent >= LARGE_SUFFIX_TOKENS {
+            // Keep the most recent exchange when it fits the verbatim budget.
+            let budget = (window.unwrap_or(u64::MAX) / 5).max(1024);
+            let latest = context.turn_tokens(last);
+            retained = usize::from(
+                suffix.len() > 1
+                    && latest <= budget
+                    && (latest < LARGE_SUFFIX_TOKENS || latest <= recent / 2),
+            );
+        }
     }
-    let cutoff = total - KEEP_RECENT_TURNS;
-    let previous = context
-        .summary
-        .as_ref()
-        .map_or(0, |summary| summary.covered_turns);
-    if cutoff <= previous {
-        return Plan::AlreadyCompacted;
+    if suffix.len() <= retained {
+        return if previous > 0 {
+            Plan::AlreadyCompacted
+        } else {
+            Plan::NothingToCompact
+        };
     }
-    let chain_index = completed[cutoff - 1];
-    let Some(cutoff_node) = context.nodes.get(chain_index).cloned() else {
+    let cutoff = indices.len() - retained;
+    let Some(cutoff_node) = context.nodes.get(indices[cutoff - 1]).cloned() else {
         return Plan::NothingToCompact;
     };
-    let slice_start = if previous == 0 {
-        0
-    } else {
-        completed[previous - 1] + 1
-    };
-    let chunks = chunk_transcript(
-        context.turns[slice_start..=chain_index]
-            .iter()
-            .filter(|turn| {
-                turn.status == Status::Completed
-                    || (matches!(turn.status, Status::Cancelled | Status::Interrupted)
-                        && (!turn.output.is_empty() || !turn.tools.is_empty()))
-            }),
-    );
-    if chunks.is_empty() {
-        return Plan::NothingToCompact;
-    }
+    let chunks = chunk_transcript(indices[previous..cutoff].iter().map(|&i| &context.turns[i]));
     Plan::Ready(CompactionPlan {
         cutoff: cutoff_node,
         covered_turns: cutoff,
+        retained,
         #[cfg(test)]
         previous_covered: previous,
         previous_summary: context
             .summary
             .as_ref()
-            .map(|summary| summary.record.summary.clone()),
+            .filter(|_| previous > 0)
+            .map(|record| record.summary.clone()),
         chunks,
     })
 }
 
 /// Whether reported context usage warrants automatic compaction.
 pub(crate) fn should_auto_compact(usage: Option<u64>, window: Option<u64>) -> bool {
+    at_pressure(usage, window, AUTO_COMPACT_PERCENT)
+}
+
+fn at_pressure(usage: Option<u64>, window: Option<u64>, percent: u64) -> bool {
     let (Some(usage), Some(window)) = (usage, window) else {
         return false;
     };
-    window > 0 && u128::from(usage) * 100 >= u128::from(window) * u128::from(AUTO_COMPACT_PERCENT)
+    window > 0 && u128::from(usage) * 100 >= u128::from(window) * u128::from(percent)
 }
 
-/// Token estimate used only when the provider omitted `usage`.
+/// Token estimate for planning and for requests without reported usage.
 /// ASCII text is estimated at four bytes per token, other characters at one
 /// token each, plus small per-message framing overhead.
 pub(crate) fn estimate_context_tokens(summary: Option<&str>, turns: &[Turn]) -> u64 {
@@ -200,16 +284,6 @@ fn count_estimate_text(text: &str, ascii: &mut usize, other: &mut usize) {
             *other = (*other).saturating_add(1);
         }
     }
-}
-
-/// Honest progress for completed transcript parts. No elapsed-time estimate.
-pub(crate) fn summarizing_percent(completed: usize, total: usize) -> u8 {
-    if total == 0 {
-        return PROGRESS_SUMMARIZING_START;
-    }
-    let completed = completed.min(total) as u64;
-    let span = u64::from(PROGRESS_SUMMARIZING_END - PROGRESS_SUMMARIZING_START);
-    PROGRESS_SUMMARIZING_START + (span * completed / total as u64) as u8
 }
 
 /// Normalize a model summary. Summaries are never truncated after generation.
@@ -364,6 +438,7 @@ mod tests {
             turns,
             nodes,
             summary: None,
+            execution_bytes: HashMap::new(),
         }
     }
 
@@ -391,7 +466,7 @@ mod tests {
             turn("c", "recent one", "recent answer"),
             turn("d", "recent two", "last answer"),
         ]);
-        let Plan::Ready(first) = plan(&ctx) else {
+        let Plan::Ready(first) = plan(&ctx, false, None, None) else {
             panic!("expected plan");
         };
         assert_eq!(first.covered_turns, 2);
@@ -408,21 +483,21 @@ mod tests {
         assert!(!body.contains("recent one") && !body.contains("recent two"));
 
         // The just-saved summary covers every turn except the two retained ones.
-        ctx.summary = Some(ApplicableSummary {
+        ctx.summary = Some(SummaryRecord {
+            cutoff: first.cutoff.clone(),
+            summary: "saved summary".into(),
+            model: "model".into(),
             covered_turns: first.covered_turns,
-            record: SummaryRecord {
-                cutoff: first.cutoff.clone(),
-                summary: "saved summary".into(),
-                model: "model".into(),
-                covered_turns: first.covered_turns,
-            },
         });
-        assert!(matches!(plan(&ctx), Plan::AlreadyCompacted));
+        assert!(matches!(
+            plan(&ctx, false, None, None),
+            Plan::AlreadyCompacted
+        ));
 
         ctx.turns.push(turn("e", "newer one", "newer answer"));
         ctx.turns.push(turn("f", "newer two", "newer answer 2"));
         ctx.nodes = ctx.turns.iter().map(|t| format!("{}:a", t.id)).collect();
-        let Plan::Ready(next) = plan(&ctx) else {
+        let Plan::Ready(next) = plan(&ctx, false, None, None) else {
             panic!("expected incremental plan");
         };
         assert_eq!(next.previous_covered, 2);
@@ -449,29 +524,136 @@ mod tests {
             turn("c", "three", "answer"),
         ]);
         ctx.nodes = vec!["a:a".into(), "b:t0".into(), "c:a".into()];
-        let Plan::Ready(first) = plan(&ctx) else {
+        let Plan::Ready(first) = plan(&ctx, false, None, None) else {
             panic!("expected plan");
         };
         assert_eq!(first.cutoff, "a:a");
         assert_ne!(first.cutoff, "a:t0");
         assert_eq!(first.previous_covered, 0);
         // Matching uses the exact node from the full branch, not a page offset.
-        ctx.summary = Some(ApplicableSummary {
+        ctx.summary = Some(SummaryRecord {
+            cutoff: "a:a".into(),
+            summary: "one".into(),
+            model: "m".into(),
             covered_turns: 1,
-            record: SummaryRecord {
-                cutoff: "a:a".into(),
-                summary: "one".into(),
-                model: "m".into(),
-                covered_turns: 1,
-            },
         });
-        assert!(matches!(plan(&ctx), Plan::AlreadyCompacted));
+        assert!(matches!(
+            plan(&ctx, false, None, None),
+            Plan::AlreadyCompacted
+        ));
         ctx.turns.push(turn("d", "four", "answer"));
         ctx.turns.push(turn("e", "five", "answer"));
         ctx.nodes = ctx.turns.iter().map(|t| format!("{}:a", t.id)).collect();
         assert!(
-            matches!(plan(&ctx), Plan::Ready(plan) if plan.previous_covered == 1 && plan.cutoff == "c:a")
+            matches!(plan(&ctx, false, None, None), Plan::Ready(plan) if plan.previous_covered == 1 && plan.cutoff == "c:a")
         );
+    }
+
+    #[test]
+    fn severe_pressure_covers_a_large_cancelled_turn_and_keeps_the_last_reply() {
+        let mut turns: Vec<_> = (1..=6)
+            .map(|i| turn(&i.to_string(), &format!("question {i}"), "reply"))
+            .collect();
+        let mut stopped = turn("7", "stopped work", &"output".repeat(20_000));
+        stopped.status = Status::Cancelled;
+        turns.extend([stopped, turn("8", "last question", "last reply")]);
+        let mut ctx = context(turns);
+        ctx.summary = Some(SummaryRecord {
+            cutoff: "5:a".into(),
+            summary: "earlier work".into(),
+            model: "m".into(),
+            covered_turns: 5,
+        });
+        assert_eq!(ctx.uncompressed_count(), 3);
+        assert!(ctx.urgent());
+        let Plan::Ready(normal) = plan(&ctx, true, Some(80), Some(100)) else {
+            panic!("normal plan")
+        };
+        assert_eq!((normal.cutoff.as_str(), normal.retained), ("6:a", 2));
+        for automatic in [true, false] {
+            let Plan::Ready(next) = plan(&ctx, automatic, Some(811_269), Some(872_000)) else {
+                panic!("high-pressure plan")
+            };
+            assert_eq!((next.covered_turns, next.retained), (7, 1));
+            assert_eq!(next.cutoff, "7:a");
+            assert_eq!(next.previous_summary.as_deref(), Some("earlier work"));
+            let text = next.chunks.concat();
+            assert!(text.contains("question 6") && text.contains("stopped work"));
+            assert!(!text.contains("question 5") && !text.contains("last question"));
+        }
+        ctx.summary.as_mut().unwrap().cutoff = "6:a".into();
+        assert!(matches!(plan(&ctx, true, Some(80), Some(100)), Plan::Ready(p) if p.retained == 1));
+        assert!(matches!(
+            plan(&ctx, false, Some(79), Some(100)),
+            Plan::AlreadyCompacted
+        ));
+        ctx.turns.push(turn("9", "more", "reply"));
+        ctx.nodes.push("9:a".into());
+        assert!(ctx.urgent());
+        ctx.summary.as_mut().unwrap().cutoff = "7:a".into();
+        assert!(!ctx.urgent());
+    }
+
+    #[test]
+    fn short_histories_require_large_content_before_early_automatic_compaction() {
+        for n in 1..=2 {
+            let mut ctx =
+                context([turn("1", "short", "answer"), turn("2", "next", "reply")][..n].to_vec());
+            assert!(matches!(
+                plan(&ctx, true, Some(90), Some(100)),
+                Plan::NothingToCompact
+            ));
+            assert!(matches!(
+                plan(&ctx, false, None, None),
+                Plan::NothingToCompact
+            ));
+            ctx.turns[n - 1].output = "large reply".repeat(10_000);
+            assert!(matches!(
+                plan(&ctx, true, Some(89), Some(100)),
+                Plan::NothingToCompact
+            ));
+            for (automatic, usage) in [(true, Some(90)), (false, None)] {
+                let Plan::Ready(planned) = plan(&ctx, automatic, usage, Some(100)) else {
+                    panic!("oversized suffix")
+                };
+                assert_eq!(planned.retained, 0);
+                assert_eq!(planned.cutoff, ctx.nodes[n - 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_legacy_count_never_replaces_an_exact_node_or_replays_covered_turns() {
+        let mut stopped = turn("partial", "covered question", "part");
+        stopped.status = Status::Interrupted;
+        let mut ctx = context(vec![
+            stopped,
+            turn("old", "covered work", "reply"),
+            turn("new", "new work", "done"),
+            turn("a", "a", "a"),
+            turn("b", "b", "b"),
+        ]);
+        ctx.summary = Some(SummaryRecord {
+            cutoff: "old:a".into(),
+            summary: "prior summary".into(),
+            model: "m".into(),
+            covered_turns: 1,
+        });
+        let Plan::Ready(next) = plan(&ctx, false, None, None) else {
+            panic!("incremental plan")
+        };
+        assert_eq!(ctx.uncompressed_count(), 3);
+        assert_eq!(next.previous_covered, 2);
+        assert_eq!(next.covered_turns, 3);
+        assert_eq!(next.cutoff, "new:a");
+        assert!(next.chunks.concat().contains("new work"));
+        assert!(!next.chunks.concat().contains("covered"));
+        ctx.nodes[1] = "old:t0".into();
+        let Plan::Ready(branch) = plan(&ctx, false, None, None) else {
+            panic!("other branch")
+        };
+        assert!(branch.previous_summary.is_none());
+        assert!(branch.chunks.concat().contains("covered work"));
     }
 
     #[test]
@@ -483,7 +665,7 @@ mod tests {
             turns.push(turn(&format!("t{index}"), &prompt, &output));
         }
         let ctx = context(turns);
-        let Plan::Ready(plan) = plan(&ctx) else {
+        let Plan::Ready(plan) = plan(&ctx, false, None, None) else {
             panic!("expected plan");
         };
         assert!(plan.chunks.len() > 1, "large transcript should be sharded");
@@ -516,7 +698,7 @@ mod tests {
             turn("c", "keep one", "answer"),
             turn("d", "keep two", "answer"),
         ];
-        let Plan::Ready(first) = plan(&context(turns)) else {
+        let Plan::Ready(first) = plan(&context(turns), false, None, None) else {
             panic!("expected plan");
         };
         assert!(first.chunks.len() >= 2);
@@ -573,15 +755,6 @@ mod tests {
         let text = vec![turn("c", "你好", "你好")];
         assert!(estimate_context_tokens(None, &text) >= 4);
         assert_eq!(estimate_context_tokens(None, &[]), 0);
-    }
-
-    #[test]
-    fn summarizing_progress_uses_completed_chunks() {
-        assert_eq!(summarizing_percent(0, 4), 20);
-        assert_eq!(summarizing_percent(1, 4), 35);
-        assert_eq!(summarizing_percent(2, 4), 50);
-        assert_eq!(summarizing_percent(4, 4), 80);
-        assert_eq!(summarizing_percent(0, 0), 20);
     }
 
     #[test]

@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from terminal import BINARY, Terminal
-from xh_ipc import request as ipc_request
+from xh_ipc import read_json, request as ipc_request, stream
 
 MODEL = 'demo/solver'
 OTHER = 'demo/other'
@@ -45,7 +45,8 @@ class Gateway:
 
     def close(self):
         for gate in list(self.compact_gates):
-            gate.set()
+            if gate is not None:
+                gate.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -133,6 +134,12 @@ class Handler(BaseHTTPRequestHandler):
                 {'choices': [{'index': 0, 'delta': {'content': response[len(response) // 2:]}, 'finish_reason': None}]},
                 {'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]},
             ]
+        elif isinstance(spec, tuple):
+            # Stream a partial answer and leave the request open for cancellation.
+            partial, gate = spec
+            self.sse([{'choices': [{'index': 0, 'delta': {'content': partial}, 'finish_reason': None}]}])
+            assert gate.wait(12), 'test did not cancel held turn'
+            return
         elif isinstance(spec, str):
             frames = [{'choices': [{'index': 0, 'delta': {'content': spec}, 'finish_reason': 'stop'}]}]
         elif isinstance(spec, list):
@@ -276,6 +283,67 @@ def compact_rpc(h, session):
     return h.rpc(op='compact', session=session)
 
 
+class CompactionWatch:
+    """Check every server update, including phases the terminal may render together."""
+
+    def __init__(self, h, sid):
+        self.sock = stream(h.profile, {'op': 'watch', 'session': sid, 'after': None}, timeout=8)
+        self.reader = self.sock.makefile('rb')
+        while read_json(self.reader)['type'] != 'ready':
+            pass
+
+    def close(self):
+        self.reader.close()
+        self.sock.close()
+
+    def next(self):
+        while True:
+            event = read_json(self.reader)
+            if event['type'] == 'compaction' and event['state']['phase'] != 'idle':
+                break
+        state = event['state']
+        self.previous, self.state = self.state, state
+        if self.previous is not None:
+            assert state['percent'] >= self.previous['percent'], (self.previous, state)
+        if state['phase'] != 'completed':
+            assert 0 <= state['percent'] < 100, state
+        return state
+
+    def start(self):
+        self.state = None
+        for phase in ('preparing', 'summarizing'):
+            state = self.next()
+            assert state['phase'] == phase and state['percent'] == 0, state
+
+    def wait_growth(self, part=''):
+        # Keep the fixture blocked until two distinct ticks within this part.
+        values = set()
+        while True:
+            state = self.state
+            assert state['phase'] == 'summarizing', state
+            if part in (state.get('message') or ''):
+                values.add(state['percent'])
+                if len(values) == 3:
+                    return
+            self.next()
+
+    def finish(self, phase):
+        while self.next()['phase'] in ('summarizing', 'saving'):
+            pass
+        state = self.state
+        assert state['phase'] == phase, state
+        if phase == 'completed':
+            assert self.previous['phase'] == 'saving' and state['percent'] == 100, state
+            assert state['elapsed_ms'] > 0 and state['before_tokens'] > 0 and state['after_tokens'] > 0, state
+        else:
+            assert state['percent'] == self.previous['percent'] > 0, (self.previous, state)
+        return state
+
+
+def wait_progress(view, *markers):
+    view.wait(*markers, rule=r'.*Compacting · Summarizing [1-9]\d?% .*Esc to cancel.*')
+
+
 def test_manual_progress_cancel_failure(h):
     h.gateway.usage = {'prompt_tokens': 100, 'completion_tokens': 100}
     gw = h.gateway
@@ -290,25 +358,32 @@ def test_manual_progress_cancel_failure(h):
 
     a = Terminal(h.env, 'attach', sid, size=(32, 120))
     b = Terminal(h.env, 'attach', sid, size=(32, 120))
+    watch = CompactionWatch(h, sid)
     try:
         for view in (a, b):
             view.wait(MODEL, '────')
         gate = gw.arm_compaction(hold=True, responses=['compacted summary alpha'])
         a.send('/compact\r')
         gw.wait_compactions(1)
+        watch.start()
+        watch.wait_growth()
         for view in (a, b):
-            view.wait('Compacting', 'Summarizing', '20%', 'Esc to cancel')
+            wait_progress(view)
         # A terminal joining mid-compaction receives the current state in Ready.
         late = Terminal(h.env, 'attach', sid, size=(32, 120))
-        late.wait('Compacting', 'Summarizing', '20%', 'Esc to cancel')
+        wait_progress(late)
         # Manual compaction is not a user turn and sends no ordinary prompt.
         assert len(gw.normal_requests) == 5
         assert h.rpc(op='history', session=sid)['turns'] == baseline_history
         tree = h.rpc(op='tree', session=sid)
         assert tree['nodes'] == baseline_tree['nodes'] and tree['active'] == baseline_tree['active']
         gate.set()
+        done = watch.finish('completed')
+        assert h.summary_count(sid) == 1
+        assert done['before_tokens'] == 200
         for view in (a, b, late):
-            view.wait_status(None, 'Compaction complete', '100%')
+            view.wait_status(None, f"Compaction complete · 100% ({done['elapsed_ms'] // 1000}s)"
+                             f" · 200 → ~{done['after_tokens']:,} tokens")
         late.wait_status(None, absent=('Compaction complete',))
         late.detach()
         late.close()
@@ -346,13 +421,16 @@ def test_manual_progress_cancel_failure(h):
         gate = gw.arm_compaction(hold=True, responses=['SHOULD-NOT-SAVE-CANCELLED'])
         a.send('/compact\r')
         gw.wait_compactions(2)
+        watch.start()
+        watch.wait_growth()
         for view in (a, b):
-            view.wait('Summarizing', '20%', 'Esc to cancel')
+            wait_progress(view)
         b.send('local-draft\x03!')
         b.wait('Summarizing', '  !', absent=('local-draft',))
         b.send('\x15\x1b')
+        cancelled = watch.finish('cancelled')
         for view in (a, b):
-            view.wait_status(None, 'Compaction cancelled', '20%', absent=('Esc to cancel',))
+            view.wait_status(None, f"Compaction cancelled at {cancelled['percent']}%", absent=('Esc to cancel',))
         h.wait_idle()
         gate.set()
         # Release any late provider completion, then verify no late write won.
@@ -368,11 +446,15 @@ def test_manual_progress_cancel_failure(h):
         h.run('ask', '--session', sid, 'question 10')
         for view in (a, b):
             view.wait('answer ten')
-        gw.arm_compaction(fail=True)
+        gate = gw.arm_compaction(hold=True, fail=True)
         a.send('/compact\r')
         gw.wait_compactions(3)
+        watch.start()
+        watch.wait_growth()
+        gate.set()
+        failed = watch.finish('failed')
         for view in (a, b):
-            view.wait_status(None, 'Compaction failed', '500', absent=('Esc to cancel',))
+            view.wait_status(None, f"Compaction failed at {failed['percent']}%", '500', absent=('Esc to cancel',))
         h.wait_idle()
         gw.reset_compaction_config()
         gw.script = ['answer eleven']
@@ -395,8 +477,11 @@ def test_manual_progress_cancel_failure(h):
         gw.arm_compaction(responses=['SHOULD-NOT-SAVE-FAILED'])
         a.send('/compact\r')
         gw.wait_compactions(4)
+        watch.start()
+        failed = watch.finish('failed')
+        assert watch.previous['phase'] == 'saving', watch.previous
         for view in (a, b):
-            view.wait_status(None, 'Compaction failed', absent=('Esc to cancel',))
+            view.wait_status(None, f"Compaction failed at {failed['percent']}%", absent=('Esc to cancel',))
         h.wait_idle()
         db = sqlite3.connect(h.profile / 'sessions.sqlite3')
         try:
@@ -414,6 +499,7 @@ def test_manual_progress_cancel_failure(h):
         a.detach()
         b.detach()
     finally:
+        watch.close()
         a.close()
         b.close()
 
@@ -429,6 +515,7 @@ def test_chunked_summary_progress_and_budget(h):
     baseline = h.rpc(op='history', session=sid)['turns']
     first_gate = gw.arm_compaction(hold=True, responses=['FIRST-ROLLING'])
     second_gate = gw.arm_compaction(hold=True, responses=['FINAL-ROLLING'])
+    watch = CompactionWatch(h, sid)
     a = Terminal(h.env, 'attach', sid, size=(32, 120))
     b = Terminal(h.env, 'attach', sid, size=(32, 120))
     try:
@@ -436,13 +523,17 @@ def test_chunked_summary_progress_and_budget(h):
             view.wait(MODEL, '────')
         a.send('/compact\r')
         gw.wait_compactions(1)
+        watch.start()
+        watch.wait_growth('0/2 parts')
         for view in (a, b):
-            view.wait('Summarizing', '20%', '2 parts', 'Esc to cancel')
+            wait_progress(view, '2 parts')
         first_gate.set()
         gw.wait_compactions(2)
+        watch.wait_growth('1/2 parts')
         for view in (a, b):
-            view.wait('Summarizing', '50%', '1/2 parts', 'Esc to cancel')
+            wait_progress(view, '1/2 parts')
         second_gate.set()
+        watch.finish('completed')
         for view in (a, b):
             view.wait_status(None, 'Compaction complete', '100%')
         assert len(gw.compact_requests) == 2
@@ -471,6 +562,7 @@ def test_chunked_summary_progress_and_budget(h):
         a.detach()
         b.detach()
     finally:
+        watch.close()
         a.close()
         b.close()
 
@@ -540,6 +632,105 @@ def navigate(h, session, target):
     reply = h.rpc(op='navigate', session=session, seq=tree['seq'], target=target)
     assert reply['type'] == 'navigated', reply
     return reply
+
+
+def test_auto_pressure_after_large_cancelled_turn(h):
+    gw = h.gateway
+    sid = h.run('new')['session']
+    gw.script = [f'original-{i}' for i in range(7)]
+    for i in range(7):
+        h.submit(sid, f'original-{i}', f'question-{i}')
+    gw.arm_compaction(responses=['FIRST-PREFIX'])
+    assert compact_rpc(h, sid)['type'] == 'compaction'
+    gw.wait_compactions(1)
+    h.wait_idle()
+    first = all_text(gw.compact_requests[0])
+    assert 'question-4' in first and 'question-5' not in first
+
+    # Fork after the first retained reply. Keeping two turns after the next
+    # completion would leave the large cancelled answer in the context.
+    navigate(h, sid, 'original-5:a')
+    gate = threading.Event()
+    # Exceed 16K estimated tokens without hitting the 64 KiB answer limit.
+    gw.script = [('partial-start-' + '数' * 18000 + '-partial-end', gate)]
+    try:
+        reply = h.rpc(op='submit', route=gw.route(), session=sid, id='partial', prompt='cancel me')
+        assert reply['type'] == 'turn', reply
+        deadline = time.monotonic() + 8
+        while True:
+            turn = h.rpc(op='get', session=sid, id='partial')['turn']
+            if turn.get('output', '').endswith('-partial-end'):
+                break
+            assert turn['status'] in ('queued', 'running') and time.monotonic() < deadline, (
+                turn['status'], turn.get('error'))
+            time.sleep(0.01)
+        cancelled = h.rpc(op='cancel', session=sid, id='partial')['turn']
+        assert cancelled['status'] == 'cancelled' and cancelled['output'].endswith('-partial-end')
+    finally:
+        gate.set()
+    assert len(gw.compact_requests) == 1
+    gw.arm_compaction(responses=['SECOND-PREFIX'])
+    gw.usage = {'prompt_tokens': 21900, 'completion_tokens': 100}
+    gw.script = ['recent answer']
+    h.submit(sid, 'recent', 'recent question')
+    gw.wait_compactions(2)
+    h.wait_idle()
+    second = all_text(gw.compact_requests[1])
+    assert 'FIRST-PREFIX' in second and 'question-5' in second
+    assert 'partial-start-' in second and '-partial-end' in second
+    assert 'recent question' not in second and 'question-6' not in second
+    gw.usage = {'prompt_tokens': 100, 'completion_tokens': 100}
+    gw.script = ['ok']
+    h.submit(sid, 'verify', 'verify retained context')
+    request = gw.normal_requests[-1]
+    assert summary_in(request, 'SECOND-PREFIX')
+    text = messages_text(request)
+    assert 'recent answer' in text and 'partial-start-' not in text
+    assert len(gw.compact_requests) == 2 and h.summary_count(sid) == 2
+
+
+def test_manual_single_turn_usage_and_reattach(h):
+    h.manual_only()
+    gw = h.gateway
+    sid = h.run('new')['session']
+    gw.usage = {'prompt_tokens': 850, 'completion_tokens': 100}
+    gw.script = ['single high-pressure reply']
+    h.submit(sid, 'only', 'one high-pressure question')
+    assert not gw.compact_requests
+    watch = CompactionWatch(h, sid)
+    view = Terminal(h.env, 'attach', sid, size=(32, 120))
+    try:
+        view.wait_status(None, '950 / 1,000 (95%)')
+        gate = gw.arm_compaction(hold=True, responses=['SINGLE-SUMMARY'])
+        view.send('/compact\r')
+        gw.wait_compactions(1)
+        watch.start()
+        watch.wait_growth()
+        assert 'single high-pressure reply' in all_text(gw.compact_requests[0])
+        gate.set()
+        done = watch.finish('completed')
+        after = done['after_tokens']
+        assert done['before_tokens'] == 950 and 0 < after < 950, done
+        estimate = f'~{after} / 1,000 ({after / 10:g}%)'
+        view.wait_status(None, 'Compaction complete · 100%', f'950 → ~{after} tokens',
+                         estimate, absent=('(95%)',))
+        view.detach()
+    finally:
+        watch.close()
+        view.close()
+    # Reload the persisted estimate even when the in-memory completion is gone.
+    h.run('server', 'stop')
+    h.run('server', 'start')
+    view = Terminal(h.env, 'attach', sid, size=(32, 120))
+    try:
+        view.wait_status(None, estimate, absent=('(95%)',))
+        gw.usage = {'prompt_tokens': 200, 'completion_tokens': 100}
+        gw.script = ['fresh usage']
+        h.submit(sid, 'fresh', 'new question')
+        view.wait_status(None, '300 / 1,000 (30%)', absent=(estimate,))
+        assert summary_in(gw.normal_requests[-1], 'SINGLE-SUMMARY')
+    finally:
+        view.close()
 
 
 def test_branch_tool_and_old_branch_matching(h):
@@ -807,6 +998,10 @@ def main():
         test_chunked_summary_progress_and_budget(h)
     with tempfile.TemporaryDirectory(prefix='xh-compact-auto-') as tmp, Harness(tmp, window=1000, other_window=1000) as h:
         test_auto_threshold_model_and_no_loop(h)
+    with tempfile.TemporaryDirectory(prefix='xh-compact-cancelled-') as tmp, Harness(tmp, window=24000) as h:
+        test_auto_pressure_after_large_cancelled_turn(h)
+    with tempfile.TemporaryDirectory(prefix='xh-compact-single-') as tmp, Harness(tmp, window=1000) as h:
+        test_manual_single_turn_usage_and_reattach(h)
     with tempfile.TemporaryDirectory(prefix='xh-compact-branch-') as tmp, Harness(tmp) as h:
         test_branch_tool_and_old_branch_matching(h)
     with tempfile.TemporaryDirectory(prefix='xh-compact-window-') as tmp, Harness(tmp) as h:

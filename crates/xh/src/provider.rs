@@ -528,6 +528,7 @@ impl Remote {
 }
 
 pub(crate) struct TurnInput<'a> {
+    pub auto_compact: bool,
     pub shell: Option<Arc<crate::tools::shell::Shell>>,
     pub turn: &'a Turn,
     pub images: Vec<ImageData>,
@@ -942,6 +943,7 @@ impl Remote {
                     progress,
                     updates,
                     direct_rx,
+                    current.auto_compact,
                 )
                 .await;
             let _ = tx.send(Output::Finished(result)).await;
@@ -981,6 +983,17 @@ type Handoff = Result<(Vec<SteeredInput>, String), String>;
 pub(crate) enum Output {
     TakeInput(tokio::sync::oneshot::Sender<Handoff>),
     Usage(Option<u64>),
+    BeginRolling {
+        before: u64,
+        cancel: tokio::sync::oneshot::Sender<()>,
+    },
+    Compact(crate::protocol::CompactionState),
+    Checkpoint {
+        summary: String,
+        covered_steps: usize,
+        after_tokens: u64,
+        committed: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
     Detail(crate::detail::Kind, String, Option<crate::detail::Preview>),
     Retry(Option<crate::protocol::RetryState>),
     Text(String),
@@ -1025,6 +1038,22 @@ impl Stream {
             Err(_) => Ok(DirectOutcome::TurnEnded),
         }
     }
+    pub(crate) async fn checkpoint(
+        &self,
+        store: &crate::store::Store,
+        session: &str,
+        summary: String,
+        covered_steps: usize,
+    ) -> Result<()> {
+        let mut snapshot = self.execution.lock().unwrap().clone_completed();
+        snapshot.set_checkpoint(summary.clone(), covered_steps)?;
+        store.save_checkpoint(session, &self.id, snapshot).await?;
+        self.execution
+            .lock()
+            .unwrap()
+            .set_checkpoint(summary, covered_steps)
+    }
+
     pub(crate) fn live_stats(&self) -> Box<crate::metrics::Stats> {
         Box::new(self.meter.snapshot())
     }
