@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end checks for the Axum Web gateway in an isolated XH_HOME."""
-import base64, hashlib, http.client, json, os, re, socket, struct, sys, tempfile, time, urllib.parse
+import base64, gzip, hashlib, http.client, json, os, re, socket, struct, sys, tempfile, time, urllib.parse
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tools import Harness, READ_TOOLS, names
@@ -204,6 +204,15 @@ def check(h):
     origin = status["url"]
     host, port = endpoint(origin)
     assert status["running"] is True and h.run("server", "status")["running"] is True, status
+    for path, mime in (("/app.js", "text/javascript"), ("/app.css", "text/css")):
+        st, hdr, raw = call(port, "GET", path, headers={"Accept-Encoding": "br, gzip"})
+        assert st == 200 and hdr["content-encoding"] == "gzip" and hdr["content-type"] == mime
+        assert hdr["vary"] == "Accept-Encoding" and hdr["cache-control"] == "no-store"
+        for accept in ("identity", "gzip;q=0, *"):
+            st, hdr, plain = call(port, "GET", path, headers={"Accept-Encoding": accept})
+            assert st == 200 and "content-encoding" not in hdr and hdr["content-type"] == mime
+            assert hdr["vary"] == "Accept-Encoding" and len(raw) < len(plain)
+            assert gzip.decompress(raw) == plain
     # Pairing: URL-safe codes, two-minute expiry, single use, 30-day cookie.
     guard_code, guard_url = code_cli(h); assert guard_url == origin
     bad_headers = [

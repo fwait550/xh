@@ -1,4 +1,12 @@
-use std::{path::Path, process::Command};
+use flate2::{Compression, write::GzEncoder};
+use std::{fs, io::Write, path::Path, process::Command};
+
+fn pack(input: &Path, output: &Path) {
+    let file = fs::File::create(output).unwrap();
+    let mut encoder = GzEncoder::new(file, Compression::best());
+    encoder.write_all(&fs::read(input).unwrap()).unwrap();
+    encoder.finish().unwrap();
+}
 
 fn main() {
     let web = Path::new("../../web");
@@ -30,4 +38,13 @@ fn main() {
     // Give concurrent Cargo targets independent output directories.
     let output = std::env::var("OUT_DIR").unwrap();
     npm(&["run", "build", "--", "--outDir", &output]);
+    let output = Path::new(&output);
+    for file in ["app.js", "app.css"] {
+        pack(&output.join(file), &output.join(format!("{file}.gz")));
+    }
+    println!("cargo:rerun-if-changed=src/auth/pi_models.json");
+    pack(
+        Path::new("src/auth/pi_models.json"),
+        &output.join("pi_models.json.gz"),
+    );
 }

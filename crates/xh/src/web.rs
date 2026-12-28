@@ -1,5 +1,6 @@
 //! Local web gateway and its management CLI.
 mod api;
+mod assets;
 mod auth;
 mod backend;
 mod directories;

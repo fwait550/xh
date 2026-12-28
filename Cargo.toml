@@ -12,5 +12,8 @@ publish = false
 unsafe_code = "forbid"
 
 [profile.release]
-lto = "thin"
+# Keep vectorization for image previews and source searches.
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 strip = "symbols"

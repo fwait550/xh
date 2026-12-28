@@ -107,7 +107,7 @@ impl Gateway {
             .route("/api/v1/ws", get(ws))
             .route("/api/v1/archive", get(archive))
             .route("/api/v1/drafts", get(get_drafts).post(save_draft))
-            .fallback(asset)
+            .fallback(super::assets::serve)
             .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
             .layer(middleware::from_fn_with_state(web.clone(), guard))
             .with_state(web.clone());
@@ -212,26 +212,6 @@ async fn guard(State(web): State<Shared>, mut req: axum::extract::Request, next:
     h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     res
-}
-async fn asset(uri: axum::http::Uri) -> Response {
-    macro_rules! file {
-        ($name:literal,$mime:literal) => {
-            (
-                [(header::CONTENT_TYPE, $mime)],
-                include_bytes!(concat!(env!("OUT_DIR"), "/", $name)).as_slice(),
-            )
-                .into_response()
-        };
-    }
-    match uri.path() {
-        "/" => file!("index.html", "text/html; charset=utf-8"),
-        "/app.js" => file!("app.js", "text/javascript"),
-        "/app.css" => file!("app.css", "text/css"),
-        "/icon.svg" => file!("icon.svg", "image/svg+xml"),
-        "/manifest.webmanifest" => file!("manifest.webmanifest", "application/manifest+json"),
-        "/sw.js" => file!("sw.js", "text/javascript"),
-        _ => StatusCode::NOT_FOUND.into_response(),
-    }
 }
 #[derive(Deserialize)]
 struct Pair {

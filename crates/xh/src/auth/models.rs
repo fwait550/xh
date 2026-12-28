@@ -105,8 +105,13 @@ struct PiModelEntry {
 fn pi_catalog() -> &'static BTreeMap<String, PiProviderCatalog> {
     static CATALOG: OnceLock<BTreeMap<String, PiProviderCatalog>> = OnceLock::new();
     CATALOG.get_or_init(|| {
-        serde_json::from_str(include_str!("pi_models.json"))
-            .expect("embedded pi_models.json must be valid JSON")
+        use std::io::Read;
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/pi_models.json.gz"));
+        let mut catalog = Vec::new();
+        flate2::read::GzDecoder::new(bytes.as_slice())
+            .read_to_end(&mut catalog)
+            .expect("valid embedded model catalog");
+        serde_json::from_slice(&catalog).expect("embedded pi_models.json must be valid JSON")
     })
 }
 
