@@ -2,7 +2,7 @@
 import sqlite3
 import tempfile
 
-from compact import Harness, all_text, markers, messages_text
+from compact import Harness, all_text, compact_rpc, markers, messages_text
 
 
 def configure(h, batches, *, manual=False):
@@ -62,6 +62,25 @@ def check_repeated(h):
     assert h.rpc(op='compaction_summary', session=sid, id=legacy['id'])['summary'] == 'CHECKPOINT-3'
 
 
+def check_handoff(h):
+    sid, gw = configure(h, 3)
+    gw.arm_compaction(responses=['draft checkpoint', 'src/job.rs changed, verify timeout test'])
+    h.submit(sid, 'work', 'fix the queue without adding dependencies')
+    h.wait_idle()
+    gw.usage = {'prompt_tokens': 500, 'completion_tokens': 20}
+    for i in range(2):
+        gw.script = ['kept verbatim']
+        h.submit(sid, f'next{i}', f'recent prompt {i}')
+    gw.arm_compaction(responses=['handoff complete'])
+    assert compact_rpc(h, sid)['type'] == 'compaction'
+    h.wait_idle()
+    body = all_text(gw.compact_requests[-1])
+    assert body.count('src/job.rs changed, verify timeout test') == 1
+    assert 'fix the queue without adding dependencies' in body and 'done' in body
+    for omitted in ('draft checkpoint', 'marker0', 'marker1', 'recent prompt', 'kept verbatim'):
+        assert omitted not in body, omitted
+
+
 def check_cancel(h):
     sid, gw = configure(h, 2)
     gate = gw.arm_compaction(responses=['LATE-CHECKPOINT'], hold=True)
@@ -98,7 +117,7 @@ def check_failure(h):
 
 
 if __name__ == '__main__':
-    for check in (check_repeated, check_cancel, check_disabled, check_failure):
+    for check in (check_repeated, check_handoff, check_cancel, check_disabled, check_failure):
         with tempfile.TemporaryDirectory() as td, Harness(td, window=64_000) as harness:
             check(harness)
     print('PASS: rolling summaries, original history, restart, cancellation, disabled and failed compaction')

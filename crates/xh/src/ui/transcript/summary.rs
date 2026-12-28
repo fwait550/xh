@@ -189,6 +189,15 @@ fn title(marker: &CompactionMarker, open: bool, width: usize) -> String {
         );
         if text.width() + tokens.width() <= width {
             text.push_str(&tokens);
+            let delta = 100.0 * before.abs_diff(after) as f64 / before.max(1) as f64;
+            let pct = delta.round();
+            if before > 0 && pct > 0.0 && (pct != 100.0 || delta == 100.0) {
+                let sign = if after < before { '−' } else { '+' };
+                let change = format!(" ({sign}{pct}%)");
+                if text.width() + change.width() <= width {
+                    text.push_str(&change);
+                }
+            }
         }
     }
     let free = width.saturating_sub(text.width());

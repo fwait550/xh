@@ -304,18 +304,32 @@ fn load_branch(db: &rusqlite::Connection, session: &str) -> Result<BranchContext
         turns,
         nodes,
         execution_bytes,
-        summary: None,
+        ..Default::default()
     })
 }
 
 fn branch_context(db: &rusqlite::Connection, session: &str) -> Result<BranchContext> {
     let mut branch = load_branch(db, session)?;
     let mut stored = load_summaries(db, session)?;
-    let summary = branch
+    let cutoff = branch
         .replayable_indices()
         .rev()
-        .find_map(|i| stored.remove(&branch.nodes[i]));
-    branch.summary = summary;
+        .find(|&i| stored.contains_key(&branch.nodes[i]));
+    branch.summary = cutoff.and_then(|i| stored.remove(&branch.nodes[i]));
+    // Bind exact node IDs in one query. A partial tool boundary must never
+    // inherit a checkpoint from later in the turn, even after a branch switch.
+    let suffix = &branch.nodes[cutoff.map_or(0, |i| i + 1)..];
+    let mut stmt = db.prepare_cached(
+        "SELECT cutoff, checkpoint FROM compaction_markers WHERE rowid IN (
+            SELECT max(rowid) FROM compaction_markers WHERE session=?1 AND checkpoint IS NOT NULL
+            AND cutoff IN (SELECT value FROM json_each(?2)) GROUP BY cutoff
+         )",
+    )?;
+    branch.checkpoints = stmt
+        .query_map(params![session, serde_json::to_string(suffix)?], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(branch)
 }
 

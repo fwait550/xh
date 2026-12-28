@@ -991,7 +991,7 @@ mod tests {
                 .filter(|(_, line)| line.text.contains("Context compacted"))
                 .nth(n)
                 .unwrap();
-            assert!(row.1.text.contains("2 steps") && row.1.text.contains("tokens"));
+            assert!(row.1.text.contains("2 steps") && row.1.text.contains("tokens (−72%)"));
             assert!(view.click(7, row.0));
         };
         assert_eq!(view.take_summary(), None);

@@ -60,6 +60,8 @@ pub(crate) struct BranchContext {
     pub summary: Option<SummaryRecord>,
     /// Sizes of persisted replay payloads, without loading tool results into the planner.
     pub execution_bytes: HashMap<String, u64>,
+    /// Last rolling summary at each full turn node, never at a partial tool boundary.
+    pub checkpoints: HashMap<String, String>,
 }
 
 /// Main-model context: the effective summary plus only the replayable suffix
@@ -221,7 +223,10 @@ pub(crate) fn plan(
     let Some(cutoff_node) = context.nodes.get(indices[cutoff - 1]).cloned() else {
         return Plan::NothingToCompact;
     };
-    let chunks = chunk_transcript(indices[previous..cutoff].iter().map(|&i| &context.turns[i]));
+    let chunks = chunk_transcript(indices[previous..cutoff].iter().map(|&i| {
+        let checkpoint = context.checkpoints.get(&context.nodes[i]);
+        turn_block(&context.turns[i], checkpoint.map(String::as_str))
+    }));
     Plan::Ready(CompactionPlan {
         cutoff: cutoff_node,
         covered_turns: cutoff,
@@ -333,11 +338,10 @@ pub(crate) fn chunk_messages(
     ]
 }
 
-fn chunk_transcript<'a>(turns: impl IntoIterator<Item = &'a Turn>) -> Vec<String> {
+fn chunk_transcript(blocks: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
-    for turn in turns {
-        let block = turn_block(turn);
+    for block in blocks {
         let separator = if current.is_empty() { 0 } else { 2 };
         if current.len() + separator + block.len() <= TRANSCRIPT_CHUNK_BYTES {
             if separator != 0 {
@@ -377,8 +381,12 @@ fn split_boundary(text: &str, limit: usize) -> usize {
     }
 }
 
-fn turn_block(turn: &Turn) -> String {
+fn turn_block(turn: &Turn, checkpoint: Option<&str>) -> String {
     let mut block = format!("User:\n{}", turn.prompt);
+    if let Some(summary) = checkpoint {
+        block.push_str("\n\n[Earlier tool batches, summarized]\n");
+        block.push_str(summary);
+    }
     let mut at = 0;
     for input in &turn.guidance {
         if let Some(answer) = turn.output.get(at..input.at.offset) {
@@ -437,8 +445,7 @@ mod tests {
         BranchContext {
             turns,
             nodes,
-            summary: None,
-            execution_bytes: HashMap::new(),
+            ..Default::default()
         }
     }
 
@@ -453,7 +460,7 @@ mod tests {
             });
         }
         assert_eq!(
-            turn_block(&task),
+            turn_block(&task, None),
             "User:\ninitial\n\nAssistant:\nfirst\n\nUser:\ncorrection\n\nUser:\nfollow-up\n\nAssistant:\nfinal"
         );
     }
@@ -657,6 +664,38 @@ mod tests {
     }
 
     #[test]
+    fn only_the_newly_covered_full_node_contributes_its_checkpoint() {
+        let mut ctx = context(vec![
+            turn("old", "a", "b"),
+            turn("new", "goal", "done"),
+            turn("x", "c", "d"),
+            turn("y", "e", "f"),
+        ]);
+        ctx.summary = Some(SummaryRecord {
+            cutoff: "old:a".into(),
+            summary: "previous".into(),
+            model: "m".into(),
+            covered_turns: 1,
+        });
+        for id in ["old", "new", "x", "y"] {
+            ctx.checkpoints
+                .insert(format!("{id}:a"), format!("{id} evidence"));
+        }
+        let material = |ctx: &BranchContext| {
+            let Plan::Ready(plan) = plan(ctx, false, None, None) else {
+                panic!("expected plan")
+            };
+            plan.chunks.concat()
+        };
+        let text = material(&ctx);
+        assert!(text.contains("goal") && text.contains("done"));
+        assert_eq!(text.matches("evidence").count(), 1);
+        assert!(text.contains("new evidence"));
+        ctx.nodes[1] = "new:t0".into();
+        assert!(!material(&ctx).contains("evidence"));
+    }
+
+    #[test]
     fn oversized_history_is_split_without_dropping_any_content() {
         let mut turns = Vec::new();
         for index in 0..8 {
@@ -768,8 +807,8 @@ mod tests {
             name: "read".into(),
             status: ToolStatus::Done,
         }];
-        let body =
-            serde_json::to_string(&chunk_messages(None, &turn_block(&selected), 1, 1)).unwrap();
+        let body = serde_json::to_string(&chunk_messages(None, &turn_block(&selected, None), 1, 1))
+            .unwrap();
         assert!(body.contains("read"));
         assert!(!body.contains("worker"));
     }

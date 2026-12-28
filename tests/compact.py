@@ -1007,6 +1007,36 @@ def test_capped_turn_does_not_send_an_extra_summary(h):
     assert h.summary_count(sid) == 1
 
 
+def test_retained_suffix_already_fills_budget(h):
+    gw = h.gateway
+    gw.usage = {'prompt_tokens': 800, 'completion_tokens': 10}
+    sid = h.run('new')['session']
+    for i in range(3):
+        gw.script = ['large retained answer ' * 125]
+        h.submit(sid, f't{i}', f'question {i}')
+    h.wait_idle()
+    assert not gw.compact_requests and not markers(h, sid)
+
+
+def test_unhelpful_auto_summary_keeps_history(h):
+    gw = h.gateway
+    gw.usage = {'prompt_tokens': 850, 'completion_tokens': 50}
+    sid = h.run('new')['session']
+    gw.arm_compaction(responses=['unhelpful' * 500])
+    for i in range(3):
+        gw.script = [f'answer {i}']
+        h.submit(sid, f't{i}', f'question {i}')
+    gw.wait_compactions(1)
+    h.wait_idle()
+    assert not markers(h, sid) and h.summary_count(sid) == 0
+    gw.script = ['continued']
+    h.submit(sid, 'next', 'continue')
+    h.wait_idle()
+    body = messages_text(gw.normal_requests[-1])
+    assert 'question 0' in body and 'answer 0' in body and 'unhelpful' not in body
+    assert len(gw.compact_requests) == 1
+
+
 def test_auto_compact_false(h):
     h.manual_only()
     gw = h.gateway
@@ -1056,6 +1086,10 @@ def main():
         test_large_summary_not_truncated(h)
     with tempfile.TemporaryDirectory(prefix='xh-auto-cap-') as tmp, Harness(tmp, window=1000) as h:
         test_capped_turn_does_not_send_an_extra_summary(h)
+    with tempfile.TemporaryDirectory(prefix='xh-retained-') as tmp, Harness(tmp, window=1000) as h:
+        test_retained_suffix_already_fills_budget(h)
+    with tempfile.TemporaryDirectory(prefix='xh-auto-growth-') as tmp, Harness(tmp, window=1000) as h:
+        test_unhelpful_auto_summary_keeps_history(h)
     with tempfile.TemporaryDirectory(prefix='xh-auto-off-') as tmp, Harness(tmp, window=1000) as h:
         test_auto_compact_false(h)
     with tempfile.TemporaryDirectory(prefix='xh-no-window-') as tmp, Harness(tmp, window=None) as h:

@@ -58,7 +58,20 @@ describe("CompactionDivider formatting", () => {
     expect(compactionKindLabel("rolling")).toBe("Rolling");
     expect(compactionKindLabel("legacy")).toBe("Legacy");
     expect(compactionCoverage(marker)).toBe("3 turns · 5 steps");
-    expect(compactionTokenEstimate(marker)).toBe("~12.5k → ~4.2k tokens");
+    expect(compactionTokenEstimate(marker)).toBe(
+      "~12.5k → ~4.2k tokens (−66%)",
+    );
+    const estimate = (before_tokens: number, after_tokens?: number) =>
+      compactionTokenEstimate({ ...marker, before_tokens, after_tokens });
+    expect(estimate(100, 120)).toBe("~100 → ~120 tokens (+20%)");
+    expect(estimate(100, 100)).toBe("~100 → ~100 tokens");
+    expect(estimate(0, 100)).toBe("~0 → ~100 tokens");
+    expect(estimate(1000, 996)).toBe("~1.0k → ~996 tokens");
+    expect(estimate(1000, 1)).toBe("~1.0k → ~1 tokens");
+    expect(estimate(1000, 0)).toBe("~1.0k → ~0 tokens (−100%)");
+    expect(estimate(100, 200)).toBe("~100 → ~200 tokens (+100%)");
+    expect(estimate(10000, 19960)).toBe("~10.0k → ~20.0k tokens");
+    expect(estimate(1000)).toBe("~1.0k tokens before");
     expect(compactionTokenEstimate({ id: "m", turn: "t", kind: "auto" })).toBe(
       "",
     );
@@ -69,7 +82,9 @@ describe("CompactionDivider formatting", () => {
     expect(
       compactionCoverage({ ...marker, covered_turns: 1, covered_steps: 1 }),
     ).toBe("1 轮 · 1 步");
-    expect(compactionTokenEstimate(marker)).toBe("约 12.5k → 4.2k 个 Token");
+    expect(compactionTokenEstimate(marker)).toBe(
+      "约 12.5k → 4.2k 个 Token (−66%)",
+    );
   });
 
   it("reveals a summary bottom only when it overflows below, keeping the head visible", () => {
@@ -101,7 +116,7 @@ describe("CompactionDivider rendering", () => {
     expect(html).toContain("Context compacted");
     expect(html).toContain("Manual");
     expect(html).toContain("3 turns · 5 steps");
-    expect(html).toContain("~12.5k → ~4.2k tokens");
+    expect(html).toContain("~12.5k → ~4.2k tokens (−66%)");
     expect(html).toContain('aria-expanded="false"');
     expect(html).toContain('class="compaction-head"');
     expect(html).not.toContain('class="compaction-panel"');

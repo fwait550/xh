@@ -149,7 +149,11 @@ impl Rolling {
         let replacement = TurnExecution::checkpoint_message(&summary);
         let removed = estimate(&history[index..cut.end]);
         let added = estimate(std::slice::from_ref(&replacement));
-        if added >= removed {
+        let after_tokens = before
+            .saturating_sub(removed)
+            .saturating_add(added)
+            .max(estimate(&history[..index]) + added);
+        if after_tokens >= before {
             state.phase = CompactionPhase::Failed;
             state.message = Some("Summary did not reduce the active context".into());
             tx.send(Output::Compact(state))
@@ -158,10 +162,6 @@ impl Rolling {
             self.window = None;
             return Ok(());
         }
-        let after_tokens = before
-            .saturating_sub(removed)
-            .saturating_add(added)
-            .max(estimate(&history[..index]) + added);
         let (committed, ack) = oneshot::channel();
         tx.send(Output::Checkpoint {
             summary: summary.clone(),

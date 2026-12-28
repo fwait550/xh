@@ -921,8 +921,10 @@ impl Actor {
                     context.uncompressed_count(),
                 )
             });
-        let urgent = context.urgent() && compaction::should_auto_compact(Some(usage), window);
-        if automatic && !urgent {
+        if automatic && !compaction::should_auto_compact(Some(usage), window) {
+            return Ok(false);
+        }
+        if automatic && !context.urgent() {
             if let Some(last) = self.auto_last_attempt
                 && completed.saturating_sub(last) < compaction::AUTO_MIN_NEW_TURNS
             {
@@ -952,6 +954,11 @@ impl Actor {
                 bail!("Conversation is already compacted");
             }
         };
+        // Even an empty summary could not reclaim space from the retained suffix.
+        let retained_tokens = context.retained_tokens(None, plan.retained);
+        if automatic && retained_tokens >= usage {
+            return Ok(false);
+        }
         let model = self.active_model().to_owned();
         let stream = target.start_compaction(plan.previous_summary, plan.chunks);
         let id = self.next_job;
@@ -961,7 +968,7 @@ impl Actor {
             stream,
             cutoff: plan.cutoff,
             covered_turns: plan.covered_turns,
-            retained_tokens: context.retained_tokens(None, plan.retained),
+            retained_tokens,
             estimated_for: last.map(str::to_owned),
             model,
             automatic,
@@ -1007,8 +1014,17 @@ impl Actor {
                 let Some(job) = self.job.take() else {
                     return Ok(());
                 };
+                let result = result.and_then(|summary| {
+                    let after = job
+                        .retained_tokens
+                        .saturating_add(compaction::estimate_context_tokens(Some(&summary), &[]));
+                    if job.automatic && self.compaction.before_tokens.is_some_and(|n| after >= n) {
+                        return Err("Summary did not reduce the active context".into());
+                    }
+                    Ok((summary, after))
+                });
                 match result {
-                    Ok(summary) => {
+                    Ok((summary, after)) => {
                         self.set_compaction(CompactionState {
                             started_at_ms: None,
                             phase: CompactionPhase::Saving,
@@ -1017,9 +1033,6 @@ impl Actor {
                             message: None,
                             ..Default::default()
                         });
-                        let after = job.retained_tokens.saturating_add(
-                            compaction::estimate_context_tokens(Some(&summary), &[]),
-                        );
                         let record = SummaryRecord {
                             cutoff: job.cutoff,
                             summary,
@@ -1159,19 +1172,9 @@ impl Actor {
         if !same_model {
             return;
         }
-        let usage = match real_usage {
-            Some(tokens) => tokens,
-            None => {
-                let Ok(context) = self.store.branch_context(&self.state.id).await else {
-                    return;
-                };
-                context.retained_tokens(
-                    context.summary.as_ref().map(|s| s.summary.as_str()),
-                    context.uncompressed_count(),
-                )
-            }
-        };
-        if !compaction::should_auto_compact(Some(usage), Some(window)) {
+        // Reject low reported usage cheaply. If absent, let start_compaction
+        // estimate and plan from the same branch snapshot.
+        if real_usage.is_some() && !compaction::should_auto_compact(real_usage, Some(window)) {
             return;
         }
         self.auto_last_turn = Some(turn_id.to_owned());

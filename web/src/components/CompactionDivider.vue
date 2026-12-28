@@ -115,10 +115,14 @@ export function compactionTokenEstimate(marker: CompactionMarker): string {
   const before = value(marker.before_tokens);
   const after = value(marker.after_tokens);
   if (before != null && after != null) {
-    return t("~{before} → ~{after} tokens", {
+    const text = t("~{before} → ~{after} tokens", {
       before: fmtTokens(before),
       after: fmtTokens(after),
     });
+    const delta = before ? (100 * Math.abs(after - before)) / before : 0;
+    const pct = Math.round(delta);
+    if (!pct || (pct === 100 && delta !== 100)) return text;
+    return `${text} (${after < before ? "−" : "+"}${pct}%)`;
   }
   if (before != null) {
     return t("~{before} tokens before", { before: fmtTokens(before) });
