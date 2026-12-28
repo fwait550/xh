@@ -25,7 +25,7 @@ use std::{
 use tokio::sync::{Semaphore, watch};
 
 const RETAIN_EVENTS: u64 = 512;
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 const READER_POOL_SIZE: usize = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEMA: &str = "
@@ -309,6 +309,12 @@ impl Store {
                      ALTER TABLE agent_work ADD COLUMN started_at_ms INTEGER;
                      ALTER TABLE agent_work ADD COLUMN elapsed_ms INTEGER;",
                 )?;
+                tx.pragma_update(None, "user_version", 3)?;
+                tx.commit()?;
+            }
+            if version < 4 {
+                let tx = conn.transaction()?;
+                tx.execute_batch(compaction::IMPORT_MARKERS)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }

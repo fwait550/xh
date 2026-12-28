@@ -1,7 +1,7 @@
 //! Durable summaries keyed by the exact immutable branch cutoff node.
 use super::{Store, read_turn, tree};
 use crate::compaction::{BranchContext, ModelContext, SummaryRecord, replayable};
-use crate::protocol::Status;
+use crate::protocol::{CompactionKind, CompactionMarker, Status};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -20,7 +20,77 @@ CREATE TABLE IF NOT EXISTS compaction_usage (
     head TEXT NOT NULL,
     after_tokens INTEGER NOT NULL,
     PRIMARY KEY(session,head)
-);";
+);
+CREATE TABLE IF NOT EXISTS compaction_markers (
+    session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    id TEXT NOT NULL, cutoff TEXT NOT NULL, kind TEXT NOT NULL,
+    covered_turns INTEGER, covered_steps INTEGER,
+    before_tokens INTEGER, after_tokens INTEGER,
+    checkpoint TEXT,
+    PRIMARY KEY(session,id)
+);
+CREATE INDEX IF NOT EXISTS compaction_marker_cutoff ON compaction_markers(session,cutoff);";
+
+// Old saves only retained the latest checkpoint within each execution. Never
+// guess the trigger or token count when migrating a pre-existing summary.
+pub(super) const IMPORT_MARKERS: &str = "
+INSERT INTO compaction_markers(session,id,cutoff,kind,covered_turns)
+SELECT session,lower(hex(randomblob(16))),cutoff,'legacy',covered_turns FROM compactions;
+INSERT INTO compaction_markers(session,id,cutoff,kind,covered_steps,checkpoint)
+SELECT session,lower(hex(randomblob(16))),turn||':a','rolling',
+       json_extract(payload,'$.checkpoint.covered_steps')-1,json_extract(payload,'$.checkpoint.summary')
+FROM turn_executions WHERE instr(payload,'\"checkpoint\":')>0 AND json_valid(payload)
+  AND json_type(payload,'$.checkpoint.summary')='text';";
+
+// A tool-boundary cursor (t0, b0, ...) is not the full assistant node. Walk
+// only IDs, never turn payloads. Both the list and expansion use this filter.
+const ACTIVE: &str = "WITH RECURSIVE path(node) AS (
+    SELECT node FROM heads WHERE session=?1
+    UNION
+    SELECT p.node FROM path JOIN parents p ON p.session=?1
+        AND p.id=substr(path.node,1,instr(path.node,':')-1) WHERE path.node<>''
+) ";
+const VISIBLE: &str = "m.session=?1 AND (NOT EXISTS(SELECT 1 FROM heads WHERE session=?1)
+    OR m.cutoff IN (SELECT node FROM path))";
+
+pub(super) fn save_marker(
+    db: &rusqlite::Connection,
+    session: &str,
+    cutoff: &str,
+    marker: &CompactionMarker,
+    checkpoint: Option<&str>,
+) -> Result<()> {
+    let kind = match marker.kind {
+        CompactionKind::Manual => "manual",
+        CompactionKind::Auto => "auto",
+        CompactionKind::Rolling => "rolling",
+        CompactionKind::Legacy => "legacy",
+    };
+    // Session summaries already live in compactions. Rolling checkpoints would
+    // otherwise be overwritten by the next checkpoint in the same turn.
+    if checkpoint.is_none() {
+        db.execute(
+            "DELETE FROM compaction_markers WHERE session=? AND cutoff=? AND checkpoint IS NULL",
+            params![session, cutoff],
+        )?;
+    }
+    db.execute(
+        "INSERT INTO compaction_markers(session,id,cutoff,kind,covered_turns,covered_steps,
+          before_tokens,after_tokens,checkpoint) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            session,
+            marker.id,
+            cutoff,
+            kind,
+            marker.covered_turns,
+            marker.covered_steps,
+            marker.before_tokens,
+            marker.after_tokens,
+            checkpoint
+        ],
+    )?;
+    Ok(())
+}
 
 impl Store {
     /// Load the complete branch (not just the 64-turn UI page) and select the
@@ -65,19 +135,78 @@ impl Store {
         .await
     }
 
+    pub(crate) async fn compaction_markers(&self, session: &str) -> Result<Vec<CompactionMarker>> {
+        let session = session.to_owned();
+        self.read(move |db| {
+            let sql = format!("{ACTIVE} SELECT m.id,m.cutoff,m.kind,m.covered_turns,m.covered_steps,m.before_tokens,m.after_tokens
+                FROM compaction_markers m WHERE {VISIBLE} ORDER BY m.rowid DESC LIMIT ?2");
+            let mut stmt = db.prepare_cached(&sql)?;
+            let params = params![session, crate::protocol::MAX_COMPACTION_MARKERS];
+            let markers = stmt.query_map(params, |row| {
+                let node: String = row.get(1)?;
+                Ok(CompactionMarker {
+                    id: row.get(0)?,
+                    turn: node.split_once(':').map_or(node.as_str(), |(turn, _)| turn).to_owned(),
+                    kind: match row.get::<_, String>(2)?.as_str() {
+                        "manual" => CompactionKind::Manual,
+                        "auto" => CompactionKind::Auto,
+                        "rolling" => CompactionKind::Rolling,
+                        _ => CompactionKind::Legacy,
+                    },
+                    covered_turns: row.get(3)?,
+                    covered_steps: row.get(4)?,
+                    before_tokens: row.get(5)?,
+                    after_tokens: row.get(6)?,
+                })
+            })?;
+            let mut rows = markers.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.reverse();
+            Ok(rows)
+        }).await
+    }
+
+    pub(crate) async fn compaction_summary(&self, session: &str, id: &str) -> Result<String> {
+        let (session, id) = (session.to_owned(), id.to_owned());
+        self.read(move |db| {
+            let sql = format!(
+                "{ACTIVE} SELECT coalesce(m.checkpoint,c.summary) FROM compaction_markers m
+                LEFT JOIN compactions c ON c.session=m.session AND c.cutoff=m.cutoff
+                WHERE {VISIBLE} AND m.id=?2"
+            );
+            db.query_row(&sql, params![session, id], |row| row.get(0))
+                .optional()?
+                .context("Summary unavailable on this branch")
+        })
+        .await
+    }
+
     #[cfg(test)]
     pub(crate) async fn save_summary(&self, session: &str, record: SummaryRecord) -> Result<()> {
         self.save_summary_with_usage(session, record, None).await
     }
 
-    /// Atomically persist the summary and the estimate at the last finished
-    /// node. Pending requests may already be queued after that node.
-    pub(crate) async fn save_summary_with_usage(
+    #[cfg(test)]
+    async fn save_summary_with_usage(
         &self,
         session: &str,
         record: SummaryRecord,
         after_tokens: Option<u64>,
     ) -> Result<()> {
+        self.persist_summary(session, record, false, None, after_tokens)
+            .await
+            .map(|_| ())
+    }
+
+    /// Atomically persist the summary and the estimate at the last finished
+    /// node. Pending requests may already be queued after that node.
+    pub(crate) async fn persist_summary(
+        &self,
+        session: &str,
+        record: SummaryRecord,
+        automatic: bool,
+        before_tokens: Option<u64>,
+        after_tokens: Option<u64>,
+    ) -> Result<CompactionMarker> {
         let session = session.to_owned();
         self.run(move |db| {
             let tx = db.transaction()?;
@@ -115,8 +244,18 @@ impl Store {
                     params![session, branch.nodes[head], tokens],
                 )?;
             }
+            let marker = CompactionMarker {
+                id: crate::new_id(),
+                turn: record.cutoff.split_once(':').context("invalid cutoff")?.0.to_owned(),
+                kind: if automatic { CompactionKind::Auto } else { CompactionKind::Manual },
+                covered_turns: Some(record.covered_turns),
+                covered_steps: None,
+                before_tokens,
+                after_tokens,
+            };
+            save_marker(&tx, &session, &record.cutoff, &marker, None)?;
             tx.commit()?;
-            Ok(())
+            Ok(marker)
         })
         .await
     }
@@ -394,10 +533,17 @@ mod tests {
             add_turn(&db, "s", &mut seq, &format!("n{index}"), false).await;
         }
         assert_eq!(db.history("s", None).await.unwrap().len(), 64);
+        let marker = db.compaction_markers("s").await.unwrap().pop().unwrap();
+        assert_eq!(marker.turn, "a");
 
         // Reopen the database: no in-memory state bridges the restart.
         drop(db);
         let db = Store::open(path).await.unwrap();
+        assert_eq!(
+            db.compaction_summary("s", &marker.id).await.unwrap(),
+            "stored summary"
+        );
+        assert_eq!(db.compaction_markers("s").await.unwrap(), [marker]);
         let context = db.branch_context("s").await.unwrap();
         let summary = context.summary.as_ref().expect("summary should apply");
         assert_eq!(summary.summary, "stored summary");
@@ -590,6 +736,16 @@ mod tests {
         assert_eq!(ctx.summary.unwrap().cutoff, "b:a");
         let planned = save_planned(&db, "s").await;
         assert_eq!(planned.cutoff, "c:t0");
+        let visible = db.compaction_markers("s").await.unwrap();
+        assert_eq!(
+            visible.iter().map(|m| m.turn.as_str()).collect::<Vec<_>>(),
+            ["b", "c"]
+        );
+        let partial_id = &visible[1].id;
+        assert_eq!(
+            db.compaction_summary("s", partial_id).await.unwrap(),
+            "stored summary"
+        );
         assert_eq!(planned.previous_summary.as_deref(), Some("stored summary"));
         let text = planned.chunks.concat();
         assert!(text.contains("question c") && text.contains("read"));
@@ -605,6 +761,10 @@ mod tests {
             ["x", "y"]
         );
         db.navigate("s".into(), seq, "e:a".into()).await.unwrap();
+        assert!(db.compaction_summary("s", partial_id).await.is_err());
+        let restored = db.compaction_markers("s").await.unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_ne!(&restored[1].id, partial_id);
         assert_eq!(
             db.branch_context("s")
                 .await

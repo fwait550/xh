@@ -6,7 +6,7 @@ use crate::{
         message::{Call, Message},
     },
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -526,13 +526,26 @@ impl super::Store {
     pub(crate) async fn save_checkpoint(
         &self,
         session: &str,
-        turn: &str,
         snapshot: TurnExecution,
+        marker: crate::protocol::CompactionMarker,
     ) -> Result<()> {
         let session = session.to_owned();
-        let turn = turn.to_owned();
-        self.run(move |db| save(db, &session, &turn, &snapshot))
-            .await
+        self.run(move |db| {
+            let tx = db.transaction()?;
+            save(&tx, &session, &marker.turn, &snapshot)?;
+            let checkpoint = snapshot.checkpoint.as_ref().context("missing checkpoint")?;
+            let node = format!("{}:a", marker.turn);
+            super::compaction::save_marker(
+                &tx,
+                &session,
+                &node,
+                &marker,
+                Some(&checkpoint.summary),
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 }
 

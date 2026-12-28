@@ -1,7 +1,8 @@
 """Exercise mid-turn checkpoints using the local fake gateway, never a live model."""
+import sqlite3
 import tempfile
 
-from compact import Harness, all_text, messages_text
+from compact import Harness, all_text, markers, messages_text
 
 
 def configure(h, batches, *, manual=False):
@@ -36,8 +37,14 @@ def check_repeated(h):
         assert f'marker{i}' in body and f'marker{i-1}' not in body
         assert [m['role'] for m in req['messages']][-2:] == ['assistant', 'tool']
     assert len(turn['tools']) == 4
+    events = markers(h, sid)
+    assert [item['covered_steps'] for item in events] == [1, 2, 3], events
+    assert all(item['kind'] == 'rolling' and item['turn'] == 'one' for item in events)
     h.run('server', 'stop')
     h.run('server', 'start')
+    assert markers(h, sid) == events
+    for i, item in enumerate(events, 1):
+        assert h.rpc(op='compaction_summary', session=sid, id=item['id'])['summary'] == f'CHECKPOINT-{i}'
     gw.usage = {'prompt_tokens': 500, 'completion_tokens': 20}
     gw.script = ['followed up']
     h.submit(sid, 'follow', 'continue')
@@ -45,6 +52,14 @@ def check_repeated(h):
     assert 'CHECKPOINT-3' in resumed and 'marker3' in resumed and 'marker0' not in resumed
     assert 'remember the original user task' in resumed and 'done' in resumed
     assert len(h.rpc(op='get', session=sid, id='one')['turn']['tools']) == 4
+    # Only the last checkpoint for a turn was persisted before schema v4.
+    h.run('server', 'stop')
+    with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
+        db.executescript('DROP TABLE compaction_markers; PRAGMA user_version=3;')
+    h.run('server', 'start')
+    legacy, = markers(h, sid)
+    assert legacy['kind'] == 'rolling' and legacy['covered_steps'] == 3
+    assert h.rpc(op='compaction_summary', session=sid, id=legacy['id'])['summary'] == 'CHECKPOINT-3'
 
 
 def check_cancel(h):
@@ -62,6 +77,7 @@ def check_cancel(h):
     assert turn['status'] == 'completed' and len(turn['tools']) == 2
     body = messages_text(gw.normal_requests[-1])
     assert 'LATE-CHECKPOINT' not in body and 'marker0' in body and 'marker1' in body
+    assert not markers(h, sid)
     assert len(gw.compact_requests) == 1
 
 
@@ -77,6 +93,7 @@ def check_failure(h):
     gw.arm_compaction(responses=[''], fail=True)
     assert h.submit(sid, 'failed', 'recover after failed summary')['status'] == 'completed'
     assert len(gw.compact_requests) == 1
+    assert not markers(h, sid)
     assert 'marker0' in messages_text(gw.normal_requests[-1])
 
 

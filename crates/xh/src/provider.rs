@@ -1044,10 +1044,13 @@ impl Stream {
         session: &str,
         summary: String,
         covered_steps: usize,
+        marker: &crate::protocol::CompactionMarker,
     ) -> Result<()> {
         let mut snapshot = self.execution.lock().unwrap().clone_completed();
         snapshot.set_checkpoint(summary.clone(), covered_steps)?;
-        store.save_checkpoint(session, &self.id, snapshot).await?;
+        store
+            .save_checkpoint(session, snapshot, marker.clone())
+            .await?;
         self.execution
             .lock()
             .unwrap()

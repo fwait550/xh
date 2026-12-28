@@ -3,17 +3,18 @@ import os
 import subprocess
 import tempfile
 import time
-from tools import Harness, PRIVATE
+from tools import BINARY, Harness, PRIVATE
+
+
+def browser(*cmd):
+    args = dict(os.environ, AGENT_BROWSER_SESSION=f'xh-smoke-{os.getpid()}')
+    proc = subprocess.run(['agent-browser', *cmd], env=args, text=True,
+                          capture_output=True, timeout=25)
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.strip()
 
 
 def check(h):
-    args = dict(os.environ, AGENT_BROWSER_SESSION=f'xh-smoke-{os.getpid()}')
-    def browser(*cmd):
-        proc = subprocess.run(['agent-browser', *cmd], env=args, text=True,
-                              capture_output=True, timeout=25)
-        assert proc.returncode == 0, proc.stderr
-        return proc.stdout.strip()
-
     def wait_for(text):
         until = time.time()+8
         while time.time()<until:
@@ -188,13 +189,57 @@ def check(h):
         browser('click', 'dialog button[aria-label="关闭"]')
         browser('click', '.rail .language')
         assert len(h.requests) == 5
-        h.run('web', 'revoke', h.run('web', 'devices')['data']['devices'][0]['id'])
+        device = h.run('web', 'devices')['data']['devices'][0]['id']
+        # A URL-safe device ID can start with '-'. Keep all flags before '--'.
+        subprocess.run([BINARY, 'web', 'revoke', '--json', '--', device], cwd=h.root,
+                       env=h.env, check=True, capture_output=True, timeout=12)
         wait_for('Connect this device')
         print('Browser pairing, model, tools, CLI sync, mobile and revocation passed')
     finally:
         browser('close')
 
 
+def check_summary(h):
+    from compact import compact_rpc
+    sid = h.run('new')['session']
+    data = h.run('web', 'pair')['data']
+    for i in range(3):
+        h.gateway.script = [f'answer {i}']
+        h.submit(sid, f'turn{i}', f'prompt {i}')
+    text = 'Summary <img src=x onerror=alert(1)>\n项目当前进展\n' + 'Next action\n' * 30 + 'END'
+    h.gateway.arm_compaction(responses=[text])
+    try:
+        browser('open', data['url'] + '/#/pair?code=' + data['code'])
+        browser('wait', 'form input')
+        browser('fill', 'form input', 'Summary test')
+        browser('click', 'form button.primary')
+        browser('wait', '.rail .new')
+        browser('open', data['url'] + '/#/' + sid)
+        browser('wait', '.timeline li.turn')
+        assert compact_rpc(h, sid)['type'] == 'compaction'
+        h.wait_idle()
+        for width, height in [(1280, 720), (390, 844)]:
+            browser('set', 'viewport', str(width), str(height))
+            browser('wait', '.compaction-head')
+            assert browser('get', 'attr', '.compaction-head', 'aria-expanded') == 'false'
+            browser('click', '.compaction-head')
+            browser('wait', '.compaction-summary')
+            assert browser('get', 'text', '.compaction-summary') == text
+            assert browser('eval', '''!document.querySelector('.compaction-summary img') &&
+               document.documentElement.scrollWidth <= innerWidth &&
+               document.querySelector('.compaction-head').getBoundingClientRect().top >= 0''') == 'true'
+            browser('click', '.compaction-head')
+            browser('wait', '--fn', '!document.querySelector(".compaction-panel")')
+            browser('reload')
+        assert len(h.gateway.requests) == 4
+        print('PASS: live Web summary, safe text, toggle, reload and mobile')
+    finally:
+        browser('close')
+
+
 if __name__ == '__main__':
+    from compact import Harness as CompactHarness
     with tempfile.TemporaryDirectory() as tmp, Harness(tmp) as harness:
         check(harness)
+    with tempfile.TemporaryDirectory() as tmp, CompactHarness(tmp) as harness:
+        check_summary(harness)

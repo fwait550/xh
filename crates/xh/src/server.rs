@@ -411,6 +411,14 @@ impl Hub {
                 };
                 Reply::History { session, turns }
             }
+            Request::CompactionSummary { session, id } => {
+                let summary = self.store.compaction_summary(&session, &id).await?;
+                Reply::CompactionSummary {
+                    session,
+                    id,
+                    summary,
+                }
+            }
             Request::Details {
                 session,
                 agent,

@@ -3,9 +3,9 @@ use crate::{
     compaction::{self, Plan, SummaryRecord},
     detail::{Detail, Details},
     protocol::{
-        Change, Choice, CompactionPhase, CompactionState, Event, ImageData, MAX_TURNS, Model,
-        Route, Snapshot, Status, ToolMode, Turn, Workspace, strip_leading_image_labels,
-        validate_prompt_with_images,
+        Change, Choice, CompactionKind, CompactionMarker, CompactionPhase, CompactionState, Event,
+        ImageData, MAX_TURNS, Model, Route, Snapshot, Status, ToolMode, Turn, Workspace,
+        strip_leading_image_labels, validate_prompt_with_images,
     },
     provider::{CompactOutput, CompactStream, Output, Provider, SteeredInput, Stream, TurnInput},
     store::{Store, roster::Roster},
@@ -307,13 +307,26 @@ impl Actor {
                 .map(|turn| turn.id.clone())
         });
         Ok(CompactionState {
+            markers: self.store.compaction_markers(&self.state.id).await?,
             after_tokens,
             estimated_for,
             ..Default::default()
         })
     }
 
+    fn record_marker(&mut self, marker: CompactionMarker) {
+        let markers = &mut self.compaction.markers;
+        if marker.kind != CompactionKind::Rolling {
+            markers.retain(|m| m.turn != marker.turn || m.kind == CompactionKind::Rolling);
+        }
+        markers.push(marker);
+        if markers.len() > crate::protocol::MAX_COMPACTION_MARKERS {
+            markers.remove(0);
+        }
+    }
+
     fn set_compaction(&mut self, mut state: CompactionState) {
+        state.markers = std::mem::take(&mut self.compaction.markers);
         let now = crate::store::feed::now_ms();
         if !state.is_active() {
             self.rolling_cancel = None;
@@ -437,7 +450,9 @@ impl Actor {
             .await?;
         self.state = state;
         self.auto_last_attempt = None;
-        self.set_compaction(self.restored_usage().await?);
+        let mut restored = self.restored_usage().await?;
+        self.compaction.markers = std::mem::take(&mut restored.markers);
+        self.set_compaction(restored);
         self.reset.send_replace(());
         self.store.list_changes.send_replace(());
         Ok(draft)
@@ -1013,19 +1028,28 @@ impl Actor {
                         };
                         match self
                             .store
-                            .save_summary_with_usage(&self.state.id, record, Some(after))
+                            .persist_summary(
+                                &self.state.id,
+                                record,
+                                job.automatic,
+                                self.compaction.before_tokens,
+                                Some(after),
+                            )
                             .await
                         {
-                            Ok(()) => self.set_compaction(CompactionState {
-                                started_at_ms: None,
-                                phase: CompactionPhase::Completed,
-                                percent: compaction::PROGRESS_COMPLETE,
-                                automatic: job.automatic,
-                                message: None,
-                                after_tokens: Some(after),
-                                estimated_for: job.estimated_for,
-                                ..Default::default()
-                            }),
+                            Ok(marker) => {
+                                self.record_marker(marker);
+                                self.set_compaction(CompactionState {
+                                    started_at_ms: None,
+                                    phase: CompactionPhase::Completed,
+                                    percent: compaction::PROGRESS_COMPLETE,
+                                    automatic: job.automatic,
+                                    message: None,
+                                    after_tokens: Some(after),
+                                    estimated_for: job.estimated_for,
+                                    ..Default::default()
+                                });
+                            }
                             Err(error) => self.set_compaction(CompactionState {
                                 started_at_ms: None,
                                 phase: CompactionPhase::Failed,
@@ -1348,13 +1372,20 @@ impl Actor {
                                 percent:compaction::PROGRESS_SAVING,
                                 ..self.compaction.clone()
                             });
+                            let marker = CompactionMarker {
+                                id: crate::new_id(), turn: id.clone(), kind: CompactionKind::Rolling,
+                                // The first execution record is the prompt, which is replayed verbatim.
+                                covered_steps: Some(covered_steps.saturating_sub(1)), covered_turns: None,
+                                before_tokens: self.compaction.before_tokens, after_tokens: Some(after_tokens),
+                            };
                             let result = active.as_ref().context("missing active stream")?
-                                .checkpoint(&self.store, &self.state.id, summary, covered_steps).await.map_err(|e|e.to_string());
+                                .checkpoint(&self.store, &self.state.id, summary, covered_steps, &marker).await.map_err(|e|e.to_string());
                             let mut state = self.compaction.clone();
                             if let Err(message) = &result {
                                 state.phase=CompactionPhase::Failed;
                                 state.message=Some(message.clone());
                             } else {
+                                self.record_marker(marker);
                                 state.phase=CompactionPhase::Completed;
                                 state.percent=compaction::PROGRESS_COMPLETE;
                                 state.message=None;

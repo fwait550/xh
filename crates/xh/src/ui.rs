@@ -498,7 +498,10 @@ impl Terminal {
     pub(crate) fn show_stats(&mut self, summary: &str) {
         self.state.menu.hint = summary.to_owned();
     }
-    pub(crate) fn compaction(&mut self, state: crate::protocol::CompactionState) {
+    pub(crate) fn compaction(&mut self, mut state: crate::protocol::CompactionState) {
+        self.state
+            .transcript
+            .summaries(std::mem::take(&mut state.markers));
         self.state.clear_compaction_at = (state.phase
             == crate::protocol::CompactionPhase::Completed)
             .then(|| std::time::Instant::now() + std::time::Duration::from_secs(2));

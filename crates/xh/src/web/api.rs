@@ -81,6 +81,10 @@ enum ClientOp {
         agent: Option<String>,
         before: Option<String>,
     },
+    CompactionSummary {
+        session: String,
+        id: String,
+    },
     Details {
         session: String,
         agent: Option<String>,
@@ -173,6 +177,7 @@ impl ClientOp {
                 | Self::Usage { .. }
                 | Self::History { .. }
                 | Self::Details { .. }
+                | Self::CompactionSummary { .. }
                 | Self::Get { .. }
                 | Self::Tree { .. }
                 | Self::Agents {
@@ -240,6 +245,7 @@ pub(super) async fn request(profile: &Profile, input: Value, view: bool) -> Resu
             agent,
             before,
         },
+        ClientOp::CompactionSummary { session, id } => Request::CompactionSummary { session, id },
         ClientOp::Details {
             session,
             agent,
@@ -364,6 +370,7 @@ fn is_read_only(request: &Request) -> bool {
         | Request::Usage { .. }
         | Request::History { .. }
         | Request::Details { .. }
+        | Request::CompactionSummary { .. }
         | Request::Get { .. }
         | Request::Tree { .. } => true,
         Request::Agents { action, .. } => matches!(action, AgentOp::Status),
@@ -543,6 +550,28 @@ mod tests {
                 session: "s1".into(),
                 id: "turn_1".into()
             }
+        );
+        assert_eq!(
+            request(
+                &profile,
+                json!({"op":"compaction_summary", "session":"s1", "id":"m1"}),
+                true
+            )
+            .await
+            .unwrap(),
+            Request::CompactionSummary {
+                session: "s1".into(),
+                id: "m1".into()
+            }
+        );
+        assert!(
+            request(
+                &profile,
+                json!({"op":"compaction_summary", "session":"s1", "id":"../bad"}),
+                true
+            )
+            .await
+            .is_err()
         );
         assert_eq!(
             request(&profile, json!({"op": "tree", "session": "s1"}), true)

@@ -1,6 +1,7 @@
 //! Reflow changed turns only. Store byte offsets for off-screen rows so a
 //! long answer does not allocate padding and styles for the entire history.
 mod activity;
+mod summary;
 use super::markdown::Markdown;
 use super::{Line, Tone, sanitize_inline, truncate_line, wrap_plain};
 use super::{ThinkingDisplay, tool_card::ToolDetails};
@@ -17,6 +18,7 @@ pub(super) struct Transcript {
     turns: Vec<Block>,
     height: usize,
     details: Details,
+    summaries: summary::Summaries,
     picture_layout: super::pictures::Layout,
     pub(super) thinking: bool,
     hide_label: bool,
@@ -421,6 +423,15 @@ impl Transcript {
         };
         for block in &self.turns {
             if let Some((_, role)) = block.rows.get(offset) {
+                if let Row::Summary(index) = *role {
+                    let Some(previous) = self.summaries.toggle(index, &block.id) else {
+                        return false;
+                    };
+                    self.changed.insert(previous);
+                    self.changed.insert(block.id.clone());
+                    self.clicked_start = Some(start + row - leading);
+                    return true;
+                }
                 let Row::Activity { target, .. } = *role else {
                     return false;
                 };
@@ -592,6 +603,7 @@ enum Row {
         continuation: Option<u32>,
     },
     Space,
+    Summary(usize),
     Activity {
         target: Target,
         runs: (u32, u32),
@@ -752,6 +764,7 @@ impl Block {
             );
             block.push(&msg, Row::Status(tone));
         }
+        view.summaries.append(&mut block, inner);
         block
     }
     fn add_runs(&mut self, line: &Line) -> (u32, u32) {
@@ -847,6 +860,7 @@ impl Block {
                 line.fill(Tone::Prompt, width);
             }
             Row::Status(tone) => line.push(tone, &truncate_line(text, width)),
+            Row::Summary(_) => line.push(Tone::Accent, text),
             Row::Styled { runs, continuation } => {
                 line.continuation = continuation;
                 let mut previous = 0;
@@ -951,6 +965,60 @@ mod tests {
             .into_iter()
             .map(|line| line.text)
             .collect()
+    }
+
+    #[test]
+    fn summary_rows_load_lazily_reflow_and_ignore_late_replies() {
+        use crate::protocol::{CompactionKind, CompactionMarker};
+        let mut view = Transcript::new(ThinkingDisplay::Collapsed);
+        let snap = snapshot("retained answer", vec![], vec![]);
+        let marker = |id: &str| CompactionMarker {
+            id: id.to_owned(),
+            turn: snap.turns[0].id.clone(),
+            kind: CompactionKind::Rolling,
+            covered_steps: Some(2),
+            covered_turns: None,
+            before_tokens: Some(32_000),
+            after_tokens: Some(9_000),
+        };
+        view.summaries(vec![marker("one"), marker("two")]);
+        let click = |view: &mut Transcript, n| {
+            let height = view.layout(&snap, 90);
+            let page = view.page(0, height + 4, 1);
+            let row = page
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.text.contains("Context compacted"))
+                .nth(n)
+                .unwrap();
+            assert!(row.1.text.contains("2 steps") && row.1.text.contains("tokens"));
+            assert!(view.click(7, row.0));
+        };
+        assert_eq!(view.take_summary(), None);
+        click(&mut view, 0);
+        assert_eq!(view.take_summary().as_deref(), Some("one"));
+        assert_eq!(view.take_summary(), None);
+        click(&mut view, 1);
+        assert_eq!(view.take_summary().as_deref(), Some("two"));
+        view.finish_summary("one", Some("stale".into()));
+        view.finish_summary("two", None);
+        assert!(screen(&mut view, &snap, 90).join("\n").contains("retry"));
+        click(&mut view, 1);
+        assert_eq!(view.take_summary().as_deref(), Some("two"));
+        view.finish_summary("two", Some("摘要内容\nsecond line\n\x1b[31mplain".into()));
+        let text = screen(&mut view, &snap, 28).join("\n");
+        assert!(
+            text.contains("摘要内容\nsecond line") && text.contains("retained answer"),
+            "{text}"
+        );
+        assert!(!text.contains("stale") && !text.contains('\x1b'));
+        click(&mut view, 1);
+        assert!(!screen(&mut view, &snap, 90).join("\n").contains("摘要内容"));
+        click(&mut view, 1);
+        assert!(view.take_summary().is_none());
+        assert!(screen(&mut view, &snap, 90).join("\n").contains("摘要内容"));
+        view.summaries(vec![]);
+        assert!(!screen(&mut view, &snap, 90).join("\n").contains("摘要内容"));
     }
 
     #[test]

@@ -8,6 +8,7 @@ import {
   watch,
 } from "vue";
 import ImageLightbox from "./components/ImageLightbox.vue";
+import CompactionDivider from "./components/CompactionDivider.vue";
 import TimelineAttachments from "./components/TimelineAttachments.vue";
 import TimelineHeader from "./components/TimelineHeader.vue";
 import TimelineThinkingCard from "./components/TimelineThinkingCard.vue";
@@ -23,7 +24,7 @@ import {
   Sparkles,
   Undo2,
 } from "lucide-vue-next";
-import { rpc } from "./sync";
+import { rpc, type CompactionMarker } from "./sync";
 import { t } from "./i18n";
 import { renderMarkdown, renderPrompt } from "./timeline/markdown";
 import {
@@ -125,6 +126,31 @@ const visibleTurns = computed<any[]>(() => {
   if (!needle) return turns.value;
   return turns.value.filter((turn) => haystackFor(turn).includes(needle));
 });
+
+const EMPTY_MARKERS: CompactionMarker[] = [];
+const markersByTurn = computed<Map<string, CompactionMarker[]>>(() => {
+  const groups = new Map<string, CompactionMarker[]>();
+  if (observing.value) return groups;
+  const markers = props.sync?.compaction?.markers;
+  if (!Array.isArray(markers)) return groups;
+  for (const marker of markers as CompactionMarker[]) {
+    if (
+      !marker ||
+      typeof marker.id !== "string" ||
+      typeof marker.turn !== "string"
+    ) {
+      continue;
+    }
+    const group = groups.get(marker.turn);
+    if (group) group.push(marker);
+    else groups.set(marker.turn, [marker]);
+  }
+  return groups;
+});
+
+function markersForTurn(turnId: unknown): CompactionMarker[] {
+  return markersByTurn.value.get(String(turnId ?? "")) ?? EMPTY_MARKERS;
+}
 
 const withdrawBusy = ref<string | null>(null);
 
@@ -251,6 +277,9 @@ const contentKey = computed<string>(() => {
         const guidance = arrayOf(turn?.guidance)
           .map((item: any) => `${item?.id ?? ""}:${item?.prompt?.length ?? 0}`)
           .join(",");
+        const markers = markersForTurn(turn?.id)
+          .map((marker) => marker.id)
+          .join(",");
         return [
           turn?.id,
           statusKey(turn?.status),
@@ -259,6 +288,7 @@ const contentKey = computed<string>(() => {
           String(turn?.error ?? "").length,
           tools,
           guidance,
+          markers,
           details,
         ].join("~");
       })
@@ -580,6 +610,13 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
               </template>
+
+              <CompactionDivider
+                v-for="marker in markersForTurn(turn.id)"
+                :key="marker.id"
+                :marker="marker"
+                :session="sessionId"
+              />
             </li>
           </ol>
         </div>

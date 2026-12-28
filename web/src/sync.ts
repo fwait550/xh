@@ -58,12 +58,32 @@ export interface Workspace {
   inode: number;
 }
 
+export type CompactionMarkerKind = "manual" | "auto" | "rolling" | "legacy";
+
+export interface CompactionMarker {
+  id: string;
+  turn: string;
+  kind: CompactionMarkerKind;
+  covered_turns?: number;
+  covered_steps?: number;
+  before_tokens?: number;
+  after_tokens?: number;
+}
+
+export interface CompactionSummaryReply {
+  type: "compaction_summary";
+  session: string;
+  id: string;
+  summary: string;
+}
+
 export interface CompactionState {
   started_at_ms?: number;
   phase: CompactionPhase;
   percent: number;
   automatic: boolean;
   message?: string;
+  markers?: CompactionMarker[];
 }
 
 export type AgentStep = "delegate" | { worker: string };
@@ -438,6 +458,7 @@ export type Reply =
   | ({ type: "ready" } & Omit<ReadyReply, "type">)
   | { type: "presence"; session: string; connected: number }
   | { type: "compaction"; session: string; state: CompactionState }
+  | CompactionSummaryReply
   | { type: "closing" }
   | { type: "error"; message: string }
   | { type: "history"; session: string; turns: Turn[] }

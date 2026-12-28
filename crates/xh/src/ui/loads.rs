@@ -30,6 +30,7 @@ impl State {
         self.child_want_older = false;
         self.child_has_older = false;
         self.transcript.update(true, Vec::new());
+        self.transcript.reset_summary();
         self.transcript.drop_focus_requests();
         self.child_view.update(true, Vec::new());
         self.child_view.drop_focus_requests();
@@ -43,6 +44,7 @@ impl State {
         self.want_older = false;
         self.child_want_older = false;
         self.transcript.drop_focus_requests();
+        self.transcript.reset_summary();
         self.child_view.drop_focus_requests();
     }
 
@@ -65,6 +67,12 @@ impl State {
             return None;
         }
         let child_active = self.focus.is_some();
+        if !child_active && let Some(id) = self.transcript.take_summary() {
+            return self.begin_load(crate::protocol::Request::CompactionSummary {
+                session: main.id.clone(),
+                id,
+            });
+        }
         let agent = if child_active {
             self.child.as_ref().map(|child| child.id.clone())
         } else {
@@ -172,6 +180,19 @@ impl State {
             return;
         }
         match (&load.request, reply) {
+            (crate::protocol::Request::CompactionSummary { session, id }, reply)
+                if session == &main.id =>
+            {
+                let text = match reply {
+                    crate::protocol::Reply::CompactionSummary {
+                        session: actual,
+                        id: key,
+                        summary,
+                    } if &actual == session && &key == id => Some(summary),
+                    _ => None,
+                };
+                self.transcript.finish_summary(id, text);
+            }
             (
                 crate::protocol::Request::History { session, agent, .. },
                 crate::protocol::Reply::History {
@@ -247,6 +268,9 @@ impl State {
             return;
         }
         self.inflight_load = None;
+        if let crate::protocol::Request::CompactionSummary { id, .. } = &load.request {
+            self.transcript.finish_summary(id, None);
+        }
         if let crate::protocol::Request::History { agent, .. } = &load.request {
             if agent.is_some() {
                 self.child_want_older = false;

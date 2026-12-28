@@ -283,6 +283,24 @@ def compact_rpc(h, session):
     return h.rpc(op='compact', session=session)
 
 
+def markers(h, sid):
+    with stream(h.profile, {'op': 'watch', 'session': sid, 'after': None}, timeout=8) as sock:
+        with sock.makefile('rb') as reader:
+            while True:
+                event = read_json(reader)
+                if event['type'] == 'ready':
+                    return event.get('compaction', {}).get('markers', [])
+
+
+def click_summary(view):
+    label = 'Context compacted'
+    view.wait(label)
+    lines = view.screen.text().splitlines()
+    row = next(i for i, line in enumerate(lines) if label in line)
+    col = lines[row].index(label) + 1
+    view.send(f'\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m')
+
+
 class CompactionWatch:
     """Check every server update, including phases the terminal may render together."""
 
@@ -429,6 +447,7 @@ def test_manual_progress_cancel_failure(h):
         b.wait('Summarizing', '  !', absent=('local-draft',))
         b.send('\x15\x1b')
         cancelled = watch.finish('cancelled')
+        assert cancelled['markers'] == done['markers']
         for view in (a, b):
             view.wait_status(None, f"Compaction cancelled at {cancelled['percent']}%", absent=('Esc to cancel',))
         h.wait_idle()
@@ -453,6 +472,7 @@ def test_manual_progress_cancel_failure(h):
         watch.wait_growth()
         gate.set()
         failed = watch.finish('failed')
+        assert failed['markers'] == done['markers']
         for view in (a, b):
             view.wait_status(None, f"Compaction failed at {failed['percent']}%", '500', absent=('Esc to cancel',))
         h.wait_idle()
@@ -583,6 +603,9 @@ def test_auto_threshold_model_and_no_loop(h):
     h.wait_idle()
     assert h.summary_count(sid) == 1
     compact = gw.compact_requests[0]
+    event, = markers(h, sid)
+    assert event['kind'] == 'auto' and event['covered_turns'] == 1
+    assert h.rpc(op='compaction_summary', session=sid, id=event['id'])['summary'] == 'COMPACTED-SUMMARY'
     assert compact['model'] == OTHER and compact['reasoning_effort'] == 'low'
     assert 'tools' not in compact and 'tool_choice' not in compact
     assert 'auto question 1' in all_text(compact)
@@ -711,9 +734,21 @@ def test_manual_single_turn_usage_and_reattach(h):
         done = watch.finish('completed')
         after = done['after_tokens']
         assert done['before_tokens'] == 950 and 0 < after < 950, done
+        marker, = done['markers']
+        assert marker['turn'] == 'only' and marker['kind'] == 'manual'
+        assert marker['covered_turns'] == 1 and marker['before_tokens'] == 950
+        assert marker['after_tokens'] == after and 'summary' not in marker
+        assert h.rpc(op='compaction_summary', session=sid, id=marker['id'])['summary'] == 'SINGLE-SUMMARY'
+        assert h.rpc(op='compaction_summary', session=h.run('new')['session'], id=marker['id'])['type'] == 'error'
         estimate = f'~{after} / 1,000 ({after / 10:g}%)'
         view.wait_status(None, 'Compaction complete · 100%', f'950 → ~{after} tokens',
                          estimate, absent=('(95%)',))
+        view.wait('Context compacted', 'Manual', absent=('SINGLE-SUMMARY',))
+        click_summary(view)
+        view.wait('SINGLE-SUMMARY')
+        click_summary(view)
+        view.wait('Context compacted', absent=('SINGLE-SUMMARY',))
+        assert len(gw.compact_requests) == len(gw.normal_requests) == 1
         view.detach()
     finally:
         watch.close()
@@ -724,6 +759,9 @@ def test_manual_single_turn_usage_and_reattach(h):
     view = Terminal(h.env, 'attach', sid, size=(32, 120))
     try:
         view.wait_status(None, estimate, absent=('(95%)',))
+        assert markers(h, sid) == [marker]
+        click_summary(view)
+        view.wait('SINGLE-SUMMARY')
         gw.usage = {'prompt_tokens': 200, 'completion_tokens': 100}
         gw.script = ['fresh usage']
         h.submit(sid, 'fresh', 'new question')
@@ -758,8 +796,12 @@ def test_branch_tool_and_old_branch_matching(h):
     assert h.summary_count(sid) == 1
     assert h.rpc(op='tree', session=sid)['nodes'][0]['id'].endswith(':u')
 
+    marker, = markers(h, sid)
+    assert marker['turn'] == ids[2] and marker['covered_turns'] == 3
     # Fork from before the summarized cutoff: the old summary must not apply.
     navigate(h, sid, ids[1] + ':a')
+    assert markers(h, sid) == []
+    assert h.rpc(op='compaction_summary', session=sid, id=marker['id'])['type'] == 'error'
     gw.script = ['branch answer']
     h.run('ask', '--session', sid, 'branch question')
     branch = gw.normal_requests[-1]
@@ -768,6 +810,8 @@ def test_branch_tool_and_old_branch_matching(h):
 
     # Returning to the old branch makes its exact-prefix summary reusable.
     navigate(h, sid, ids[4] + ':a')
+    assert markers(h, sid) == [marker]
+    assert 'COMPACTED-SUMMARY' in h.rpc(op='compaction_summary', session=sid, id=marker['id'])['summary']
     gw.script = ['old branch answer']
     h.run('ask', '--session', sid, 'old branch question')
     old_branch = gw.normal_requests[-1]
@@ -778,6 +822,8 @@ def test_branch_tool_and_old_branch_matching(h):
     # Selecting a tool boundary inside a summarized turn changes the exact
     # prefix, so the whole-turn summary cannot be reused.
     navigate(h, sid, ids[2] + ':t0')
+    assert markers(h, sid) == []
+    assert h.rpc(op='compaction_summary', session=sid, id=marker['id'])['type'] == 'error'
     gw.script = ['tool branch answer']
     h.run('ask', '--session', sid, 'tool branch question')
     tool_branch = gw.normal_requests[-1]
@@ -900,6 +946,8 @@ def test_large_summary_not_truncated(h):
     h.wait_idle()
     assert h.summary_count(sid) == 1
 
+    marker, = markers(h, sid)
+    assert h.rpc(op='compaction_summary', session=sid, id=marker['id'])['summary'] == big
     gw.script = ['after summary']
     h.run('ask', '--session', sid, 'next question')
     normal = gw.normal_requests[-1]
@@ -919,6 +967,26 @@ def test_large_summary_not_truncated(h):
     assert big in all_text(second)
     assert '[summary truncated]' not in all_text(second)
     assert content_bytes(second) <= 128 * 1024
+
+
+def test_legacy_markers(h):
+    sid = h.run('new')['session']
+    for n in range(3):
+        h.gateway.script = [f'reply {n}']
+        h.submit(sid, f'old{n}', 'hello')
+    assert compact_rpc(h, sid)['type'] == 'compaction'
+    h.wait_idle()
+    h.run('server', 'stop')
+    # An older database has no timeline markers or trigger metadata.
+    with sqlite3.connect(h.profile / 'sessions.sqlite3') as db:
+        db.executescript('DROP TABLE compaction_markers; PRAGMA user_version=3;')
+    for attempt in range(2):
+        h.run('server', 'start')
+        event, = markers(h, sid)
+        assert event['kind'] == 'legacy' and event['turn'] == 'old0' and 'before_tokens' not in event
+        assert h.rpc(op='compaction_summary', session=sid, id=event['id'])['summary'] == 'COMPACTED-SUMMARY'
+        if not attempt:
+            h.run('server', 'stop')
 
 
 def test_capped_turn_does_not_send_an_extra_summary(h):
@@ -982,6 +1050,8 @@ def test_missing_usage_uses_estimate(h):
 
 
 def main():
+    with tempfile.TemporaryDirectory(prefix='xh-summary-migration-') as tmp, Harness(tmp) as h:
+        test_legacy_markers(h)
     with tempfile.TemporaryDirectory(prefix='xh-summary-size-') as tmp, Harness(tmp) as h:
         test_large_summary_not_truncated(h)
     with tempfile.TemporaryDirectory(prefix='xh-auto-cap-') as tmp, Harness(tmp, window=1000) as h:

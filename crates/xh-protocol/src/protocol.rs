@@ -171,6 +171,8 @@ pub const DEFAULT_TITLE: &str = "New session";
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
 // Large enough to always include the running turn and the entire queue.
 pub const MAX_TURNS: usize = 64;
+/// Keep the metadata attached to live progress bounded even for years-old sessions.
+pub const MAX_COMPACTION_MARKERS: usize = 256;
 
 /// A validated image payload. Debug output is redacted so base64 never reaches logs.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -712,9 +714,36 @@ impl CompactionPhase {
     }
 }
 
-/// Volatile progress shared by every terminal attached to the session.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionKind {
+    Manual,
+    Auto,
+    Rolling,
+    Legacy,
+}
+
+/// Timeline metadata only. Fetch summary text separately on expansion.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompactionMarker {
+    pub id: String,
+    pub turn: String,
+    pub kind: CompactionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_tokens: Option<u64>,
+}
+
+/// Live progress and persisted markers on the current branch.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CompactionState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<CompactionMarker>,
     /// The post-compaction estimate only applies at the indicated turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_tokens: Option<u64>,
@@ -742,7 +771,9 @@ impl CompactionState {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.phase == CompactionPhase::Idle && self.after_tokens.is_none()
+        self.phase == CompactionPhase::Idle
+            && self.after_tokens.is_none()
+            && self.markers.is_empty()
     }
     pub fn is_active(&self) -> bool {
         matches!(
@@ -1048,6 +1079,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         focus: Option<crate::detail::Kind>,
     },
+    CompactionSummary {
+        session: String,
+        id: String,
+    },
     Get {
         session: String,
         id: String,
@@ -1266,7 +1301,9 @@ impl Request {
                 validate_id(id)?;
                 validate_id(operation)
             }
-            Self::Get { session, id } | Self::Cancel { session, id } => {
+            Self::Get { session, id }
+            | Self::Cancel { session, id }
+            | Self::CompactionSummary { session, id } => {
                 validate_id(session)?;
                 validate_id(id)
             }
@@ -1355,6 +1392,11 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         parent_waiting: bool,
         agents: Vec<AgentInfo>,
+    },
+    CompactionSummary {
+        session: String,
+        id: String,
+        summary: String,
     },
     Details {
         session: String,
