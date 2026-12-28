@@ -56,8 +56,15 @@ def check(h):
         browser('press', 'Enter')
         assert browser('get', 'text', mode) == 'Read'
         browser('click', 'dialog button[aria-label=Close]')
+        browser('wait', '--fn', '!document.querySelector("#create-title")')
         browser('click', 'button.new')
         assert browser('get', 'text', mode) == 'Full'
+        browser('fill', '#directory', 'unsaved directory')
+        browser('focus', 'dialog button[aria-label=Close]')
+        browser('press', 'Escape')
+        browser('wait', '--fn', '!document.querySelector("#create-title")')
+        browser('click', 'button.new')
+        assert browser('get', 'value', '#directory') == ''
         child = h.root / '测试 A & B'
         child.mkdir()
         browser('fill', '#directory', str(h.root))

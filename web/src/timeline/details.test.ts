@@ -16,6 +16,7 @@ import {
   errorText,
   formatDuration,
   hunkLabel,
+  indexDetails,
   mergeDetail,
   normalizeDetail,
   parseDetailKind,
@@ -31,6 +32,48 @@ afterEach(() => {
   locale.value = initialLocale;
   markdownCache.clear();
   promptCache.clear();
+});
+
+describe("indexDetails", () => {
+  it("merges copies and fragments without changing the visible events", () => {
+    const turns = indexDetails(
+      [
+        { turn: "a", kind: { Call: 0 }, text: "read" },
+        { turn: "b", kind: { Call: 0 }, text: "write" },
+        { turn: "a", kind: { Result: 0 }, id: "one", text: "short" },
+      ],
+      [
+        { turn: "a", kind: { Call: 0 }, elapsed_ms: 17 },
+        { turn: "a", kind: { Result: 0 }, id: "one", text: "longer" },
+      ],
+      [{ turn: "a", kind: { Result: 0 }, id: "two", elapsed_ms: 9 }],
+    );
+    const a = turns.get("a")!;
+    expect(a.rows.map((row) => row.rawId)).toEqual(["", "one", "two"]);
+    expect(a.tools.get(0)?.call).toMatchObject({
+      inputText: "read",
+      durationMs: 17,
+    });
+    expect(a.tools.get(0)?.result).toMatchObject({
+      outputText: "longer",
+      durationMs: 9,
+    });
+    expect(a.rows[1].durationMs).toBeUndefined();
+    expect(turns.get("b")?.tools.get(0)?.call?.inputText).toBe("write");
+    expect(turns.get("b")?.tools.get(0)?.result).toBeUndefined();
+  });
+
+  it("keeps thought order and joins streaming fragments at the same position", () => {
+    const rows = [3, 1, 1].map((seq, i) => ({
+      turn: "t",
+      kind: "Thinking",
+      at: { seq },
+      text: String(i),
+    }));
+    const turn = indexDetails(rows, [{ kind: "unknown", turn: "t" }]).get("t")!;
+    expect(turn.thoughts.map((row) => row.thinking)).toEqual(["0", "12"]);
+    expect(turn.rows).toEqual(turn.thoughts);
+  });
 });
 
 describe("timeline/markdown", () => {

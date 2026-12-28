@@ -81,23 +81,19 @@ impl Transcript {
     // A focus reply replaces the preview rows for the requested kind so a
     // refetched truncated group does not leave stale copies behind.
     pub(super) fn update_replace(&mut self, rows: Vec<Detail>) {
-        let previous = std::mem::take(&mut self.details);
-        self.details = Details::default();
-        let keys: Vec<(String, Kind)> = rows
-            .iter()
-            .map(|row| (row.turn.clone(), row.kind.clone()))
-            .collect();
-        let kept = previous.rows.into_iter().filter(|old| {
-            !keys
-                .iter()
-                .any(|(turn, kind)| old.turn == *turn && old.kind == *kind)
-        });
-        for row in kept.chain(rows) {
-            self.changed.insert(row.turn.clone());
-            let discarded = self.details.push(row);
-            self.dirty |= discarded;
+        if rows.is_empty() {
+            return;
         }
-        self.dirty = true;
+        let mut previous = std::mem::take(&mut self.details);
+        self.changed.extend(rows.iter().map(|row| row.turn.clone()));
+        previous.rows.retain(|old| {
+            !rows
+                .iter()
+                .any(|row| old.turn == row.turn && old.kind == row.kind)
+        });
+        for row in previous.rows.into_iter().chain(rows) {
+            self.dirty |= self.details.push(row);
+        }
     }
 
     pub(super) fn merge_history(&mut self, turns: &[Turn], rows: Vec<Detail>) {
@@ -142,12 +138,9 @@ impl Transcript {
                 .then_with(|| kind_order(&a.kind).cmp(&kind_order(&b.kind)))
                 .then_with(|| sa.cmp(sb))
         });
-        self.details = Details::default();
         for (_, _, row) in combined {
-            let discarded = self.details.push(row);
-            self.dirty |= discarded;
+            self.dirty |= self.details.push(row);
         }
-        self.dirty = true;
     }
 
     #[cfg(test)]
@@ -187,10 +180,6 @@ impl Transcript {
             }
         }
         !has_tools && !has_any
-    }
-
-    pub(super) fn mark_history(&mut self) {
-        self.dirty = true;
     }
 
     pub(super) fn drop_focus_requests(&mut self) {
@@ -337,15 +326,19 @@ impl Transcript {
             }
             self.session.clone_from(&session.id);
             self.turns.clear();
-        } else if !self.dirty && self.changed.is_empty() && self.seq == session.seq {
+        } else if !self.dirty
+            && self.changed.is_empty()
+            && self.seq == session.seq
+            && self.turns.len() == session.turns.len()
+        {
             return self.height;
         }
         let dirty = std::mem::take(&mut self.dirty);
         self.seq = session.seq;
-        let old_first = self.turns.first().map(|block| block.id.clone());
-        let prepend = old_first
-            .as_ref()
-            .and_then(|id| session.turns.iter().position(|turn| &turn.id == id))
+        let prepend = self
+            .turns
+            .first()
+            .and_then(|first| session.turns.iter().position(|turn| turn.id == first.id))
             .unwrap_or(0);
         // The actor appends text and advances statuses. Existing prompts and
         // completed turns cannot change. A full session window drops its head.
@@ -359,8 +352,17 @@ impl Transcript {
                 .count();
             self.turns.drain(..dropped);
         }
-        self.turns.truncate(session.turns.len());
-        let inner = width;
+        self.turns.truncate(session.turns.len() - prepend);
+        // History paging does not advance the live sequence. Put the new blocks
+        // ahead of the cached suffix without reflowing existing answers.
+        if prepend != 0 {
+            for turn in &session.turns[..prepend] {
+                let block = Block::new(turn, width, self);
+                self.prepended = self.prepended.saturating_add(block.len() + 1);
+                self.turns.push(block);
+            }
+            self.turns.rotate_right(prepend);
+        }
         self.overrides
             .retain(|id, _| session.turns.iter().any(|turn| &turn.id == id));
         self.tool_overrides
@@ -370,27 +372,15 @@ impl Transcript {
         self.height = 2; // The version and one blank line scroll with the turns.
         for (index, turn) in session.turns.iter().enumerate() {
             if let Some(cached) = self.turns.get(index) {
-                if dirty
-                    || self.changed.contains(&turn.id)
-                    || cached.id != turn.id
-                    || cached.status != turn.status
-                    || cached.steering != turn.steering
-                    || cached.guidance != turn.guidance.len()
-                    || cached.bytes != turn.output.len()
-                    || cached.tools != turn.tools
+                if index >= prepend
+                    && (dirty || self.changed.contains(&turn.id) || !cached.matches(turn))
                 {
-                    self.turns[index] = Block::new(turn, inner, self);
+                    self.turns[index] = Block::new(turn, width, self);
                 }
             } else {
-                self.turns.push(Block::new(turn, inner, self));
+                self.turns.push(Block::new(turn, width, self));
             }
             self.height += self.turns[index].len() + usize::from(index > 0);
-        }
-        if prepend > 0 {
-            let added: usize = (0..prepend)
-                .map(|index| self.turns.get(index).map_or(0, |block| block.len() + 1))
-                .sum();
-            self.prepended = self.prepended.saturating_add(added);
         }
         self.changed.clear();
         self.height
@@ -632,6 +622,15 @@ enum Part<'a> {
 }
 
 impl Block {
+    fn matches(&self, turn: &Turn) -> bool {
+        self.id == turn.id
+            && self.status == turn.status
+            && self.steering == turn.steering
+            && self.guidance == turn.guidance.len()
+            && self.bytes == turn.output.len()
+            && self.tools == turn.tools
+    }
+
     fn new(turn: &Turn, inner: usize, view: &Transcript) -> Self {
         let details = &view.details;
         let mut calls: BTreeMap<usize, (Option<&Detail>, Option<&Detail>)> = BTreeMap::new();
@@ -952,6 +951,37 @@ mod tests {
             .into_iter()
             .map(|line| line.text)
             .collect()
+    }
+
+    #[test]
+    fn paging_and_focused_details_preserve_unaffected_blocks() {
+        let mut view = Transcript::new(ThinkingDisplay::Collapsed);
+        let mut snap = snapshot(&"a long answer\n".repeat(64), vec![], vec![]);
+        let initial = view.layout(&snap, 32);
+        let original = view.first_buffer();
+        let mut older = snapshot("old", vec![step(0, "read", 0, 1, ToolStatus::Done)], vec![])
+            .turns
+            .remove(0);
+        older.id = "older".into();
+        snap.turns.insert(0, older);
+        let height = view.layout(&snap, 32);
+        assert_eq!(height - initial, view.prepended);
+        assert_eq!(view.turns[1].text.as_ptr(), original);
+        let mut detail = call(0, "old.txt");
+        detail.turn = "older".into();
+        view.merge_history(&snap.turns, vec![detail.clone()]);
+        let first = screen(&mut view, &snap, 32);
+        assert!(first.iter().any(|line| line.contains("old.txt")));
+        assert_eq!(view.turns[1].text.as_ptr(), original);
+        detail.text = r#"{"path":"new.txt"}"#.into();
+        view.update_replace(vec![detail]);
+        let updated = screen(&mut view, &snap, 32);
+        assert!(updated.iter().any(|line| line.contains("new.txt")));
+        assert!(!updated.iter().any(|line| line.contains("old.txt")));
+        assert_eq!(view.turns[1].text.as_ptr(), original);
+        snap.turns.remove(0);
+        assert_eq!(view.layout(&snap, 32), initial);
+        assert_eq!(view.first_buffer(), original);
     }
 
     #[test]

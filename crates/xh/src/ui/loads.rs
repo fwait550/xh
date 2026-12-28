@@ -1,6 +1,16 @@
 //! On-demand history paging and tool-detail batch loading with stale-reply isolation.
 use super::{NO_CALLS, NO_THINKING, State};
-use crate::protocol::Snapshot;
+use crate::protocol::{Snapshot, Turn};
+
+fn prepend_history(current: &mut Vec<Turn>, mut older: Vec<Turn>) -> bool {
+    let mut seen: std::collections::HashSet<_> = current.iter().map(|t| t.id.clone()).collect();
+    older.retain(|turn| seen.insert(turn.id.clone()));
+    if older.is_empty() {
+        return false;
+    }
+    current.splice(..0, older);
+    true
+}
 
 #[derive(Debug)]
 pub(crate) struct Load {
@@ -176,38 +186,10 @@ impl State {
                     if self.focus.is_none() || &child.id != agent {
                         return;
                     }
-                    let mut seen: std::collections::HashSet<String> =
-                        child.turns.iter().map(|turn| turn.id.clone()).collect();
-                    let mut older = Vec::new();
-                    for turn in turns {
-                        if seen.insert(turn.id.clone()) {
-                            older.push(turn);
-                        }
-                    }
-                    let any = !older.is_empty();
-                    if any {
-                        older.append(&mut child.turns);
-                        child.turns = older;
-                        self.child_view.mark_history();
-                    }
-                    self.child_has_older = any;
+                    self.child_has_older = prepend_history(&mut child.turns, turns);
                     self.child_want_older = false;
                 } else {
-                    let mut seen: std::collections::HashSet<String> =
-                        main.turns.iter().map(|turn| turn.id.clone()).collect();
-                    let mut older = Vec::new();
-                    for turn in turns {
-                        if seen.insert(turn.id.clone()) {
-                            older.push(turn);
-                        }
-                    }
-                    let any = !older.is_empty();
-                    if any {
-                        older.append(&mut main.turns);
-                        main.turns = older;
-                        self.transcript.mark_history();
-                    }
-                    self.has_older = any;
+                    self.has_older = prepend_history(&mut main.turns, turns);
                     self.want_older = false;
                 }
             }
@@ -224,54 +206,36 @@ impl State {
                     rows,
                 },
             ) if session == &main.id && answered == main.id => {
-                let requested: std::collections::HashSet<&str> =
-                    turns.iter().map(String::as_str).collect();
-                if let Some(agent) = agent {
+                let (active, view) = if let Some(agent) = agent {
                     let Some(child) = self.child.as_ref() else {
                         return;
                     };
                     if self.focus.is_none() || &child.id != agent {
                         return;
                     }
-                    let allowed: std::collections::HashSet<&str> =
-                        child.turns.iter().map(|turn| turn.id.as_str()).collect();
-                    let rows = rows
-                        .into_iter()
-                        .filter(|row| {
-                            requested.contains(row.turn.as_str())
-                                && allowed.contains(row.turn.as_str())
-                        })
-                        .collect::<Vec<_>>();
-                    if focus.is_some() {
-                        self.child_view.update_replace(rows);
-                    } else {
-                        self.child_view.merge_history(&child.turns, rows);
-                    }
-                    if (self.menu.hint == NO_THINKING && self.child_view.available(true))
-                        || (self.menu.hint == NO_CALLS && self.child_view.available(false))
-                    {
-                        self.menu.hint.clear();
-                    }
+                    (&child.turns, &mut self.child_view)
                 } else {
-                    let allowed: std::collections::HashSet<&str> =
-                        main.turns.iter().map(|turn| turn.id.as_str()).collect();
-                    let rows = rows
-                        .into_iter()
-                        .filter(|row| {
-                            requested.contains(row.turn.as_str())
-                                && allowed.contains(row.turn.as_str())
-                        })
-                        .collect::<Vec<_>>();
-                    if focus.is_some() {
-                        self.transcript.update_replace(rows);
-                    } else {
-                        self.transcript.merge_history(&main.turns, rows);
-                    }
-                    if (self.menu.hint == NO_THINKING && self.transcript.available(true))
-                        || (self.menu.hint == NO_CALLS && self.transcript.available(false))
-                    {
-                        self.menu.hint.clear();
-                    }
+                    (&main.turns, &mut self.transcript)
+                };
+                let requested: std::collections::HashSet<_> = turns.iter().collect();
+                let allowed: std::collections::HashSet<_> = active
+                    .iter()
+                    .filter(|turn| requested.contains(&turn.id))
+                    .map(|turn| &turn.id)
+                    .collect();
+                let rows = rows
+                    .into_iter()
+                    .filter(|row| allowed.contains(&row.turn))
+                    .collect();
+                if focus.is_some() {
+                    view.update_replace(rows);
+                } else {
+                    view.merge_history(active, rows);
+                }
+                if (self.menu.hint == NO_THINKING && view.available(true))
+                    || (self.menu.hint == NO_CALLS && view.available(false))
+                {
+                    self.menu.hint.clear();
                 }
             }
             _ => (),

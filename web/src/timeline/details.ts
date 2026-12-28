@@ -197,6 +197,52 @@ export function normalizeDetail(raw: any, fallbackKey: string): NormalDetail {
   };
 }
 
+interface TurnDetails {
+  rows: NormalDetail[];
+  thoughts: NormalDetail[];
+  tools: Map<number, { call?: NormalDetail; result?: NormalDetail }>;
+}
+
+// Combine duplicate events from live, history, and archive before indexing
+// tool cards. A single tool step may have several distinct event IDs.
+export function indexDetails(...sources: readonly unknown[][]) {
+  const events = new Map<string, NormalDetail>();
+  for (const source of sources) {
+    for (const raw of source) {
+      const row = normalizeDetail(raw, "");
+      if (row.type === "other") continue;
+      row.key ||= `${row.type}:${row.index}:${row.turn}`;
+      const key =
+        !row.rawId && row.type === "thinking" ? `thought:${row.key}` : row.key;
+      const existing = events.get(key);
+      if (existing) mergeDetail(existing, row);
+      else events.set(key, row);
+    }
+  }
+  const turns = new Map<string, TurnDetails>();
+  for (const row of events.values()) {
+    let turn = turns.get(row.turn);
+    if (!turn) {
+      turn = { rows: [], thoughts: [], tools: new Map() };
+      turns.set(row.turn, turn);
+    }
+    turn.rows.push(row);
+    if (row.type === "thinking") {
+      turn.thoughts.push(row);
+    } else if (row.type === "call" || row.type === "result") {
+      const tool = turn.tools.get(row.index) ?? {};
+      const previous = tool[row.type];
+      if (previous) {
+        const merged = { ...previous };
+        mergeDetail(merged, row);
+        tool[row.type] = merged;
+      } else tool[row.type] = row;
+      turn.tools.set(row.index, tool);
+    }
+  }
+  return turns;
+}
+
 export function mergeDetail(base: NormalDetail, next: NormalDetail): void {
   if (next.turn && !base.turn) base.turn = next.turn;
   if (next.type !== "other" && base.type === "other") base.type = next.type;

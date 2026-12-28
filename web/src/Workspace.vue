@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch, onMounted, onUnmounted } from "vue";
+import { computed, ref, watch, onMounted, onUnmounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { Splitpanes, Pane } from "splitpanes";
 import {
@@ -14,9 +14,7 @@ import {
   LogOut,
   UsersRound,
   X,
-  Terminal,
   ChevronDown,
-  Check,
   HardDrive,
   Download,
   KeyRound,
@@ -37,10 +35,9 @@ import { t, label } from "./i18n";
 import Language from "./Language.vue";
 import ThemeToggle from "./ThemeToggle.vue";
 import { applyServerTheme, type ServerTheme } from "./theme";
-import DirectoryField from "./DirectoryField.vue";
 import XInput from "./components/XInput.vue";
-import XSelect from "./components/XSelect.vue";
 import AuthModal from "./components/AuthModal.vue";
+import NewSessionDialog from "./components/NewSessionDialog.vue";
 import UsageModal from "./components/UsageModal.vue";
 import AgentConversation from "./AgentConversation.vue";
 import Timeline from "./Timeline.vue";
@@ -97,13 +94,7 @@ const mobile = matchMedia("(max-width: 900px)"),
   left = ref(!small.value),
   right = ref(!small.value),
   search = ref(""),
-  create = ref<HTMLDialogElement>(),
-  picking = ref(false),
-  formError = ref(""),
-  directory = ref(""),
-  mode = ref("full"),
-  selectedProvider = ref(""),
-  creating = ref(false),
+  newSession = ref<{ directory: string; provider: string }>(),
   authOpen = ref(false),
   authInitialProvider = ref<string | undefined>(undefined),
   usageOpen = ref(false),
@@ -170,30 +161,6 @@ watch(resolvedAgentName, (name) => {
 const projects = computed(() => [
   ...new Set(sync.sessions.map((s) => s.directory || "").filter(Boolean)),
 ]);
-const providerList = computed(() => {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const name of [
-    ...knownProviders.value,
-    ...(sync.ready?.providers ?? []),
-  ]) {
-    if (name && !seen.has(name)) {
-      seen.add(name);
-      out.push(name);
-    }
-  }
-  return out;
-});
-const providerOptions = computed(() => {
-  const list = [...providerList.value];
-  if (selectedProvider.value && !list.includes(selectedProvider.value)) {
-    list.unshift(selectedProvider.value);
-  }
-  return [
-    { value: "", label: t("Default provider") },
-    ...list.map((p) => ({ value: p, label: p })),
-  ];
-});
 function openAuth(provider?: string) {
   authInitialProvider.value = provider;
   authOpen.value = true;
@@ -263,38 +230,16 @@ function toggleMachines() {
   }
 }
 function showNew(preferredProvider?: string) {
-  directory.value = current.value?.directory || "";
-  picking.value = false;
-  formError.value = "";
-  mode.value = "full";
-  selectedProvider.value = preferredProvider ?? sync.ready?.provider ?? "";
-  if (!providerList.value.length) void refreshKnownProviders();
-  nextTick(() => create.value?.showModal());
+  newSession.value = {
+    directory: current.value?.directory || "",
+    provider: preferredProvider ?? sync.ready?.provider ?? "",
+  };
 }
 function go(id: string) {
   selectedAgent.value = "";
   router.push("/" + encodeURIComponent(id));
   if (small.value) left.value = right.value = false;
   unread.value.delete(id);
-}
-async function newSession() {
-  if (creating.value || picking.value || !directory.value.trim()) return;
-  creating.value = true;
-  formError.value = "";
-  try {
-    const reply = await rpc<{ session: string }>({
-      op: "create",
-      directory: directory.value,
-      mode: mode.value,
-      ...(selectedProvider.value ? { provider: selectedProvider.value } : {}),
-    });
-    create.value?.close();
-    go(reply.session);
-  } catch (e) {
-    formError.value = (e as Error).message;
-  } finally {
-    creating.value = false;
-  }
 }
 async function logout() {
   try {
@@ -696,68 +641,17 @@ onUnmounted(() => {
           :key="session"
       /></Pane>
     </Splitpanes>
-    <dialog
-      ref="create"
-      aria-labelledby="create-title"
-      @close="picking = false"
-      @keydown.esc.stop
-    >
-      <form @submit.prevent="newSession">
-        <div class="dialog-head">
-          <span class="dialog-badge"><Terminal :size="15" /></span>
-          <b id="create-title">{{ t("New session") }}</b>
-          <button
-            type="button"
-            @click="create?.close()"
-            :aria-label="t('Close')"
-          >
-            <X />
-          </button>
-        </div>
-        <DirectoryField
-          v-model="directory"
-          v-model:open="picking"
-          :projects="projects"
-        />
-        <div class="mode-field">
-          <span>{{ t("Access mode") }}</span>
-          <XSelect
-            v-model="mode"
-            :aria-label="t('Access mode')"
-            :options="[
-              { value: 'read', label: t('Read') },
-              { value: 'edit', label: t('Edit') },
-              { value: 'full', label: t('Full') },
-            ]"
-          />
-        </div>
-        <div v-if="providerList.length || selectedProvider" class="mode-field">
-          <span>{{ t("Provider") }}</span>
-          <XSelect
-            v-model="selectedProvider"
-            :aria-label="t('Provider')"
-            :options="providerOptions"
-          />
-        </div>
-        <small
-          >{{
-            t(
-              "Tools run with the host account’s permissions, including outside this directory.",
-            )
-          }}
-          <template v-if="mode === 'full'">{{
-            t("Full access includes running shell commands.")
-          }}</template></small
-        >
-        <span v-if="formError" role="alert">{{ label(formError) }}</span>
-        <button
-          class="primary"
-          :disabled="creating || picking || !directory.trim()"
-        >
-          <Check />{{ t("Create session") }}
-        </button>
-      </form>
-    </dialog>
+    <NewSessionDialog
+      v-if="newSession && !user.view"
+      :projects="projects"
+      :initial-directory="newSession.directory"
+      :initial-provider="newSession.provider"
+      :known-providers="knownProviders"
+      :available-providers="sync.ready?.providers ?? []"
+      @close="newSession = undefined"
+      @created="go"
+      @refresh-providers="refreshKnownProviders"
+    />
     <AuthModal
       v-if="!user.view"
       :open="authOpen"

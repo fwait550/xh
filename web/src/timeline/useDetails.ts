@@ -5,10 +5,9 @@ import { t } from "../i18n";
 import {
   arrayOf,
   formatDuration,
+  indexDetails,
   isRunning,
   isToolRunning,
-  mergeDetail,
-  normalizeDetail,
   previewSearchText,
   statusKey,
   toolKey,
@@ -36,58 +35,13 @@ export function useTimelineDetails(options: TimelineDetailsOptions) {
 
   const historyDetails = ref<any[]>([]);
 
-  const combinedDetails = computed<NormalDetail[]>(() => {
-    const result: NormalDetail[] = [];
-    const byId = new Map<string, NormalDetail>();
-    const push = (detail: NormalDetail) => {
-      if (detail.type === "other") return;
-      if (detail.rawId) {
-        const existing = byId.get(detail.rawId);
-        if (existing) {
-          mergeDetail(existing, detail);
-        } else {
-          result.push(detail);
-          byId.set(detail.rawId, detail);
-        }
-        return;
-      }
-      if (detail.type === "call" || detail.type === "result") {
-        const existing = result.find(
-          (item) =>
-            !item.rawId &&
-            item.turn === detail.turn &&
-            item.type === detail.type &&
-            item.index === detail.index,
-        );
-        if (existing) {
-          mergeDetail(existing, detail);
-          return;
-        }
-      } else if (detail.type === "thinking") {
-        const existing = result.find(
-          (item) => !item.rawId && item.key === detail.key,
-        );
-        if (existing) {
-          mergeDetail(existing, detail);
-          return;
-        }
-      }
-      result.push(detail);
-    };
-    arrayOf(sync.value?.details).forEach((raw, index) => {
-      const fallback = `live:${index}:${raw?.turn ?? ""}:${JSON.stringify(
-        raw?.kind ?? "",
-      )}:${raw?.at?.offset ?? ""}:${raw?.at?.seq ?? ""}`;
-      push(normalizeDetail(raw, fallback));
-    });
-    arrayOf(historyDetails.value).forEach((raw, index) => {
-      push(normalizeDetail(raw, `history:${index}`));
-    });
-    for (const [id, raw] of Object.entries(archiveItems.value)) {
-      push(normalizeDetail(raw, `archive:${id}`));
-    }
-    return result;
-  });
+  const detailsByTurn = computed(() =>
+    indexDetails(
+      arrayOf(sync.value?.details),
+      historyDetails.value,
+      Object.values(archiveItems.value),
+    ),
+  );
 
   function detailAgentId(): string | undefined {
     const observing = sync.value?.observing;
@@ -113,8 +67,7 @@ export function useTimelineDetails(options: TimelineDetailsOptions) {
   });
 
   function detailsFor(turnId: unknown): NormalDetail[] {
-    const id = String(turnId ?? "");
-    return combinedDetails.value.filter((detail) => detail.turn === id);
+    return detailsByTurn.value.get(String(turnId ?? ""))?.rows ?? [];
   }
 
   function pickStepDetail(
@@ -122,17 +75,9 @@ export function useTimelineDetails(options: TimelineDetailsOptions) {
     type: "call" | "result",
     indexInput: unknown,
   ): NormalDetail | undefined {
-    const turn = String(turnId ?? "");
-    const index = Number(indexInput ?? 0);
-    const matches = combinedDetails.value.filter(
-      (detail) =>
-        detail.turn === turn && detail.type === type && detail.index === index,
-    );
-    if (!matches.length) return undefined;
-    if (matches.length === 1) return matches[0];
-    const combined: NormalDetail = { ...matches[0] };
-    for (let i = 1; i < matches.length; i++) mergeDetail(combined, matches[i]);
-    return combined;
+    return detailsByTurn.value
+      .get(String(turnId ?? ""))
+      ?.tools.get(Number(indexInput ?? 0))?.[type];
   }
 
   function stepCall(turnId: unknown, index: unknown): NormalDetail | undefined {
@@ -146,31 +91,23 @@ export function useTimelineDetails(options: TimelineDetailsOptions) {
     return pickStepDetail(turnId, "result", index);
   }
 
-  function hasCompleteDetailsForTurn(turnId: string): boolean {
-    const turn = turns.value.find(
-      (item: any) => String(item?.id ?? "") === turnId,
-    );
-    const steps = arrayOf(turn?.tools);
-    if (!steps.length) {
-      return combinedDetails.value.some((detail) => detail.turn === turnId);
-    }
-    return steps.every((step: any) => {
-      const index = Number(step?.index ?? 0);
-      if (!stepCall(turnId, index)) return false;
-      const st = statusKey(step?.status);
-      if (st === "done" || st === "failed") {
-        return Boolean(stepResult(turnId, index));
-      }
-      return true;
-    });
-  }
-
   function ensureLoadedTurnDetails(): Promise<void> {
     if (!sessionId.value) return Promise.resolve();
-    const ids = turns.value
-      .map((turn: any) => String(turn?.id ?? ""))
-      .filter(Boolean);
-    return detailBook.ensureTurns(ids, hasCompleteDetailsForTurn);
+    const byId = new Map(
+      turns.value.map((turn) => [String(turn?.id ?? ""), turn]),
+    );
+    return detailBook.ensureTurns([...byId.keys()], (id) => {
+      const details = detailsByTurn.value.get(id);
+      if (!details) return false;
+      return arrayOf(byId.get(id)?.tools).every((step) => {
+        const tool = details.tools.get(Number(step?.index ?? 0));
+        if (!tool?.call) return false;
+        const status = statusKey(step?.status);
+        return (
+          (status !== "done" && status !== "failed") || Boolean(tool.result)
+        );
+      });
+    });
   }
 
   function ensureToolDetails(turnId: string, index: number): Promise<void> {
@@ -279,20 +216,8 @@ export function useTimelineDetails(options: TimelineDetailsOptions) {
     return arrayOf(turn?.tools);
   }
 
-  const thinkingByTurn = computed<Map<string, NormalDetail[]>>(() => {
-    const map = new Map<string, NormalDetail[]>();
-    for (const detail of combinedDetails.value) {
-      if (detail.type !== "thinking") continue;
-      const key = detail.turn;
-      const list = map.get(key) ?? [];
-      list.push(detail);
-      map.set(key, list);
-    }
-    return map;
-  });
-
   function thoughtsFor(turnId: unknown): NormalDetail[] {
-    return thinkingByTurn.value.get(String(turnId ?? "")) ?? [];
+    return detailsByTurn.value.get(String(turnId ?? ""))?.thoughts ?? [];
   }
 
   function thinkingActive(detail: NormalDetail, turn: any): boolean {
