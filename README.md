@@ -346,6 +346,8 @@ xh history SESSION_ID --json
 
 一次请求在发送前占用一个名额，连接失败、取消、用户追加消息导致的中断都会占用名额。接近上限时，模型会收到收尾提示。用尽后如仍需请求模型，任务会中断并报告 `Model request budget exhausted`。已经执行的工具可能已产生实际改动，请核对结果再继续。有上限的轮次结束后跳过额外的自动摘要请求，手动 `/compact` 属于独立操作。预算限制请求次数，不限制单次请求的 token 数或费用。
 
+模型正常结束回复且没有输出可见正文时，如果一批工具调用中有参数无法解析为 JSON 对象，xh 会丢弃整批调用，要求模型重新生成一次。重试仍然无效时停止。主代理和每个子代理在各自任务内最多纠正两个独立批次，纠正请求照常消耗共享预算。有可见正文、调用 ID 无效、工具被禁用或预算已用尽时不会触发这种纠正。
+
 运行中可用 `/stats` 或从另一个终端执行 `xh history SESSION_ID --stats` 查看进度。查询统计不会调用模型。任务终态统计与结果一起保存，服务异常退出前尚未结算的任务可能没有统计。JSON 包含以下字段。
 
 | 字段 | 含义 |
@@ -357,6 +359,14 @@ xh history SESSION_ID --json
 | `elapsed_ms`、`model_ms`、`tool_ms` | 本轮执行耗时、各请求耗时之和、各工具耗时之和。并行任务与委派等待会重叠，三者不能相加 |
 | `first_tool_ms`、`first_delegation_ms`、`first_edit_ms` | 从本轮开始到首次调用工具、接受委派、尝试文件修改的时间。未发生时为空 |
 | `compacted_bytes`、`duplicate_results` | 缩短工具结果和历史参数时移除的文本字节，以及折叠的重复结果数。实际节省的 token 和费用取决于服务商的缓存和计价 |
+| `phases` | 按完整的模型回复汇总各阶段的请求次数、模型耗时与 token。旧记录可能没有此字段 |
+| `reuse_pairs`、`previous_input_tokens`、`reused_input_tokens`、`peak_reuse_gap` | 可比较的相邻请求对数、前次输入总量、估算复用量、最大单次复用缺口（token） |
+
+`--stats` 中的 `previous input reuse` 估算上一次输入有多少在本次命中了缓存。对每个代理单独比较相邻请求，复用量按本次缓存输入与上次输入的较小值计算，汇总后除以前次输入总量。仅统计输入未缩短且用量足够的请求对。历史重写、任务被打断或工具参数纠正后重新开始比较。`peak gap` 较大时可以结合模型路由和压缩记录排查，仅凭这一差值无法确认缓存失效的原因。统计本身不会重发请求。
+
+`xh ask --stats` 列出阶段明细，`/stats` 摘要显示模型累计耗时最长的阶段。用 `xh ask --json` 或 `xh history SESSION_ID --json` 查看 `stats.phases`。每次模型回复只计入一个阶段。带有 `edit` 或 `write` 的回复计入 `edit`，无工具的普通回复计入 `answer`，摘要请求计入 `compact`。其他工具请求按发起时的状态区分，当前轮次首次成功执行 `edit` 或 `write` 前计入 `explore`，之后计入 `post_edit`。后者包括验证和进一步检索。主子代理共享这一状态，Shell 或 MCP 修改不会切换阶段。
+
+阶段内的 `input_tokens`、`cached_tokens`、`output_tokens` 和 `reasoning_tokens` 分别对应输入、缓存输入、输出和推理用量。推理是输出的一部分，不能重复计费。未上报的数字为空，可将对应的 `*_reports` 与阶段请求数 `requests` 对照，判断用量是否完整。完整回复中参数不是合法 JSON 对象的批次计入 `invalid_arguments` 和 `failed_requests`，保留服务商上报的用量。其他失败和取消的请求只计入轮次统计。
 
 ### 会话压缩
 
@@ -709,6 +719,7 @@ python3 -B tests/model_commands.py target/release/xh
 python3 -B tests/protocols.py target/release/xh
 python3 -B tests/tools.py target/release/xh
 python3 -B tests/metrics.py target/release/xh
+python3 -B tests/tool_correction.py target/release/xh
 python3 -B tests/live_stats.py target/release/xh
 python3 -B tests/efficiency.py target/release/xh
 python3 -B tests/efficiency.py --benchmark target/release/xh

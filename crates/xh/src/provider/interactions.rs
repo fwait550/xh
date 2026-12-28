@@ -607,11 +607,10 @@ fn read_usage(usage: &Value, out: &mut Output) {
     let output_tokens = token("total_output_tokens");
     let thought_tokens = token("total_thought_tokens");
     let output = if output_tokens.is_some() || thought_tokens.is_some() {
-        Some(
-            output_tokens
-                .unwrap_or(0)
-                .saturating_add(thought_tokens.unwrap_or(0)),
-        )
+        output_tokens
+            .unwrap_or(0)
+            .checked_add(thought_tokens.unwrap_or(0))
+            .filter(|&n| n <= i64::MAX as u64)
     } else {
         None
     };
@@ -619,6 +618,7 @@ fn read_usage(usage: &Value, out: &mut Output) {
     if input.is_some() || output.is_some() || total.is_some() {
         out.usage(input, output, total);
     }
+    out.reasoning_usage(thought_tokens);
 }
 
 #[cfg(test)]
@@ -944,6 +944,65 @@ mod tests {
         decoder.append(&wrapped, false, &mut out).unwrap();
         assert!(out.is_done());
         assert_eq!(out.calls, vec![call("fc_9", "read", "{}")]);
+    }
+
+    #[test]
+    fn usage_extracts_output_and_thought_tokens_and_rejects_invalid_values() {
+        let decode = |usage: Option<Value>| {
+            let mut decoder = Decoder::default();
+            let mut out = Output::default();
+            let mut response = json!({
+                "id": "int_usage",
+                "status": "completed",
+                "steps": [{"type": "model_output", "content": [{"type": "text", "text": "done"}]}],
+            });
+            if let Some(usage) = usage {
+                response["usage"] = usage;
+            }
+            decoder.append(&response, false, &mut out).unwrap();
+            (out.context_tokens, out.output_tokens, out.reasoning_tokens)
+        };
+        assert_eq!(
+            decode(Some(json!({
+                "total_input_tokens": 12,
+                "total_output_tokens": 8,
+                "total_thought_tokens": 5,
+                "total_tokens": 25
+            }))),
+            (Some(25), Some(13), Some(5))
+        );
+        assert_eq!(
+            decode(Some(json!({
+                "total_input_tokens": 12,
+                "total_output_tokens": 8
+            }))),
+            (Some(20), Some(8), None)
+        );
+        assert_eq!(decode(None), (None, None, None));
+        assert_eq!(
+            decode(Some(json!({
+                "total_input_tokens": 12,
+                "total_output_tokens": -8,
+                "total_thought_tokens": 5
+            }))),
+            (Some(17), Some(5), Some(5))
+        );
+        assert_eq!(
+            decode(Some(json!({
+                "total_input_tokens": 12,
+                "total_output_tokens": 8,
+                "total_thought_tokens": 10000000000000000000u64
+            }))),
+            (Some(20), Some(8), None)
+        );
+        assert_eq!(
+            decode(Some(json!({
+                "total_input_tokens": 12,
+                "total_output_tokens": 10000000000000000000u64,
+                "total_thought_tokens": 5
+            }))),
+            (Some(17), Some(5), Some(5))
+        );
     }
 
     #[test]

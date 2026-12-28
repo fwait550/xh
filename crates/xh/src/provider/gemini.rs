@@ -197,7 +197,8 @@ pub(super) struct Decoder {
     calls: Vec<Call>,
     parts: Vec<Value>,
     input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
+    candidates_tokens: Option<u64>,
+    thoughts_tokens: Option<u64>,
     total_tokens: Option<u64>,
     done: bool,
 }
@@ -354,14 +355,11 @@ impl Decoder {
         if let Some(n) = token("promptTokenCount") {
             self.input_tokens = Some(n);
         }
-        let candidates = token("candidatesTokenCount");
-        let thoughts = token("thoughtsTokenCount");
-        if candidates.is_some() || thoughts.is_some() {
-            self.output_tokens = Some(
-                candidates
-                    .unwrap_or(0)
-                    .saturating_add(thoughts.unwrap_or(0)),
-            );
+        if usage.get("candidatesTokenCount").is_some() {
+            self.candidates_tokens = token("candidatesTokenCount");
+        }
+        if usage.get("thoughtsTokenCount").is_some() {
+            self.thoughts_tokens = token("thoughtsTokenCount");
         }
         if let Some(n) = token("totalTokenCount") {
             self.total_tokens = Some(n);
@@ -377,12 +375,18 @@ impl Decoder {
             out.replay(Value::Array(std::mem::take(&mut self.parts)))?;
         }
         out.admit(calls)?;
-        if self.input_tokens.is_some()
-            || self.output_tokens.is_some()
-            || self.total_tokens.is_some()
-        {
-            out.usage(self.input_tokens, self.output_tokens, self.total_tokens);
+        let output_tokens = if self.candidates_tokens.is_some() || self.thoughts_tokens.is_some() {
+            self.candidates_tokens
+                .unwrap_or(0)
+                .checked_add(self.thoughts_tokens.unwrap_or(0))
+                .filter(|&n| n <= i64::MAX as u64)
+        } else {
+            None
+        };
+        if self.input_tokens.is_some() || output_tokens.is_some() || self.total_tokens.is_some() {
+            out.usage(self.input_tokens, output_tokens, self.total_tokens);
         }
+        out.reasoning_usage(self.thoughts_tokens);
         out.done();
         self.done = true;
         Ok(())
@@ -668,6 +672,84 @@ mod tests {
             true,
         );
         assert_eq!(out.text, "hello");
+    }
+
+    #[test]
+    fn usage_extracts_candidates_thoughts_and_rejects_invalid_values() {
+        let complete = |usage: Option<Value>| {
+            let (mut decoder, mut out) = (Decoder::default(), Output::default());
+            feed(
+                &mut decoder,
+                &mut out,
+                [complete(json!([{"text":"ok"}]), "STOP", usage)],
+                false,
+            );
+            (out.context_tokens, out.output_tokens, out.reasoning_tokens)
+        };
+        assert_eq!(
+            complete(Some(json!({
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 5,
+                "thoughtsTokenCount": 2,
+                "totalTokenCount": 17
+            }))),
+            (Some(17), Some(7), Some(2))
+        );
+        assert_eq!(
+            complete(Some(json!({
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 5
+            }))),
+            (Some(15), Some(5), None)
+        );
+        assert_eq!(
+            complete(Some(json!({
+                "promptTokenCount": 10,
+                "thoughtsTokenCount": 3
+            }))),
+            (Some(13), Some(3), Some(3))
+        );
+        assert_eq!(complete(None), (None, None, None));
+        assert_eq!(
+            complete(Some(json!({
+                "promptTokenCount": 10,
+                "candidatesTokenCount": -5,
+                "thoughtsTokenCount": 2
+            }))),
+            (Some(12), Some(2), Some(2))
+        );
+        assert_eq!(
+            complete(Some(json!({
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 5,
+                "thoughtsTokenCount": 10000000000000000000u64
+            }))),
+            (Some(15), Some(5), None)
+        );
+        assert_eq!(
+            complete(Some(json!({
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 10000000000000000000u64,
+                "thoughtsTokenCount": 2
+            }))),
+            (Some(12), Some(2), Some(2))
+        );
+
+        // Streaming usage split across frames keeps both fields.
+        let (mut decoder, mut out) = (Decoder::default(), Output::default());
+        feed(
+            &mut decoder,
+            &mut out,
+            [
+                json!({"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}),
+                json!({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":""}]}}],"usageMetadata":{"thoughtsTokenCount":2,"totalTokenCount":17}}),
+            ],
+            true,
+        );
+        assert!(out.is_done());
+        assert_eq!(out.context_tokens, Some(17));
+        assert_eq!(out.output_tokens, Some(7));
+        assert_eq!(out.reasoning_tokens, Some(2));
     }
 
     #[test]

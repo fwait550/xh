@@ -28,6 +28,7 @@ pub(super) struct Projection {
     excerpts: VecDeque<usize>,
     added_bytes: usize,
     context_tokens: Option<u64>,
+    previous_input: Option<u64>,
     window: Option<u64>,
 }
 
@@ -39,8 +40,32 @@ impl Projection {
         }
     }
 
-    pub fn observe(&mut self, tokens: Option<u64>) {
+    pub(super) fn break_reuse_chain(&mut self) {
+        self.previous_input = None;
+    }
+
+    fn observe(&mut self, tokens: Option<u64>) {
         self.context_tokens = tokens;
+    }
+
+    // Track each conversation separately even when its meter is shared with workers.
+    pub(super) fn observe_reply(
+        &mut self,
+        reply: &super::super::stream::Completion,
+        meter: &crate::metrics::Meter,
+    ) {
+        self.observe(reply.context_tokens);
+        let input = reply
+            .input_tokens
+            .filter(|&n| n > 0 && n <= i64::MAX as u64);
+        if let (Some(previous), Some(current), Some(cached)) =
+            (self.previous_input, input, reply.cached_tokens)
+            && current >= previous
+            && cached <= current
+        {
+            meter.cache_reuse(previous, cached);
+        }
+        self.previous_input = input;
     }
 
     // Wait for a worthwhile amount of new reclaimable data even if the
@@ -78,7 +103,11 @@ impl Projection {
                         .sum::<usize>();
                     // Decide what to evict before deduplicating the new batch.
                     if self.under_pressure() {
-                        saved += self.sweep(history);
+                        let reclaimed = self.sweep(history);
+                        if reclaimed != 0 {
+                            self.break_reuse_chain();
+                        }
+                        saved += reclaimed;
                         self.added_bytes = 0;
                     }
                     self.latest = index;
@@ -493,16 +522,20 @@ mod tests {
                 assert_eq!(projection.compact(&mut h), (0, 0));
             }
             projection.observe(Some(limit));
+            projection.previous_input = Some(80_000);
             append(&mut h, "read", r#"{"path":0}"#, &page, false);
             let (saved, duplicates) = projection.compact(&mut h);
             assert!(saved > 0);
+            assert!(projection.previous_input.is_none());
             assert_eq!(duplicates, 0);
             assert!(h[1].text().contains("older output"));
             assert_eq!(h.last().unwrap().text(), page);
             let sent = serde_json::to_value(&h).unwrap();
             projection.observe(Some(limit + 10));
+            projection.previous_input = Some(90_000);
             append(&mut h, "read", r#"{"path":9}"#, &page, false);
             assert_eq!(projection.compact(&mut h), (0, 0));
+            assert_eq!(projection.previous_input, Some(90_000));
             assert_eq!(serde_json::to_value(&h[..h.len() - 2]).unwrap(), sent);
         }
     }

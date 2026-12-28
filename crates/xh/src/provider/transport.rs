@@ -5,7 +5,7 @@ use super::{
     registry::{Definition, Protocol},
     responses,
     sse::Decoder,
-    stream::{Completion, Round, Segment},
+    stream::{Completion, FinishError, Round, Segment},
 };
 use axum::body::Bytes;
 use reqwest::{
@@ -43,6 +43,19 @@ impl Remote {
         tx: Destination<'_>,
         budget: &mut usize,
         meter: Option<&crate::metrics::Meter>,
+    ) -> Result<Completion, String> {
+        self.request_once(messages, tools, tx, budget, meter, None)
+            .await
+    }
+
+    pub(super) async fn request_once(
+        &self,
+        messages: &[Message],
+        tools: &[Tool],
+        tx: Destination<'_>,
+        budget: &mut usize,
+        meter: Option<&crate::metrics::Meter>,
+        correction: Option<&mut bool>,
     ) -> Result<Completion, String> {
         let connection = self.connection();
         let protocol = connection.definition.protocol_for(&self.route.model);
@@ -385,10 +398,40 @@ impl Remote {
                 return Err(reason);
             }
             *budget = answer.remaining();
-            let reply = match answer.finish() {
+            let reply = match answer.checked_finish() {
                 Ok(reply) => reply,
+                Err(
+                    err @ FinishError::Arguments {
+                        text_free,
+                        tokens,
+                        input,
+                        cached,
+                        output,
+                        reasoning,
+                    },
+                ) => {
+                    // A rejected, completed batch is still billable. Never replay its calls.
+                    if let Some(attempt) = attempt {
+                        attempt.finish_phase(
+                            crate::metrics::Phase::InvalidArguments,
+                            tokens,
+                            input,
+                            cached,
+                            output,
+                            reasoning,
+                        );
+                    }
+                    if text_free
+                        && !tools.is_empty()
+                        && self.metadata().supports_tool_use
+                        && let Some(flag) = correction
+                    {
+                        *flag = true;
+                    }
+                    return Err(err.message().to_owned());
+                }
                 Err(err) => {
-                    let msg = err.to_owned();
+                    let msg = err.message().to_owned();
                     if !emitted
                         && super::retry::classify_stream_error(&msg)
                         && let Some(delay) =
@@ -415,10 +458,25 @@ impl Remote {
                 return Err("Model returned tools despite disabled tool use".into());
             }
             if let Some(attempt) = attempt {
-                attempt.finish_usage(
+                use crate::metrics::Phase;
+                let phase = if reply.calls.is_empty() {
+                    Phase::Answer
+                } else if reply
+                    .calls
+                    .iter()
+                    .any(|c| matches!(c.name.as_str(), "edit" | "write"))
+                {
+                    Phase::Edit
+                } else {
+                    Phase::Explore
+                };
+                attempt.finish_phase(
+                    phase,
                     reply.context_tokens,
                     reply.input_tokens,
                     reply.cached_tokens,
+                    reply.output_tokens,
+                    reply.reasoning_tokens,
                 );
             }
             return Ok(reply);
@@ -901,6 +959,7 @@ mod tests {
         use axum::{Router, extract::State, http::HeaderMap as AxumHeaders, routing::post};
         use std::sync::{Arc, Mutex};
 
+        type RetryState = (std::path::PathBuf, Arc<Mutex<Vec<Bytes>>>);
         let dir = tempfile::tempdir().unwrap();
         let profile_dir = dir.path().to_path_buf();
         let make_oauth = |access: &str| crate::auth::StoredCredential::Oauth {
@@ -998,7 +1057,6 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        type RetryState = (std::path::PathBuf, Arc<Mutex<Vec<Bytes>>>);
         // models.json entry for openai-codex with no api_key_env uses auth.json credentials dynamically.
         std::fs::write(
             profile_dir.join("models.json"),

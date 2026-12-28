@@ -128,6 +128,29 @@ pub(super) struct Progress {
     notes: Handoff,
 }
 
+// Local to one agent invocation. Rolling the history must not replenish either limit.
+struct ReplyBudget {
+    output: usize,
+    corrections: u8,
+}
+
+impl ReplyBudget {
+    fn new(output: usize) -> Self {
+        Self {
+            output,
+            corrections: 0,
+        }
+    }
+
+    fn consume(&mut self, bytes: usize) -> Result<(), &'static str> {
+        self.output = self
+            .output
+            .checked_sub(bytes)
+            .ok_or("Model output limit reached")?;
+        Ok(())
+    }
+}
+
 struct RunningTool {
     step: ToolStep,
     guard: ToolGuard,
@@ -162,6 +185,48 @@ impl Progress {
             meter,
             notes,
         }
+    }
+
+    async fn request(
+        &self,
+        remote: &Remote,
+        history: &mut Vec<Message>,
+        tools: &Toolbox,
+        destination: Destination<'_>,
+        budget: &mut ReplyBudget,
+        projection: &mut projection::Projection,
+    ) -> Result<super::stream::Completion, String> {
+        let mut invalid = false;
+        let result = remote
+            .request_once(
+                history,
+                &tools.definitions,
+                destination,
+                &mut budget.output,
+                Some(&self.meter),
+                Some(&mut invalid),
+            )
+            .await;
+        // One regeneration per invalid batch. Only a later request after a
+        // successful reply can spend the second allowance for this agent.
+        if !invalid || budget.corrections >= 2 || self.meter.remaining() == Some(0) {
+            return result;
+        }
+        budget.corrections += 1;
+        projection.break_reuse_chain();
+        history.push(Message::user(concat!(
+            "[xh tool correction] No calls in that batch ran. Regenerate only the needed calls. ",
+            "Each tool's arguments must be one JSON object. Split large edits if needed."
+        )));
+        remote
+            .request(
+                history,
+                &tools.definitions,
+                destination,
+                &mut budget.output,
+                Some(&self.meter),
+            )
+            .await
     }
 
     fn prepare_request(&self, history: &mut Vec<Message>, projection: &mut projection::Projection) {
@@ -424,7 +489,7 @@ impl Remote {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let mut remaining = MAX_OUTPUT;
+        let mut budget = ReplyBudget::new(MAX_OUTPUT);
         let mut seen = HashSet::new();
         let mut projection = projection::Projection::new(self.metadata().context_window);
         let mut written = direct_written;
@@ -439,9 +504,7 @@ impl Remote {
             }
             if !*updates.borrow() {
                 written += 1;
-                remaining = remaining
-                    .checked_sub(2)
-                    .ok_or("Model output limit reached")?;
+                budget.consume(2)?;
                 tx.send(Output::Text("\n".into()))
                     .await
                     .map_err(|_| "Session closed")?;
@@ -452,12 +515,13 @@ impl Remote {
             // proposed tools are admitted. An executing tool always finishes.
             let reply = {
                 progress.prepare_request(&mut history, &mut projection);
-                let request = self.request(
-                    &history,
-                    &tools.definitions,
+                let request = progress.request(
+                    self,
+                    &mut history,
+                    &tools,
                     Destination::Parent(tx),
-                    &mut remaining,
-                    Some(&progress.meter),
+                    &mut budget,
+                    &mut projection,
                 );
                 tokio::pin!(request);
                 loop {
@@ -475,15 +539,14 @@ impl Remote {
             let reply = match reply {
                 Ok(reply) => reply,
                 Err((inputs, output)) => {
+                    projection.break_reuse_chain();
                     let partial = output.get(written..).ok_or("invalid output boundary")?;
                     if !partial.is_empty() {
                         let used = serde_json::to_vec(partial)
                             .map_err(|_| "invalid output")?
                             .len()
                             - 2;
-                        remaining = remaining
-                            .checked_sub(used)
-                            .ok_or("Model output limit reached")?;
+                        budget.consume(used)?;
                         execution
                             .lock()
                             .unwrap()
@@ -559,7 +622,7 @@ impl Remote {
             };
             children.answer_first = answer_first && visible.trim().is_empty();
             answer_first = false;
-            projection.observe(reply.context_tokens);
+            projection.observe_reply(&reply, &progress.meter);
             tx.send(Output::Usage(reply.context_tokens))
                 .await
                 .map_err(|_| "Session closed")?;
@@ -632,9 +695,7 @@ impl Remote {
                     continue;
                 }
                 written += 1;
-                remaining = remaining
-                    .checked_sub(2)
-                    .ok_or("Model output limit reached")?;
+                budget.consume(2)?;
                 tx.send(Output::Text("\n".into()))
                     .await
                     .map_err(|_| "Session closed")?;
@@ -881,7 +942,7 @@ impl Remote {
         }
         history.push(Message::user(task));
         let mut projection = projection::Projection::new(self.metadata().context_window);
-        let mut budget = MAX_OUTPUT / 2;
+        let mut budget = ReplyBudget::new(MAX_OUTPUT / 2);
         let mut seen = HashSet::new();
         let mut written = 0usize;
         loop {
@@ -890,12 +951,13 @@ impl Remote {
             }
             progress.prepare_request(&mut history, &mut projection);
             let reply = {
-                let request = self.request(
-                    &history,
-                    &tools.definitions,
+                let request = progress.request(
+                    self,
+                    &mut history,
+                    &tools,
                     Destination::Child(view.as_deref()),
                     &mut budget,
-                    Some(&progress.meter),
+                    &mut projection,
                 );
                 tokio::pin!(request);
                 loop {
@@ -921,6 +983,7 @@ impl Remote {
             let response = match reply {
                 Ok(response) => response,
                 Err(messages) => {
+                    projection.break_reuse_chain();
                     if let Some(run) = &view {
                         let output = run.output();
                         if let Some(partial) = output.get(written..)
@@ -930,9 +993,7 @@ impl Remote {
                                 .map_err(|_| anyhow::anyhow!("invalid output"))?
                                 .len()
                                 - 2;
-                            budget = budget
-                                .checked_sub(used)
-                                .context("Model output limit reached")?;
+                            budget.consume(used).map_err(anyhow::Error::msg)?;
                             history.push(Message::assistant(partial));
                         }
                         written = output.len();
@@ -946,7 +1007,7 @@ impl Remote {
                 .map_or(written + response.assistant.text().len(), |v| {
                     v.output().len()
                 });
-            projection.observe(response.context_tokens);
+            projection.observe_reply(&response, &progress.meter);
             if let Some(run) = &view {
                 run.usage(response.context_tokens);
             }

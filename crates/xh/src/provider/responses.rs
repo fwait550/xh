@@ -273,7 +273,12 @@ impl Decoder {
         }
         out.admit(calls)?;
         if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
-            let get = |key: &str| usage.get(key).and_then(Value::as_u64);
+            let get = |key: &str| {
+                usage
+                    .get(key)
+                    .and_then(Value::as_u64)
+                    .filter(|&n| n <= i64::MAX as u64)
+            };
             let (i, o) = (get("input_tokens"), get("output_tokens"));
             out.usage(i, o, get("total_tokens"));
             let cached = usage
@@ -282,6 +287,13 @@ impl Decoder {
                 .and_then(|details| details.get("cached_tokens"))
                 .and_then(Value::as_u64);
             out.cache_usage(i, cached);
+            let reasoning = usage
+                .get("output_tokens_details")
+                .and_then(Value::as_object)
+                .and_then(|details| details.get("reasoning_tokens"))
+                .and_then(Value::as_u64);
+            // Responses reports the full usage snapshot in the terminal event.
+            out.reasoning_usage(reasoning.filter(|n| o.is_some_and(|total| *n <= total)));
         }
         out.done();
         Ok(())
@@ -633,6 +645,69 @@ mod tests {
         assert_eq!(
             (out.context_tokens, out.input_tokens, out.cached_tokens),
             (Some(85), Some(80), Some(32))
+        );
+    }
+
+    #[test]
+    fn usage_extracts_output_and_reasoning_tokens() {
+        let decode = |usage: Option<Value>| {
+            let mut d = Decoder::default();
+            let mut out = Output::default();
+            let mut response = json!({
+                "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}],
+            });
+            if let Some(usage) = usage {
+                response["usage"] = usage;
+            }
+            app!(d, response, false, out);
+            (out.context_tokens, out.output_tokens, out.reasoning_tokens)
+        };
+        assert_eq!(
+            decode(Some(json!({
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "total_tokens": 120,
+                "output_tokens_details": {"reasoning_tokens": 7}
+            }))),
+            (Some(120), Some(20), Some(7))
+        );
+        assert_eq!(
+            decode(Some(json!({"input_tokens": 100, "output_tokens": 20}))),
+            (Some(120), Some(20), None)
+        );
+        assert_eq!(decode(None), (None, None, None));
+        assert_eq!(
+            decode(Some(json!({
+                "input_tokens": 100,
+                "output_tokens": -20,
+                "output_tokens_details": {"reasoning_tokens": 7}
+            }))),
+            (None, None, None)
+        );
+        assert_eq!(
+            decode(Some(json!({
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "output_tokens_details": {"reasoning_tokens": 21}
+            }))),
+            (Some(120), Some(20), None)
+        );
+        assert_eq!(
+            decode(Some(json!({
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "output_tokens_details": {"reasoning_tokens": 10000000000000000000u64}
+            }))),
+            (Some(120), Some(20), None)
+        );
+        assert_eq!(
+            decode(Some(json!({
+                "input_tokens": 100,
+                "output_tokens": 10000000000000000000u64,
+                "output_tokens_details": {"reasoning_tokens": 7}
+            }))),
+            (None, None, None)
         );
     }
 

@@ -72,6 +72,14 @@ fn cached_tokens(usage: &Value) -> Option<u64> {
         .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
 }
 
+fn reasoning_tokens(usage: &Value) -> Option<u64> {
+    usage
+        .get("completion_tokens_details")
+        .and_then(|details| details.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n <= i64::MAX as u64)
+}
+
 impl Decoder {
     pub fn append(
         &mut self,
@@ -93,9 +101,12 @@ impl Decoder {
             return Err("Model provider returned an error");
         }
         if let Some(usage) = response.usage.as_ref() {
-            if let Some(tokens) = usage_tokens(usage) {
-                out.usage(None, None, Some(tokens));
-            }
+            let completion = usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .filter(|&n| n <= i64::MAX as u64);
+            out.usage(None, completion, usage_tokens(usage));
+            out.reasoning_usage(reasoning_tokens(usage));
             let input = usage.get("prompt_tokens").and_then(Value::as_u64);
             out.cache_usage(input, cached_tokens(usage));
         }
@@ -557,6 +568,91 @@ mod tests {
         assert_eq!(r.context_tokens, Some(120));
         assert_eq!(r.input_tokens, Some(100));
         assert_eq!(r.cached_tokens, Some(40));
+    }
+    #[test]
+    fn usage_extracts_completion_and_reasoning_tokens_without_double_counting() {
+        let complete = |usage: Option<Value>| {
+            let mut a = answer();
+            a.append(
+                br#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                true,
+            )
+            .unwrap();
+            if let Some(usage) = usage {
+                let chunk = json!({"choices": [], "usage": usage});
+                a.append(chunk.to_string().as_bytes(), true).unwrap();
+            }
+            a.append(b"[DONE]", true).unwrap();
+            let r = a.finish().unwrap();
+            (r.context_tokens, r.output_tokens, r.reasoning_tokens)
+        };
+        assert_eq!(
+            complete(Some(json!({
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "completion_tokens_details": {"reasoning_tokens": 3}
+            }))),
+            (Some(15), Some(5), Some(3))
+        );
+        assert_eq!(
+            complete(Some(json!({"prompt_tokens": 10, "completion_tokens": 5}))),
+            (Some(15), Some(5), None)
+        );
+        assert_eq!(complete(None), (None, None, None));
+        assert_eq!(
+            complete(Some(json!({"prompt_tokens": 10, "completion_tokens": -5}))),
+            (None, None, None)
+        );
+        assert_eq!(
+            complete(Some(json!({
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "completion_tokens_details": {"reasoning_tokens": 6}
+            }))),
+            (Some(15), Some(5), None)
+        );
+        assert_eq!(
+            complete(Some(json!({
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "completion_tokens_details": {"reasoning_tokens": 10000000000000000000u64}
+            }))),
+            (Some(15), Some(5), None)
+        );
+        assert_eq!(
+            complete(Some(json!({
+                "prompt_tokens": 10,
+                "completion_tokens": 10000000000000000000u64,
+                "completion_tokens_details": {"reasoning_tokens": 3}
+            }))),
+            (None, None, None)
+        );
+        // Usage can span frames. Each counter is a snapshot, not a delta.
+        let mut a = answer();
+        a.append(
+            br#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+            true,
+        )
+        .unwrap();
+        a.append(
+            br#"{"choices":[],"usage":{"completion_tokens_details":{"reasoning_tokens":2}}}"#,
+            true,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            a.append(
+                br#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+                true,
+            )
+            .unwrap();
+        }
+        a.append(br#"{"choices":[],"usage":{"total_tokens":15}}"#, true)
+            .unwrap();
+        a.append(b"[DONE]", true).unwrap();
+        let r = a.finish().unwrap();
+        assert_eq!(r.context_tokens, Some(15));
+        assert_eq!(r.output_tokens, Some(5));
+        assert_eq!(r.reasoning_tokens, Some(2));
     }
     #[test]
     fn json_response_reads_usage_and_missing_usage_stays_none() {

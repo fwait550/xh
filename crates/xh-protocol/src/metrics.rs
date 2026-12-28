@@ -32,6 +32,78 @@ fn ns_to_ms(ns: u128) -> u64 {
     u64::try_from(ns / NANOS_PER_MS).unwrap_or(u64::MAX)
 }
 
+/// Stages describe complete model replies. Post-edit tools include checks
+/// and further investigation, not just commands that happen to run tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Explore,
+    Edit,
+    PostEdit,
+    Answer,
+    Compact,
+    InvalidArguments,
+}
+
+impl Phase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Explore => "explore",
+            Self::Edit => "edit",
+            Self::PostEdit => "post-edit",
+            Self::Answer => "answer",
+            Self::Compact => "compact",
+            Self::InvalidArguments => "invalid-arguments",
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PhaseStats {
+    pub requests: u64,
+    pub model_ms: u64,
+    pub input_tokens: Option<u64>,
+    pub input_reports: u64,
+    pub cached_tokens: Option<u64>,
+    pub cache_reports: u64,
+    pub output_tokens: Option<u64>,
+    pub output_reports: u64,
+    /// A subset of output_tokens. Never added to the billable total again.
+    pub reasoning_tokens: Option<u64>,
+    pub reasoning_reports: u64,
+}
+
+impl PhaseStats {
+    fn record(
+        &mut self,
+        ms: u64,
+        input: Option<u64>,
+        cached: Option<u64>,
+        output: Option<u64>,
+        reasoning: Option<u64>,
+    ) {
+        self.requests = self.requests.saturating_add(1);
+        self.model_ms = self.model_ms.saturating_add(ms);
+        let output = output.filter(|&n| n <= i64::MAX as u64);
+        let reasoning = reasoning.filter(|n| output.is_some_and(|o| *n <= o));
+        for (value, sum, reports) in [
+            (input, &mut self.input_tokens, &mut self.input_reports),
+            (cached, &mut self.cached_tokens, &mut self.cache_reports),
+            (output, &mut self.output_tokens, &mut self.output_reports),
+            (
+                reasoning,
+                &mut self.reasoning_tokens,
+                &mut self.reasoning_reports,
+            ),
+        ] {
+            if let Some(value) = value {
+                *sum = Some(sum.unwrap_or_default().saturating_add(value));
+                *reports = reports.saturating_add(1);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Stats {
     pub max_requests: Option<u32>,
@@ -55,6 +127,17 @@ pub struct Stats {
     pub input_reports: u64,
     #[serde(default)]
     pub cache_reports: u64,
+    /// Sum of previous input sizes for comparable adjacent requests.
+    #[serde(default)]
+    pub previous_input_tokens: u64,
+    /// Cached input capped at the previous input size, per comparable pair.
+    #[serde(default)]
+    pub reused_input_tokens: u64,
+    #[serde(default)]
+    pub reuse_pairs: u64,
+    /// Largest single shortfall relative to the preceding input.
+    #[serde(default)]
+    pub peak_reuse_gap: u64,
     pub tool_calls: u64,
     pub worker_tools: u64,
     pub failed_tools: u64,
@@ -68,9 +151,20 @@ pub struct Stats {
     pub tools: BTreeMap<String, u64>,
     pub compacted_bytes: u64,
     pub duplicate_results: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phases: BTreeMap<Phase, PhaseStats>,
 }
 
 impl Stats {
+    pub fn completed_responses(&self) -> u64 {
+        let invalid = self
+            .phases
+            .get(&Phase::InvalidArguments)
+            .map_or(0, |s| s.requests);
+        self.requests
+            .saturating_sub(self.failed_requests.saturating_sub(invalid))
+    }
+
     /// Missing cache details are not cache misses. Only paired input contributes.
     pub fn cache_hit_rate(&self) -> Option<f64> {
         let (cached, input) = (self.cached_tokens?, self.cache_input_tokens?);
@@ -103,7 +197,7 @@ impl fmt::Display for Stats {
         ) {
             (Some(rate), Some(cached), Some(input)) => {
                 let reports = self.cache_reports;
-                let total = self.requests.saturating_sub(self.failed_requests);
+                let total = self.completed_responses();
                 let partial = if reports < total {
                     format!(", partial {reports}/{total} reports")
                 } else {
@@ -135,7 +229,33 @@ impl fmt::Display for Stats {
             self.tool_ms,
             tokens,
             cache,
-        )
+        )?;
+        if self.previous_input_tokens > 0 && self.reuse_pairs > 0 {
+            let rate = 100.0 * self.reused_input_tokens as f64 / self.previous_input_tokens as f64;
+            write!(
+                f,
+                ", previous input reuse {rate:.1}% ({} pairs, peak gap {} tokens)",
+                self.reuse_pairs, self.peak_reuse_gap
+            )?;
+        }
+        if !self.phases.is_empty() {
+            f.write_str(", phases")?;
+            for (phase, s) in &self.phases {
+                write!(f, " {} {} req/{} ms", phase.label(), s.requests, s.model_ms)?;
+                for (name, value, reports) in [
+                    ("out", s.output_tokens, s.output_reports),
+                    ("reasoning", s.reasoning_tokens, s.reasoning_reports),
+                ] {
+                    if let Some(value) = value {
+                        write!(f, "/{value} {name}")?;
+                        if reports < s.requests {
+                            write!(f, " ({reports}/{} reports)", s.requests)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -179,6 +299,7 @@ struct Inner {
     finished: bool,
     active_requests: Active,
     active_tools: Active,
+    edited: bool,
 }
 
 impl Meter {
@@ -193,6 +314,7 @@ impl Meter {
                 finished: false,
                 active_requests: Active::default(),
                 active_tools: Active::default(),
+                edited: false,
             })),
         }
     }
@@ -274,6 +396,9 @@ impl Meter {
         Ok(RequestGuard {
             meter: self.clone(),
             offset_ns,
+            // A worker may edit while another request is in flight. Use the
+            // state at admission rather than when a response arrives.
+            after_edit: inner.edited,
             done: false,
         })
     }
@@ -308,8 +433,23 @@ impl Meter {
         Ok(ToolGuard {
             meter: self.clone(),
             offset_ns,
+            editing: matches!(name, "edit" | "write"),
             done: false,
         })
+    }
+
+    pub fn cache_reuse(&self, previous: u64, cached: u64) {
+        let mut inner = self.lock();
+        if inner.finished || previous == 0 {
+            return;
+        }
+        let stats = &mut inner.stats;
+        stats.previous_input_tokens = stats.previous_input_tokens.saturating_add(previous);
+        stats.reused_input_tokens = stats
+            .reused_input_tokens
+            .saturating_add(cached.min(previous));
+        stats.reuse_pairs = stats.reuse_pairs.saturating_add(1);
+        stats.peak_reuse_gap = stats.peak_reuse_gap.max(previous.saturating_sub(cached));
     }
 
     pub fn compact(&self, saved: usize, duplicates: usize) {
@@ -328,6 +468,7 @@ impl Meter {
 pub struct RequestGuard {
     meter: Meter,
     offset_ns: u128,
+    after_edit: bool,
     done: bool,
 }
 
@@ -337,6 +478,7 @@ impl RequestGuard {
         tokens: Option<u64>,
         input_tokens: Option<u64>,
         cached_tokens: Option<u64>,
+        details: Option<(Phase, Option<u64>, Option<u64>)>,
         failed: bool,
     ) {
         self.done = true;
@@ -347,11 +489,12 @@ impl RequestGuard {
         let now = now_ns(inner.started);
         inner.active_requests.stop(self.offset_ns);
         let stats = &mut inner.stats;
-        stats.model_ms = stats
-            .model_ms
-            .saturating_add(ns_to_ms(now.saturating_sub(self.offset_ns)));
-        if failed {
+        let ms = ns_to_ms(now.saturating_sub(self.offset_ns));
+        stats.model_ms = stats.model_ms.saturating_add(ms);
+        if failed || matches!(details, Some((Phase::InvalidArguments, ..))) {
             stats.failed_requests = stats.failed_requests.saturating_add(1);
+        }
+        if failed {
             return;
         }
         if let Some(tokens) = tokens {
@@ -359,11 +502,22 @@ impl RequestGuard {
             stats.usage_reports = stats.usage_reports.saturating_add(1);
         }
         let input = input_tokens.filter(|&n| n <= i64::MAX as u64);
-        let cached = cached_tokens.filter(|&n| n <= i64::MAX as u64);
+        let cached = cached_tokens.filter(|&n| input.is_some_and(|i| n <= i));
+        if let Some((phase, output, reasoning)) = details {
+            let phase = match phase {
+                Phase::Explore if self.after_edit => Phase::PostEdit,
+                phase => phase,
+            };
+            stats
+                .phases
+                .entry(phase)
+                .or_default()
+                .record(ms, input, cached, output, reasoning);
+        }
         if let Some(input) = input {
             stats.input_tokens = Some(stats.input_tokens.unwrap_or(0).saturating_add(input));
             stats.input_reports = stats.input_reports.saturating_add(1);
-            if let Some(cached) = cached.filter(|&cached| cached <= input) {
+            if let Some(cached) = cached {
                 stats.cached_tokens = Some(stats.cached_tokens.unwrap_or(0).saturating_add(cached));
                 stats.cache_input_tokens =
                     Some(stats.cache_input_tokens.unwrap_or(0).saturating_add(input));
@@ -373,7 +527,7 @@ impl RequestGuard {
     }
 
     pub fn finish(mut self, tokens: Option<u64>) {
-        self.settle(tokens, None, None, false);
+        self.settle(tokens, None, None, None, false);
     }
 
     pub fn finish_usage(
@@ -382,14 +536,32 @@ impl RequestGuard {
         input_tokens: Option<u64>,
         cached_tokens: Option<u64>,
     ) {
-        self.settle(tokens, input_tokens, cached_tokens, false);
+        self.settle(tokens, input_tokens, cached_tokens, None, false);
+    }
+
+    pub fn finish_phase(
+        mut self,
+        phase: Phase,
+        tokens: Option<u64>,
+        input: Option<u64>,
+        cached: Option<u64>,
+        output: Option<u64>,
+        reasoning: Option<u64>,
+    ) {
+        self.settle(
+            tokens,
+            input,
+            cached,
+            Some((phase, output, reasoning)),
+            false,
+        );
     }
 }
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         if !self.done {
-            self.settle(None, None, None, true);
+            self.settle(None, None, None, None, true);
         }
     }
 }
@@ -397,6 +569,7 @@ impl Drop for RequestGuard {
 pub struct ToolGuard {
     meter: Meter,
     offset_ns: u128,
+    editing: bool,
     done: bool,
 }
 
@@ -409,6 +582,7 @@ impl ToolGuard {
         }
         let now = now_ns(inner.started);
         inner.active_tools.stop(self.offset_ns);
+        inner.edited |= self.editing && success;
         let stats = &mut inner.stats;
         stats.tool_ms = stats
             .tool_ms
@@ -727,6 +901,58 @@ mod tests {
         let json = serde_json::to_string(&stats).unwrap();
         let restored: Stats = serde_json::from_str(&json).unwrap();
         assert_eq!(stats, restored);
+    }
+
+    #[test]
+    fn phases_track_successful_replies_and_changes_at_admission() {
+        let meter = Meter::new(None);
+        let slow = meter.request(false, 30).unwrap();
+        meter.tool(false, "edit").unwrap().finish(false);
+        meter.request(false, 20).unwrap().finish_phase(
+            Phase::Explore,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        meter.tool(true, "write").unwrap().finish(true);
+        slow.finish_phase(
+            Phase::Explore,
+            Some(120),
+            Some(100),
+            Some(80),
+            Some(20),
+            Some(5),
+        );
+        meter.request(true, 10).unwrap().finish_phase(
+            Phase::Explore,
+            Some(25),
+            Some(20),
+            Some(21),
+            Some(5),
+            Some(6),
+        );
+        drop(meter.request(false, 2).unwrap());
+        let stats = meter.final_stats();
+        let explore = &stats.phases[&Phase::Explore];
+        assert_eq!(explore.requests, 2);
+        assert_eq!(explore.reasoning_reports, 1);
+        assert_eq!(explore.reasoning_tokens, Some(5));
+        assert_eq!(explore.cached_tokens, Some(80));
+        let post = &stats.phases[&Phase::PostEdit];
+        assert_eq!(post.requests, 1);
+        assert_eq!(post.cached_tokens, None);
+        assert_eq!(post.reasoning_tokens, None);
+        assert_eq!(post.output_tokens, Some(5));
+        assert_eq!(stats.tokens, Some(145));
+        assert_eq!(stats.failed_requests, 1);
+        assert!(stats.to_string().contains("5 reasoning (1/2 reports)"));
+        let mut legacy = serde_json::to_value(&stats).unwrap();
+        legacy.as_object_mut().unwrap().remove("phases");
+        let restored: Stats = serde_json::from_value(legacy).unwrap();
+        assert!(restored.phases.is_empty());
+        assert!(!restored.to_string().contains("phases"));
     }
 
     #[test]

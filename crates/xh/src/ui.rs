@@ -643,9 +643,18 @@ pub(crate) fn stats_summary(stats: &crate::metrics::Stats) -> String {
     );
     if let Some(rate) = stats.cache_hit_rate() {
         summary.push_str(&format!(" · cache hit {rate:.1}%"));
-        if stats.cache_reports < stats.requests.saturating_sub(stats.failed_requests) {
+        if stats.cache_reports < stats.completed_responses() {
             summary.push_str(" (partial)");
         }
+    }
+    if let Some((phase, usage)) = stats.phases.iter().max_by_key(|(_, s)| s.model_ms)
+        && usage.model_ms > 0
+    {
+        summary.push_str(&format!(
+            " · longest {} {}ms",
+            phase.label(),
+            usage.model_ms
+        ));
     }
     summary
 }

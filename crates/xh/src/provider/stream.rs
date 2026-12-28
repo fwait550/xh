@@ -14,7 +14,30 @@ pub(super) const MAX_WRITE_ARGUMENTS: usize = 2 * 1024 * 1024;
 const MAX_BATCH_ARGUMENTS: usize = 4 * 1024 * 1024;
 const MAX_REPLAY: usize = 10 * 1024 * 1024;
 const MAX_REASONING: usize = 256 * 1024;
-const INVALID_CALL: &str = "Invalid model tool call";
+pub(super) const INVALID_CALL: &str = "Invalid model tool call";
+
+// Only a complete, text-free batch with malformed arguments can be regenerated.
+// All other errors, including invalid IDs and incomplete streams, remain fatal.
+pub(super) enum FinishError {
+    Arguments {
+        text_free: bool,
+        tokens: Option<u64>,
+        input: Option<u64>,
+        cached: Option<u64>,
+        output: Option<u64>,
+        reasoning: Option<u64>,
+    },
+    Fatal(&'static str),
+}
+
+impl FinishError {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Arguments { .. } => INVALID_CALL,
+            Self::Fatal(message) => message,
+        }
+    }
+}
 pub(super) const CALL_TOO_LARGE: &str =
     "Model tool call arguments exceeded the limit; split the work into smaller calls";
 pub(super) const BATCH_TOO_LARGE: &str =
@@ -32,6 +55,8 @@ pub(super) struct Completion {
     pub context_tokens: Option<u64>,
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
 }
 
 pub(super) struct Output {
@@ -40,6 +65,8 @@ pub(super) struct Output {
     pub context_tokens: Option<u64>,
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
     pub replay: Option<Value>,
     segments: Vec<Segment>,
     done: bool,
@@ -56,6 +83,8 @@ impl Default for Output {
             context_tokens: None,
             input_tokens: None,
             cached_tokens: None,
+            output_tokens: None,
+            reasoning_tokens: None,
             replay: None,
             segments: Vec::new(),
             done: false,
@@ -140,11 +169,25 @@ impl Output {
     }
 
     pub fn usage(&mut self, input: Option<u64>, output: Option<u64>, total: Option<u64>) {
+        if let Some(n) = input.filter(|&n| n <= i64::MAX as u64) {
+            self.input_tokens = Some(n);
+        }
+        if let Some(n) = output.filter(|&n| n <= i64::MAX as u64) {
+            self.output_tokens = Some(n);
+        }
         if let Some(tokens) = total
             .or_else(|| input?.checked_add(output?))
             .filter(|&n| n <= i64::MAX as u64)
         {
             self.context_tokens = Some(tokens);
+        }
+    }
+
+    // Streaming providers may report the breakdown before or after the total.
+    // Validate the two counters together once the response is complete.
+    pub fn reasoning_usage(&mut self, reasoning: Option<u64>) {
+        if let Some(n) = reasoning.filter(|&n| n <= i64::MAX as u64) {
+            self.reasoning_tokens = Some(n);
         }
     }
 
@@ -262,9 +305,16 @@ impl Round {
     }
 
     // No call reaches the executor until a terminal event and the entire batch are valid.
+    #[cfg(test)]
     pub fn finish(self) -> Result<Completion, &'static str> {
+        self.checked_finish().map_err(|e| e.message())
+    }
+
+    pub fn checked_finish(self) -> Result<Completion, FinishError> {
         if !self.done() {
-            return Err("Model stream ended without a completion marker");
+            return Err(FinishError::Fatal(
+                "Model stream ended without a completion marker",
+            ));
         }
         let Output {
             text,
@@ -272,11 +322,13 @@ impl Round {
             context_tokens,
             input_tokens,
             cached_tokens,
+            output_tokens,
+            reasoning_tokens,
             replay,
             ..
         } = self.out;
         if calls.is_empty() && text.is_empty() {
-            return Err("Model returned no text");
+            return Err(FinishError::Fatal("Model returned no text"));
         }
         let mut ids = HashSet::new();
         for call in &calls {
@@ -290,13 +342,24 @@ impl Round {
                     .name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                || !matches!(
-                    serde_json::from_str::<Value>(&call.arguments),
-                    Ok(Value::Object(_))
-                )
             {
-                return Err(INVALID_CALL);
+                return Err(FinishError::Fatal(INVALID_CALL));
             }
+        }
+        if calls.iter().any(|call| {
+            !matches!(
+                serde_json::from_str::<Value>(&call.arguments),
+                Ok(Value::Object(_))
+            )
+        }) {
+            return Err(FinishError::Arguments {
+                text_free: text.is_empty(),
+                tokens: context_tokens,
+                input: input_tokens,
+                cached: cached_tokens,
+                output: output_tokens,
+                reasoning: reasoning_tokens,
+            });
         }
         Ok(Completion {
             assistant: Message::Assistant {
@@ -308,6 +371,8 @@ impl Round {
             context_tokens,
             input_tokens,
             cached_tokens,
+            output_tokens,
+            reasoning_tokens: reasoning_tokens.filter(|n| output_tokens.is_some_and(|o| *n <= o)),
         })
     }
 }

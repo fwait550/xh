@@ -81,6 +81,19 @@ def check_persistence(h):
     assert stats['usage_reports'] == stats['input_reports'] == stats['cache_reports'] == 3
     assert stats['input_tokens'] == stats['cache_input_tokens'] == 540
     assert stats['cached_tokens'] == 120
+    assert stats['reuse_pairs'] == 2
+    assert stats['previous_input_tokens'] == 80 + 180
+    assert stats['reused_input_tokens'] == 40 + 40
+    assert stats['peak_reuse_gap'] == 140
+    phases = stats['phases']
+    assert set(phases) == {'edit', 'post_edit', 'answer'}, phases
+    assert sum(p['model_ms'] for p in phases.values()) == stats['model_ms']
+    for phase, expected_input in [('edit', 80), ('post_edit', 180), ('answer', 280)]:
+        usage = phases[phase]
+        assert usage['requests'] == usage['input_reports'] == usage['output_reports'] == 1
+        assert usage['input_tokens'] == expected_input and usage['cached_tokens'] == 40
+        assert usage['output_tokens'] == 20 and usage['reasoning_tokens'] is None
+        assert usage['reasoning_reports'] == 0
     assert turn['context_tokens'] == h.usage_totals[-1] == 300
     assert stats['tool_calls'] == 4 and stats['worker_tools'] == 0
     assert stats['failed_tools'] == 1
@@ -146,6 +159,42 @@ def check_compaction_stats(h):
     print('PASS: duplicate result and compacted byte counters')
 
 
+def check_cache_reuse(h):
+    instrument(h)
+    reset(h)
+    h.usage_step = 85_000
+    # Simulate a warm prefix, one cold reply, missing cache detail and recovery.
+    # The handler snapshots usage before dispatching each scripted reply.
+    cached = [0, 84_980, 0, None, 340_000]
+    h.cached_input = cached[0]
+    (h.root / 'note').write_text('same small result\n')
+
+    def script(body):
+        index = len(h.requests) - 1
+        if index:
+            before = h.requests[index - 1]['messages']
+            assert body['messages'][:len(before)] == before
+        if index == len(cached) - 1:
+            return 'complete'
+        h.cached_input = cached[index + 1]
+        return [('read', {'path': 'note'})]
+
+    h.script = script
+    result = h.run('ask', '--mode', 'read', 'cache reuse')
+    stats = result['turn']['stats']
+    assert len(h.requests) == stats['requests'] == 5
+    assert stats['reuse_pairs'] == 3
+    assert stats['previous_input_tokens'] == 84_980 + 169_980 + 339_980
+    assert stats['reused_input_tokens'] == 84_980 + 339_980
+    assert stats['peak_reuse_gap'] == 169_980
+    assert stats['cache_reports'] == 4 and stats['input_reports'] == 5
+    history = run_cli(h, 'history', result['session'], '--stats')
+    assert history.returncode == 0, history.stderr
+    assert 'previous input reuse 71.4% (3 pairs, peak gap 169980 tokens)' in history.stdout.decode()
+    assert len(h.requests) == 5
+    print('PASS: cache loss, missing details and recovery without replaying billed requests')
+
+
 def check_context_pressure(h):
     # Reply 5 crosses 200k. Keep the fresh read and avoid another sweep on reply 6.
     instrument(h)
@@ -163,6 +212,12 @@ def check_context_pressure(h):
     changed = [i for i in range(1, len(messages))
                if messages[i][:len(messages[i - 1])] != messages[i - 1]]
     assert changed == [5], changed
+    # The sweep invalidates that pair only. The next request can reuse the new prefix.
+    stats = turn['stats']
+    assert stats['reuse_pairs'] == 5
+    assert stats['previous_input_tokens'] == sum(i * 40_000 - 20 for i in (1, 2, 3, 4, 6))
+    assert stats['reused_input_tokens'] == 200
+    assert stats['peak_reuse_gap'] == 239_940
     results = [m['content'] for m in messages[5] if m['role'] == 'tool']
     assert results[0].startswith('[xh compacted read: older output]')
     assert 'page-4 ' + 'x' * 18_000 in results[-1]
@@ -304,6 +359,7 @@ def check_cli_stats(h):
     assert 'requests 1 (main 1, worker 0)' in err, err
     assert 'budget 1/3' in err and 'failed requests 0' in err, err
     assert 'tools 0' in err and 'tokens 100' in err, err
+    assert 'phases answer 1 req/' in err and '20 out' in err, err
     assert 'cache hit 50.0% (40/80 cached input tokens, 40 uncached)' in err, err
     assert 'requests' not in result.stdout.decode() and 'budget' not in result.stdout.decode()
 
@@ -319,6 +375,8 @@ def check_cli_stats(h):
     stats = turn['stats']
     assert stats['requests'] == 3 and stats['worker_requests'] == 1
     assert stats['tools'] == {'subagent': 1}, stats
+    assert stats['phases']['explore']['requests'] == 1
+    assert stats['phases']['answer']['requests'] == 2
     assert 'worker result' in str(h.requests[-1]['messages'])
     plain = run_cli(h, 'history', sid)
     detailed = run_cli(h, 'history', sid, '--stats')
@@ -387,6 +445,9 @@ def check_workers_share_budget(h):
     assert stats['requests'] == 3 and stats['worker_requests'] == 2
     assert stats['input_tokens'] == stats['cache_input_tokens'] == 540
     assert stats['cache_reports'] == 3 and stats['cached_tokens'] == 120
+    # The worker's first request must not be paired with the parent's request.
+    assert stats['reuse_pairs'] == 1 and stats['previous_input_tokens'] == 180
+    assert stats['reused_input_tokens'] == 40 and stats['peak_reuse_gap'] == 140
     assert stats['failed_requests'] == 0
     assert stats['tool_calls'] == 2 and stats['worker_tools'] == 1
     assert stats['tools'] == {'subagent': 1, 'read': 1}, stats['tools']
@@ -455,6 +516,7 @@ if __name__ == '__main__':
     checks = [
         ('persistence', check_persistence),
         ('compaction', check_compaction_stats),
+        ('reuse', check_cache_reuse),
         ('pressure', check_context_pressure),
         ('budget', check_budget_exhaustion),
         ('limits', check_limits),

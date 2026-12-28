@@ -983,6 +983,17 @@ fn stats_command_shows_latest_finished_turn_with_statistics() {
     assert!(stats_summary(&usage).ends_with("cache hit 75.0% (partial)"));
     usage.cache_reports = 2;
     assert!(stats_summary(&usage).ends_with("cache hit 75.0%"));
+    usage
+        .phases
+        .entry(crate::metrics::Phase::Edit)
+        .or_default()
+        .model_ms = 15;
+    usage
+        .phases
+        .entry(crate::metrics::Phase::Explore)
+        .or_default()
+        .model_ms = 40;
+    assert!(stats_summary(&usage).ends_with("longest explore 40ms"));
 
     state.menu.hint.clear();
     state.editor.restore("/status".into());
