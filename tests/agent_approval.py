@@ -75,6 +75,15 @@ def wait_turn(h, sid, id, timeout=10):
         time.sleep(0.02)
 
 
+def stop_idle_server(h):
+    # History can show a finished turn while its worker is still shutting down.
+    end = time.monotonic() + 10
+    while (status := h.run('server', 'status')).get('busy'):
+        assert time.monotonic() < end, status
+        time.sleep(0.02)
+    h.run('server', 'stop')
+
+
 def check_parent(h):
     edited, denied = h.root / 'approved-edit.txt', h.root / 'denied-shell.txt'
     # Larger than the normal 16 KiB message limit. The approver needs the entire write.
@@ -195,7 +204,7 @@ def check_large_payload(h):
     args = {'path': target.name, 'content': content}
     payload = json.dumps(args, ensure_ascii=False)
     assert len(payload.encode()) == 65520
-    h.run('server', 'stop')
+    stop_idle_server(h)
     h.config['subagent'] = {'approval': 'parent'}
     h.save()
     sid = h.run('new', '--tools', 'full')['session']
@@ -391,7 +400,7 @@ def check_stale_and_stop(h, sid):
 
 
 def check_user_policy(h):
-    h.run('server', 'stop')
+    stop_idle_server(h)
     h.config['subagent'] = {'approval': 'user'}
     h.save()
     sid = h.run('new', '--tools', 'full')['session']
@@ -479,7 +488,7 @@ def check_user_policy(h):
 
 def check_anonymous_sync(h):
     for policy in ('parent', 'user'):
-        h.run('server', 'stop')
+        stop_idle_server(h)
         h.config['subagent'] = {'approval': policy}
         h.save()
         sid = h.run('new', '--tools', 'full')['session']
@@ -557,7 +566,7 @@ def check_anonymous_sync(h):
 
 
 def check_file_approvals(h):
-    h.run('server', 'stop')
+    stop_idle_server(h)
     h.config['subagent'] = {'approval': 'parent'}
     h.config.pop('mcp_servers', None)
     h.save()
@@ -726,7 +735,7 @@ def check_file_approvals(h):
 
 
 def check_read_no_approval(h):
-    h.run('server', 'stop')
+    stop_idle_server(h)
     h.config['subagent'] = {'approval': 'parent'}
     h.config.pop('mcp_servers', None)
     h.save()
