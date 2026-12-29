@@ -10,9 +10,9 @@ from tools import READ_TOOLS, Handler as BaseHandler, Harness as BaseHarness, Mo
 
 MODEL, MINI, LAB, OTHER = 'demo/solver', 'mini', 'lab', 'other'
 SOLVER = {'context_window': 10000, 'max_output_tokens': 2048, 'supports_tool_use': True,
-          'reasoning_efforts': {'high': {'reasoning_effort': 'strong'}}}
+          'reasoning_efforts': {'high': {'reasoning_effort': 'strong', 'temperature': 0.2}}}
 MINI_META = {'supports_tool_use': False,
-             'reasoning_efforts': {'low': {'reasoning_effort': 'small'}}}
+             'reasoning_efforts': {'low': {'reasoning_effort': 'small', 'top_p': 0.9}}}
 
 
 class Handler(BaseHandler):
@@ -91,8 +91,11 @@ def check_example(h):
     assert first['model'] == MODEL and first.get('reasoning_effort') == 'strong'
     assert first.get('max_completion_tokens') == 2048 and 'max_tokens' not in first
     assert names(first) == READ_TOOLS and all(m['auth'] is None for m in h.meta)
+    for request in parent:
+        assert request['temperature'] == 0.2 and 'top_p' not in request
     worker = workers[0]
     assert worker['model'] == MINI and worker.get('reasoning_effort') == 'small'
+    assert worker['top_p'] == 0.9 and 'temperature' not in worker
     assert not worker.get('tools') and not can_delegate(worker)
 
 
@@ -216,8 +219,46 @@ def check_capabilities(h):
     h.run('server', 'stop')
     conn['model_metadata'][MINI] = {'reasoning_efforts': {'bad': {'model': MODEL}}}
     h.save()
-    assert h.run('doctor', 'models', success=False)['type'] == 'error'
+    error = h.run('doctor', 'models', success=False)
+    assert f'providers.{LAB}.model_metadata.{MINI}.reasoning_efforts.bad.model' in error['message']
     assert len(h.requests) == 2
+
+
+def check_validation(h):
+    level = 'probe'
+
+    def rejected(protocol, entry, path):
+        model = MINI if protocol.startswith('google-') else MODEL
+        base = f'providers.{LAB}.model_metadata.{model}.reasoning_efforts.{level}'
+        configure(h, {'provider': LAB, 'model': model, 'effort': level, 'mode': 'read'},
+                  {LAB: connection(h.url, {model: {'reasoning_efforts': {level: entry}}},
+                                   protocol=protocol)}, {model})
+        result = h.run('ask', 'must be rejected', success=False)
+        assert result.get('type') == 'error', result
+        expected = f'{base}.{path}' if path else base
+        assert expected in result.get('message', ''), (expected, result)
+        assert not h.requests and not h.meta, (h.requests, h.meta)
+
+    for entry in ('not-an-object', ['not-an-object'], 42, True, None):
+        rejected('openai-completion', entry, '')
+    cases = [
+        ('openai-completion', {'model': 'other'}, 'model'),
+        ('openai-completion', {'messages': []}, 'messages'),
+        ('openai-completion', {'tools': []}, 'tools'),
+        ('openai-completion', {'tool_choice': 'none'}, 'tool_choice'),
+        ('openai-completion', {'stream': False}, 'stream'),
+        ('openai-completion', {'stream_options': {'include_usage': False}}, 'stream_options'),
+        ('openai-responses', {'input': []}, 'input'),
+        ('google-interactions', {'generation_config': {'thinking_level': 'high', 'tool_choice': 'none'}},
+         'generation_config.tool_choice'),
+        ('google-gemini', {'toolConfig': {'functionCallingConfig': {'mode': 'NONE'}}},
+         'toolConfig.functionCallingConfig.mode'),
+    ]
+    for value in (None, []):
+        cases.append(('google-interactions', {'generation_config': value}, 'generation_config'))
+        cases.append(('google-gemini', {'toolConfig': value}, 'toolConfig'))
+    for protocol, entry, path in cases:
+        rejected(protocol, entry, path)
 
 
 def check_protocol(h):
@@ -288,7 +329,8 @@ if __name__ == '__main__':
               ('other-worker-default', check_other_worker_default),
               ('discovered-efforts', check_discovered_efforts),
               ('provider', check_provider_restart), ('protocol', check_protocol),
-              ('pty', check_pty), ('capabilities', check_capabilities)]
+              ('pty', check_pty), ('capabilities', check_capabilities),
+              ('validation', check_validation)]
     for name, check in checks:
         with tempfile.TemporaryDirectory(prefix=f'xh-registry-{name}-') as tmp, Harness(tmp) as h:
             check(h)

@@ -273,9 +273,9 @@ def check_reasoning_levels(h, stub):
     providers = {
         'comp': provider(stub.url, fetch=True, metadata={
             'alpha': {'context_window': 1111},
-            'manual': {'context_window': 4096, 'reasoning_efforts': {
+            'manual': {'context_window': 4096, 'default_effort': 'custom', 'reasoning_efforts': {
                 'high': {'reasoning_effort': 'strong'},
-                'custom': {'reasoning_effort': 'x'}}},
+                'custom': {'temperature': 0.6}}},
             'empty': {'reasoning_efforts': {}},
         }),
         'filtered': provider(stub.url + '/f', fetch=True, only=True,
@@ -342,6 +342,15 @@ def check_reasoning_levels(h, stub):
     assert 'reasoning_efforts' not in after['fallback']
     assert after['cleared']['reasoning_efforts'] == ['high']
     assert h.run('doctor', 'models') == {'ok': True}
+
+    # The manual default still supplies only its configured parameters after both refreshes.
+    h.write('settings.json', {'provider': 'comp', 'model': 'manual'})
+    try:
+        h.run('ask', 'manual default')
+        post, = stub.posts
+        assert post['body']['temperature'] == 0.6 and 'reasoning_effort' not in post['body']
+    finally:
+        h.run('server', 'stop')
 
 
 def check_doctor(h, stub):

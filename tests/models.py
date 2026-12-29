@@ -9,8 +9,21 @@ def request(h, **fields):
     return ipc_request(h.profile, **fields)
 
 
-def configure(h):
+def configure(h, extra_efforts=False):
     choices = {level: {'reasoning_effort': level} for level in ('low', 'high', 'persistent')}
+    if extra_efforts:
+        choices['custom'] = {
+            'reasoning_effort': 'high',
+            'temperature': 0.6,
+            'top_p': 0.95,
+            'custom_config': {
+                'enabled': True,
+                'budget_tokens': 32768,
+                'tags': ['analysis', 'review'],
+                'fallback': None,
+            },
+        }
+        choices['off'] = {}
     catalog = {
         MODEL: {'default_effort': 'persistent', 'reasoning_efforts': choices},
         OTHER: {'default_effort': 'low', 'reasoning_efforts': {
@@ -20,10 +33,11 @@ def configure(h):
     h.providers = {LAB: {'base_url': h.url, 'model_metadata': catalog}}
     h.models = set(catalog)
     h.save()
+    return choices
 
 
 def check(h):
-    configure(h)
+    choices = configure(h, extra_efforts=True)
     sid = h.run('new')['session']
     other = h.run('new')['session']
     route = {'provider': LAB, 'model': MODEL, 'endpoint': h.url + '/chat/completions'}
@@ -75,7 +89,28 @@ def check(h):
     h.run('ask', '--session', sid, '--request-id', queued['id'], 'queued')
     h.run('ask', '--session', sid, 'next')
     assert [r['reasoning_effort'] for r in h.requests[-3:]] == ['low', 'high', 'persistent']
-    print('PASS: per-session model and effort validation, restart, replay, queue and isolation')
+
+    standard = {'model', 'messages', 'stream', 'stream_options', 'tools', 'tool_choice'}
+    h.script = ['custom answer', 'low answer', 'off answer']
+    bodies = {}
+    for effort in ('custom', 'low', 'off'):
+        assert change(MODEL, effort)['type'] == 'selected'
+        h.run('ask', '--session', sid, effort)
+        body = h.requests[-1]
+        bodies[effort] = body
+        assert {k: v for k, v in body.items() if k not in standard} == choices[effort], body
+        assert body['model'] == MODEL and body['stream'] is True
+        assert body['stream_options'] == {'include_usage': True}
+        assert isinstance(body['messages'], list) and body['messages']
+        assert isinstance(body['tools'], list) and body['tools']
+        assert body['tool_choice'] == 'auto'
+    custom = bodies['custom']
+    nested = custom['custom_config']
+    assert type(custom['reasoning_effort']) is str and type(custom['temperature']) is float
+    assert type(custom['top_p']) is float and type(nested['enabled']) is bool
+    assert type(nested['budget_tokens']) is int and type(nested['tags']) is list
+    assert nested['fallback'] is None
+    print('PASS: per-session model and effort validation, restart, replay, queue, custom params and isolation')
 
 
 if __name__ == '__main__':

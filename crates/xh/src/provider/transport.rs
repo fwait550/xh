@@ -628,8 +628,8 @@ fn build_auth_request_target(
     Ok((url, headers))
 }
 
-// Only validated reasoning fields reach here. Preserve sibling keys such as
-// Gemini's generationConfig.maxOutputTokens when applying a thinking budget.
+// Objects merge recursively keeping unspecified siblings; arrays, null and
+// scalars replace the key. Protected paths are rejected before requests.
 fn merge_fields(body: &mut Value, fields: &Value) {
     if let (Some(target), Some(updates)) = (body.as_object_mut(), fields.as_object()) {
         for (key, value) in updates {
@@ -865,6 +865,27 @@ mod tests {
         assert_eq!(plain["stream_options"]["include_usage"], true);
         assert!(plain.get("tools").is_none());
         assert!(plain.get("reasoning_effort").is_none());
+    }
+    #[test]
+    fn merge_fields_recurses_and_replaces_other_values() {
+        let mut body = json!({
+            "obj": {"keep": 1, "nest": {"a": 1}},
+            "arr": [1], "scalar": "base", "gone": {"x": 1},
+        });
+        merge_fields(
+            &mut body,
+            &json!({
+                "obj": {"nest": {"b": 2}, "extra": null},
+                "arr": [2, 3], "scalar": "next", "gone": null, "new": false,
+            }),
+        );
+        assert_eq!(
+            body,
+            json!({
+                "obj": {"keep": 1, "nest": {"a": 1, "b": 2}, "extra": null},
+                "arr": [2, 3], "scalar": "next", "gone": null, "new": false,
+            })
+        );
     }
     #[test]
     fn streaming_keeps_reading_for_usage_after_finish() {

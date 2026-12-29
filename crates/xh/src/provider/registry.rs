@@ -245,7 +245,7 @@ impl Registry {
             );
             for (id, meta) in &def.model_metadata {
                 validate_model(meta.protocol_override.unwrap_or(def.protocol), id)?;
-                meta.validate(def.protocol)?;
+                meta.validate(def.protocol, name, id)?;
             }
             if let Some(default) = &def.default_model {
                 let default_proto = def.protocol_for(default);
@@ -350,7 +350,7 @@ impl Metadata {
         Ok(())
     }
 
-    fn validate(&self, protocol: Protocol) -> Result<()> {
+    fn validate(&self, protocol: Protocol, provider: &str, model: &str) -> Result<()> {
         let protocol = self.protocol_override.unwrap_or(protocol);
         ensure!(
             self.context_window != Some(0) && self.max_output_tokens != Some(0),
@@ -362,50 +362,66 @@ impl Metadata {
         let Some(efforts) = &self.reasoning_efforts else {
             return Ok(());
         };
-        for (level, value) in efforts {
-            validate_effort(level)?;
-            let fields = value
-                .as_object()
-                .context("reasoning_efforts must map names to request objects")?;
-            for (field, value) in fields {
-                let valid = match protocol {
-                    Protocol::Completion => matches!(
-                        field.as_str(),
-                        "reasoning_effort"
-                            | "reasoning"
-                            | "thinking"
-                            | "enable_thinking"
-                            | "chat_template_kwargs"
-                    ),
-                    Protocol::Responses => field == "reasoning",
-                    Protocol::Anthropic => matches!(field.as_str(), "thinking" | "output_config"),
-                    Protocol::Gemini => {
-                        field == "generationConfig"
-                            && value
-                                .as_object()
-                                .is_some_and(|obj| obj.keys().all(|k| k == "thinkingConfig"))
-                    }
-                    Protocol::GoogleInteractions => {
-                        field == "generation_config"
-                            && value.as_object().is_some_and(|obj| {
-                                !obj.is_empty()
-                                    && obj.keys().all(|k| {
-                                        matches!(
-                                            k.as_str(),
-                                            "thinking_level" | "thinking_summaries"
-                                        )
-                                    })
-                            })
-                    }
-                };
-                ensure!(
-                    valid,
-                    "unsupported reasoning field. Model, messages, tools and transport are controlled by xh"
-                );
+        let protected = protected_fields(protocol);
+        for (level, fields) in efforts {
+            let path = format_args!(
+                "providers.{provider}.model_metadata.{model}.reasoning_efforts.{level}"
+            );
+            validate_effort(level).map_err(|err| anyhow::anyhow!("{path}: {err}"))?;
+            ensure!(fields.is_object(), "{path} must be a JSON object");
+            for field in COMMON_PROTECTED.iter().chain(protected) {
+                check_protected_path(fields, field, path)?;
             }
         }
         Ok(())
     }
+}
+
+const COMMON_PROTECTED: &[&str] = &[
+    "model",
+    "messages",
+    "input",
+    "tools",
+    "tool_choice",
+    "stream",
+    "stream_options",
+];
+
+fn protected_fields(protocol: Protocol) -> &'static [&'static str] {
+    match protocol {
+        Protocol::Completion => &["max_completion_tokens"],
+        Protocol::Responses => &[
+            "instructions",
+            "store",
+            "include",
+            "parallel_tool_calls",
+            "max_output_tokens",
+        ],
+        Protocol::Anthropic => &["system", "max_tokens"],
+        Protocol::Gemini => &[
+            "contents",
+            "systemInstruction",
+            "generationConfig.maxOutputTokens",
+            "toolConfig.functionCallingConfig.mode",
+        ],
+        Protocol::GoogleInteractions => &[
+            "system_instruction",
+            "store",
+            "generation_config.tool_choice",
+            "generation_config.max_output_tokens",
+        ],
+    }
+}
+
+// Only split xh's static paths. A non-object ancestor would replace the protected subtree.
+fn check_protected_path(fields: &Value, field: &str, path: std::fmt::Arguments<'_>) -> Result<()> {
+    let (key, rest) = field.split_once('.').unwrap_or((field, ""));
+    let Some(value) = fields.get(key) else {
+        return Ok(());
+    };
+    ensure!(!rest.is_empty(), "{path}.{key} is controlled by xh");
+    ensure!(value.is_object(), "{path}.{key} must be a JSON object");
+    check_protected_path(value, rest, format_args!("{path}.{key}"))
 }
 
 impl Definition {
@@ -421,7 +437,7 @@ impl Definition {
                 let normalized = base_url(model_base)?;
                 meta.base_url_override = (normalized != normalized_base).then_some(normalized);
             }
-            meta.validate(provider_protocol)?;
+            meta.validate(provider_protocol, &runtime.provider_id, &spec.id)?;
             model_metadata.insert(spec.id, meta);
         }
         ensure!(
@@ -690,4 +706,68 @@ fn builtin_model_metadata(
         protocol_override: (model_protocol != provider_protocol).then_some(model_protocol),
         base_url_override: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata(efforts: Value) -> Metadata {
+        serde_json::from_value(json!({"reasoning_efforts": efforts})).unwrap()
+    }
+
+    #[test]
+    fn only_the_effective_protocols_own_paths_are_protected() {
+        let mut meta = metadata(json!({"high": {
+            "generationConfig": {"temperature": 0.5},
+            "generationConfig.maxOutputTokens": 2,
+            "toolConfig": {"functionCallingConfig": {"allowedFunctionNames": ["read"]}},
+            "custom_config": {"model": "nested", "tools": [], "stream": false},
+            "max_tokens": 1
+        }}));
+        meta.validate(Protocol::Gemini, "lab", "demo").unwrap();
+        meta.protocol_override = Some(Protocol::Anthropic);
+        let err = meta.validate(Protocol::Gemini, "lab", "demo").unwrap_err();
+        assert!(err.to_string().contains("high.max_tokens"));
+    }
+
+    #[test]
+    fn identifies_the_conflicting_field_or_ancestor() {
+        for (protocol, fields, path) in [
+            (
+                Protocol::Completion,
+                json!({"max_completion_tokens": 1}),
+                "max_completion_tokens",
+            ),
+            (Protocol::Responses, json!({"store": true}), "store"),
+            (
+                Protocol::Gemini,
+                json!({"generationConfig": {"maxOutputTokens": 1}}),
+                "generationConfig.maxOutputTokens",
+            ),
+            (
+                Protocol::Gemini,
+                json!({"toolConfig": {"functionCallingConfig": []}}),
+                "toolConfig.functionCallingConfig",
+            ),
+            (
+                Protocol::GoogleInteractions,
+                json!({"generation_config": "private-value"}),
+                "generation_config",
+            ),
+        ] {
+            let meta = metadata(json!({"high": fields}));
+            let err = meta
+                .validate(protocol, "lab", "demo")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(&format!(
+                    "providers.lab.model_metadata.demo.reasoning_efforts.high.{path} "
+                )),
+                "{err}"
+            );
+            assert!(!err.contains("private-value"));
+        }
+    }
 }

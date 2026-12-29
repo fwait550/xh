@@ -283,7 +283,20 @@ xh logout codex                  # 移除本机凭证并尝试向服务端吊销
           "default_effort": "high",
           "reasoning_efforts": {
             "low": {"reasoning_effort": "low"},
-            "high": {"reasoning_effort": "high"}
+            "high": {"reasoning_effort": "high"},
+            "max": {"reasoning_effort": "max"},
+            "custom": {
+              "reasoning_effort": "high",
+              "temperature": 0.6,
+              "top_p": 0.95,
+              "custom_config": {
+                "enabled": true,
+                "budget_tokens": 32768,
+                "tags": ["analysis", "review"],
+                "fallback": null
+              }
+            },
+            "off": {}
           }
         },
         "demo/worker": {}
@@ -317,14 +330,15 @@ xh logout codex                  # 移除本机凭证并尝试向服务端吊销
 | `openai-responses` | `/responses` | `Authorization` 中的 Bearer 令牌 |
 | `anthropic-messages` | `/messages` | `x-api-key`，另带 `anthropic-version` |
 | `google-gemini` | `/models/模型名:streamGenerateContent?alt=sse` | `x-goog-api-key` |
+| `google-interactions` | `/interactions:createPerUserQuota` | `Authorization` 中的 Bearer 令牌 |
 
 对于 Gemini，请填写不带 `models/` 的模型名。`base_url` 包含服务要求的版本前缀。远程地址需要 HTTPS。本机 `localhost`、`127.0.0.1` 和 `[::1]` 可用 HTTP。请求不跟随重定向。
 
 - `model_metadata` 中每个模型可设置 `context_window`、`max_output_tokens`、`supports_tool_use` 和 `supports_vision`。后两项默认启用。设为 `false` 可禁用工具或拒绝图片请求。`openai-completion` 默认发送流式用量参数，连接上设 `stream_usage: false` 即可省略。设 `send_tool_choice: false` 可以省略显式工具选择。
-- `reasoning_efforts` 按声明顺序列出 `/effort` 选项，值是对应协议的思考参数。`openai-responses` 可用 `{"reasoning":{"effort":"high"}}`，`anthropic-messages` 可用 `{"thinking":{"type":"enabled","budget_tokens":1024}}`，Gemini 可用 `{"generationConfig":{"thinkingConfig":{"thinkingBudget":1024}}}`。这些设置不能替换消息、工具或模型。省略 `effort` 会使用该模型的 `default_effort`，两项都未设置则不额外发送思考参数。
+- `reasoning_efforts` 按声明顺序列出 `/effort` 选项，每个等级可[自定义 JSON 请求参数](#按思考等级自定义请求参数)。省略 `effort` 时使用模型的 `default_effort`，两项都未设置则不附加等级参数。
 - `xh providers` 列出连接。`xh models` 列出模型，用 `--provider local` 限定连接。`xh doctor models` 在本地校验当前选择及认证配置。这些命令均支持 `--json`。
 - 如需获取目录，将连接的 `fetch_models` 设为 `true`，再运行 `xh models refresh --provider local` 请求该连接的 `/models`。省略 `--provider` 会刷新所有已启用的连接。所有请求成功后一次性更新 `models-cache.json`，并通知正在运行的后台和已连接会话加载新目录。执行中的模型请求沿用原来的连接与认证。后台未运行时只写缓存，不主动启动。连接配置发生变化或当前默认模型无法继续使用时，后台保留原目录并提示原因。请核对配置，等任务结束后再重启服务。
-- 对 `openai-completion` 和 `openai-responses`，刷新目录时会按服务给出的顺序读取 `reasoning_levels`，缺少该字段时读取 `supported_reasoning_levels` 里的 `effort`。xh 分别把等级作为 `reasoning_effort` 和 `reasoning.effort` 发送。模型上手工填写的 `reasoning_efforts` 优先，填 `{}` 可禁用。希望跟随网关时请省略该字段。
+- 手动填写的 `reasoning_efforts` 优先于模型目录。写成 `"reasoning_efforts": {}` 会禁用该模型的等级列表。省略该字段时，`openai-completion` 和 `openai-responses` 刷新目录时按顺序读取 `reasoning_levels`，缺少时读取 `supported_reasoning_levels` 中的 `effort`。自动发现的等级分别通过 `reasoning_effort` 和 `reasoning.effort` 发送。
 - 若只想刷新 `model_metadata` 中已列出的模型，可在连接中同时设置 `"fetch_models": true` 和 `"only_configured_models": true`。用 `xh models --provider local --json` 检查各模型当前的等级。
 - 交互中用 `/provider` 选择连接，会打开一个不携带原历史的新会话。`/model` 或 Ctrl+P 在当前连接内切换模型。
 - 在启动服务的终端导出指定的环境变量。自动启动的服务空闲退出后，下次启动仍需要该变量。不要把密钥放进 JSON、URL 或会话。配置错误和服务异常都会报错。
@@ -335,6 +349,26 @@ xh logout codex                  # 移除本机凭证并尝试向服务端吊销
 这版只读取上面的独立连接配置。旧版 `provider` 对象和 `source` 字段不再支持。更新时请保留原有的模式、主题等个人设置，单独填写 `models.json`，并把 `settings.json` 的 `provider` 改成连接名。旧版会话没有新的连接绑定，只能查看历史。
 
 保存配置后，用 `xh ask "请写一句简短的问候"` 测试。交互界面的底栏会显示当前会话的模型 ID。远程调用可能产生费用。
+
+### 按思考等级自定义请求参数
+
+在 `models.json` 的 `providers.<连接名>.model_metadata.<模型名>.reasoning_efforts` 下为每个等级填写一个 JSON 对象。等级名可用 1 到 32 个英文字母、数字、`-` 或 `_`。手动配置的名称只用于选择和展示，xh 只合并选中的对象，不会自动发送等级名或整张映射表。
+
+以上面的 `demo/planner` 为例，输入 `/effort custom` 会让后续请求带上 `reasoning_effort`、`temperature`、`top_p` 和 `custom_config`。切到 `/effort low` 后只附加 `"reasoning_effort": "low"`。`/effort off` 对应空对象，不附加参数。`off` 是自定义名称，上游仍可能按其默认设置进行思考。
+
+主代理和子代理各自按本次请求的模型与等级构造请求体。基础字段和配置值都是对象时逐键递归合并，保留未指定的同级字段。其他情况使用配置值，数组整体替换，`null` 原样发送。配置只影响 JSON 请求体，地址、认证、请求头和传输方式仍由连接控制。示例中的 `custom_config` 等参数能否生效取决于上游服务与网关。
+
+所有协议都保护顶层的 `model`、`messages`、`input`、`tools`、`tool_choice`、`stream` 和 `stream_options`。各协议还保护下表中的路径。
+
+| 协议 | 单个等级的参数示例 | 额外保护的路径 |
+| --- | --- | --- |
+| `openai-completion` | `{"temperature":0.6}` | `max_completion_tokens` |
+| `openai-responses` | `{"reasoning":{"effort":"max","summary":"detailed"}}` | `instructions`、`store`、`include`、`parallel_tool_calls`、`max_output_tokens` |
+| `anthropic-messages` | `{"thinking":{"type":"enabled","budget_tokens":1024}}` | `system`、`max_tokens` |
+| `google-gemini` | `{"generationConfig":{"thinkingConfig":{"thinkingBudget":1024}}}` | `contents`、`systemInstruction`、`generationConfig.maxOutputTokens`、`toolConfig.functionCallingConfig.mode` |
+| `google-interactions` | `{"generation_config":{"thinking_level":"high","temperature":0.6}}` | `system_instruction`、`store`、`generation_config.tool_choice`、`generation_config.max_output_tokens` |
+
+例如 `generation_config` 可增加 `temperature`，但不能覆盖受保护的 `tool_choice`，也不能用数组、普通值或 `null` 替换整个父对象。扩展对象中的同名键如 `custom_config.model` 可以使用。用 `xh doctor models` 在本地检查配置，报错路径会指出连接、模型、等级和冲突字段。
 
 ### 请求预算与统计
 

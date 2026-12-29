@@ -1,4 +1,4 @@
-"""Exercise Anthropic Messages, OpenAI Responses and Google Gemini through loopback stubs."""
+"""Exercise the model protocols through loopback stubs."""
 import json
 import os
 import signal
@@ -21,9 +21,11 @@ PARENT_SIGNATURE = 'sig-parent-thought'
 CHILD_THOUGHT = 'child-private-thought'
 CHILD_SIGNATURE = 'sig-child-thought'
 EFFORTS = {
-    'anthropic-messages': {'thinking': {'type': 'enabled', 'budget_tokens': 1024}},
-    'openai-responses': {'reasoning': {'effort': 'high'}},
-    'google-gemini': {'generationConfig': {'thinkingConfig': {'thinkingBudget': 1024, 'includeThoughts': True}}},
+    'anthropic-messages': {'thinking': {'type': 'enabled', 'budget_tokens': 1024}, 'temperature': 0.35},
+    'openai-responses': {'reasoning': {'effort': 'high', 'summary': 'detailed'}, 'temperature': 0.4},
+    'google-gemini': {'generationConfig': {'thinkingConfig': {'thinkingBudget': 1024, 'includeThoughts': True},
+                                           'temperature': 0.25}},
+    'google-interactions': {'generation_config': {'thinking_level': 'high', 'temperature': 0.2}},
     'openai-completion': {'reasoning_effort': 'high'},
 }
 CALL_IDS = {
@@ -277,6 +279,17 @@ def gemini(handler, spec, fmt):
                        'usageMetadata': usage, 'modelVersion': 'demo'})
 
 
+def interactions(handler, spec, fmt):
+    sse_headers(handler)
+    sse_send(handler, {'event_type': 'step.start', 'index': 0,
+                       'step': {'type': 'model_output'}})
+    sse_send(handler, {'event_type': 'step.delta', 'index': 0,
+                       'delta': {'type': 'text', 'text': spec['text']}})
+    sse_send(handler, {'event_type': 'step.stop', 'index': 0})
+    sse_send(handler, {'event_type': 'interaction.completed',
+                       'interaction': {'id': 'int_1', 'status': 'completed'}})
+
+
 def completion(handler, spec, fmt):
     inp, out = spec.get('usage', (0, 0))
     kind, thought = spec['kind'], spec.get('thought')
@@ -337,6 +350,7 @@ ENCODERS = {
     'anthropic-messages': anthropic,
     'openai-responses': responses,
     'google-gemini': gemini,
+    'google-interactions': interactions,
     'openai-completion': completion,
 }
 NATIVE_PROTOCOLS = ('anthropic-messages', 'openai-responses', 'google-gemini')
@@ -437,7 +451,7 @@ class Harness:
 def tool_names(protocol, body):
     if protocol == 'anthropic-messages':
         return [tool['name'] for tool in body.get('tools', [])]
-    if protocol == 'openai-responses':
+    if protocol in ('openai-responses', 'google-interactions'):
         return [tool['name'] for tool in body.get('tools', []) if tool.get('type') == 'function']
     return [decl['name'] for tool in body.get('tools', [])
             for decl in tool.get('functionDeclarations', [])]
@@ -466,13 +480,15 @@ def check_request(protocol, request, effort, token=TOKEN, expected=READ_TOOLS):
         assert headers.get('x-goog-api-key') == token
         config = body['generationConfig']
         assert config.get('maxOutputTokens') == 4096
-        assert config.get('thinkingConfig') == effort['generationConfig']['thinkingConfig']
+        assert config == {**effort['generationConfig'], 'maxOutputTokens': 4096}
         declarations = [decl for tool in body.get('tools', []) for decl in tool.get('functionDeclarations', [])]
         assert declarations and all(isinstance(decl.get('parametersJsonSchema'), dict)
                                     and 'parameters' not in decl for decl in declarations), declarations
         read = next(decl for decl in declarations if decl['name'] == 'read')['parametersJsonSchema']
         assert read.get('type') == 'object' and read.get('additionalProperties') is False, read
         assert 'path' in read.get('properties', {}), read
+    if protocol != 'google-gemini':
+        assert body['temperature'] == effort['temperature']
     assert set(tool_names(protocol, body)) == expected, tool_names(protocol, body)
 
 
@@ -861,6 +877,37 @@ def check_cross_protocol():
         parent.close()
 
 
+def check_interactions():
+    protocol = 'google-interactions'
+    effort = EFFORTS[protocol]
+    gateway = Gateway(protocol)
+    try:
+        with tempfile.TemporaryDirectory(prefix=f'xh-{protocol}-') as tmp:
+            h = Harness(tmp, gateway, protocol, effort)
+            try:
+                gateway.script = [{'kind': 'text', 'text': 'interactions-done'}]
+                reply = h.ask('inspect notes')
+                assert reply['turn']['status'] == 'completed' and reply['turn']['output'] == 'interactions-done'
+                assert len(gateway.requests) == 1
+                request = gateway.requests[0]
+                headers, body = request['headers'], request['body']
+                assert request['path'] == '/v1/interactions:createPerUserQuota'
+                assert headers.get('authorization') == f'Bearer {TOKEN}'
+                assert body['model'] == 'demo' and body['store'] is False and body['stream'] is True
+                assert body['input'][0]['type'] == 'user_input'
+                assert body['input'][0]['content'][0] == {'type': 'text', 'text': 'inspect notes'}
+                assert set(tool_names(protocol, body)) == READ_TOOLS, tool_names(protocol, body)
+                assert all(tool['type'] == 'function' and isinstance(tool.get('parameters'), dict)
+                           for tool in body['tools'])
+                assert body['generation_config'] == {
+                    **effort['generation_config'], 'max_output_tokens': 4096, 'tool_choice': 'auto'}
+            finally:
+                h.stop()
+        print('PASS: google-interactions path, auth, messages, tools, stream, generation_config merge')
+    finally:
+        gateway.close()
+
+
 def check_completion_writes():
     protocol = 'openai-completion'
     effort = EFFORTS[protocol]
@@ -881,5 +928,6 @@ def check_completion_writes():
 if __name__ == '__main__':
     for name in NATIVE_PROTOCOLS:
         check(name)
+    check_interactions()
     check_completion_writes()
     check_cross_protocol()
