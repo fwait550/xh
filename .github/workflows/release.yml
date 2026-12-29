@@ -75,23 +75,13 @@ jobs:
           printf 'tag=v%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build ${{ matrix.target }}
+    name: Build Linux x86_64
     needs: check
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - runner: windows-2025
-            target: x86_64-pc-windows-msvc
     env:
       TAG: ${{ needs.check.outputs.tag }}
-      TARGET: ${{ matrix.target }}
+      TARGET: x86_64-unknown-linux-gnu
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,22 +100,18 @@ jobs:
         run: |
           node --version
           npm --version
-          if [[ "$TARGET" == x86_64-unknown-linux-gnu ]]; then
-            npm --prefix web ci --ignore-scripts --no-audit --no-fund
-            npm --prefix web test
-            npm install --prefix "$RUNNER_TEMP/browser" agent-browser@0.45.1 --no-fund --no-audit
-            echo "$RUNNER_TEMP/browser/node_modules/.bin" >> "$GITHUB_PATH"
-            echo "AGENT_BROWSER_EXECUTABLE_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
-          fi
+          npm --prefix web ci --ignore-scripts --no-audit --no-fund
+          npm --prefix web test
+          npm install --prefix "$RUNNER_TEMP/browser" agent-browser@0.45.1 --no-fund --no-audit
+          echo "$RUNNER_TEMP/browser/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "AGENT_BROWSER_EXECUTABLE_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: Check formatting and lints
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build release binary
         run: cargo build --release --locked --bin xh
       - name: Test release and terminal sessions
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
           set -euo pipefail
@@ -136,30 +122,7 @@ jobs:
             python3 -B "$suite" target/release/xh
             echo '::endgroup::'
           done
-      - name: Test Windows CLI and sessions
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          cargo test --locked --test cli --test concurrent
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked --bin xh -- tools::shell::windows::tests
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -B tests/windows_smoke.py target/release/xh.exe
-      - name: Package and test the extracted Windows binary
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $name = "xh-$env:TAG-$env:TARGET"
-          New-Item -ItemType Directory -Path "dist/$name" -Force | Out-Null
-          Copy-Item target/release/xh.exe, README.md -Destination "dist/$name/"
-          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
-          Expand-Archive "dist/$name.zip" -DestinationPath "$env:RUNNER_TEMP/unpacked"
-          $binary = "$env:RUNNER_TEMP/unpacked/$name/xh.exe"
-          if ((& $binary --version) -ne "xh $($env:TAG.Substring(1))") { throw 'Wrong version' }
-          & $binary --help
       - name: Package and test the extracted Linux binary
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -174,10 +137,8 @@ jobs:
           "$binary" --help
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: xh-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
+          name: xh-linux-x86_64
+          path: dist/xh-${{ env.TAG }}-${{ env.TARGET }}.tar.gz
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
@@ -207,21 +168,20 @@ jobs:
           git merge-base --is-ancestor "$COMMIT" HEAD
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: xh-*
+          name: xh-linux-x86_64
           path: ${{ runner.temp }}/packages
-          merge-multiple: true
-      - name: Create checksums and publish Linux and Windows archives
+      - name: Create checksum and publish the Linux x86_64 archive
         working-directory: ${{ runner.temp }}/packages
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          archives=(xh-"$TAG"-{aarch64,x86_64}-unknown-linux-gnu.tar.gz "xh-$TAG-x86_64-pc-windows-msvc.zip")
-          for archive in "${archives[@]}"; do test -s "$archive"; done
-          sha256sum "${archives[@]}" > SHA256SUMS
+          archive="xh-$TAG-x86_64-unknown-linux-gnu.tar.gz"
+          test -s "$archive"
+          sha256sum "$archive" > SHA256SUMS
           sha256sum -c SHA256SUMS
           options=()
           if [[ $TAG == *-* ]]; then options+=(--prerelease); fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "xh $TAG" --generate-notes "${options[@]}" "${archives[@]}" SHA256SUMS
+            --title "xh $TAG" --generate-notes "${options[@]}" "$archive" SHA256SUMS

@@ -6,32 +6,16 @@ xh 支持通过 `/login` 或 `xh login` 直接接入常见模型订阅与服务�
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/fwait550/xh/releases) 下载 Linux 的 `.tar.gz` 或 Windows 的 `.zip`，并下载同一版本的 `SHA256SUMS`。在下载目录核对文件的 SHA-256 值，解压后运行包内的 `xh --version`。例如，在 Linux x86_64 上检查 `v0.0.4` 的下载包可以运行以下命令。
+xh 仅支持 Linux x86_64（glibc）。从 [GitHub Releases](https://github.com/fwait550/xh/releases) 下载 `.tar.gz` 和同一版本的 `SHA256SUMS`。以 `v0.0.9` 为例，在下载目录校验、解压并确认版本。
 
 ```sh
-name=xh-v0.0.4-x86_64-unknown-linux-gnu
-awk -v file="$name.tar.gz" '$2 == file' SHA256SUMS | sha256sum -c - &&
+name=xh-v0.0.9-x86_64-unknown-linux-gnu
+sha256sum -c SHA256SUMS &&
   tar -xzf "$name.tar.gz" &&
   "./$name/xh" --version
 ```
 
-| 系统 | 处理器 | 压缩包名称中的平台 |
-| --- | --- | --- |
-| Linux | `x86_64` | `x86_64-unknown-linux-gnu` |
-| Linux | `aarch64` | `aarch64-unknown-linux-gnu` |
-| Windows | `x64` | `x86_64-pc-windows-msvc` |
-
-在 Windows 10 或更高版本的 PowerShell 中可以这样验证和解压。
-
-```powershell
-$name = 'xh-v0.0.4-x86_64-pc-windows-msvc'
-$hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-if ((Get-Content SHA256SUMS) -notcontains "$hash  $name.zip") { throw 'SHA-256 mismatch' }
-Expand-Archive "$name.zip" -DestinationPath .
-& ".\$name\xh.exe" --version
-```
-
-Linux 包使用 glibc。Windows 推荐使用 Windows Terminal，安装包内的 `xh.exe` 可直接执行。将可执行文件放到 `PATH` 中的目录后，可以直接运行 `xh`。升级时，先保存各终端尚未发送的草稿，等任务结束后运行 `xh server stop`，再启动新版。
+将可执行文件放到 `PATH` 中的目录后，可以直接运行 `xh`。升级时，先保存各终端尚未发送的草稿，等任务结束后运行 `xh server stop`，再启动新版。
 
 ## 在两个终端试用
 
@@ -129,7 +113,7 @@ cargo build --release --locked
 
 客户端在新建会话、提交任务和打开交互终端前检查后台协议。即使 `xh --version` 相同，工具接口也可能随开发构建改变。若看到 `Incompatible xh server`，请先等任务结束，另存各终端未发送的草稿并退出客户端，再执行 `xh server stop` 并重新打开 `xh`。协议不匹配时仍可用 `xh server status`、`xh history` 和 `xh cancel` 查询或处理已有任务。
 
-Linux 的 Wayland 使用 `wl-paste`，X11 使用 `xclip`。Windows 使用系统 PowerShell 访问剪贴板，图片会转换为 PNG。Linux 经 SSH 粘贴需要本地终端允许 OSC 5522 读取 PNG，且中间的终端复用器能传递请求。若不支持，可将文件放在运行 xh 的机器上，使用 `/image PATH`。
+Linux 的 Wayland 使用 `wl-paste`，X11 使用 `xclip`。Linux 经 SSH 粘贴需要本地终端允许 OSC 5522 读取 PNG，且中间的终端复用器能传递请求。若不支持，可将文件放在运行 xh 的机器上，使用 `/image PATH`。
 
 只有支持图片输入的模型才能理解图片。图片仅在本轮作为附件发送，后续轮次只携带文字和占位符。排队期间图片暂存于本地 SQLite，开始、取消或撤回时移除待执行记录。撤回后本终端可编辑并重新发送。会话记录不会保存可供重新发送的图片。数据库和 WAL 可能保留已删除的字节。
 
@@ -186,7 +170,7 @@ Linux 的 Wayland 使用 `wl-paste`，X11 使用 `xclip`。Windows 使用系统 
 
 按住鼠标左键拖选当前屏幕的文字。Linux 下松开鼠标更新主选区，不覆盖系统剪贴板。选区仍高亮时按 Ctrl+Shift+C 复制到系统剪贴板，Ctrl+C 保留清空草稿和退出的功能。拖选过程中画面会暂时停在原位，后台任务继续运行。复制对话正文时会去掉界面留白并拼回自动折行，保留原有换行和缩进。xh 收到复制快捷键后会清除选区。如果终端拦截 Ctrl+Shift+C，可按住 Shift 拖选，使用终端原生选区。要停止正在运行的任务，可直接按 Esc。
 
-Linux 本机优先用 `wl-copy`（Wayland）、`xclip` 或 `xsel`（X11）。Windows 通过系统 PowerShell 写入剪贴板。通过 SSH 运行或本机工具不可用时，xh 通过 OSC 52 请求终端写入剪贴板，需要终端支持并允许该操作。部分终端也支持按住 Shift 拖动来使用终端原生选区。
+Linux 本机优先用 `wl-copy`（Wayland）、`xclip` 或 `xsel`（X11）。通过 SSH 运行或本机工具不可用时，xh 通过 OSC 52 请求终端写入剪贴板，需要终端支持并允许该操作。部分终端也支持按住 Shift 拖动来使用终端原生选区。
 
 底栏第一行显示项目目录。下一行右侧显示模型和思考等级，左侧显示最近一次模型请求的 token 用量、当前模型的上下文窗口及占比，例如 `2,500 / 10,000 (25%)`。用量来自服务商返回的 `usage`，各轮请求独立计算。主代理和子代理分别显示。服务商未返回计数或切换模型后尚未收到新数据时，用 `—` 表示未知。没有窗口信息或终端空间不足时隐藏此项。在 `models.json` 中为每个模型设置 `context_window`，单位为 token。界面分页不限制发送给模型的历史长度。
 
@@ -256,7 +240,7 @@ Linux 本机优先用 `wl-copy`（Wayland）、`xclip` 或 `xsel`（X11）。Win
 
 ### 登录订阅或保存密钥
 
-在交互终端输入 `/login`、在 Web 侧栏点击钥匙图标（或输入 `/login`），或在命令行运行 `xh login`，会首先区分 **账号/订阅登录（`Sign in with an account`）** 与 **API 密钥配置（`Sign in with an API key`）**（也可用 `/login account` 或 `/login api` 直达对应列表）。已登录的凭证以 `0600` 私有权限保存在 `$XH_HOME/auth.json`（Windows 使用当前用户私有 ACL），OAuth 访问令牌在过期前或收到 `401` 时自动刷新。
+在交互终端输入 `/login`、在 Web 侧栏点击钥匙图标（或输入 `/login`），或在命令行运行 `xh login`，会首先区分 **账号/订阅登录（`Sign in with an account`）** 与 **API 密钥配置（`Sign in with an API key`）**（也可用 `/login account` 或 `/login api` 直达对应列表）。已登录的凭证以 `0600` 私有权限保存在 `$XH_HOME/auth.json`，OAuth 访问令牌在过期前或收到 `401` 时自动刷新。
 
 ```sh
 xh login                         # 交互选择服务商与登录方式
@@ -504,8 +488,6 @@ xh new --mode full --title '修改并测试'
 
 主代理和子代理的 Shell 都直接以当前账号运行。旧版 `settings.json` 中的 `shell_sandbox` 已停用，即使设置为 `true` 也不会隔离命令。`profile: clean` 仅跳过 Shell 启动配置。
 
-Windows 默认优先使用 PowerShell 7（`pwsh.exe`），找不到时使用系统的 Windows PowerShell。`shell_path` 可以指定 `pwsh.exe`、`powershell.exe` 或 `cmd.exe` 的绝对路径。每条命令启动独立进程。
-
 Linux 默认优先使用系统账户登记的登录 Shell。如果不可用，依次尝试客户端的 `SHELL` 和系统路径中的可用 Shell。也可以在 `settings.json` 顶层设置 `"shell_path": "/bin/zsh"`，输入 `/reload` 后对当前会话和新绑定的 Shell 生效。支持绝对路径指向的 `zsh`、`bash` 和 `sh`。
 
 - 默认 `profile` 为 `user`。首次运行时，Zsh 以交互式登录模式读取 `.zshenv`、`.zprofile`、`.zshrc` 和 `.zlogin`，支持绝对路径的 `ZDOTDIR`。Bash 以非交互式登录模式读取登录配置，需要 `.bashrc` 时可在 `.bash_profile` 中加载它。`sh` 直接以 `-c` 执行。
@@ -703,11 +685,11 @@ Web 标题栏可下载当前分支的已完成文本问答。`transfer` 在目�
 
 ## 服务和数据
 
-默认目录是 `~/.xh`。要隔离测试环境，请在两个终端设置相同的绝对路径，例如 `export XH_HOME="$HOME/.xh-demo"`。Linux 目录必须属于当前用户，权限设为 `0700`。Windows 默认使用 `%USERPROFILE%\.xh`，可用 `$env:XH_HOME = "$env:USERPROFILE\.xh-demo"` 指定当前用户的私有目录。请使用本地文件系统。输入和输出以明文保存在 `sessions.sqlite3`，不要输入密钥。
+默认目录是 `~/.xh`。要隔离测试环境，请在两个终端设置相同的绝对路径，例如 `export XH_HOME="$HOME/.xh-demo"`。Linux 目录必须属于当前用户，权限设为 `0700`。请使用本地文件系统。输入和输出以明文保存在 `sessions.sqlite3`，不要输入密钥。
 
-Linux 和 Windows 客户端统一通过本机 TCP 连接后台。第一个需要服务的客户端自动启动后台，后台独占 `server.lock`，监听 `127.0.0.1:0`，由操作系统分配空闲端口。监听就绪后，后台将端口、进程号和本次启动的随机密钥原子写入 `$XH_HOME/server.json`。后续客户端及断线重连时重新读取该文件，双向验证身份后才发送请求。同一目录的多个终端共享一份会话状态。服务正常退出时移除记录，异常退出后由下一次启动的服务替换失效记录。
+客户端通过本机 TCP 连接后台。第一个需要服务的客户端自动启动后台，后台独占 `server.lock`，监听 `127.0.0.1:0`，由操作系统分配空闲端口。监听就绪后，后台将端口、进程号和本次启动的随机密钥原子写入 `$XH_HOME/server.json`。后续客户端及断线重连时重新读取该文件，双向验证身份后才发送请求。同一目录的多个终端共享一份会话状态。服务正常退出时移除记录，异常退出后由下一次启动的服务替换失效记录。
 
-请将 `server.json` 保存在当前用户的私有目录内，不要复制、同步或公开其中的密钥。这个端口仅用于本机通信，握手后的数据未加密，不要对外转发。Linux 上升级时，已有的旧版 `xh.sock` 服务可继续使用至停止。Windows 请先用旧版停止命名管道服务再切换。
+请将 `server.json` 保存在当前用户的私有目录内，不要复制、同步或公开其中的密钥。这个端口仅用于本机通信，握手后的数据未加密，不要对外转发。Linux 上升级时，已有的旧版 `xh.sock` 服务可继续使用至停止。
 
 每个会话按顺序处理命令，任务和回复事件先在 SQLite 事务中保存，再广播变化。未主动同步的草稿、滚动位置和终端尺寸保存在各自客户端。服务意外退出后，下一次启动会保留已写入的输出，把原本运行中的任务标为 `interrupted`，仅继续执行尚未开始的队列。
 
@@ -739,7 +721,7 @@ git tag -a v0.0.5 main -m 'xh v0.0.5'
 git push origin refs/tags/v0.0.5
 ```
 
-工作流检查标签是否匹配 `v` 加工作区版本，并确认提交在远端 `main` 的历史中。Linux x86_64、Linux ARM64 和 Windows x64 分别构建并解压验证。Linux x86_64 运行格式、Clippy、Rust 测试和终端集成测试，Windows 运行 CLI、并发服务、PowerShell 和本地模拟网关测试。全部通过后，工作流会再次核对标签和 `main`，再把三个压缩包和 `SHA256SUMS` 发布到同一个 GitHub Release。带预发布后缀的标签会生成预发布版。
+工作流检查标签是否匹配 `v` 加工作区版本，并确认提交在远端 `main` 的历史中。工作流仅在 Linux x86_64 上构建，运行格式检查、Clippy、Rust 测试、Web 测试和终端集成测试，并解压验证安装包。全部通过后，工作流会再次核对标签和 `main`，将 `xh-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` 和 `SHA256SUMS` 发布到 GitHub Releases。带预发布后缀的标签会生成预发布版。
 
 如果版本标签已推送但没有触发构建，先检查 Actions 和 Releases，确认没有运行中的任务或已发布的同名版本。可以通过 GitHub 的 `repository_dispatch` 事件补跑一次。工作流会从原标签指向的提交构建，并再次检查它属于 `main`。下面的命令需要对仓库有内容写入权限。
 
@@ -750,8 +732,6 @@ gh api --method POST repos/fwait550/xh/dispatches -f event_type=release-tag -f '
 ## 验证
 
 调优前先看 [Harness 评测与实验记录](eval/README.md)。文档列出指标口径、离线基准、可选的真实模型实验和当前结论。
-
-在 Windows 上使用 MSVC 工具链和 Python 3，运行 `cargo build --release --locked`、`cargo test --locked --test cli --test concurrent`、`cargo test --locked --bin xh -- tools::shell::windows::tests` 和 `python -B tests/windows_smoke.py target/release/xh.exe`。
 
 从源码构建需要 Rust、Node.js 22.12 或更高的受支持版本和 npm。Cargo 构建脚本根据 `web/package-lock.json` 安装前端依赖并把 Vite 输出嵌入二进制，首次构建需要访问 npm 仓库。浏览器集成测试使用 `agent-browser` 和 Chrome 或 Chromium，可设置 `AGENT_BROWSER_EXECUTABLE_PATH`。下面是 Linux 的验证命令，在项目根目录运行。双终端测试需要 Python 3.11 或更新版本，使用临时目录和独立伪终端，包含强制终止测试服务并重连的场景。
 
