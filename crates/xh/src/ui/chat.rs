@@ -201,6 +201,7 @@ impl State {
         let page = if self.scroll_back > 0 { step } else { page };
         let start = max_scroll - self.scroll_back;
         let mut lines = transcript.page(start, page, padding);
+        let viewport = transcript.selection_view(max_scroll, prepended);
         if self.just_created && self.focus.is_none() && page >= 3 {
             lines.resize_with((page - 2).max(2), Line::default);
             lines.push(Line::new(
@@ -409,6 +410,7 @@ impl State {
         Frame {
             lines,
             dot,
+            viewport,
             cursor: frame_cursor,
         }
     }

@@ -1,6 +1,6 @@
-//! Selection is local to the current terminal and uses the visible, unstyled text.
-use super::Line;
-use crossterm::event::{Event, KeyEventKind, MouseButton, MouseEventKind};
+//! Transcript selections use layout rows. Other panes use screen coordinates.
+use super::{Frame, Line, transcript::Transcript};
+use crossterm::event::{Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use std::{
     ops::Range,
     time::{Duration, Instant},
@@ -83,11 +83,62 @@ impl Span {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Viewport {
+    pub start: usize,
+    pub top: usize,
+    pub bottom: usize,
+    pub padding: usize,
+    pub can_scroll_up: bool,
+    pub can_scroll_down: bool,
+    pub prepended: usize,
+}
+
+impl Viewport {
+    fn document(self, point: Point) -> Point {
+        Point {
+            row: self.start + (point.row.clamp(self.top, self.bottom) - self.top),
+            ..point
+        }
+    }
+
+    fn project(self, span: Span) -> Option<Span> {
+        let end = self.start + (self.bottom - self.top);
+        if span.last.row < self.start || span.first.row > end {
+            return None;
+        }
+        Some(Span {
+            first: Point {
+                row: self.top + span.first.row.saturating_sub(self.start),
+                col: if span.first.row < self.start {
+                    0
+                } else {
+                    span.first.col
+                },
+            },
+            last: Point {
+                row: self.top + (span.last.row.min(end) - self.start),
+                col: if span.last.row > end {
+                    usize::MAX
+                } else {
+                    span.last.col
+                },
+            },
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Selection {
     press: Option<Point>,
     previous_click: Option<(Point, Instant, u8)>,
-    pub span: Option<Span>,
+    span: Option<Span>,
+    transcript: bool,
+    pointer: Option<MouseEvent>,
+    pub scroll_at: Option<Instant>,
+    scrolling: bool,
+    // A later redraw or scroll must not change what Ctrl+Shift+C copies.
+    released: Option<String>,
 }
 
 pub(super) enum Outcome {
@@ -106,26 +157,140 @@ impl Selection {
         *self = Self::default();
     }
 
-    pub fn changed(&self, before: &[Line], after: &[Line]) -> bool {
-        if let Some(span) = self.span {
-            let rows = span.first.row..=span.last.row;
-            return before.get(rows.clone()) != after.get(rows);
-        }
-        self.previous_click
-            .is_some_and(|(pt, _, _)| before.get(pt.row) != after.get(pt.row))
+    pub fn freeze(&self, frame: &Frame) -> bool {
+        // A history reply extends the scrollable page above the anchor, so it
+        // must be applied even while dragging at the current top edge.
+        self.pressed() && !self.scrolling && !frame.viewport.is_some_and(|v| v.prepended > 0)
     }
 
-    fn copy(&self, lines: &[Line], primary: bool) -> Outcome {
-        if let Some(span) = self.span {
-            let text = span.text(lines);
-            if !text.trim().is_empty() {
-                return Outcome::Copy { text, primary };
+    pub fn visible(&self, frame: &Frame) -> Option<Span> {
+        if self.transcript {
+            frame.viewport?.project(self.span?)
+        } else {
+            self.span
+        }
+    }
+
+    fn extend(&mut self, point: Point) {
+        if let Some(anchor) = self.press
+            && (point != anchor || self.span.is_some())
+        {
+            self.previous_click = None;
+            self.span = Some(Span {
+                first: point.min(anchor),
+                last: point.max(anchor),
+            });
+        }
+    }
+
+    // Keep the original anchor while the page moves under a stationary pointer.
+    pub fn update(&mut self, before: &Frame, after: &Frame) {
+        self.scrolling = false;
+        if self.transcript {
+            let Some(view) = after.viewport else {
+                return self.clear();
+            };
+            if let Some(anchor) = &mut self.press {
+                anchor.row += view.prepended;
+            }
+            if let Some(span) = &mut self.span {
+                span.first.row += view.prepended;
+                span.last.row += view.prepended;
+            }
+            if let Some(pointer) = self.pointer {
+                self.drag(pointer, view);
+            }
+        } else if let Some(span) = self.span {
+            let rows = span.first.row..=span.last.row;
+            if before.lines.get(rows.clone()) != after.lines.get(rows) {
+                self.clear();
             }
         }
-        Outcome::Handled
+        if self
+            .previous_click
+            .is_some_and(|(pt, _, _)| before.lines.get(pt.row) != after.lines.get(pt.row))
+        {
+            self.previous_click = None;
+        }
     }
 
-    pub fn input(&mut self, event: &mut Event, lines: &[Line]) -> Outcome {
+    fn drag(&mut self, mouse: MouseEvent, view: Viewport) {
+        let row = usize::from(mouse.row);
+        self.extend(view.document(Point {
+            row,
+            col: mouse.column.into(),
+        }));
+        self.pointer = Some(mouse);
+        let edge = view.top < view.bottom
+            && ((row <= view.top && view.can_scroll_up)
+                || (row >= view.bottom && view.can_scroll_down));
+        if edge {
+            self.scroll_at
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
+        } else {
+            self.scroll_at = None;
+        }
+    }
+
+    pub fn auto_scroll(&mut self, frame: &Frame) -> Option<Event> {
+        self.scroll_at = None;
+        let mut mouse = self.pointer?;
+        mouse.kind = if usize::from(mouse.row) <= frame.viewport?.top {
+            MouseEventKind::ScrollUp
+        } else {
+            MouseEventKind::ScrollDown
+        };
+        Some(Event::Mouse(mouse))
+    }
+
+    fn copy(&mut self, frame: &Frame, transcript: Option<&Transcript>, primary: bool) -> Outcome {
+        let Some(span) = self.span else {
+            return Outcome::Handled;
+        };
+        if let Some(text) = self.released.take() {
+            return Outcome::Copy { text, primary };
+        }
+        let text = if self.transcript
+            && let Some(view) = frame.viewport
+        {
+            // Prefer the frozen frame for on-screen drags. Streaming output can
+            // already have changed the live transcript before button release.
+            if span.first.row >= view.start
+                && span.last.row <= view.start + (view.bottom - view.top)
+            {
+                view.project(span).unwrap().text(&frame.lines)
+            } else if let Some(transcript) = transcript {
+                let count = span.last.row - span.first.row + 1;
+                let mut lines = transcript.visible(span.first.row, count);
+                for line in &mut lines {
+                    line.inset(view.padding);
+                }
+                let mut local = span;
+                local.first.row = 0;
+                local.last.row = count - 1;
+                local.text(&lines)
+            } else {
+                return Outcome::Handled;
+            }
+        } else {
+            span.text(&frame.lines)
+        };
+        if text.trim().is_empty() {
+            return Outcome::Handled;
+        }
+        if !self.pressed() {
+            self.released = Some(text.clone());
+        }
+        Outcome::Copy { text, primary }
+    }
+
+    pub fn input(
+        &mut self,
+        event: &mut Event,
+        frame: &Frame,
+        transcript: Option<&Transcript>,
+    ) -> Outcome {
+        let lines = &frame.lines;
         let Event::Mouse(mouse) = event else {
             if let Event::Key(key) = event {
                 if key.kind == KeyEventKind::Release {
@@ -135,7 +300,7 @@ impl Selection {
                     if key.kind != KeyEventKind::Press {
                         return Outcome::Handled;
                     }
-                    let result = self.copy(lines, false);
+                    let result = self.copy(frame, transcript, false);
                     self.clear();
                     return result;
                 }
@@ -153,28 +318,37 @@ impl Selection {
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.press = Some(point);
-                self.span = None;
+                let view = frame
+                    .viewport
+                    .filter(|v| (v.top..=v.bottom).contains(&point.row));
+                *self = Self {
+                    previous_click: self.previous_click,
+                    press: Some(view.map_or(point, |v| v.document(point))),
+                    transcript: view.is_some(),
+                    ..Self::default()
+                };
                 Outcome::Handled
             }
             MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
-                let Some(anchor) = self.press else {
+                if !self.pressed() {
                     return Outcome::Handled;
-                };
-                if point != anchor || self.span.is_some() {
-                    self.previous_click = None;
-                    self.span = Some(Span {
-                        first: point.min(anchor),
-                        last: point.max(anchor),
-                    });
+                }
+                if self.transcript
+                    && let Some(view) = frame.viewport
+                {
+                    self.drag(*mouse, view);
+                } else {
+                    self.extend(point);
                 }
                 if matches!(mouse.kind, MouseEventKind::Drag(_)) {
                     return Outcome::Handled;
                 }
                 self.press = None;
+                self.pointer = None;
+                self.scroll_at = None;
                 let primary = cfg!(target_os = "linux");
                 if self.span.is_some() {
-                    return self.copy(lines, primary);
+                    return self.copy(frame, transcript, primary);
                 }
                 // Hit-test the displayed, clipped line only after excluding drags.
                 if let Some(picture) = lines[point.row]
@@ -195,11 +369,30 @@ impl Selection {
                 };
                 self.previous_click = (clicks < 3).then_some((point, Instant::now(), clicks));
                 if clicks > 1 {
-                    self.span = expand(lines, point, clicks == 3);
-                    return self.copy(lines, primary);
+                    self.span = expand(lines, point, clicks == 3).map(|span| {
+                        if self.transcript
+                            && let Some(view) = frame.viewport
+                        {
+                            Span {
+                                first: view.document(span.first),
+                                last: view.document(span.last),
+                            }
+                        } else {
+                            span
+                        }
+                    });
+                    return self.copy(frame, transcript, primary);
                 }
                 // Send a click only once we know the pointer did not drag.
                 mouse.kind = MouseEventKind::Down(MouseButton::Left);
+                Outcome::Pass
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if self.transcript => {
+                self.previous_click = None;
+                if self.pressed() {
+                    self.pointer = Some(*mouse);
+                    self.scrolling = true;
+                }
                 Outcome::Pass
             }
             MouseEventKind::Moved => Outcome::Pass,
@@ -286,7 +479,11 @@ mod tests {
 
     #[test]
     fn drag_copies_on_release_and_only_shifted_ctrl_c_copies_again() {
-        let lines = &[Line::new(Tone::Text, "echo file")];
+        let frame = Frame {
+            lines: vec![Line::new(Tone::Text, "echo file")],
+            ..Frame::default()
+        };
+        let lines = &frame.lines;
         let mut selection = Selection::default();
         let input = |modifiers| Event::Key(KeyEvent::new(KeyCode::Char('c'), modifiers));
         for shifted in [false, true] {
@@ -295,7 +492,7 @@ mod tests {
                 mouse(MouseEventKind::Drag(MouseButton::Left), 3),
             ] {
                 assert!(matches!(
-                    selection.input(&mut event, lines),
+                    selection.input(&mut event, &frame, None),
                     Outcome::Handled
                 ));
             }
@@ -303,7 +500,7 @@ mod tests {
             assert_eq!(selection.span.unwrap().text(lines), "echo");
             let mut release = mouse(MouseEventKind::Up(MouseButton::Left), 3);
             assert!(matches!(
-                selection.input(&mut release, lines),
+                selection.input(&mut release, &frame, None),
                 Outcome::Copy { text, primary } if text == "echo" && primary == cfg!(target_os = "linux")
             ));
             assert!(!selection.pressed());
@@ -311,12 +508,15 @@ mod tests {
             if shifted {
                 let mut copy = input(KeyModifiers::CONTROL | KeyModifiers::SHIFT);
                 assert!(matches!(
-                    selection.input(&mut copy, lines),
+                    selection.input(&mut copy, &frame, None),
                     Outcome::Copy { text, primary: false } if text == "echo"
                 ));
             } else {
                 let mut ctrl_c = input(KeyModifiers::CONTROL);
-                assert!(matches!(selection.input(&mut ctrl_c, lines), Outcome::Pass));
+                assert!(matches!(
+                    selection.input(&mut ctrl_c, &frame, None),
+                    Outcome::Pass
+                ));
             }
             assert!(selection.span.is_none());
         }

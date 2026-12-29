@@ -286,15 +286,15 @@ mod tests {
         })
     }
 
-    fn click(lines: &[Line], x: usize, y: usize) -> Outcome {
+    fn click(frame: &Frame, x: usize, y: usize) -> Outcome {
         let mut selection = Selection::default();
         let mut down = mouse(MouseEventKind::Down(MouseButton::Left), x, y);
         assert!(matches!(
-            selection.input(&mut down, lines),
+            selection.input(&mut down, frame, None),
             Outcome::Handled
         ));
         let mut up = mouse(MouseEventKind::Up(MouseButton::Left), x, y);
-        selection.input(&mut up, lines)
+        selection.input(&mut up, frame, None)
     }
 
     #[test]
@@ -305,9 +305,12 @@ mod tests {
         let row = &mut rows[y];
         row.inset(3);
         let second = row.pictures[1].clone();
-        let lines = std::slice::from_ref(row);
-        assert!(matches!(click(lines, second.x - 1, 0), Outcome::Pass));
-        assert!(matches!(click(lines, second.x, 0), Outcome::Picture(pic) if pic == second.image));
+        let frame = Frame {
+            lines: vec![row.clone()],
+            ..Frame::default()
+        };
+        assert!(matches!(click(&frame, second.x - 1, 0), Outcome::Pass));
+        assert!(matches!(click(&frame, second.x, 0), Outcome::Picture(pic) if pic == second.image));
         let mut selection = Selection::default();
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
@@ -324,7 +327,7 @@ mod tests {
                 0,
             );
             assert!(!matches!(
-                selection.input(&mut event, lines),
+                selection.input(&mut event, &frame, None),
                 Outcome::Picture(_)
             ));
         }
@@ -397,14 +400,14 @@ mod tests {
         let first = state.frame(&session, 0, "", 124, 42);
         let (y, pic) = geometry(&first);
         assert_eq!(pic.cols, 2 * pic.rows);
-        let Outcome::Picture(image) = click(&first.lines, pic.x + pic.cols - 1, y) else {
+        let Outcome::Picture(image) = click(&first, pic.x + pic.cols - 1, y) else {
             panic!("tool target captured a picture click")
         };
         state.pictures.toggle(image);
         let enlarged = state.frame(&session, 0, "", 124, 42);
         let (y, big) = geometry(&enlarged);
         assert!(big.rows > pic.rows);
-        let Outcome::Picture(image) = click(&enlarged.lines, big.x, y) else {
+        let Outcome::Picture(image) = click(&enlarged, big.x, y) else {
             panic!("enlarged image must still receive clicks")
         };
         state.pictures.toggle(image);
@@ -429,7 +432,7 @@ mod tests {
             .find_map(|(row, line)| line.pictures.first().map(|p| (row, p)))
             .unwrap();
         assert!(preview.cols > 29 && preview.rows > 7);
-        let Outcome::Picture(pic) = click(&draft.lines, preview.x, y) else {
+        let Outcome::Picture(pic) = click(&draft, preview.x, y) else {
             panic!("draft thumbnail must open")
         };
         state.pictures.toggle(pic.clone());

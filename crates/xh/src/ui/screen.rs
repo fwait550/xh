@@ -1,7 +1,7 @@
 //! Alternate-screen rendering, OS signals, selection painting, and key predicates.
 #[cfg(windows)]
 use super::windows;
-use super::{ACTIVITY_DOT, Line, Tone, input, kitty, selection};
+use super::{ACTIVITY_DOT, Line, Tone, input, kitty, selection, transcript::Transcript};
 use crate::theme::{DetectedTerminal, Palette, Theme};
 use anyhow::{Context, Result};
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -313,12 +313,17 @@ impl Screen {
     pub(super) async fn next_event(
         &mut self,
         allow_paste: bool,
+        transcript: Option<&Transcript>,
     ) -> Result<Option<input::InputEvent>> {
         loop {
             let event = tokio::select! {
                 _ = self.animation.tick(), if self.previous.dot.is_some() && !self.selection.pressed() => {
                     self.blink_dot()?;
                     continue;
+                }
+                _ = input::wait_until(self.selection.scroll_at) => {
+                    let Some(event) = self.selection.auto_scroll(&self.previous) else { continue };
+                    Some(input::InputEvent::Event(event))
                 }
                 _ = self.signals.recv() => return Ok(None),
                 result = self.copies.join_next(), if !self.copies.is_empty() => {
@@ -395,9 +400,9 @@ impl Screen {
                 self.selection.clear();
                 return Ok(Some(input::InputEvent::Event(event)));
             }
-            let before = self.selection.span;
-            let action = self.selection.input(&mut event, &self.previous.lines);
-            if before != self.selection.span {
+            let before = self.selection.visible(&self.previous);
+            let action = self.selection.input(&mut event, &self.previous, transcript);
+            if before != self.selection.visible(&self.previous) {
                 self.paint_selection(before)?;
             }
             if !self.selection.pressed()
@@ -461,36 +466,15 @@ impl Screen {
         let mut out = Vec::new();
         crossterm::queue!(out, BeginSynchronizedUpdate)?;
         let kitty = self.kitty_enabled();
+        let after = self.selection.visible(&self.previous);
         for (row, line) in self.previous.lines.iter().enumerate() {
             let old = before.and_then(|span| span.range(row, line));
-            let new = self.selection.span.and_then(|span| span.range(row, line));
+            let new = after.and_then(|span| span.range(row, line));
             if new == old {
                 continue;
             }
             crossterm::queue!(out, MoveTo(0, row as u16))?;
-            if let Some(range) = new {
-                let mut prefix = Line::default();
-                prefix.append_range(line, 0..range.start);
-                if kitty {
-                    prefix.write_kitty(&mut out, &self.palette);
-                } else {
-                    prefix.write(&mut out, &self.palette);
-                }
-                out.extend_from_slice(b"\x1b[7m");
-                out.extend_from_slice(&line.selection_bytes(range.clone(), kitty));
-                out.extend_from_slice(b"\x1b[0m");
-                let mut suffix = Line::default();
-                suffix.append_range(line, range.end..line.text.len());
-                if kitty {
-                    suffix.write_kitty(&mut out, &self.palette);
-                } else {
-                    suffix.write(&mut out, &self.palette);
-                }
-            } else if kitty {
-                line.write_kitty(&mut out, &self.palette);
-            } else {
-                line.write(&mut out, &self.palette);
-            }
+            self.write_line(&mut out, line, new, kitty);
         }
         if let Some((x, y)) = self.previous.cursor {
             crossterm::queue!(out, MoveTo(x, y))?;
@@ -499,6 +483,34 @@ impl Screen {
         self.stdout.write_all(&out)?;
         self.stdout.flush()?;
         Ok(())
+    }
+
+    fn write_line(
+        &self,
+        out: &mut Vec<u8>,
+        line: &Line,
+        selection: Option<std::ops::Range<usize>>,
+        kitty: bool,
+    ) {
+        let write = |out: &mut Vec<u8>, part: &Line| {
+            if kitty {
+                part.write_kitty(out, &self.palette);
+            } else {
+                part.write(out, &self.palette);
+            }
+        };
+        let Some(range) = selection else {
+            return write(out, line);
+        };
+        let mut prefix = Line::default();
+        prefix.append_range(line, 0..range.start);
+        write(out, &prefix);
+        out.extend_from_slice(b"\x1b[7m");
+        out.extend_from_slice(&line.selection_bytes(range.clone(), kitty));
+        out.extend_from_slice(b"\x1b[0m");
+        let mut suffix = Line::default();
+        suffix.append_range(line, range.end..line.text.len());
+        write(out, &suffix);
     }
 
     pub(super) fn begin_paste(
@@ -524,7 +536,7 @@ impl Screen {
         };
         if self
             .selection
-            .span
+            .visible(&self.previous)
             .is_some_and(|span| span.includes(row, col))
         {
             return Ok(());
@@ -553,19 +565,15 @@ impl Screen {
         thumbnails: &[Option<crate::raster::Raster>],
         images: &[crate::protocol::ImageData],
     ) -> Result<()> {
-        // Keep the visible rows stable while dragging, even as another
-        // terminal streams output. Only retain the latest pending frame.
-        if self.selection.pressed() {
+        // Freeze background output during a drag, but let the user move the page.
+        if self.selection.freeze(&frame) {
             self.deferred = Some(frame);
             return Ok(());
         }
-        if self.selection.changed(&self.previous.lines, &frame.lines) {
-            let before = self.selection.span;
-            self.selection.clear();
-            if before.is_some() {
-                self.paint_selection(before)?;
-            }
-        }
+        self.deferred = None;
+        let before = self.selection.visible(&self.previous);
+        self.selection.update(&self.previous, &frame);
+        let after = self.selection.visible(&frame);
         // Queue counts, phase changes and edits can repaint the rule. Only
         // the start of a new activity should restart the blink cycle.
         if frame.dot.is_some() && self.previous.dot.is_none() {
@@ -578,18 +586,17 @@ impl Screen {
         let mut pictures_changed = self.previous.lines.len() != frame.lines.len();
         for (row, line) in frame.lines.iter().enumerate() {
             let previous = self.previous.lines.get(row);
-            if previous == Some(line) {
+            let selected = after.and_then(|span| span.range(row, line));
+            if previous == Some(line)
+                && (before == after || before.and_then(|span| span.range(row, line)) == selected)
+            {
                 continue;
             }
             if kitty && !pictures_changed {
                 pictures_changed = previous.is_none_or(|old| old.pictures != line.pictures);
             }
             crossterm::queue!(out, MoveTo(0, row as u16), Clear(ClearType::UntilNewLine))?;
-            if kitty {
-                line.write_kitty(&mut out, &self.palette);
-            } else {
-                line.write(&mut out, &self.palette);
-            }
+            self.write_line(&mut out, line, selected, kitty);
             if !self.dot_visible
                 && let Some((x, y)) = frame.dot
                 && row == usize::from(y)
@@ -680,6 +687,7 @@ pub(super) fn terminal_size() -> (usize, usize) {
 #[derive(Default)]
 pub(super) struct Frame {
     pub(super) lines: Vec<Line>,
+    pub(super) viewport: Option<selection::Viewport>,
     pub(super) dot: Option<(u16, u16)>,
     pub(super) cursor: Option<(u16, u16)>,
 }

@@ -19,7 +19,10 @@ impl Terminal {
         loop {
             let Some(next) = self
                 .screen
-                .next_event(!matches!(picker.delete, Some(DeletePrompt::Confirm(_))))
+                .next_event(
+                    !matches!(picker.delete, Some(DeletePrompt::Confirm(_))),
+                    None,
+                )
                 .await?
             else {
                 return Ok(Pick::Exit);
@@ -437,8 +440,7 @@ impl Picker {
         lines.resize_with(height, Line::default);
         Frame {
             lines,
-            dot: None,
-            cursor: None,
+            ..Frame::default()
         }
     }
 }

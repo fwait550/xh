@@ -408,6 +408,36 @@ impl Transcript {
         };
         lines
     }
+
+    // Map only laid-out content. On a short page the gap inserted after the
+    // two header rows has no corresponding transcript rows.
+    pub(super) fn selection_view(
+        &self,
+        max_scroll: usize,
+        prepended: usize,
+    ) -> Option<super::selection::Viewport> {
+        let Viewport {
+            start,
+            height,
+            padding,
+            leading,
+        } = self.viewport;
+        let header = if leading == 0 { 0 } else { 2 };
+        let top = header + leading;
+        if self.turns.is_empty() || top >= height {
+            return None;
+        }
+        Some(super::selection::Viewport {
+            start: start + header,
+            top,
+            bottom: height - 1,
+            padding,
+            can_scroll_up: start > 0,
+            can_scroll_down: start < max_scroll,
+            prepended,
+        })
+    }
+
     pub(super) fn click(&mut self, column: usize, row: usize) -> bool {
         let Viewport {
             start,

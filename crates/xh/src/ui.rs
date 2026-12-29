@@ -153,7 +153,7 @@ impl Terminal {
                     .as_ref()
                     .is_none_or(auth::AuthModal::accepts_paste);
             let next = tokio::select! {
-                result=self.screen.next_event(allow_paste)=>result?,
+                result=self.screen.next_event(allow_paste, Some(transcript))=>result?,
                 _=input::wait_until(self.state.exit_until)=>{
                     self.state.exit_until = None;
                     return Ok(Action::Redraw);
