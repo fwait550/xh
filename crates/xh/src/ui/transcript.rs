@@ -254,6 +254,17 @@ impl Transcript {
         }
         *visible
     }
+    pub(super) fn set_thinking_display(&mut self, mode: ThinkingDisplay) {
+        let thinking = mode == ThinkingDisplay::Expanded;
+        let hide_label = mode == ThinkingDisplay::Hidden;
+        if self.thinking == thinking && self.hide_label == hide_label {
+            return;
+        }
+        self.thinking = thinking;
+        self.hide_label = hide_label;
+        self.dirty = true;
+    }
+
     /// Compare the latest activity with the actual output boundary. A prior
     /// thought or a partial answer before steering must not label a new request.
     pub(super) fn activity_label(&self, turn: &Turn) -> &'static str {

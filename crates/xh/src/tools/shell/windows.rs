@@ -63,6 +63,10 @@ impl Environment {
         }
         Ok(Self(vars))
     }
+    pub(crate) fn var(&self, name: &str) -> Option<&str> {
+        self.get(name)?.to_str()
+    }
+
     pub(super) fn path(&self, name: &str) -> Option<&Path> {
         self.get(name).map(Path::new)
     }
@@ -78,7 +82,7 @@ impl Environment {
     }
 }
 
-struct Login {
+pub(super) struct Login {
     path: PathBuf,
     kind: Kind,
 }
@@ -138,7 +142,7 @@ fn known_location(env: &Environment, kind: Kind, name: &str) -> Option<PathBuf> 
 }
 
 impl Login {
-    fn resolve(env: &Environment, configured: Option<&Path>) -> Result<Self> {
+    pub(super) fn resolve(env: &Environment, configured: Option<&Path>) -> Result<Self> {
         let Some(path) = configured else {
             if let Some(path) = find_in_path(env, "pwsh.exe")
                 .or_else(|| known_location(env, Kind::PowerShell, "pwsh.exe"))

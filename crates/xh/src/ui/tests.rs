@@ -3776,3 +3776,62 @@ fn top_rule_displays_retry_progress_during_running_turn() {
     assert_frame_safe(&cleared, 100, 20);
     assert!(!cleared.text().contains("Retrying"));
 }
+
+#[test]
+fn reload_command_completes_and_rejects_bad_use_without_losing_input() {
+    let mut state = State::default();
+    state.editor.restore("/rel".into());
+    assert_eq!(state.handle_event(key(KeyCode::Tab)), Some(Action::Redraw));
+    assert_eq!(state.editor.text, "/reload");
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Reload)
+    );
+    assert!(state.editor.text.is_empty());
+
+    // Only the exact spelling is a local command.
+    assert!(matches!(state.slash("/Reload".into()), Action::Submit(_)));
+
+    state.editor.restore("/reload now".into());
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Redraw)
+    );
+    assert_eq!(state.editor.text, "/reload now");
+    assert_eq!(state.menu.hint, "Use /reload without arguments");
+
+    let mut child = State {
+        focus: Some("checker".into()),
+        ..State::default()
+    };
+    child.editor.restore("/reload".into());
+    assert_eq!(
+        child.handle_event(key(KeyCode::Enter)),
+        Some(Action::Redraw)
+    );
+    assert_eq!(child.editor.text, "/reload");
+    assert_eq!(child.menu.hint, "Select main to reload settings");
+}
+
+#[test]
+fn reload_display_applies_padding_and_thinking_and_keeps_draft_and_session() {
+    use crate::provider::ThinkingDisplay;
+    let mut state = State::default();
+    state.editor.restore("unsent draft".into());
+    let snap = snapshot(vec![turn("t1", "hi", "hello", Status::Completed)]);
+    state.transcript.layout(&snap, 80);
+
+    state.reload_display(5, ThinkingDisplay::Expanded);
+    assert_eq!(state.padding, 5);
+    assert_eq!(state.thinking_display, ThinkingDisplay::Expanded);
+    assert!(state.transcript.thinking);
+    assert_eq!(state.editor.text, "unsent draft");
+    assert!(state.frame(&snap, 1, "", 80, 20).text().contains("hello"));
+
+    state.reload_display(1, ThinkingDisplay::Hidden);
+    assert_eq!(state.padding, 1);
+    assert_eq!(state.thinking_display, ThinkingDisplay::Hidden);
+    assert!(!state.transcript.thinking);
+    assert_eq!(state.editor.text, "unsent draft");
+    assert!(state.frame(&snap, 1, "", 80, 20).text().contains("hello"));
+}

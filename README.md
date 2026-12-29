@@ -83,6 +83,7 @@ cargo build --release --locked
 | 鼠标左键单击 `Thinking…` 或展开的思考内容 | 只切换这一段的显示状态 |
 | `/new` | 在当前项目新建空白会话并进入主对话，只切换本终端 |
 | `/resume` | 浏览当前目录的历史会话。按 Tab 切换到全部项目 |
+| `/reload` | 重新读取配置、模型列表、凭证和客户端环境。在 `full` 会话中还会重新加载 Shell |
 | 单击工具标题、预览或展开的内容 | 只展开或收起这一次调用，包括图片预览 |
 | 单击树形列表的标题 | 将整组收成一行摘要，再次单击恢复之前展开的项目 |
 | `/mode` | 查看和切换当前会话的工具模式，可直接输入 `/mode read`、`/mode edit` 或 `/mode full` |
@@ -98,7 +99,7 @@ cargo build --release --locked
 | Page Up、Page Down 或滚轮 | 在当前终端滚动记录 |
 | Ctrl+End 或单击 `↓ Jump to latest message` | 回到最新消息并继续跟随输出。保留输入草稿和光标位置 |
 
-模型和思考等级属于会话，变更会同步到其他终端并在重启后保留。切换本身不调用模型。已提交的任务继续使用入队时的选择，新任务按新的选择计费。切换模型时会保留可用的同名等级，否则采用目标模型支持的最高等级。`NO_COLOR=1` 可关闭颜色。
+模型和思考等级属于会话，变更会同步到其他终端并在重启后保留。切换本身不调用模型。已提交的任务继续使用入队时的选择，新任务按新的选择计费。切换模型时会保留可用的同名等级，否则采用目标模型的默认等级。`NO_COLOR=1` 可关闭颜色。
 
 回复、思考和工具按实际发生的顺序穿插显示。展开状态、草稿和滚动位置只属于当前终端。上翻时，输入框上方会出现居中的跳转提示，窄屏只显示短提示或向下箭头。按 End 仍会把光标移到草稿末尾。
 
@@ -245,7 +246,13 @@ Linux 本机优先用 `wl-copy`（Wayland）、`xclip` 或 `xsel`（X11）。Win
 
 把配置保存到 `~/.xh/settings.json`。如果已设置 `XH_HOME`，使用 `$XH_HOME/settings.json`。一个目录共用一个后台服务和一套模型配置。想单独试用时，在两个终端都设置 `export XH_HOME="$HOME/.xh-test"`，再用 `mkdir -p -m 700 "$XH_HOME"` 创建私有目录。
 
-如果没有配置模型，底栏显示 `No model configured`。你仍可以浏览历史和编辑草稿。按 Enter 或 Alt+Enter 时，xh 会提示你配置模型，保留草稿和图片，消息不会入队。`xh ask` 会返回错误。你可以直接在会话中输入 `/login`（或运行 `xh login`）登录订阅并立即生效，无需重启后台；手工修改 `models.json` 或环境变量时，先另存未发送的草稿，退出旧客户端，运行 `xh server stop`，再用 `xh new` 创建会话。
+如果没有配置模型，底栏显示 `No model configured`。你仍可以浏览历史和编辑草稿。按 Enter 或 Alt+Enter 时，xh 会提示你配置模型，保留草稿和图片，消息不会入队。`xh ask` 会返回错误。你可以直接在会话中输入 `/login`（或运行 `xh login`）登录订阅。手工修改配置后，在主对话输入 `/reload`，按底栏提示用 `/model` 选择模型。
+
+### 在会话中重新加载配置
+
+`/reload` 重新读取 `settings.json`、`models.json`、已登录账号和本地模型缓存。连接、模型凭证和请求设置对同一 `XH_HOME` 的后台生效，当前终端还会刷新主题、留白、思考显示和技能列表。已开始的请求继续使用原连接。重载不会提交消息或改变已有会话的工具权限。配置解析、默认连接验证或 Shell 启动失败时，原设置继续生效。
+
+重载使用发起命令的 xh 客户端继承的环境。在 `full` 会话中，xh 还会按 [Shell 环境](#shell-环境) 重新加载 Bash 或 Zsh 登录配置，并使用加载后的环境读取模型密钥。其他会话保留各自的 Shell 环境。其余工具模式不运行登录脚本。若变量只在其他终端临时 `export`，请从那个终端运行 `xh attach 会话ID`，再输入 `/reload`。
 
 ### 登录订阅或保存密钥
 
@@ -337,16 +344,16 @@ xh logout codex                  # 移除本机凭证并尝试向服务端吊销
 - `model_metadata` 中每个模型可设置 `context_window`、`max_output_tokens`、`supports_tool_use` 和 `supports_vision`。后两项默认启用。设为 `false` 可禁用工具或拒绝图片请求。`openai-completion` 默认发送流式用量参数，连接上设 `stream_usage: false` 即可省略。设 `send_tool_choice: false` 可以省略显式工具选择。
 - `reasoning_efforts` 按声明顺序列出 `/effort` 选项，每个等级可[自定义 JSON 请求参数](#按思考等级自定义请求参数)。省略 `effort` 时使用模型的 `default_effort`，两项都未设置则不附加等级参数。
 - `xh providers` 列出连接。`xh models` 列出模型，用 `--provider local` 限定连接。`xh doctor models` 在本地校验当前选择及认证配置。这些命令均支持 `--json`。
-- 如需获取目录，将连接的 `fetch_models` 设为 `true`，再运行 `xh models refresh --provider local` 请求该连接的 `/models`。省略 `--provider` 会刷新所有已启用的连接。所有请求成功后一次性更新 `models-cache.json`，并通知正在运行的后台和已连接会话加载新目录。执行中的模型请求沿用原来的连接与认证。后台未运行时只写缓存，不主动启动。连接配置发生变化或当前默认模型无法继续使用时，后台保留原目录并提示原因。请核对配置，等任务结束后再重启服务。
+- 如需获取目录，将连接的 `fetch_models` 设为 `true`，再运行 `xh models refresh --provider local` 请求该连接的 `/models`。省略 `--provider` 会刷新所有已启用的连接。所有请求成功后一次性更新 `models-cache.json`，并通知正在运行的后台和已连接会话加载新目录。执行中的模型请求沿用原来的连接与认证。后台未运行时只写缓存，不主动启动。连接配置发生变化或当前默认模型无法继续使用时，后台保留原目录并提示原因。请核对配置并在终端输入 `/reload`。
 - 手动填写的 `reasoning_efforts` 优先于模型目录。写成 `"reasoning_efforts": {}` 会禁用该模型的等级列表。省略该字段时，`openai-completion` 和 `openai-responses` 刷新目录时按顺序读取 `reasoning_levels`，缺少时读取 `supported_reasoning_levels` 中的 `effort`。自动发现的等级分别通过 `reasoning_effort` 和 `reasoning.effort` 发送。
 - 若只想刷新 `model_metadata` 中已列出的模型，可在连接中同时设置 `"fetch_models": true` 和 `"only_configured_models": true`。用 `xh models --provider local --json` 检查各模型当前的等级。
 - 在当前会话用 `/model` 选择连接和模型，也可输入 `/model 连接名 模型ID` 或用 Ctrl+P 轮换。旧连接改名、删除或默认模型变化后，如果会话原有的绑定失效，底栏会提示用 `/model` 重新选择。确认选择前不会自动转发历史。选择后，后续消息会带着当前会话上下文发给所选模型。
 - 在启动服务的终端导出指定的环境变量。自动启动的服务空闲退出后，下次启动仍需要该变量。不要把密钥放进 JSON、URL 或会话。配置错误和服务异常都会报错。
-- 更换地址、模型或密钥前，先等任务结束并处理各终端的草稿，再运行 `xh server stop`。该命令会断开当前 `XH_HOME` 中的所有订阅。下一次启动时加载新配置。`xh server status` 可查看运行中的服务使用的模型。
+- 更换地址、模型或密钥后可在终端输入 `/reload`。`xh server status` 可查看后台的默认模型。旧后台首次升级时，先等任务结束并保存各终端的草稿，再运行 `xh server stop`。下次打开 xh 会启动新版本。
 - 会话绑定创建时的连接名、请求地址和默认模型。绑定失效后可以查看历史，恢复原配置或用 `/model` 重新选择即可继续。`/new` 沿用当前连接和模型，开启没有旧历史的新会话。
 - 发送时，服务读取当前分支的有效摘要和此后的已完成问答，包括追加的用户消息。没有摘要时会带上这个分支的全部已完成问答。当前分支已完成轮次会回放保存的正式工具调用与工具结果（不会重新执行工具）；未切换连接和模型时还会按对应协议回放工具轮的思考与签名，切换模型后则只保留配对的工具调用与结果、不转发旧模型的思考或签名。已取消或中断的任务若留下了部分输出或工具记录，也会进入上下文，并标注未完成状态。单次回复上限为 64 KiB，按 JSON 转义后的文本长度计算。超限或断流会保留已保存的部分并显示中断原因。
 
-这版只读取上面的独立连接配置。旧版 `provider` 对象和 `source` 字段不再支持。更新时请保留原有的模式、主题等个人设置，单独填写 `models.json`，并把 `settings.json` 的 `provider` 改成连接名。旧版会话没有新的连接绑定，只能查看历史。
+这版只读取上面的独立连接配置。旧版 `provider` 对象和 `source` 字段不再支持。更新时请保留原有的模式、主题等个人设置，单独填写 `models.json`，并把 `settings.json` 的 `provider` 改成连接名。旧版会话缺少连接绑定时，用 `/model` 选定模型即可继续。
 
 保存配置后，用 `xh ask "请写一句简短的问候"` 测试。交互界面的底栏会显示当前会话的模型 ID。远程调用可能产生费用。
 
@@ -380,7 +387,7 @@ xh history SESSION_ID --stats
 xh history SESSION_ID --json
 ```
 
-也可以在用户的 `settings.json` 顶层配置 `"max_requests": 40`，重启后台后生效。只接受正整数。命令行和配置同时指定时，以较小值为准。缺省时不额外限制请求次数。预算随排队任务保存，新一轮单独计数。给运行中的任务追加消息会沿用本轮预算。对同一 `--request-id` 重试不会再次执行已经接受的请求。
+也可以在用户的 `settings.json` 顶层配置 `"max_requests": 40`，输入 `/reload` 后对新任务生效。只接受正整数。命令行和配置同时指定时，以较小值为准。缺省时不额外限制请求次数。预算随排队任务保存，新一轮单独计数。给运行中的任务追加消息会沿用本轮预算。对同一 `--request-id` 重试不会再次执行已经接受的请求。
 
 一次请求在发送前占用一个名额，连接失败、取消、用户追加消息导致的中断都会占用名额。接近上限时，模型会收到收尾提示。用尽后如仍需请求模型，任务会中断并报告 `Model request budget exhausted`。已经执行的工具可能已产生实际改动，请核对结果再继续。有上限的轮次结束后跳过额外的自动摘要请求，手动 `/compact` 属于独立操作。预算限制请求次数，不限制单次请求的 token 数或费用。
 
@@ -412,7 +419,7 @@ xh history SESSION_ID --json
 
 输入框上边框显示阶段、进度、分片数和耗时。等待模型返回摘要时，进度按等待时间估算。收到正文后跟随生成量更新，保存成功才到 100%。其他终端也能看到进度。按 Esc 可取消压缩，未提交的摘要不会替换原记录。完成后显示耗时和压缩前后的用量，`~` 表示估算，下一次模型报告实际用量后会更新。
 
-默认开启自动压缩。主代理在同一轮中达到上下文窗口的 80% 时，可按完整的工具调用批次滚动生成摘要，保留原始问题和后续步骤。摘要计入该轮的请求上限，并为正常回复预留请求。未设上限的任务结束后也会检查是否需要压缩。优先使用服务商报告的用量，缺少用量时估算。通常会等到积累三轮新内容再压缩，长任务占用过高时可提前处理，达到 90% 时可减少保留的轮数。没有窗口信息时可手动压缩。要关闭自动压缩，在用户 `settings.json` 顶层设置 `"auto_compact": false` 并重启服务。
+默认开启自动压缩。主代理在同一轮中达到上下文窗口的 80% 时，可按完整的工具调用批次滚动生成摘要，保留原始问题和后续步骤。摘要计入该轮的请求上限，并为正常回复预留请求。未设上限的任务结束后也会检查是否需要压缩。优先使用服务商报告的用量，缺少用量时估算。通常会等到积累三轮新内容再压缩，长任务占用过高时可提前处理，达到 90% 时可减少保留的轮数。没有窗口信息时可手动压缩。要关闭自动压缩，在用户 `settings.json` 顶层设置 `"auto_compact": false` 并输入 `/reload`。
 
 跨轮压缩会把新覆盖的完整轮次中最后一份滚动摘要交给模型。分支停在某个工具步骤时，后续步骤生成的摘要不会带入。自动压缩若仅保留的原文就已占满压缩前的用量，会跳过本次请求。若生成摘要后估计上下文没有缩小，xh 保留原上下文，已发出的摘要请求仍有费用。手动 `/compact` 仍可保存较长的摘要。
 
@@ -489,7 +496,7 @@ xh new --mode full --title '修改并测试'
 
 ### Shell 环境
 
-`full` 会话使用创建它的客户端环境。从其他模式首次切换到 `full` 时，使用执行切换的客户端环境。主代理和拥有 `shell` 权限的子代理都在会话目录执行命令，保留客户端的 `HOME` 和 `ZDOTDIR`。其他终端接入或提交消息不会替换这套环境。服务重启后，原会话第一次提交消息时重新绑定环境。服务意外退出后自动恢复的排队任务若尚未绑定环境，调用 Shell 会得到明确的错误。
+`full` 会话使用创建它的客户端环境。从其他模式首次切换到 `full` 时，使用执行切换的客户端环境。主代理和拥有 `shell` 权限的子代理都在会话目录执行命令，保留客户端的 `HOME` 和 `ZDOTDIR`。其他终端接入或提交消息不会替换这套环境。在主对话显式执行 `/reload` 可以换用当前客户端的环境。服务重启后，原会话第一次提交消息时重新绑定环境。服务意外退出后自动恢复的排队任务若尚未绑定环境，调用 Shell 会得到明确的错误。
 
 模型用 Shell 做简单的目录列表、文件读取或搜索时，xh 会在成功结果后给出相应专用工具的参数示例。`rustfmt --check`、`cargo fmt -- --check` 或 Prettier 检查报告格式差异时，xh 会提示模型在授权范围内使用格式化器并复测。这些提示不会替换命令、自动改写文件或跳过审批。
 
@@ -499,7 +506,7 @@ xh new --mode full --title '修改并测试'
 
 Windows 默认优先使用 PowerShell 7（`pwsh.exe`），找不到时使用系统的 Windows PowerShell。`shell_path` 可以指定 `pwsh.exe`、`powershell.exe` 或 `cmd.exe` 的绝对路径。每条命令启动独立进程。
 
-Linux 默认优先使用系统账户登记的登录 Shell。如果不可用，依次尝试客户端的 `SHELL` 和系统路径中的可用 Shell。也可以在 `settings.json` 顶层设置 `"shell_path": "/bin/zsh"`，重启服务后生效。支持绝对路径指向的 `zsh`、`bash` 和 `sh`。
+Linux 默认优先使用系统账户登记的登录 Shell。如果不可用，依次尝试客户端的 `SHELL` 和系统路径中的可用 Shell。也可以在 `settings.json` 顶层设置 `"shell_path": "/bin/zsh"`，输入 `/reload` 后对当前会话和新绑定的 Shell 生效。支持绝对路径指向的 `zsh`、`bash` 和 `sh`。
 
 - 默认 `profile` 为 `user`。首次运行时，Zsh 以交互式登录模式读取 `.zshenv`、`.zprofile`、`.zshrc` 和 `.zlogin`，支持绝对路径的 `ZDOTDIR`。Bash 以非交互式登录模式读取登录配置，需要 `.bashrc` 时可在 `.bash_profile` 中加载它。`sh` 直接以 `-c` 执行。
 - Bash 和 Zsh 缓存导出变量、别名、函数和部分 Shell 选项。常用启动文件或绝对路径的 `BASH_ENV` 文件发生变化时，下次调用会重新加载。环境和工作目录相同的会话可以复用快照。每条命令独立执行，`cd` 和 `export` 只影响本次命令。采集启动配置最多等待 10 秒，最多读取 8 MiB，失败时会报告错误并跳过本次命令。
@@ -528,7 +535,7 @@ description: 检查修改是否有遗漏的调用方或测试。
 
 内置提示词建议直接处理简单查询和小任务，按需拆分复杂任务，并遵循用户和项目明确指定的委派规则。需要控制特定模型的用量时，可以为子代理单独配置模型。未指定时仍按下述优先级选择，最终回退到主代理当前的模型。
 
-在全局 `settings.json` 中将 `subagent` 与 `provider` 并列，或在项目目录 `.xh/settings.json` 中配置 `subagent` 覆盖项（项目优先级高于全局）。以下配置使用上面的 `local` 连接，让 `demo/planner` 负责派工和验收，`demo/worker` 执行分配的任务。保存后重启服务，更换主模型时新建会话。
+在全局 `settings.json` 中将 `subagent` 与 `provider` 并列，或在项目目录 `.xh/settings.json` 中配置 `subagent` 覆盖项（项目优先级高于全局）。以下配置使用上面的 `local` 连接，让 `demo/planner` 负责派工和验收，`demo/worker` 执行分配的任务。保存后输入 `/reload`，更换主模型时使用 `/model`。
 
 ```json
 {
@@ -763,6 +770,7 @@ python3 -B tests/web_gateway.py target/release/xh
 python3 -B tests/web_browser.py target/release/xh
 python3 -B tests/web_remote.py target/release/xh
 python3 -B tests/registry.py target/release/xh
+python3 -B tests/reload.py target/release/xh
 python3 -B tests/model_commands.py target/release/xh
 python3 -B tests/protocols.py target/release/xh
 python3 -B tests/tools.py target/release/xh

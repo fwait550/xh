@@ -2,6 +2,8 @@
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::Environment;
+#[cfg(windows)]
+use windows::Login;
 #[cfg(unix)]
 mod environment;
 #[cfg(unix)]
@@ -206,26 +208,66 @@ impl Shell {
             })
     }
 
-    #[cfg(unix)]
-    async fn run(&self, ws: &Workspace, args: &Args, view: Option<Arc<Run>>) -> Result<String> {
+    /// Prepare a fresh binding without touching a shared snapshot or live commands.
+    pub(crate) async fn prepare_reload(
+        workspace: Option<&Workspace>,
+        client: Environment,
+        configured: Option<PathBuf>,
+    ) -> Result<(Option<Arc<Self>>, Arc<Environment>)> {
+        let Some(ws) = workspace.filter(|ws| ws.mode == crate::protocol::ToolMode::Full) else {
+            if configured.is_some() {
+                Login::resolve(&client, configured.as_deref())?;
+            }
+            return Ok((None, Arc::new(client)));
+        };
         ws.verify()?;
-        let login = self
-            .login
+        let shell = Arc::new(Self::new(ws.root.clone(), client, configured));
+        #[cfg(unix)]
+        let env = shell
+            .user_snapshot(ws, false)
+            .await?
+            .map_or_else(|| shell.client.clone(), |snapshot| snapshot.env.clone());
+        #[cfg(windows)]
+        let env = {
+            Login::resolve(&shell.client, shell.configured.as_deref())?;
+            shell.client.clone()
+        };
+        Ok((Some(shell), env))
+    }
+
+    #[cfg(unix)]
+    async fn login(&self) -> Result<&Login> {
+        self.login
             .get_or_try_init(|| async {
                 let client = self.client.clone();
                 let configured = self.configured.clone();
                 tokio::task::spawn_blocking(move || Login::resolve(&client, configured.as_deref()))
                     .await?
             })
-            .await?;
-        let snapshot = if args.profile == Profile::User && login.kind != Kind::Sh {
-            if login.kind == Kind::Zsh {
-                ensure!(
-                    self.client.path("ZDOTDIR").is_none_or(Path::is_absolute),
-                    "ZDOTDIR must be absolute to avoid loading startup files from the project"
-                );
-            }
-            Some(self.snapshot(login, ws, args.reload).await?)
+            .await
+    }
+
+    #[cfg(unix)]
+    async fn user_snapshot(&self, ws: &Workspace, reload: bool) -> Result<Option<Arc<Snapshot>>> {
+        let login = self.login().await?;
+        if login.kind == Kind::Sh {
+            return Ok(None);
+        }
+        if login.kind == Kind::Zsh {
+            ensure!(
+                self.client.path("ZDOTDIR").is_none_or(Path::is_absolute),
+                "ZDOTDIR must be absolute to avoid loading startup files from the project"
+            );
+        }
+        self.snapshot(login, ws, reload).await.map(Some)
+    }
+
+    #[cfg(unix)]
+    async fn run(&self, ws: &Workspace, args: &Args, view: Option<Arc<Run>>) -> Result<String> {
+        ws.verify()?;
+        let login = self.login().await?;
+        let snapshot = if args.profile == Profile::User {
+            self.user_snapshot(ws, args.reload).await?
         } else {
             None
         };
@@ -323,10 +365,27 @@ impl Shells {
         }
         let shell = sessions
             .values()
-            .find(|shell| shell.root == root && *shell.client == env)
+            .find(|shell| {
+                shell.root == root && shell.configured == self.configured && *shell.client == env
+            })
             .cloned()
             .unwrap_or_else(|| Arc::new(Shell::new(root, env, self.configured.clone())));
         sessions.insert(session.to_owned(), shell);
+    }
+
+    pub(crate) fn reload(
+        &mut self,
+        session: &str,
+        configured: Option<PathBuf>,
+        shell: Option<Arc<Shell>>,
+    ) {
+        self.configured = configured;
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(shell) = shell {
+            sessions.insert(session.to_owned(), shell);
+        } else {
+            sessions.remove(session);
+        }
     }
 
     pub(crate) fn get(&self, session: &str) -> Option<Arc<Shell>> {

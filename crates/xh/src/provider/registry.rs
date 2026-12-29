@@ -263,6 +263,15 @@ impl Registry {
         dir: &Path,
         frozen_keys: Option<&BTreeMap<String, String>>,
     ) -> Result<Option<Self>> {
+        Self::configured_from(dir, |id, var| {
+            frozen_keys.is_some_and(|keys| keys.contains_key(id)) || env::var(var).is_ok()
+        })
+    }
+
+    pub(super) fn configured_from(
+        dir: &Path,
+        has_key: impl Fn(&str, &str) -> bool,
+    ) -> Result<Option<Self>> {
         let mut registry = Self::configured_models_json(dir)?.unwrap_or(Self {
             providers: BTreeMap::new(),
         });
@@ -270,9 +279,10 @@ impl Registry {
         let test_oauth_base = crate::auth::pkce::test_oauth_base_url()?;
         for (id, cred) in &creds {
             if let Some(existing) = registry.providers.get_mut(id) {
-                let has_env_key = existing.api_key_env.as_deref().is_some_and(|var| {
-                    frozen_keys.is_some_and(|keys| keys.contains_key(id)) || env::var(var).is_ok()
-                });
+                let has_env_key = existing
+                    .api_key_env
+                    .as_deref()
+                    .is_some_and(|var| has_key(id, var));
                 if !has_env_key {
                     existing.auth_provider = Some(id.clone());
                 }

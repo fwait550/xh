@@ -16,7 +16,7 @@ const MAX_CAPTURE: u64 = 8 * 1024 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct Snapshot {
-    pub env: Environment,
+    pub env: Arc<Environment>,
     pub replay: Vec<u8>,
     workspace: Workspace,
     startup_path: Option<PathBuf>,
@@ -57,7 +57,7 @@ impl Shell {
                 .context("shell startup timed out, try profile clean")??;
         let files = self.files(login, startup_path.as_deref());
         let snapshot = Arc::new(Snapshot {
-            env,
+            env: Arc::new(env),
             replay,
             workspace: ws.clone(),
             startup_path,

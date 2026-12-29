@@ -136,7 +136,8 @@ pub(crate) fn mcp_servers(dir: &Path) -> Result<crate::tools::mcp::Servers> {
 
 pub(crate) const NO_MODEL: &str = "No model configured";
 pub(crate) const CONFIGURE_MODEL: &str =
-    "No model configured. Set provider in settings.json before sending a message.";
+    "No model configured. Set provider in settings.json and use /reload before sending a message.";
+const SETTINGS_CHANGED: &str = "provider settings changed, use /reload or run 'xh server stop'";
 
 pub(crate) fn session_settings(dir: &Path) -> Result<(Option<Route>, ToolMode)> {
     let Some(settings) = settings(dir)?.filter(|s| s.provider.is_some()) else {
@@ -312,8 +313,8 @@ struct LaunchAuthMeta {
 }
 
 // The launching client freezes the normalized configured registry, cache
-// snapshot and matching keys together. Only the private child pipe carries
-// secrets, never a session, RPC, or command line.
+// snapshot and matching keys together. Startup uses the private child pipe.
+// Reload builds the same configuration from the private environment handshake.
 #[derive(Serialize, Deserialize)]
 struct Launch {
     registry: Registry,
@@ -396,6 +397,15 @@ fn resolve(dir: &Path) -> Result<Option<Launch>> {
         return Ok(None);
     };
     let registry = Registry::configured(dir)?;
+    launch(dir, settings, registry, |_, var| env::var(var).ok()).map(Some)
+}
+
+fn launch(
+    dir: &Path,
+    settings: Settings,
+    registry: Registry,
+    read_key: impl Fn(&str, &str) -> Option<String>,
+) -> Result<Launch> {
     let auth_meta = extract_auth_meta(&registry);
     let cache = Registry::cache(dir, &registry)?;
     let mut loaded = registry.clone();
@@ -408,7 +418,7 @@ fn resolve(dir: &Path) -> Result<Option<Launch>> {
     let mut keys = BTreeMap::new();
     for (name, provider) in &loaded.providers {
         if let Some(var) = &provider.api_key_env
-            && let Ok(value) = env::var(var)
+            && let Some(value) = read_key(name, var)
         {
             keys.insert(name.clone(), value);
         }
@@ -418,7 +428,7 @@ fn resolve(dir: &Path) -> Result<Option<Launch>> {
     if let Some(worker) = worker_choice.as_ref().and_then(|c| c.provider.as_deref()) {
         loaded.providers[worker].headers_for(keys.get(worker).map(String::as_str))?;
     }
-    Ok(Some(Launch {
+    Ok(Launch {
         registry,
         auth_meta,
         cache,
@@ -431,7 +441,7 @@ fn resolve(dir: &Path) -> Result<Option<Launch>> {
         max_requests: settings.max_requests,
         retry: settings.retry,
         keys,
-    }))
+    })
 }
 
 fn check_models(dir: &Path) -> Result<()> {
@@ -513,7 +523,7 @@ impl Remote {
         let conn = self.connections.get(name).context("unknown provider")?;
         ensure!(
             conn.headers.is_some() || conn.definition.auth_provider.is_some(),
-            "provider credentials unavailable, set the configured key and restart xh"
+            "provider credentials unavailable, set the configured key and use /reload"
         );
         let selected = conn
             .definition
@@ -552,6 +562,10 @@ impl Provider {
         } else {
             resolve(dir)?
         };
+        Self::from_launch(dir, config)
+    }
+
+    fn from_launch(dir: &Path, config: Option<Launch>) -> Result<Self> {
         let Some(Launch {
             mut registry,
             auth_meta,
@@ -615,88 +629,42 @@ impl Provider {
     }
 
     pub fn reload_after_auth(&self, dir: &Path) -> Result<Self> {
-        let mut keys = self
-            .0
-            .as_ref()
-            .map(|remote| (*remote.env_keys).clone())
-            .unwrap_or_default();
+        let keys = self.0.as_ref().map(|remote| remote.env_keys.as_ref());
         let Some(settings) = settings(dir)?.filter(|s| s.provider.is_some()) else {
             return Ok(Self::default());
         };
-        let Some(registry) = Registry::configured_optional(dir, Some(&keys))? else {
+        let Some(registry) = Registry::configured_optional(dir, keys)? else {
             return Ok(Self::default());
         };
-        let cache = Registry::cache(dir, &registry)?;
-        let mut loaded = registry.clone();
-        loaded.apply_cache(&cache)?;
-        for (name, def) in &loaded.providers {
-            if !keys.contains_key(name)
-                && let Some(var) = &def.api_key_env
-                && let Ok(value) = env::var(var)
-            {
-                keys.insert(name.clone(), value);
-            }
-        }
-        let route = settings.route(&loaded, None)?;
-        let def = &loaded.providers[&route.provider];
-        let choice = def.choose(&route.model, settings.effort.as_deref())?;
-        let subagent = settings.subagent;
-        let worker_choice = subagent.validate_for_registry(&loaded.providers)?;
-        loaded.providers[route.provider.as_str()]
-            .headers_for(keys.get(route.provider.as_str()).map(String::as_str))?;
-        if let Some(worker) = worker_choice.as_ref().and_then(|c| c.provider.as_deref()) {
-            loaded.providers[worker].headers_for(keys.get(worker).map(String::as_str))?;
-        }
-        let connections: BTreeMap<_, _> = loaded
-            .providers
-            .into_iter()
-            .map(|(id, definition)| {
-                let headers = definition
-                    .headers_for(keys.get(&id).map(String::as_str))
-                    .ok();
-                (
-                    id,
-                    Connection {
-                        definition,
-                        headers,
-                    },
-                )
-            })
-            .collect();
-        let all_loopback = connections
-            .values()
-            .all(|connection| is_loopback_http(&connection.definition.base_url));
-        let client = if all_loopback {
-            http_client(false).or_else(|_| http_client(true))?
-        } else {
-            http_client(false)?
-        };
-        Ok(Self(Some(Arc::new(Remote {
-            snapshot: Arc::new(registry),
-            env_keys: Arc::new(keys),
-            configured_model: settings.model,
-            configured_effort: settings.effort,
-            auto_compact: settings.auto_compact.unwrap_or(true),
-            max_requests: settings.max_requests,
-            retry: settings.retry,
-            profile: dir.to_owned(),
-            client,
-            route,
-            effort: choice.effort,
-            subagent,
-            connections: Arc::new(connections),
-        }))))
+        let config = launch(dir, settings, registry, |id, var| {
+            keys.and_then(|keys| keys.get(id).cloned())
+                .or_else(|| env::var(var).ok())
+        })?;
+        Self::from_launch(dir, Some(config))
     }
+
+    pub fn reload(dir: &Path, env: &crate::tools::shell::Environment) -> Result<Self> {
+        let Some(settings) = settings(dir)?.filter(|s| s.provider.is_some()) else {
+            return Ok(Self::default());
+        };
+        // An explicit reload replaces even previously cached keys. Never fall
+        // back to the daemon's own environment when the caller removed a key.
+        let registry = Registry::configured_from(dir, |_, var| env.var(var).is_some())?
+            .context("configure providers in models.json")?;
+        let config = launch(dir, settings, registry, |_, var| {
+            env.var(var).map(str::to_owned)
+        })?;
+        Self::from_launch(dir, Some(config))
+    }
+
     /// Rebuild the model catalog from models-cache.json while preserving the
     /// frozen connections, credentials, settings and role bindings. Returns a
     /// validated new provider atomically; running streams keep their snapshot.
     pub fn refresh_models(&self, dir: &Path) -> Result<Self> {
         let Some(remote) = self.0.as_ref() else {
-            bail!(
-                "xh service has no configured provider, run 'xh server stop' before refreshing models"
-            );
+            bail!("xh service has no configured provider, use /reload or run 'xh server stop'");
         };
-        let changed = "provider settings changed, run 'xh server stop' before refreshing models";
+        let changed = SETTINGS_CHANGED;
         let disk = settings(dir)?
             .filter(|settings| settings.provider.is_some())
             .context(changed)?;
@@ -811,7 +779,7 @@ impl Provider {
             .context("unknown provider")?;
         ensure!(
             conn.headers.is_some() || conn.definition.auth_provider.is_some(),
-            "provider credentials unavailable, set the configured key and restart xh"
+            "provider credentials unavailable, set the configured key and use /reload"
         );
         let mut resolved = conn
             .definition
@@ -842,10 +810,7 @@ impl Provider {
         self.resolve_choice(choice)
     }
     pub fn check(&self, expected: Option<&Route>) -> Result<()> {
-        ensure!(
-            self.route() == expected,
-            "provider settings changed, run 'xh server stop' before using the new settings"
-        );
+        ensure!(self.route() == expected, SETTINGS_CHANGED);
         Ok(())
     }
     pub fn for_route(&self, route: Option<&Route>) -> Result<Self> {
@@ -853,15 +818,12 @@ impl Provider {
             return Ok(self.clone());
         }
         let Some(route) = route else {
-            bail!("provider settings changed, run 'xh server stop' before using the new settings");
+            bail!(SETTINGS_CHANGED);
         };
         let Some(remote) = self.0.as_ref() else {
-            bail!("provider settings changed, run 'xh server stop' before using the new settings");
+            bail!(SETTINGS_CHANGED);
         };
-        ensure!(
-            route.selected_from.is_some(),
-            "provider settings changed, run 'xh server stop' before using the new settings"
-        );
+        ensure!(route.selected_from.is_some(), SETTINGS_CHANGED);
         let def = &remote
             .connections
             .get(&route.provider)
@@ -869,7 +831,7 @@ impl Provider {
             .definition;
         ensure!(
             def.metadata(&route.model).is_ok() && def.endpoint(&route.model) == route.endpoint,
-            "provider settings changed, run 'xh server stop' before using the new settings"
+            SETTINGS_CHANGED
         );
         let choice = def.choose(&route.model, None)?;
         let mut selected = remote.select(&route.provider, &choice)?;

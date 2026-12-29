@@ -706,6 +706,36 @@ async fn conversation(
         match action {
             Action::Detach => break,
             Action::Redraw => (),
+            Action::Reload => {
+                let result: Result<_> = async {
+                    let display = crate::provider::display_settings(&profile.dir)?;
+                    let request = Request::Reload {
+                        session: session.clone(),
+                    };
+                    ensure!(
+                        matches!(rpc(profile, request, false).await?, Reply::Reloaded),
+                        "Unexpected reload response"
+                    );
+                    Ok(display)
+                }
+                .await;
+                match result {
+                    Ok(display) => {
+                        terminal.reload_display(display);
+                        // Drop any stale catalog result still in flight.
+                        let (tx, rx) = mpsc::channel(1);
+                        catalog_tx = Some(tx);
+                        catalog_rx = rx;
+                        catalog_pending = true;
+                        auth_status_fut = Some(fetch_auth_status(profile));
+                        notice = "Reloaded settings, models and environment".into();
+                    }
+                    Err(error) if error.to_string() == "invalid xh message" => {
+                        notice = "Server lacks /reload · finish active tasks, run 'xh server stop' and reattach".into();
+                    }
+                    Err(error) => notice = format!("Reload failed · {error:#}"),
+                }
+            }
             Action::New => {
                 match resume::Attached::fresh(
                     profile,

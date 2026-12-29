@@ -14,6 +14,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/stats", "Current or latest completed turn statistics"),
     ("/new", "Start a new session here"),
     ("/resume", "Browse saved sessions"),
+    ("/reload", "Reload settings, models & shell environment"),
     ("/queue", "Recall a queued message · Alt+↑ recalls last"),
     ("/model", "Choose provider & model · Ctrl+P cycles"),
     ("/login", "Connect a subscription or API key"),
@@ -683,6 +684,15 @@ impl State {
                 self.hint("Use /new without arguments")
             }
             "/resume" => Action::Resume,
+            "/reload" if self.focus.is_some() => {
+                self.editor.restore(text);
+                self.hint("Select main to reload settings")
+            }
+            "/reload" if !arg.is_empty() => {
+                self.editor.restore(text);
+                self.hint("Use /reload without arguments")
+            }
+            "/reload" => Action::Reload,
             "/image" => {
                 self.editor.restore(text.clone());
                 match self.image_path(arg) {

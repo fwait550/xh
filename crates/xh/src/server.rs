@@ -5,7 +5,7 @@ use crate::{
     provider::Provider,
     session::{Session, Subscription},
     store::{Store, roster::Roster},
-    tools::shell::{Environment, Shells},
+    tools::shell::{Environment, Shell, Shells},
     transport::{
         MAX_IPC_FRAME, Profile, endpoint, read_ws_request, request_environment, send_ws_reply,
     },
@@ -230,17 +230,22 @@ impl Hub {
         )
     }
 
+    async fn install_provider(&mut self, provider: Provider) {
+        self.provider = provider;
+        for live in self.live.values() {
+            // A closed actor will pick up the new provider when reopened.
+            if !live.session.is_closed() {
+                let _ = live.session.refresh_models(self.provider.clone()).await;
+            }
+        }
+    }
+
     async fn reload_auth_providers(&mut self) -> Result<(Option<String>, Vec<String>)> {
         let previous = self.provider.clone();
         let dir = self.profile_dir.clone();
         let provider =
             tokio::task::spawn_blocking(move || previous.reload_after_auth(&dir)).await??;
-        self.provider = provider.clone();
-        for live in self.live.values() {
-            if !live.session.is_closed() {
-                let _ = live.session.refresh_models(provider.clone()).await;
-            }
-        }
+        self.install_provider(provider).await;
         Ok((
             self.provider.route().map(|r| r.provider.clone()),
             self.provider.names(),
@@ -300,14 +305,10 @@ impl Hub {
                 let dir = self.profile_dir.clone();
                 let provider =
                     tokio::task::spawn_blocking(move || previous.refresh_models(&dir)).await??;
-                self.provider = provider.clone();
-                for live in self.live.values() {
-                    if !live.session.is_closed() {
-                        live.session.refresh_models(provider.clone()).await?;
-                    }
-                }
+                self.install_provider(provider).await;
                 Reply::ModelsRefreshed
             }
+            Request::Reload { .. } => bail!("reload requires a local terminal"),
             Request::Web { .. } => unreachable!("web requests are dispatched by Service"),
             Request::Auth { .. } => unreachable!("auth requests are dispatched by Service"),
             Request::Usage { .. } => unreachable!("usage requests are dispatched by Service"),
@@ -756,6 +757,30 @@ impl Service {
 
     pub(crate) fn store(&self) -> &Store {
         &self.store
+    }
+
+    async fn reload(&self, session: &str, env: Environment) -> Result<ServiceOutput> {
+        let dir = {
+            let mut hub = self.hub.lock().await;
+            hub.session(session).await?;
+            hub.profile_dir.clone()
+        };
+        // Never hold the registry lock while running login files. All fallible
+        // preparation happens before changing the live registry or shell.
+        let workspace = self.store.binding(session).await?.1;
+        let path = crate::provider::shell_path(&dir)?;
+        let (shell, env) = Shell::prepare_reload(workspace.as_ref(), env, path.clone()).await?;
+        let provider = tokio::task::spawn_blocking(move || Provider::reload(&dir, &env)).await??;
+        let mut hub = self.hub.lock().await;
+        ensure!(!*hub.closing.borrow(), "server is shutting down");
+        hub.session(session).await?;
+        ensure!(
+            self.store.binding(session).await?.1 == workspace,
+            "Session mode changed. Retry /reload"
+        );
+        hub.shells.reload(session, path, shell);
+        hub.install_provider(provider).await;
+        Ok(ServiceOutput::Single(Box::new(Reply::Reloaded)))
     }
 
     pub(crate) async fn environment_root(&self, req: &Request) -> Result<Option<PathBuf>> {
@@ -1294,6 +1319,10 @@ async fn serve_one(
     };
     let response = async {
         let req = request?;
+        if let Request::Reload { session } = req {
+            let env = request_environment(&mut socket).await?;
+            return service.reload(&session, env).await;
+        }
         let env = if let Some(root) = service.environment_root(&req).await? {
             let env = tokio::select! {
                 _ = closing.wait_for(|closed| *closed) => bail!("server closing"),

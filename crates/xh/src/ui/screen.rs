@@ -310,6 +310,14 @@ impl Screen {
         true
     }
 
+    pub(super) fn reload(&mut self, theme: Theme) {
+        self.theme = theme;
+        if !self.apply_detected_theme() {
+            self.previous = Frame::default();
+            self.deferred = None;
+        }
+    }
+
     pub(super) async fn next_event(
         &mut self,
         allow_paste: bool,

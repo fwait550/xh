@@ -50,6 +50,10 @@ impl Environment {
         Ok(Self(vars))
     }
 
+    pub(crate) fn var(&self, name: &str) -> Option<&str> {
+        self.0.get(OsStr::new(name))?.to_str()
+    }
+
     pub(super) fn path(&self, name: &str) -> Option<&Path> {
         self.0.get(OsStr::new(name)).map(Path::new)
     }

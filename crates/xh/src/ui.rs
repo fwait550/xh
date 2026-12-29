@@ -79,6 +79,7 @@ pub(crate) enum Action {
     Recall(String),
     New,
     Resume,
+    Reload,
     Tree,
     Navigate(u64, String),
     Select(crate::protocol::Choice),
@@ -111,6 +112,12 @@ impl Terminal {
             expecting_paste: false,
             saved: Default::default(),
         })
+    }
+
+    pub(crate) fn reload_display(&mut self, display: DisplaySettings) {
+        self.screen.reload(display.theme);
+        self.state
+            .reload_display(display.padding, display.thinking_display);
     }
 
     pub(crate) fn draw(
@@ -899,6 +906,15 @@ impl State {
             self.hint(if thinking { NO_THINKING } else { NO_CALLS })
         } else {
             Action::Redraw
+        }
+    }
+
+    fn reload_display(&mut self, padding: usize, thinking_display: ThinkingDisplay) {
+        self.padding = padding;
+        if self.thinking_display != thinking_display {
+            self.thinking_display = thinking_display;
+            self.transcript.set_thinking_display(thinking_display);
+            self.child_view.set_thinking_display(thinking_display);
         }
     }
 

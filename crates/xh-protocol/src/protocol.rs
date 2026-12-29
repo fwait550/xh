@@ -1056,6 +1056,9 @@ pub enum Request {
         provider: Option<String>,
     },
     RefreshModels,
+    Reload {
+        session: String,
+    },
     Stop,
     Create(NewSession),
     Start(NewSession),
@@ -1290,6 +1293,7 @@ impl Request {
             | Self::Watch { session, .. }
             | Self::SetTools { session, .. }
             | Self::Select { session, .. }
+            | Self::Reload { session }
             | Self::Compact { session }
             | Self::CancelCompaction { session } => validate_id(session),
             Self::Withdraw {
@@ -1370,6 +1374,7 @@ pub enum Reply {
     /// Private, pre-admission handshake on the requesting client's socket only.
     ShellEnvironment,
     ModelsRefreshed,
+    Reloaded,
     ToolsSet {
         workspace: Workspace,
     },

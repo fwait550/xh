@@ -380,7 +380,8 @@ pub(crate) async fn open(
     send_client_message(&mut socket, ClientWsMessage::Text(json.into())).await?;
     Ok(Some(Connection {
         socket,
-        may_send_environment: request.shell_session().is_some(),
+        may_send_environment: request.shell_session().is_some()
+            || matches!(request, Request::Reload { .. }),
     }))
 }
 
@@ -401,7 +402,13 @@ pub(crate) async fn rpc(profile: &Profile, request: Request, launch: bool) -> Re
     let Some(mut conn) = open(profile, &request, launch).await? else {
         return Ok(Reply::stopped());
     };
-    match timeout(RPC_TIMEOUT, read_reply(&mut conn))
+    // A reload may spend up to ten seconds capturing the login shell.
+    let deadline = if matches!(request, Request::Reload { .. }) {
+        RPC_TIMEOUT * 2
+    } else {
+        RPC_TIMEOUT
+    };
+    match timeout(deadline, read_reply(&mut conn))
         .await
         .context("xh reply timed out")??
     {
