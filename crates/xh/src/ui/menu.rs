@@ -469,7 +469,7 @@ impl State {
         if self.focus.is_some() {
             return self.hint(FIXED_AGENT);
         }
-        if self.menu.models.len() < 2 {
+        if self.menu.models.is_empty() || (self.model.is_some() && self.menu.models.len() == 1) {
             return self.hint("No other model available");
         }
         let index = self

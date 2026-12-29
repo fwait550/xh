@@ -904,6 +904,7 @@ mod tests {
             }),
             Vec::new(),
             Some(execution),
+            None,
         )
         .await
         .unwrap();
@@ -942,6 +943,7 @@ mod tests {
                 prod,
                 "second request".into(),
             )),
+            None,
         )
         .await
         .unwrap();

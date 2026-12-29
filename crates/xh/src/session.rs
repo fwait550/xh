@@ -22,12 +22,9 @@ const LIVE_BUFFER: usize = 64;
 
 pub(crate) struct Subscription {
     pub reset: watch::Receiver<()>,
-    pub provider_name: Option<String>,
     pub providers: Vec<String>,
-    pub model: Option<String>,
     pub choice: Option<Choice>,
     pub models: Vec<Model>,
-    pub effort: Option<String>,
     pub workspace: Option<Workspace>,
     pub directory: Option<std::path::PathBuf>,
     pub snapshot: Option<Snapshot>,
@@ -387,9 +384,16 @@ impl Actor {
             seq: self.state.seq.checked_add(1).context("sequence overflow")?,
             change,
         };
+        // Only an explicit selection can replace a missing or stale binding.
+        let rebind = self.provider.route().filter(|route| {
+            matches!(event.change, Change::Selected { .. }) && self.route.as_ref() != Some(route)
+        });
         self.store
-            .append_turn(&self.state.id, &event, images, execution)
+            .append_turn(&self.state.id, &event, images, execution, rebind.cloned())
             .await?;
+        if let Some(route) = rebind {
+            self.route = Some(route.clone());
+        }
         self.state.apply(&event)?;
         if matches!(event.change, Change::Finished { .. })
             && let Some(dir) = self.store.archive_dir()
@@ -498,9 +502,13 @@ impl Actor {
     }
 
     async fn select(&mut self, choice: Choice) -> Result<Choice> {
-        self.provider.bound(self.route.as_ref())?;
         let choice = self.provider.resolve_choice(&choice)?;
-        if self.state.choice.as_ref() != Some(&choice) {
+        let rebind = self.provider.route() != self.route.as_ref();
+        ensure!(
+            !rebind || (!has_work(&self.state) && self.job.is_none()),
+            "Wait for running and queued tasks before changing the session provider"
+        );
+        if rebind || self.state.choice.as_ref() != Some(&choice) {
             self.publish(Change::Selected {
                 choice: choice.clone(),
             })
@@ -553,7 +561,7 @@ impl Actor {
     ) -> Result<Turn> {
         let max_requests = self
             .provider
-            .bound(self.route.as_ref())?
+            .target(self.route.as_ref(), self.state.choice.as_ref())?
             .request_limit(requested);
         ensure!(max_requests != Some(0), "max_requests must be positive");
         if let Some(name) = agent.as_deref() {
@@ -1197,21 +1205,16 @@ impl Actor {
             Some(cursor) => self.store.replay(&self.state.id, cursor).await?,
             None => None,
         };
-        let bound = self.route.is_some() && self.provider.route() == self.route.as_ref();
         Ok(Subscription {
-            provider_name: self.route.as_ref().map(|r| r.provider.clone()),
             providers: self.provider.names(),
-            model: self.route.as_ref().map(|r| r.model.clone()),
-            models: if bound {
-                self.provider.models()
-            } else {
-                Vec::new()
-            },
-            effort: self.provider.effort().map(str::to_owned),
+            // Keep the picker usable even when the saved choice is historical.
+            models: self.provider.models(),
+            choice: self
+                .provider
+                .active_choice(self.route.as_ref(), self.state.choice.as_ref()),
             reset: self.reset.subscribe(),
             workspace: self.workspace.clone(),
             directory: self.directory.clone(),
-            choice: self.state.choice.clone(),
             snapshot: replay.is_none().then(|| self.state.clone()),
             replay: replay.unwrap_or_default(),
             seq: self.state.seq,

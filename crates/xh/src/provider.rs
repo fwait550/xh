@@ -791,8 +791,13 @@ impl Provider {
             .map(|r| r.connections.keys().cloned().collect())
             .unwrap_or_default()
     }
-    pub fn effort(&self) -> Option<&str> {
-        self.0.as_ref()?.effort.as_deref()
+    pub fn active_choice(&self, route: Option<&Route>, choice: Option<&Choice>) -> Option<Choice> {
+        let target = self.target(route, choice).ok()?;
+        Some(Choice {
+            provider: Some(target.route.provider.clone()),
+            model: target.route.model.clone(),
+            effort: target.effort.clone(),
+        })
     }
     pub fn resolve_choice(&self, choice: &Choice) -> Result<Choice> {
         let remote = self.0.as_ref().context(CONFIGURE_MODEL)?;
@@ -875,9 +880,9 @@ impl Provider {
         let remote = self.0.as_ref().context(CONFIGURE_MODEL)?;
         ensure!(
             saved.context(
-                "This session has no model. Use /new or 'xh new' to start a new session."
+                "This session has no model. Select one with /model or start a session with 'xh new'."
             )? == &remote.route,
-            "session belongs to another provider, restore its settings or use 'xh new'"
+            "session belongs to another provider, restore its settings or select a model with /model"
         );
         Ok(remote)
     }

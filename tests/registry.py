@@ -187,6 +187,34 @@ def check_provider_restart(h):
         assert 'another provider' in json.dumps(result).lower(), result
         assert not other.requests and not h.requests
         assert len(h.run('history', sid)['turns']) == 2
+        other.script = ['recovered answer']
+        with contextlib.chdir(h.root):
+            t = Terminal(h.env, 'attach', sid)
+        try:
+            t.wait('────', 'Select a model with /model')
+            t.send(f'/model [{OTHER}] {MODEL}\r')
+            t.wait(f'{OTHER} · {MODEL}', 'follow-done')
+            t.send('/effort high\r')
+            t.wait(f'{OTHER} · {MODEL} · high', 'follow-done')
+            t.send('recovered\r')
+            t.wait('recovered answer')
+            t.detach()
+        finally:
+            t.close()
+        assert [turn['prompt'] for turn in h.run('history', sid)['turns']] == [
+            'provider task', 'after restart', 'recovered']
+        assert not h.requests and len(other.requests) == 1
+        assert other.requests[0]['model'] == MODEL
+        assert other.requests[0].get('reasoning_effort') == 'other-strong'
+        assert other.meta[-1]['auth'] == 'Bearer other-key'
+        h.run('server', 'stop')
+        other.requests.clear(); other.meta.clear()
+        other.script = ['recovered after restart']
+        assert h.run('ask', '--session', sid, 'continue')['turn']['output'] == 'recovered after restart'
+        assert not h.requests and len(other.requests) == 1
+        assert other.requests[0]['model'] == MODEL
+        assert other.requests[0].get('reasoning_effort') == 'other-strong'
+        other.requests.clear(); other.meta.clear()
         other.script = ['new connection']
         fresh = h.run('ask', 'new session')
         assert fresh['session'] != sid and fresh['turn']['output'] == 'new connection'

@@ -1073,22 +1073,10 @@ impl WatchStream {
                         });
                     }
                     let connected = *viewer.updates.borrow_and_update();
-                    // A saved choice is historical when the session has no usable provider.
                     let models = std::mem::take(&mut self.sub.models);
-                    let choice = self.sub.choice.take();
-                    let effort_default = self.sub.effort.take();
-                    let session_model = self.sub.model.take();
-                    let session_provider = self.sub.provider_name.take();
-                    let (provider, model, effort) = if models.is_empty() {
-                        (session_provider, None, None)
-                    } else if let Some(choice) = choice {
-                        (
-                            choice.provider.or(session_provider),
-                            Some(choice.model),
-                            choice.effort,
-                        )
-                    } else {
-                        (session_provider, session_model, effort_default)
+                    let (provider, model, effort) = match self.sub.choice.take() {
+                        Some(choice) => (choice.provider, Some(choice.model), choice.effort),
+                        None => (None, None, None),
                     };
                     self.pending.push_back(Reply::Ready {
                         provider,

@@ -612,7 +612,13 @@ impl State {
             let model = agents::agent_model(agent, self.provider.as_deref());
             format!("@{} · {}", agents::focus_label(agent, name), model)
         } else {
-            let model = sanitize_inline(self.model.as_deref().unwrap_or(crate::provider::NO_MODEL));
+            let model = sanitize_inline(self.model.as_deref().unwrap_or(
+                if self.menu.models.is_empty() {
+                    crate::provider::NO_MODEL
+                } else {
+                    "Select a model with /model"
+                },
+            ));
             match self
                 .provider
                 .as_deref()

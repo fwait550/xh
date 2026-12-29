@@ -722,7 +722,7 @@ impl Store {
         event: &Event,
         images: Vec<(String, Vec<u8>)>,
     ) -> Result<()> {
-        self.append_turn(session, event, images, None).await
+        self.append_turn(session, event, images, None, None).await
     }
 
     pub async fn append_turn(
@@ -731,6 +731,7 @@ impl Store {
         event: &Event,
         images: Vec<(String, Vec<u8>)>,
         execution: Option<execution::TurnExecution>,
+        rebind: Option<Route>,
     ) -> Result<()> {
         let archive_session = session.to_owned();
         let (session, event) = (session.to_owned(), event.clone());
@@ -752,6 +753,9 @@ impl Store {
                                 ensure!(draft.seq + 1 == event.seq, "invalid event sequence");
                                 draft.seq = event.seq;
                                 draft.choice = Some(choice.clone());
+                                if rebind.is_some() {
+                                    draft.route = rebind;
+                                }
                                 return Ok((event.change, images));
                             }
                             _ => (),
@@ -768,6 +772,13 @@ impl Store {
                     insert_session(&tx, &session, draft)?;
                 }
                 persist(&tx, &session, &event, &images)?;
+                if let Some(route) = rebind {
+                    tx.execute(
+                        "INSERT INTO session_routes(session,route) VALUES (?1,?2)
+                         ON CONFLICT(session) DO UPDATE SET route=excluded.route",
+                        params![session, serde_json::to_string(&route)?],
+                    )?;
+                }
                 if let (Some(execution), Change::Finished { id, status, .. }) =
                     (execution.as_ref(), &event.change)
                     && status.is_finished()

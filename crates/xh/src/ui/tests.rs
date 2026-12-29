@@ -829,6 +829,35 @@ fn model_command_lists_sorted_cross_provider_models_and_switches_in_place() {
 }
 
 #[test]
+fn an_unbound_session_can_pick_its_only_model() {
+    let mut state = State::default();
+    state.menu.set_models(vec![crate::protocol::Model {
+        provider: "renamed".into(),
+        id: "demo".into(),
+        efforts: vec![],
+        context_window: None,
+    }]);
+    assert!(
+        state
+            .frame(&snapshot(vec![]), 1, "", 80, 24)
+            .text()
+            .contains("/model")
+    );
+    let select = Action::Select(crate::protocol::Choice {
+        provider: Some("renamed".into()),
+        model: "demo".into(),
+        effort: None,
+    });
+    assert_eq!(state.next_model(), select);
+    state.editor.restore("/model".into());
+    assert_eq!(
+        state.handle_event(key(KeyCode::Enter)),
+        Some(Action::Redraw)
+    );
+    assert_eq!(state.handle_event(key(KeyCode::Enter)), Some(select));
+}
+
+#[test]
 fn compact_command_is_local_and_escape_cancels_compaction() {
     let mut state = State::default();
     state.editor.restore("/compact".into());
