@@ -708,6 +708,8 @@ gh api --method POST repos/fwait550/xh/dispatches -f event_type=release-tag -f '
 
 ## 验证
 
+调优前先看 [Harness 评测与实验记录](eval/README.md)。文档列出指标口径、离线基准、可选的真实模型实验和当前结论。
+
 在 Windows 上使用 MSVC 工具链和 Python 3，运行 `cargo build --release --locked`、`cargo test --locked --test cli --test concurrent`、`cargo test --locked --bin xh -- tools::shell::windows::tests` 和 `python -B tests/windows_smoke.py target/release/xh.exe`。
 
 从源码构建需要 Rust、Node.js 22.12 或更高的受支持版本和 npm。Cargo 构建脚本根据 `web/package-lock.json` 安装前端依赖并把 Vite 输出嵌入二进制，首次构建需要访问 npm 仓库。浏览器集成测试使用 `agent-browser` 和 Chrome 或 Chromium，可设置 `AGENT_BROWSER_EXECUTABLE_PATH`。下面是 Linux 的验证命令，在项目根目录运行。双终端测试需要 Python 3.11 或更新版本，使用临时目录和独立伪终端，包含强制终止测试服务并重连的场景。

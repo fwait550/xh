@@ -16,6 +16,7 @@
 
 ## 验证
 
+- 继续 Harness 调优时先读 [评测与实验记录](eval/README.md)，沿用其中的基线和验收口径。记录实验条件、结果、局限和下一步，便于跨会话复查。
 - Rust 代码位于 `crates/xh`。修改后在工作树根目录运行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `cargo test --workspace --all-targets --locked`。
 - 涉及 CLI、终端交互、模型或工具调用时，运行 `cargo build --release --locked`，再按 [验证清单](README.md#验证) 运行对应的 `python3 -B tests/<用例>.py target/release/xh`。发布前对照 `.github/workflows/release.yml` 完成全量检查。
 - 本机开发时，主代理每次完成可供用户测试的构建后都要把新版本安装到本机 `xh`。本机有 `.xh/build-local.sh` 时，用 `bash .xh/build-local.sh` 完成 Release 构建和安装。通过 `app` 保留可回退的上一版，核对安装产物和 `xh --version`。后台有已连接的客户端或运行中的任务时保留服务，告知用户如何切换。子代理、CI 和发布构建不操作本机安装。
